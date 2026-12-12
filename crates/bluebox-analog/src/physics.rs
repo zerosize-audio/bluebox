@@ -66,7 +66,10 @@ pub fn softplus(x: f64) -> f64 {
 /// Logistic `1 / (1 + e⁻ˣ)`.
 #[must_use]
 pub fn logistic(x: f64) -> f64 {
-    if x >= 0.0 {
+    if x > 40.0 {
+        // e^−40 is below half an ulp of 1, so the formula below returns exactly 1.
+        1.0
+    } else if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
     } else {
         let e = x.exp();

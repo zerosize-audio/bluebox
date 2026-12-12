@@ -39,19 +39,26 @@ const ZIG_N: usize = 128;
 const ZIG_R: f64 = 3.442_619_855_899;
 const ZIG_V: f64 = 9.912_563_035_262_17e-3;
 
+/// Ziggurat layer edges and densities.
+pub(crate) type Ziggurat = ([f64; ZIG_N + 1], [f64; ZIG_N + 1]);
+
+/// The ziggurat tables, for callers that draw many samples in one loop.
+pub(crate) fn ziggurat() -> &'static Ziggurat {
+    &ZIGGURAT
+}
+
 /// Layer edges `x[i]` and densities `f[i] = exp(−x²/2)`, `x[0] = V/f(R)`, `x[N] = 0`.
-static ZIGGURAT: std::sync::LazyLock<([f64; ZIG_N + 1], [f64; ZIG_N + 1])> =
-    std::sync::LazyLock::new(|| {
-        let pdf = |x: f64| (-0.5 * x * x).exp();
-        let mut x = [0.0; ZIG_N + 1];
-        x[0] = ZIG_V / pdf(ZIG_R);
-        x[1] = ZIG_R;
-        for i in 1..ZIG_N - 1 {
-            x[i + 1] = (-2.0 * (ZIG_V / x[i] + pdf(x[i])).ln()).sqrt();
-        }
-        x[ZIG_N] = 0.0;
-        (x, x.map(pdf))
-    });
+static ZIGGURAT: std::sync::LazyLock<Ziggurat> = std::sync::LazyLock::new(|| {
+    let pdf = |x: f64| (-0.5 * x * x).exp();
+    let mut x = [0.0; ZIG_N + 1];
+    x[0] = ZIG_V / pdf(ZIG_R);
+    x[1] = ZIG_R;
+    for i in 1..ZIG_N - 1 {
+        x[i + 1] = (-2.0 * (ZIG_V / x[i] + pdf(x[i])).ln()).sqrt();
+    }
+    x[ZIG_N] = 0.0;
+    (x, x.map(pdf))
+});
 
 impl Rng {
     /// A generator for `seed`.
@@ -97,16 +104,42 @@ impl Rng {
 
     /// One standard normal sample (ziggurat: one 64-bit draw in ~99 % of calls).
     pub fn gaussian(&mut self) -> f64 {
-        let (xt, ft) = &*ZIGGURAT;
+        self.gaussian_in(&ZIGGURAT)
+    }
+
+    /// [`Rng::gaussian`] with the tables passed in.
+    // Forced inline: the fast path is a handful of instructions in the noise loops.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn gaussian_in(&mut self, zig: &Ziggurat) -> f64 {
+        // The first try inline (it is accepted ~99 % of the time), the rest out of line.
+        let bits = self.next_u64();
+        match Self::ziggurat_try(bits, zig) {
+            Ok(x) => x,
+            Err(()) => self.gaussian_slow(bits, zig),
+        }
+    }
+
+    /// The ziggurat's rectangle test for one draw.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn ziggurat_try(bits: u64, (xt, _): &Ziggurat) -> Result<f64, ()> {
+        let i = (bits & 0x7f) as usize;
+        // Symmetric uniform in (−1, 1) from the upper 53 bits.
+        let u = ((bits >> 11) as f64).mul_add(2.0 / (1u64 << 53) as f64, -1.0);
+        let x = u * xt[i];
+        if x.abs() < xt[i + 1] { Ok(x) } else { Err(()) }
+    }
+
+    /// The rest of a draw whose first word `bits` fell outside its rectangle.
+    #[cold]
+    #[inline(never)]
+    fn gaussian_slow(&mut self, mut bits: u64, zig: &Ziggurat) -> f64 {
+        let (xt, ft) = zig;
         loop {
-            let bits = self.next_u64();
             let i = (bits & 0x7f) as usize;
-            // Symmetric uniform in (−1, 1) from the upper 53 bits.
             let u = ((bits >> 11) as f64).mul_add(2.0 / (1u64 << 53) as f64, -1.0);
             let x = u * xt[i];
-            if x.abs() < xt[i + 1] {
-                return x;
-            }
             if i == 0 {
                 // Tail beyond R (Marsaglia's exponential method).
                 let t = loop {
@@ -119,6 +152,10 @@ impl Rng {
                 return (ZIG_R + t).copysign(u);
             }
             if (ft[i] - ft[i + 1]).mul_add(self.uniform(), ft[i + 1]) < (-0.5 * x * x).exp() {
+                return x;
+            }
+            bits = self.next_u64();
+            if let Ok(x) = Self::ziggurat_try(bits, zig) {
                 return x;
             }
         }
@@ -178,17 +215,24 @@ impl FlickerNoise {
 
     /// Next sample.
     pub fn sample(&mut self) -> f64 {
+        self.sample_in(&ZIGGURAT)
+    }
+
+    /// [`FlickerNoise::sample`] with the ziggurat tables passed in.
+    #[inline]
+    pub(crate) fn sample_in(&mut self, zig: &Ziggurat) -> f64 {
         if self.white_sigma == 0.0 {
             return 0.0;
         }
         if self.row_sigma > 0.0 {
             self.counter = self.counter.wrapping_add(1);
             let k = (self.counter.trailing_zeros() as usize).min(Self::ROWS - 1);
-            let new = self.row_sigma * self.rng.gaussian();
+            let new = self.row_sigma * self.rng.gaussian_in(zig);
             self.sum += new - self.rows[k];
             self.rows[k] = new;
         }
-        self.white_sigma.mul_add(self.rng.gaussian(), self.sum)
+        self.white_sigma
+            .mul_add(self.rng.gaussian_in(zig), self.sum)
     }
 }
 

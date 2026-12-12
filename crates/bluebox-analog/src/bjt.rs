@@ -121,21 +121,80 @@ pub struct BjtCharge {
 /// Depletion charge and capacitance of a junction (SPICE, with forward-bias
 /// linearisation above `fc·vj`).
 fn depletion(v: f64, cj: f64, vj: f64, m: f64, fc: f64) -> (f64, f64) {
-    if cj == 0.0 {
-        return (0.0, 0.0);
-    }
-    if v < fc * vj {
-        let a = 1.0 - v / vj;
-        let am = a.powf(-m);
-        (cj * vj / (1.0 - m) * (1.0 - a * am), cj * am)
-    } else {
+    Junction::new(cj, vj, m, fc).depletion(v)
+}
+
+/// One junction's depletion law with its bias-independent terms precomputed (the
+/// forward-bias linearisation's coefficients are powers of constants, so a device
+/// spends none of its time on them). Evaluates bit-identically to the textbook form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Junction {
+    cj: f64,
+    vj: f64,
+    m: f64,
+    /// `fc·vj`: start of the linearised region (and `vf` of the linearisation).
+    vf: f64,
+    /// `cj·vj/(1 − m)`.
+    q_rev: f64,
+    /// `cj·f1`.
+    q_fwd: f64,
+    /// `cj/f2`.
+    c_fwd: f64,
+    f3: f64,
+    /// `m/(2·vj)`.
+    m_2vj: f64,
+    /// `vf²`.
+    vf2: f64,
+}
+
+impl Junction {
+    /// The junction with zero-bias capacitance `cj`, built-in potential `vj`, grading
+    /// `m` and forward-bias coefficient `fc`.
+    #[must_use]
+    pub fn new(cj: f64, vj: f64, m: f64, fc: f64) -> Self {
         let f1 = vj / (1.0 - m) * (1.0 - (1.0 - fc).powf(1.0 - m));
         let f2 = (1.0 - fc).powf(1.0 + m);
-        let f3 = 1.0 - fc * (1.0 + m);
         let vf = fc * vj;
-        let q = cj * f1 + cj / f2 * (f3 * (v - vf) + m / (2.0 * vj) * (v * v - vf * vf));
-        (q, cj / f2 * (f3 + m * v / vj))
+        Self {
+            cj,
+            vj,
+            m,
+            vf,
+            q_rev: cj * vj / (1.0 - m),
+            q_fwd: cj * f1,
+            c_fwd: cj / f2,
+            f3: 1.0 - fc * (1.0 + m),
+            m_2vj: m / (2.0 * vj),
+            vf2: vf * vf,
+        }
     }
+
+    /// Depletion charge and capacitance at junction voltage `v`.
+    #[inline]
+    #[must_use]
+    pub fn depletion(&self, v: f64) -> (f64, f64) {
+        if self.cj == 0.0 {
+            return (0.0, 0.0);
+        }
+        if v < self.vf {
+            let a = 1.0 - v / self.vj;
+            let am = a.powf(-self.m);
+            (self.q_rev * (1.0 - a * am), self.cj * am)
+        } else {
+            let q = self.q_fwd
+                + self.c_fwd * (self.f3 * (v - self.vf) + self.m_2vj * (v * v - self.vf2));
+            (q, self.c_fwd * (self.f3 + self.m * v / self.vj))
+        }
+    }
+}
+
+/// The base–emitter and base–collector depletion laws of a device.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Junctions {
+    /// Base–emitter junction.
+    pub be: Junction,
+    /// Base–collector junction.
+    pub bc: Junction,
 }
 
 impl BjtModel {
@@ -182,6 +241,9 @@ impl BjtModel {
     /// Static currents and their derivatives at junction voltages `vbe`, `vbc`.
     #[must_use]
     pub fn eval(&self, vbe: f64, vbc: f64, vt: f64) -> BjtOp {
+        if self.ikr == f64::INFINITY && self.var == f64::INFINITY && self.isc == 0.0 {
+            return self.eval_no_reverse_knee(vbe, vbc, vt);
+        }
         let vtf = self.nf * vt;
         let (ef, def) = exp_lim(vbe / vtf);
         let ibf = self.is * (ef - 1.0);
@@ -233,11 +295,85 @@ impl BjtModel {
         }
     }
 
+    /// [`BjtModel::eval`] for a card without reverse knee current, reverse Early
+    /// voltage or base–collector leakage (`IKR = VAR = ∞`, `ISC = 0`, as most small-signal
+    /// cards): the terms those parameters scale are exact zeros there, so dropping them
+    /// gives the general expression's bits (every dropped term is a +0 added to a value
+    /// that is never −0) at a shorter dependency chain.
+    #[inline]
+    fn eval_no_reverse_knee(&self, vbe: f64, vbc: f64, vt: f64) -> BjtOp {
+        let vtf = self.nf * vt;
+        let (ef, def) = exp_lim(vbe / vtf);
+        let ibf = self.is * (ef - 1.0);
+        let dibf = self.is * def / vtf;
+        let vtr = self.nr * vt;
+        let (er, der) = exp_lim(vbc / vtr);
+        let ibr = self.is * (er - 1.0);
+        let dibr = self.is * der / vtr;
+        let (ile, dile) = if self.ise > 0.0 {
+            let v = self.ne * vt;
+            let (e, de) = exp_lim(vbe / v);
+            (self.ise * (e - 1.0), self.ise * de / v)
+        } else {
+            (0.0, 0.0)
+        };
+        let den = (1.0 - vbc / self.vaf).max(0.05);
+        let q1 = 1.0 / den;
+        let dq1_bc = q1 * q1 / self.vaf;
+        let q2 = ibf / self.ikf;
+        let sq = 4.0f64.mul_add(q2, 1.0).max(1e-12).sqrt();
+        let qb = q1 * (1.0 + sq) / 2.0;
+        let dqb_be = q1 / sq * dibf / self.ikf;
+        let dqb_bc = dq1_bc * (1.0 + sq) / 2.0;
+        let it = (ibf - ibr) / qb;
+        let dit_be = (dibf - it * dqb_be) / qb;
+        let dit_bc = (-dibr - it * dqb_bc) / qb;
+        BjtOp {
+            ic: it - ibr / self.br,
+            ib: ibf / self.bf + ile + ibr / self.br,
+            gcc: [
+                dit_be,
+                dit_bc - dibr / self.br,
+                dibf / self.bf + dile,
+                dibr / self.br,
+            ],
+            if_qb: ibf / qb,
+            dif_qb: (dibf - ibf / qb * dqb_be) / qb,
+            ir: ibr,
+            dir: dibr,
+        }
+    }
+
     /// Junction charges at `vbe`, `vbc` for operating point `op`.
     #[must_use]
     pub fn charges(&self, vbe: f64, vbc: f64, op: &BjtOp) -> BjtCharge {
         let (qde, cde) = depletion(vbe, self.cje, self.vje, self.mje, self.fc);
         let (qdc, cdc) = depletion(vbc, self.cjc, self.vjc, self.mjc, self.fc);
+        self.charges_from(qde, cde, qdc, cdc, op)
+    }
+
+    /// The device's depletion laws with their constant terms precomputed, for
+    /// [`BjtModel::charges_with`].
+    #[must_use]
+    pub fn junctions(&self) -> Junctions {
+        Junctions {
+            be: Junction::new(self.cje, self.vje, self.mje, self.fc),
+            bc: Junction::new(self.cjc, self.vjc, self.mjc, self.fc),
+        }
+    }
+
+    /// [`BjtModel::charges`] with precomputed junctions `j` (from
+    /// [`BjtModel::junctions`] of this model); bit-identical, faster.
+    #[inline]
+    #[must_use]
+    pub fn charges_with(&self, j: &Junctions, vbe: f64, vbc: f64, op: &BjtOp) -> BjtCharge {
+        let (qde, cde) = j.be.depletion(vbe);
+        let (qdc, cdc) = j.bc.depletion(vbc);
+        self.charges_from(qde, cde, qdc, cdc, op)
+    }
+
+    #[inline]
+    fn charges_from(&self, qde: f64, cde: f64, qdc: f64, cdc: f64, op: &BjtOp) -> BjtCharge {
         BjtCharge {
             qbe: self.tf.mul_add(op.if_qb, qde),
             qbc: self.tr.mul_add(op.ir, qdc),

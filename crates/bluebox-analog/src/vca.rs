@@ -16,6 +16,7 @@
 use crate::physics::{
     ELEMENTARY_CHARGE, T_REF_CURTIS, logistic, sample_sigma, softplus, thermal_voltage,
 };
+use crate::precision::Precision;
 use crate::tolerance::Draw;
 
 /// Drawn VCA parameters.
@@ -115,6 +116,9 @@ pub struct Vca {
     pan_l: f64,
     norm: f64,
     sigma: f64,
+    /// `tanh(mismatch)`: the core's output at zero input.
+    core_zero: f64,
+    precision: Precision,
 }
 
 impl Vca {
@@ -138,6 +142,8 @@ impl Vca {
             } else {
                 0.0
             },
+            core_zero: p.mismatch.tanh(),
+            precision: Precision::Reference,
         };
         v.norm = 1.0 / v.raw_gain(5.0);
         v
@@ -150,6 +156,11 @@ impl Vca {
         self.norm = 1.0 / self.raw_gain(5.0);
         self.gain_key = u64::MAX;
         self.pan_key = u64::MAX;
+    }
+
+    /// Selects the numerics (see [`Precision`]); the reference by default.
+    pub const fn set_precision(&mut self, precision: Precision) {
+        self.precision = precision;
     }
 
     /// Drawn parameters.
@@ -190,7 +201,14 @@ impl Vca {
         // Predistorted multiplier core.
         let x = i_in / p.i_lin;
         let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
-        let core = ((xs * 0.999_999).atanh() + p.mismatch).tanh() - p.mismatch.tanh();
+        let a = xs * 0.999_999;
+        let core = if self.precision == Precision::Fast {
+            // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
+            // transcendental calls.
+            (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
+        } else {
+            (a.atanh() + p.mismatch).tanh() - self.core_zero
+        };
         let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * self.gain;
         if self.sigma > 0.0 {
             i_out += z * self.sigma * (p.i_noise * self.gain + 5e-6).sqrt();
