@@ -184,7 +184,11 @@ fn reference_quiet_voice_run_is_bit_exact() {
     );
 }
 
-/// Recorded with the numerics of commit c194e09.
-const GOLDEN: u64 = 0xaebb_6e6e_739b_3fa4;
-/// Recorded with the numerics of commit c194e09.
-const GOLDEN_QUIET: u64 = 0xbc22_8774_1788_fb65;
+/// Recorded after the oscillator-reset rework: the reset is integrated to convergence
+/// (Radau IIA tables with a fixed hand-off two microseconds after the falling timer
+/// edge, smoothed junction depletion law, exact free-run charge balance). The earlier
+/// numerics (commit c194e09) were off the converged reset by up to −8 dBFS at 30 Hz and
+/// −30 dBFS at 440 Hz.
+const GOLDEN: u64 = 0x9221_f138_84d8_97f0;
+/// Recorded with the same numerics as [`GOLDEN`].
+const GOLDEN_QUIET: u64 = 0xc8cf_4bdb_2c71_467a;

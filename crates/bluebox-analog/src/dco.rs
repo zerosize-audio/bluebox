@@ -10,22 +10,36 @@
 //! 8.2 k.
 //!
 //! Numerics:
-//! * Between reset pulses the CT node obeys `C·v̇ = I₀(1 + v/V_A) + I_os` (mirror output
-//!   conductance), which is integrated in closed form. Events (timer and range edges)
-//!   are applied at their exact sub-sample time.
-//! * While the reset transistor conducts (from the rising timer edge until its stored
-//!   charge has gone after the falling edge) the collector and base nodes are integrated
-//!   with adaptive backward Euler on the full Gummel–Poon equations, so the finite
+//! * Between reset pulses the CT node obeys `dQ/dt = I₀(1 + v/V_A) + I_os` with the
+//!   collector-node charge `Q = C·v − q_bc(−v)` (mirror output conductance, the reset
+//!   transistor's collector junction), integrated in closed form: the charge balance is
+//!   exact and the voltage follows from it by one Newton step. Events (timer and range
+//!   edges) are applied at their exact sub-sample time.
+//! * A reset runs from the rising timer edge to a fixed hand-off `T_HOLD` = 2 µs after
+//!   the falling edge (the transistor has let go about 1.2 µs after it), where the
+//!   state passes to the free run at equal collector-node charge. In between the
+//!   collector and base nodes follow the full Gummel–Poon equations, so the finite
 //!   discharge current (β·I_B, high-injection droop), the saturation voltage and the
-//!   storage time after the pulse are all physical.
+//!   storage time after the pulse are all physical. The reset is taken from tables of
+//!   converged Radau IIA integrations ([`crate::reset_table`]): a smooth function of the
+//!   capacitor voltage at the rising edge, the charging current and the pulse width,
+//!   with a first-order correction for current changes during the reset. Resets outside
+//!   the tables' domain (off-grid pulse widths, range edges, large current steps before
+//!   the transistor lets go, a pulse-width threshold in the slow part of the waveform)
+//!   are integrated directly with the same Radau IIA solver at 1e-13 V per step.
 //! * The waveform leaves this block as exact per-sample moments (∫w dt and ∫t·w dt)
-//!   rather than point samples: split at every breakpoint and event, integrated with
-//!   3-point Gauss–Legendre on the smooth pieces. The voice turns the moments into a
-//!   triangular-kernel (linear B-spline) average, which band-limits the reset
-//!   discontinuity with a sinc² response.
+//!   rather than point samples: split at every breakpoint, shaper corner and event,
+//!   linear pieces of the shaper integrated exactly, the rounded corners by
+//!   Gauss–Legendre. The voice turns the moments into a triangular-kernel (linear
+//!   B-spline) average, which band-limits the reset discontinuity with a sinc²
+//!   response.
 
-use crate::bjt::{BjtCharge, BjtModel, BjtOp, Junctions, Q2N3904};
+use std::sync::Arc;
+
+use crate::bjt::{BjtModel, Q2N3904};
 use crate::physics::{ELEMENTARY_CHARGE, exprel, softplus};
+use crate::reset::{self, OracleTolerance, ResetNetwork, State, Step};
+use crate::reset_table::{Plan, T_HOLD, T_KERNEL, UnitTables, W_QUANTUM};
 use crate::tolerance::Draw;
 
 /// Softness of the V/I converter's one-quadrant cut-off, V.
@@ -116,7 +130,7 @@ impl ConverterParams {
 /// The waveshaper with its per-unit constants evaluated once (bit-identical to
 /// [`ConverterParams::shaper`]).
 #[derive(Debug, Clone, Copy)]
-struct Shaper {
+pub(crate) struct Shaper {
     v_peak: f64,
     v_zero: f64,
     /// Corner half-width in units of `v_peak`.
@@ -126,7 +140,7 @@ struct Shaper {
 }
 
 impl Shaper {
-    fn new(p: &ConverterParams) -> Self {
+    pub(crate) fn new(p: &ConverterParams) -> Self {
         Self {
             v_peak: p.v_peak,
             v_zero: p.v_zero,
@@ -136,11 +150,43 @@ impl Shaper {
     }
 
     #[inline]
-    fn eval(&self, v: f64) -> f64 {
+    pub(crate) fn eval(&self, v: f64) -> f64 {
         let rise = v / self.v_peak;
         let fall = (self.v_zero - v) / self.fall_span;
         let tri = rise - soft_ramp(rise - fall, self.e);
         soft_ramp(tri, self.e)
+    }
+
+    /// Edges of the three rounded corners (minimum, maximum, return to minimum), in
+    /// ascending order, V. Between them the transfer is linear in `v`.
+    pub(crate) fn edges(&self) -> [f64; 6] {
+        let (vp, vz, fs, e) = (self.v_peak, self.v_zero, self.fall_span, self.e);
+        // The maximum's corner spans rise − fall = ±e.
+        let k = 1.0 / vp + 1.0 / fs;
+        [
+            -e * vp,
+            e * vp,
+            (vz / fs - e) / k,
+            (vz / fs + e) / k,
+            e.mul_add(-fs, vz),
+            e.mul_add(fs, vz),
+        ]
+    }
+
+    /// The transfer `a + b·v` in region `r` (the number of [`Shaper::edges`] below
+    /// `v`), or `None` inside a corner.
+    pub(crate) fn linear(&self, r: usize) -> Option<(f64, f64)> {
+        match r {
+            0 | 6 => Some((0.0, 0.0)),
+            2 => Some((0.0, 1.0 / self.v_peak)),
+            4 => Some((self.v_zero / self.fall_span, -1.0 / self.fall_span)),
+            _ => None,
+        }
+    }
+
+    /// The region of `v` (see [`Shaper::linear`]).
+    pub(crate) fn region(&self, v: f64) -> usize {
+        self.edges().iter().filter(|&&e| e < v).count()
     }
 }
 
@@ -183,27 +229,81 @@ impl Moments {
     }
 }
 
+/// How the converter integrates a reset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResetSolver {
+    /// The tabulated reset map of [`crate::reset_table`] (the default); resets outside
+    /// its domain are integrated directly at [`ResetSolver::FALLBACK`].
+    Tabulated,
+    /// Direct Radau IIA integration of the reset network at the given per-step
+    /// tolerances: the reference the tables are built from and checked against.
+    Direct(OracleTolerance),
+}
+
+impl ResetSolver {
+    /// Tolerances of the direct integration when the tables cannot be used.
+    pub const FALLBACK: OracleTolerance = OracleTolerance {
+        v: 1e-13,
+        vb: 1e-10,
+    };
+}
+
+/// Charging-current changes remembered within one reset.
+const MAX_STEPS_I: usize = 8;
+/// Largest relative change of the charging current the tables accept before the
+/// transistor lets go; a larger step is integrated directly.
+const MAX_EARLY_DRIFT: f64 = 1e-3;
+
+/// One reset in progress: from the rising timer edge until the hand-off to the
+/// free-run model [`T_HOLD`] after the falling edge.
+#[derive(Debug, Clone)]
+struct ResetRun {
+    /// Rising edge, relative to the start of the current sample, s.
+    t_rise: f64,
+    /// Falling edge, relative to the start of the current sample, once seen, s.
+    t_fall: Option<f64>,
+    /// Capacitor voltage at the rising edge, V.
+    v0: f64,
+    /// Charging current from each time (relative to the rising edge) on.
+    i_steps: [(f64, f64); MAX_STEPS_I],
+    n_i: usize,
+    mode: ResetMode,
+}
+
+#[derive(Debug, Clone)]
+enum ResetMode {
+    /// From the tables.
+    Table(Box<Plan>),
+    /// Integrated directly.
+    Direct {
+        x: State,
+        dt: f64,
+        tol: OracleTolerance,
+    },
+}
+
 /// One waveform converter with its timing network.
 #[derive(Debug, Clone)]
 pub struct WaveConverter {
     p: ConverterParams,
     shaper: Shaper,
-    /// `C_T + C_stray`.
-    c_fixed: f64,
-    vt: f64,
-    q: BjtModel,
-    /// `q`'s depletion laws with their constant terms precomputed.
-    jn: Junctions,
+    /// The reset network at the present temperature.
+    net: ResetNetwork,
+    solver: ResetSolver,
+    /// Reset tables for the present network and the expected pulse width.
+    tables: Option<Arc<UnitTables>>,
+    /// Expected pulse width (that of the last pulse, on the table grid), s.
+    w_expected: f64,
     /// Range switch large-signal equivalent (r_on, v_off).
     range_sw: (f64, f64),
+    /// Capacitor voltage, V.
     v: f64,
-    vb: f64,
-    active: bool,
+    /// Collector-node charge `C·v − q_bc(−v)` and capacitance in free run.
+    q_ct: f64,
+    c_ct: f64,
+    reset: Option<ResetRun>,
     drive: bool,
     range: bool,
-    dt_active: f64,
-    /// State rate (dv/dt, dv_b/dt) of the last accepted active step, for predictors.
-    rate: (f64, f64),
     i0: f64,
     v_ws: f64,
 }
@@ -215,18 +315,17 @@ impl WaveConverter {
         let mut c = Self {
             p,
             shaper: Shaper::new(&p),
-            c_fixed: p.ct + p.c_stray,
-            vt: 0.0,
-            q: p.q_reset,
-            jn: p.q_reset.junctions(),
+            net: ResetNetwork::new(p.q_reset, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0),
+            solver: ResetSolver::Tabulated,
+            tables: None,
+            w_expected: 3e-6,
             range_sw: (0.0, 0.0),
             v: 0.0,
-            vb: 0.0,
-            active: false,
+            q_ct: 0.0,
+            c_ct: 1.0,
+            reset: None,
             drive: false,
             range: false,
-            dt_active: 1e-9,
-            rate: (0.0, 0.0),
             i0: 0.0,
             v_ws: f64::NAN,
         };
@@ -236,13 +335,22 @@ impl WaveConverter {
 
     /// Re-derives the temperature-dependent device parameters.
     pub fn set_temperature(&mut self, t_k: f64) {
-        self.vt = crate::physics::thermal_voltage(t_k);
-        self.q = self.p.q_reset.at_temperature(t_k);
-        self.jn = self.q.junctions();
+        let vt = crate::physics::thermal_voltage(t_k);
+        self.net = ResetNetwork::new(
+            self.p.q_reset.at_temperature(t_k),
+            vt,
+            self.p.ct + self.p.c_stray,
+            self.p.r_base_reset,
+            self.p.v_timer_high,
+            self.p.mirror_va,
+            self.p.v_compliance,
+            self.p.i_offset,
+        );
+        self.tables = None;
         let qr = self.p.q_range.at_temperature(t_k);
-        self.range_sw =
-            qr.inverted_switch(self.p.v_range_high, self.p.r_base_range, 200e-6, self.vt);
+        self.range_sw = qr.inverted_switch(self.p.v_range_high, self.p.r_base_range, 200e-6, vt);
         self.v_ws = f64::NAN;
+        self.set_v(self.v);
     }
 
     /// Drawn parameters.
@@ -257,11 +365,11 @@ impl WaveConverter {
         self.v
     }
 
-    /// Whether the reset transistor is currently being integrated (conducting or
-    /// holding stored charge).
+    /// Whether a reset is in progress (from the rising timer edge until the hand-off to
+    /// the free-run model, [`T_HOLD`] after the falling edge).
     #[must_use]
     pub const fn resetting(&self) -> bool {
-        self.active
+        self.reset.is_some()
     }
 
     /// Charging current at `v = 0`, A (mirror output, without the offset current).
@@ -270,14 +378,20 @@ impl WaveConverter {
         self.i0
     }
 
-    /// Effective capacitance of the CT node in free run.
-    fn c_free(&self) -> f64 {
-        // The reset transistor's collector junction (base near 0 V) adds its depletion
-        // capacitance at the present reverse bias.
-        let q = &self.q;
-        let vbc = -self.v.max(0.0);
-        let cj = q.cjc * (1.0 - vbc / q.vjc).powf(-q.mjc);
-        self.c_fixed + cj
+    /// The reset network at the present temperature.
+    #[must_use]
+    pub const fn reset_network(&self) -> &ResetNetwork {
+        &self.net
+    }
+
+    /// Selects how resets are integrated.
+    pub fn set_reset_solver(&mut self, solver: ResetSolver) {
+        self.solver = solver;
+    }
+
+    fn set_v(&mut self, v: f64) {
+        self.v = v;
+        (self.q_ct, self.c_ct) = self.net.collector_charge(v);
     }
 
     fn update_current(&mut self, v_ws: f64) {
@@ -296,17 +410,6 @@ impl WaveConverter {
         self.i0 = self.p.mirror_gain * i;
     }
 
-    fn i_src(&self, v: f64) -> (f64, f64) {
-        // Mirror output conductance and the soft compliance limit near the rail.
-        let k = 1.0 + v / self.p.mirror_va;
-        let x = (self.p.v_compliance - v) / 0.05;
-        let comp = crate::physics::logistic(x);
-        let dcomp = -comp * (1.0 - comp) / 0.05;
-        let i = self.i0 * k * comp + self.p.i_offset;
-        let di = self.i0 * (comp / self.p.mirror_va + k * dcomp);
-        (i, di)
-    }
-
     /// Advances one sample of length `h` with wave-shape CV `v_ws`, pulse-width CV
     /// `v_pw` and the sorted `events` (offsets within the sample, seconds).
     pub fn advance(
@@ -316,7 +419,11 @@ impl WaveConverter {
         v_pw: f64,
         events: &[(f64, ConverterEvent)],
     ) -> Moments {
+        let i_before = self.i0;
         self.update_current(v_ws);
+        if self.i0.to_bits() != i_before.to_bits() {
+            self.current_changed(0.0);
+        }
         let v_pw = v_pw + self.p.pw_offset;
         let mut m = Moments::default();
         let mut t = 0.0;
@@ -325,98 +432,357 @@ impl WaveConverter {
             self.integrate(t, te, v_pw, &mut m);
             t = te;
             match ev {
-                ConverterEvent::Timer(level) => {
-                    self.drive = level;
-                    if level && !self.active {
-                        self.active = true;
-                        self.dt_active = 1e-9;
-                        self.rate = (0.0, 0.0);
-                    }
-                }
+                ConverterEvent::Timer(level) => self.timer(te, level),
                 ConverterEvent::Range(level) => {
+                    // The tables assume a current that changes only by drift.
+                    self.switch_to_direct(te);
                     self.range = level;
                     self.v_ws = f64::NAN;
                     self.update_current(v_ws);
+                    self.current_changed(te);
                 }
             }
         }
         self.integrate(t, h, v_pw, &mut m);
+        if let Some(r) = &mut self.reset {
+            // Not part of the state: the reported capacitor voltage.
+            self.v = match &mut r.mode {
+                ResetMode::Table(plan) => plan.v_at(h - r.t_rise),
+                ResetMode::Direct { x, .. } => x.v,
+            };
+            r.t_rise -= h;
+            if let Some(f) = &mut r.t_fall {
+                *f -= h;
+            }
+        }
         m
     }
 
     /// Adds shot noise of the charging current over a step `h` (charge variance 2qIh).
     pub fn add_shot_noise(&mut self, h: f64, z: f64) {
-        if !self.active {
+        if self.reset.is_none() {
             let i = self.i0.abs() + self.p.i_offset.abs();
-            self.v += z * (2.0 * ELEMENTARY_CHARGE * i * h).sqrt() / self.c_free();
+            let dq = z * (2.0 * ELEMENTARY_CHARGE * i * h).sqrt();
+            self.q_ct += dq;
+            self.v += dq / self.c_ct;
         }
+    }
+
+    fn current_changed(&mut self, t: f64) {
+        let i0 = self.i0;
+        let leave_table = self.reset.as_ref().is_some_and(|r| {
+            let ResetMode::Table(plan) = &r.mode else {
+                return false;
+            };
+            // The tables take a current change into account to first order: a larger
+            // step before the transistor has let go is integrated directly.
+            let early = t - r.t_rise < plan.width() + T_KERNEL;
+            let step = (i0 - r.i_steps[0].1).abs() > MAX_EARLY_DRIFT * r.i_steps[0].1.abs();
+            r.n_i == MAX_STEPS_I || (early && step)
+        });
+        if leave_table {
+            self.switch_to_direct(t);
+        }
+        if let Some(r) = &mut self.reset
+            && r.n_i < MAX_STEPS_I
+        {
+            r.i_steps[r.n_i] = (t - r.t_rise, i0);
+            r.n_i += 1;
+        }
+    }
+
+    fn timer(&mut self, t: f64, high: bool) {
+        self.drive = high;
+        let Some(r) = &self.reset else {
+            if high {
+                self.start_reset(t);
+            }
+            return;
+        };
+        if high {
+            // A new pulse before the network has relaxed.
+            self.switch_to_direct(t);
+            if let Some(r) = &mut self.reset {
+                r.t_fall = None;
+            }
+            return;
+        }
+        let w = t - r.t_rise;
+        let off_grid = match &r.mode {
+            ResetMode::Table(plan) => (w - plan.width()).abs() > 0.5 * W_QUANTUM,
+            ResetMode::Direct { .. } => false,
+        };
+        self.w_expected = (w / W_QUANTUM).round() * W_QUANTUM;
+        if off_grid {
+            self.switch_to_direct(t);
+        }
+        if let Some(r) = &mut self.reset {
+            r.t_fall = Some(t);
+        }
+    }
+
+    fn start_reset(&mut self, t: f64) {
+        let (v0, i0) = (self.v, self.i0);
+        let direct = |tol| ResetMode::Direct {
+            x: State { v: v0, vb: 0.0 },
+            dt: 1e-10,
+            tol,
+        };
+        let mode = match self.solver {
+            ResetSolver::Direct(tol) => direct(tol),
+            ResetSolver::Tabulated => {
+                if self
+                    .tables
+                    .as_ref()
+                    .is_none_or(|tb| tb.width().to_bits() != self.w_expected.to_bits())
+                {
+                    self.tables = Some(UnitTables::get(&self.net, self.w_expected));
+                }
+                self.tables
+                    .as_ref()
+                    .and_then(|tb| tb.plan(v0, i0))
+                    .map_or_else(
+                        || direct(ResetSolver::FALLBACK),
+                        |p| ResetMode::Table(Box::new(p)),
+                    )
+            }
+        };
+        let mut i_steps = [(0.0, 0.0); MAX_STEPS_I];
+        i_steps[0] = (0.0, i0);
+        self.reset = Some(ResetRun {
+            t_rise: t,
+            t_fall: None,
+            v0,
+            i_steps,
+            n_i: 1,
+            mode,
+        });
+    }
+
+    /// Switches a tabulated reset to direct integration at `t`: integrates the network
+    /// from the rising edge with the recorded drive and charging current.
+    fn switch_to_direct(&mut self, t: f64) {
+        let net = self.net;
+        let tol = match self.solver {
+            ResetSolver::Direct(tol) => tol,
+            ResetSolver::Tabulated => ResetSolver::FALLBACK,
+        };
+        let Some(r) = &mut self.reset else { return };
+        if matches!(r.mode, ResetMode::Direct { .. }) {
+            return;
+        }
+        let tau_end = t - r.t_rise;
+        let tau_fall = r.t_fall.map(|f| f - r.t_rise);
+        let mut x = State { v: r.v0, vb: 0.0 };
+        let mut dt = 1e-10;
+        let mut cuts = [0.0; MAX_STEPS_I + 2];
+        let mut n = 0;
+        for &(tau, _) in &r.i_steps[..r.n_i] {
+            cuts[n] = tau;
+            n += 1;
+        }
+        if let Some(f) = tau_fall {
+            cuts[n] = f;
+            n += 1;
+        }
+        cuts[n] = tau_end;
+        n += 1;
+        let cuts = &mut cuts[..n];
+        cuts.sort_unstable_by(f64::total_cmp);
+        let mut tau = 0.0;
+        for &c in cuts.iter() {
+            let c = c.min(tau_end);
+            if c > tau {
+                let i0 = r.i_steps[..r.n_i]
+                    .iter()
+                    .rev()
+                    .find(|s| s.0 <= tau)
+                    .map_or(r.i_steps[0].1, |s| s.1);
+                let high = tau_fall.is_none_or(|f| tau < f);
+                net.integrate_oracle(i0, high, &mut x, tau, c, &mut dt, &tol, |_| true);
+                tau = c;
+            }
+        }
+        r.mode = ResetMode::Direct { x, dt, tol };
     }
 
     fn integrate(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
         let mut t = a;
-        if self.active && t < b {
-            t = self.integrate_active(t, b, v_pw, m);
+        while self.reset.is_some() && t < b {
+            t = self.integrate_reset(t, b, v_pw, m);
         }
         if t < b {
             self.integrate_free(t, b, v_pw, m);
         }
     }
 
-    /// Closed-form free run from `a` to `b`.
+    /// Advances a reset from `a` towards `b`; returns the time reached (`b`, the
+    /// hand-off, or the point where a tabulated reset had to switch to direct
+    /// integration).
+    fn integrate_reset(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) -> f64 {
+        enum Next {
+            Continue(f64),
+            Handoff(f64, f64),
+            Direct(f64),
+        }
+        let net = self.net;
+        let Some(r) = &mut self.reset else { return a };
+        let t_rise = r.t_rise;
+        let next = match &mut r.mode {
+            ResetMode::Direct { x, dt, tol } => {
+                let th = r.t_fall.map(|f| f + T_HOLD);
+                let end = th.map_or(b, |th| b.min(th));
+                let (tol, shaper) = (*tol, self.shaper);
+                net.integrate_oracle(self.i0, self.drive, x, a, end, dt, &tol, |s| {
+                    dense_moments(&shaper, s, v_pw, m);
+                    true
+                });
+                if th.is_some_and(|th| end >= th) {
+                    Next::Handoff(end, net.handoff(*x))
+                } else {
+                    Next::Continue(end)
+                }
+            }
+            ResetMode::Table(plan) => {
+                let (band_lo, band_hi) = plan.slow_band();
+                let w_tab = plan.width();
+                let (th, horizon) = r.t_fall.map_or(
+                    (t_rise + w_tab + T_HOLD, t_rise + w_tab + 0.5 * W_QUANTUM),
+                    |f| (f + T_HOLD, f + T_HOLD),
+                );
+                let end = b.min(th).min(horizon);
+                if v_pw > band_lo - 1e-3 && v_pw < band_hi + 1e-3 {
+                    // The pulse edge would sit on the slow part of the waveform, where
+                    // the tables' waveform is not accurate enough to place it.
+                    Next::Direct(a)
+                } else {
+                    if end > a {
+                        let (ta, tb) = (a - t_rise, end - t_rise);
+                        let (s0, s1) = plan.slope(&self.shaper, ta, tb);
+                        m.slope[0] += s0;
+                        m.slope[1] += t_rise.mul_add(s0, s1);
+                        let (p0, p1) = plan.pulse(v_pw, ta, tb);
+                        m.pulse[0] += p0;
+                        m.pulse[1] += t_rise.mul_add(p0, p1);
+                    }
+                    if r.t_fall.is_some() && end >= th {
+                        let vh = plan.v_handoff(th - T_HOLD - t_rise);
+                        // Changes of the charging current during the reset, to first
+                        // order: plain charging once the transistor has let go, less what
+                        // it absorbs before.
+                        let tau_h = th - t_rise;
+                        let gain = net.i_src(1.0, vh).0 - net.i_src(0.0, vh).0;
+                        let mut dq = 0.0;
+                        for k in 1..r.n_i {
+                            let (s, i) = r.i_steps[k];
+                            if s < tau_h {
+                                let di = i - r.i_steps[k - 1].1;
+                                dq += di * (tau_h - s).mul_add(gain, plan.current_response(s));
+                            }
+                        }
+                        Next::Handoff(th, vh + dq / net.collector_charge(vh).1)
+                    } else if end < b && end >= horizon {
+                        Next::Direct(end)
+                    } else {
+                        Next::Continue(end)
+                    }
+                }
+            }
+        };
+        match next {
+            Next::Continue(t) => t,
+            Next::Handoff(t, v) => {
+                self.reset = None;
+                self.set_v(v);
+                t
+            }
+            Next::Direct(t) => {
+                self.switch_to_direct(t);
+                t
+            }
+        }
+    }
+
+    /// Free run from `a` to `b`: `dQ/dt = I₀(1 + v/V_A) + I_os` with the collector-node
+    /// charge `Q = C·v − q_bc(−v)` (the reset transistor's collector junction adds its
+    /// bias-dependent depletion capacitance). The voltage follows the closed-form ramp
+    /// at the capacitance of the segment start; the charge balance is exact, and the
+    /// end voltage is the root of `Q(v) = Q_end` (one Newton step from the ramp's end,
+    /// whose error is of second order in the junction's 4e-4 share of the capacitance).
     fn integrate_free(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
-        let c = self.c_free();
-        let alpha = (self.i0 + self.p.i_offset) / c;
-        let beta = self.i0 / (self.p.mirror_va * c);
+        let c = self.c_ct;
+        let alpha = self.i0 + self.p.i_offset;
+        let beta = self.i0 / self.p.mirror_va;
+        let k = beta / c;
         let v0 = self.v;
-        let slope0 = beta.mul_add(v0, alpha);
+        let slope0 = beta.mul_add(v0, alpha) / c;
         let v_at = |t: f64| {
             let dt = t - a;
-            v0 + slope0 * dt * exprel(beta * dt)
+            v0 + slope0 * dt * exprel_fast(k * dt)
+        };
+        // Charge delivered by `t` (∫v dt along the ramp; the ramp's own error enters
+        // only through the Early term, far below rounding).
+        let q0 = self.q_ct;
+        let q_at = |t: f64| {
+            let dt = t - a;
+            q0 + alpha * dt + beta * dt * (slope0 * dt).mul_add(exprel2(k * dt), v0)
         };
         let v_end = v_at(b);
-        if v_end.max(v0) > self.p.v_compliance - 0.5 {
+        if v_end.max(v0) > self.p.v_compliance - 2.0 {
             self.integrate_numeric(a, b, v_pw, m);
             return;
         }
+        let q_end = q_at(b);
+        let (qg, cg) = self.net.collector_charge(v_end);
+        let v1 = v_end - (qg - q_end) / cg;
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.
-            let vm = 0.5 * (v0 + v_end);
+            let vm = 0.5 * (v0 + v1);
             m.add_const(self.shaper.eval(vm), f64::from(u8::from(vm < v_pw)), a, b);
-            self.v = v_end;
-            return;
-        }
-        // Times at which the ramp crosses a breakpoint (monotonic within the segment).
-        let t_of = |level: f64| {
-            let x = beta * (level - v0) / slope0;
-            if x.abs() < 1e-8 {
-                a + (level - v0) / slope0
-            } else {
-                a + x.ln_1p() / beta
-            }
-        };
-        let (lo, hi) = if v0 <= v_end {
-            (v0, v_end)
         } else {
-            (v_end, v0)
-        };
-        let mut cuts = [0.0f64; 4];
-        let mut n = 0;
-        for level in [0.0, self.p.v_peak, self.p.v_zero, v_pw] {
-            if level > lo && level < hi {
-                cuts[n] = t_of(level).clamp(a, b);
+            // Times at which the ramp crosses a level (monotonic within the segment).
+            let t_of = |level: f64| {
+                let x = k * (level - v0) / slope0;
+                if x.abs() < 1e-8 {
+                    a + (level - v0) / slope0
+                } else {
+                    a + x.ln_1p() / k
+                }
+            };
+            let (lo, hi) = if v0 <= v_end {
+                (v0, v_end)
+            } else {
+                (v_end, v0)
+            };
+            let mut cuts = [0.0f64; 7];
+            let mut n = 0;
+            // The corners' edges: Gauss–Legendre needs the transfer smooth in a piece.
+            for level in self.shaper.edges() {
+                if level > lo && level < hi {
+                    cuts[n] = t_of(level).clamp(a, b);
+                    n += 1;
+                }
+            }
+            if v_pw > lo && v_pw < hi {
+                // The pulse edge from the charge balance: one Newton step in time.
+                let t = t_of(v_pw);
+                let q_pw = self.net.collector_charge(v_pw).0;
+                cuts[n] = (t + (q_pw - q_at(t)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
                 n += 1;
             }
-        }
-        let cuts = &mut cuts[..n];
-        cuts.sort_unstable_by(f64::total_cmp);
-        let mut ta = a;
-        for &tb in cuts.iter().chain(std::iter::once(&b)) {
-            if tb > ta {
-                self.gauss(ta, tb, &v_at, v_pw, m);
+            let cuts = &mut cuts[..n];
+            cuts.sort_unstable_by(f64::total_cmp);
+            let mut ta = a;
+            for &tb in cuts.iter().chain(std::iter::once(&b)) {
+                if tb > ta {
+                    self.gauss(ta, tb, &v_at, v_pw, m);
+                }
+                ta = tb;
             }
-            ta = tb;
         }
-        self.v = v_end;
+        self.v = v1;
+        self.q_ct = q_end;
+        self.c_ct = cg;
     }
 
     fn gauss(&self, a: f64, b: f64, v_at: &impl Fn(f64) -> f64, v_pw: f64, m: &mut Moments) {
@@ -445,199 +811,160 @@ impl WaveConverter {
     /// i.e. when no reset arrives for a long time).
     fn integrate_numeric(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
         const SUB: usize = 16;
-        let c = self.c_free();
         let hs = (b - a) / SUB as f64;
         for k in 0..SUB {
             let t0 = (k as f64).mul_add(hs, a);
             let v0 = self.v;
-            let (i0, _) = self.i_src(v0);
+            let c = self.net.collector_charge(v0).1;
+            let (i0, _) = self.net.i_src(self.i0, v0);
             let vp = v0 + hs * i0 / c;
-            let (i1, _) = self.i_src(vp);
-            self.v = v0 + 0.5 * hs * (i0 + i1) / c;
-            self.trap(t0, t0 + hs, v0, self.v, v_pw, m);
+            let (i1, _) = self.net.i_src(self.i0, vp);
+            let v1 = v0 + 0.5 * hs * (i0 + i1) / c;
+            trap_moments(&self.shaper, t0, t0 + hs, v0, v1, v_pw, m);
+            self.v = v1;
+        }
+        self.set_v(self.v);
+    }
+}
+
+/// `(eˣ − 1 − x)/x²`, accurate near 0.
+/// `(eˣ − 1)/x`, by its Taylor series to x⁷ for small arguments (truncation below
+/// 1e-21 at |x| = 0.01; the free run's Early term keeps `x` near 1e-3).
+fn exprel_fast(x: f64) -> f64 {
+    if x.abs() < 1e-2 {
+        let mut acc: f64 = 1.0 / 40_320.0;
+        for d in [5040.0, 720.0, 120.0, 24.0, 6.0, 2.0, 1.0] {
+            acc = acc.mul_add(x, 1.0 / d);
+        }
+        acc
+    } else {
+        exprel(x)
+    }
+}
+
+fn exprel2(x: f64) -> f64 {
+    if x.abs() < 1e-2 {
+        // Taylor series to x⁶ (truncation below 1e-19 at |x| = 0.01).
+        x.mul_add(
+            x.mul_add(
+                x.mul_add(
+                    x.mul_add(
+                        x.mul_add(x.mul_add(1.0 / 362_880.0, 1.0 / 40_320.0), 1.0 / 5040.0),
+                        1.0 / 720.0,
+                    ),
+                    1.0 / 120.0,
+                ),
+                1.0 / 24.0,
+            ),
+            1.0 / 6.0,
+        )
+        .mul_add(x, 0.5)
+    } else {
+        (x.exp_m1() - x) / (x * x)
+    }
+}
+
+/// Trapezoidal moments of a step from (t0, v0) to (t1, v1), with the pulse edge placed
+/// by linear interpolation.
+fn trap_moments(sh: &Shaper, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &mut Moments) {
+    let (s0, s1) = (sh.eval(v0), sh.eval(v1));
+    let dt = t1 - t0;
+    m.slope[0] += 0.5 * dt * (s0 + s1);
+    m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
+    let (p0, p1) = (v0 < v_pw, v1 < v_pw);
+    if p0 == p1 {
+        let p = f64::from(u8::from(p0));
+        m.pulse[0] += p * dt;
+        m.pulse[1] += p * 0.5 * (t1 * t1 - t0 * t0);
+    } else {
+        let tc = t0 + dt * ((v_pw - v0) / (v1 - v0)).clamp(0.0, 1.0);
+        let (ta, tb) = if p0 { (t0, tc) } else { (tc, t1) };
+        m.pulse[0] += tb - ta;
+        m.pulse[1] += 0.5 * (tb * tb - ta * ta);
+    }
+}
+
+/// Moments of one step from its dense output: 5-point Gauss–Legendre on the pieces
+/// between the shaper's corner edges, the pulse edge by bisection on the interpolant.
+fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
+    let (t0, t1) = s.t;
+    // Pieces between level crossings (the dense output is checked at its four nodes).
+    let ts = [
+        t0,
+        reset::RADAU_C[0].mul_add(t1 - t0, t0),
+        reset::RADAU_C[1].mul_add(t1 - t0, t0),
+        t1,
+    ];
+    let vs = [s.x.0.v, s.mid.0.v, s.mid.1.v, s.x.1.v];
+    let mut cuts = [0.0f64; 24];
+    let mut n = 0;
+    for level in sh.edges() {
+        for k in 0..3 {
+            if (vs[k] < level) != (vs[k + 1] < level) {
+                cuts[n] = bisect_level(s, level, ts[k], ts[k + 1]);
+                n += 1;
+            }
         }
     }
+    let cuts = &mut cuts[..n];
+    cuts.sort_unstable_by(f64::total_cmp);
+    let mut a = t0;
+    for &b in cuts.iter().chain(std::iter::once(&t1)) {
+        if b > a {
+            let (c, r) = (0.5 * (a + b), 0.5 * (b - a));
+            let (mut sb, mut sm) = (0.0, 0.0);
+            for (x, w) in GAUSS5 {
+                let t = r.mul_add(x, c);
+                let y = sh.eval(s.v_at(t));
+                sb += w * y;
+                sm += w * y * t;
+            }
+            m.slope[0] += r * sb;
+            m.slope[1] += r * sm;
+        }
+        a = b;
+    }
+    let mut a = t0;
+    let mut below = vs[0] < v_pw;
+    for k in 0..3 {
+        if (vs[k + 1] < v_pw) != below {
+            let tc = bisect_level(s, v_pw, ts[k], ts[k + 1]);
+            if below {
+                m.pulse[0] += tc - a;
+                m.pulse[1] += 0.5 * (tc * tc - a * a);
+            }
+            a = tc;
+            below = !below;
+        }
+    }
+    if below {
+        m.pulse[0] += t1 - a;
+        m.pulse[1] += 0.5 * (t1 * t1 - a * a);
+    }
+}
 
-    /// Trapezoidal moments of a step from (t0, v0) to (t1, v1), with the pulse edge
-    /// placed by linear interpolation.
-    fn trap(&self, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &mut Moments) {
-        let (s0, s1) = (self.shaper.eval(v0), self.shaper.eval(v1));
-        let dt = t1 - t0;
-        m.slope[0] += 0.5 * dt * (s0 + s1);
-        m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
-        let (p0, p1) = (v0 < v_pw, v1 < v_pw);
-        if p0 == p1 {
-            let p = f64::from(u8::from(p0));
-            m.pulse[0] += p * dt;
-            m.pulse[1] += p * 0.5 * (t1 * t1 - t0 * t0);
+/// 5-point Gauss–Legendre nodes and weights on [−1, 1].
+pub(crate) const GAUSS5: [(f64, f64); 5] = [
+    (-0.906_179_845_938_664, 0.236_926_885_056_189),
+    (-0.538_469_310_105_683, 0.478_628_670_499_366),
+    (0.0, 0.568_888_888_888_889),
+    (0.538_469_310_105_683, 0.478_628_670_499_366),
+    (0.906_179_845_938_664, 0.236_926_885_056_189),
+];
+
+/// Where the dense output of `s` crosses `level` between `a` and `b` (bisection).
+fn bisect_level(s: &Step, level: f64, a: f64, b: f64) -> f64 {
+    let below_a = s.v_at(a) < level;
+    let (mut lo, mut hi) = (a, b);
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if (s.v_at(mid) < level) == below_a {
+            lo = mid;
         } else {
-            let tc = t0 + dt * ((v_pw - v0) / (v1 - v0)).clamp(0.0, 1.0);
-            let (ta, tb) = if p0 { (t0, tc) } else { (tc, t1) };
-            m.pulse[0] += tb - ta;
-            m.pulse[1] += 0.5 * (tb * tb - ta * ta);
+            hi = mid;
         }
     }
-
-    /// Adaptive backward Euler on the reset transistor's collector and base nodes.
-    /// Returns the time at which the integration stopped (`b`, or earlier when the
-    /// transistor has turned fully off).
-    fn integrate_active(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) -> f64 {
-        // TR-BDF2 (L-stable, second order) on the charge form
-        //   d(C·v − q_bc)/dt = I_src − i_C,   d(q_be + q_bc)/dt = (V_drive − v_b)/R_b − i_B,
-        // with step control from the scheme's embedded error estimate.
-        const GAMMA: f64 = 2.0 - std::f64::consts::SQRT_2;
-        const RTOL_V: f64 = 1e-2;
-        const RTOL_B: f64 = 3e-3;
-        // Absolute floors: 0.2 mV on the capacitor (≈ 0.01 % of the ramp), 2 mV on the
-        // base.
-        const ATOL_V: f64 = 1e-3;
-        const ATOL_B: f64 = 2e-3;
-        let mut t = a;
-        let c = self.p.ct + self.p.c_stray;
-        let rb = self.p.r_base_reset + self.q.rb;
-        let vd = if self.drive { self.p.v_timer_high } else { 0.0 };
-        let sys = ActiveSystem { c, rb, vd };
-        // The device at the start of the step (the previous step's end point).
-        let mut n0 = self.node(&sys, (self.v, self.vb));
-        while t < b {
-            let dt = self.dt_active.min(b - t);
-            let x0 = (self.v, self.vb);
-            let (q0, f0) = (n0.q, n0.f);
-            // Trapezoidal stage to t + γh.
-            let k1 = 0.5 * GAMMA * dt;
-            let r1 = (q0.0 + k1 * f0.0, q0.1 + k1 * f0.1);
-            // Predictors: extrapolate the last step's rate, then the first stage.
-            let pg = (
-                (GAMMA * dt).mul_add(self.rate.0, x0.0),
-                (GAMMA * dt).mul_add(self.rate.1, x0.1),
-            );
-            let Some(xg) = self.implicit_solve(&sys, pg, r1, k1) else {
-                self.dt_active = (dt * 0.25).max(1e-13);
-                continue;
-            };
-            let ng = self.node(&sys, xg);
-            let (qg, fg) = (ng.q, ng.f);
-            // BDF2 stage to t + h.
-            let w = 1.0 / (GAMMA * (2.0 - GAMMA));
-            let w0 = (1.0 - GAMMA).powi(2) * w;
-            let k2 = (1.0 - GAMMA) / (2.0 - GAMMA) * dt;
-            let r2 = (w.mul_add(qg.0, -(w0 * q0.0)), w.mul_add(qg.1, -(w0 * q0.1)));
-            let p1 = (x0.0 + (xg.0 - x0.0) / GAMMA, x0.1 + (xg.1 - x0.1) / GAMMA);
-            let Some(x1) = self.implicit_solve(&sys, p1, r2, k2) else {
-                self.dt_active = (dt * 0.25).max(1e-13);
-                continue;
-            };
-            let n1 = self.node(&sys, x1);
-            let f1 = n1.f;
-            // Embedded error estimate (Hosea & Shampine 1996), in charge units, scaled to
-            // volts by the node capacitances.
-            let ke = (-3.0 * GAMMA).mul_add(GAMMA, 4.0 * GAMMA - 2.0) / (6.0 * (2.0 - GAMMA)) * dt;
-            let e0 = ke * (f0.0 / GAMMA - fg.0 / (GAMMA * (1.0 - GAMMA)) + f1.0 / (1.0 - GAMMA));
-            let e1 = ke * (f0.1 / GAMMA - fg.1 / (GAMMA * (1.0 - GAMMA)) + f1.1 / (1.0 - GAMMA));
-            let (op, ch) = (n1.op, n1.ch);
-            let ev = (e0 / c).abs() / RTOL_V.mul_add(x1.0.abs(), ATOL_V);
-            let eb = (e1 / (ch.cbe + ch.cbc + 1e-12)).abs() / RTOL_B.mul_add(x1.1.abs(), ATOL_B);
-            let err = ev.max(eb);
-            if err > 1.0 && dt > 1e-12 {
-                self.dt_active = dt * (0.9 / err.cbrt()).clamp(0.1, 0.5);
-                continue;
-            }
-            self.trap(t, t + dt, x0.0, x1.0, v_pw, m);
-            (self.v, self.vb) = x1;
-            self.rate = ((x1.0 - x0.0) / dt, (x1.1 - x0.1) / dt);
-            t += dt;
-            self.dt_active = (dt * (0.8 / err.max(1e-6).cbrt()).min(2.0)).min(1e-5);
-            // Turned off: drive low, base discharged, collector current negligible.
-            if !self.drive && self.vb < 0.35 && op.ic.abs() < 1e-4 * n1.i_src.abs().max(1e-7) {
-                self.active = false;
-                self.vb = 0.0;
-                break;
-            }
-            n0 = n1;
-        }
-        t
-    }
-
-    /// The device, the source and the node charges and flows at `(v, v_b)`.
-    #[inline]
-    fn node(&self, s: &ActiveSystem, (v, vb): (f64, f64)) -> Node {
-        let op = self.q.eval(vb, vb - v, self.vt);
-        let ch = self.q.charges_with(&self.jn, vb, vb - v, &op);
-        let (is, _) = self.i_src(v);
-        Node {
-            q: (s.c.mul_add(v, -ch.qbc), ch.qbe + ch.qbc),
-            f: (is - op.ic, (s.vd - vb) / s.rb - op.ib),
-            op,
-            ch,
-            i_src: is,
-        }
-    }
-
-    /// Solves `Q(x) − k·F(x) = r` by Newton from `x`.
-    fn implicit_solve(
-        &self,
-        s: &ActiveSystem,
-        (mut v, mut vb): (f64, f64),
-        r: (f64, f64),
-        k: f64,
-    ) -> Option<(f64, f64)> {
-        for _ in 0..40 {
-            let (vbe, vbc) = (vb, vb - v);
-            let op = self.q.eval(vbe, vbc, self.vt);
-            let ch = self.q.charges_with(&self.jn, vbe, vbc, &op);
-            let (is, dis) = self.i_src(v);
-            let [g0, g1, g2, g3] = op.gcc;
-            // Residuals divided by k (currents), as in a backward-Euler step.
-            let f1 = (s.c.mul_add(v, -ch.qbc) - r.0) / k + op.ic - is;
-            let f2 = (vd_term(s, vb) - op.ib) - (ch.qbe + ch.qbc - r.1) / k;
-            let j11 = s.c / k - g1 + ch.cbc / k - dis;
-            let j12 = g0 + g1 - ch.cbc / k;
-            let j21 = g3 + ch.cbc / k;
-            let j22 = -1.0 / s.rb - (g2 + g3) - ch.cbe / k - ch.cbc / k;
-            let det = j11.mul_add(j22, -(j12 * j21));
-            if !det.is_finite() || det == 0.0 {
-                return None;
-            }
-            let dv = (-f1 * j22 + f2 * j12) / det;
-            let dvb = (-f2 * j11 + f1 * j21) / det;
-            if !dv.is_finite() || !dvb.is_finite() {
-                return None;
-            }
-            v += dv.clamp(-0.5, 0.5);
-            vb += dvb.clamp(-0.1, 0.1);
-            // Quadratic convergence: the next correction would be ~1e-12 V.
-            if dv.abs() < 1e-6 && dvb.abs() < 1e-6 {
-                return Some((v, vb));
-            }
-        }
-        None
-    }
-}
-
-/// The reset network evaluated at one state.
-#[derive(Debug, Clone, Copy)]
-struct Node {
-    /// Node charges `(C·v − q_bc, q_be + q_bc)`.
-    q: (f64, f64),
-    /// Their rates of change.
-    f: (f64, f64),
-    op: BjtOp,
-    ch: BjtCharge,
-    /// Charging current into the node.
-    i_src: f64,
-}
-
-/// Fixed quantities of the reset network during one active stretch.
-#[derive(Debug, Clone, Copy)]
-struct ActiveSystem {
-    c: f64,
-    rb: f64,
-    vd: f64,
-}
-
-#[inline]
-fn vd_term(s: &ActiveSystem, vb: f64) -> f64 {
-    (s.vd - vb) / s.rb
+    0.5 * (lo + hi)
 }
 
 #[cfg(test)]
@@ -673,7 +1000,7 @@ mod tests {
         let v2 = c.ct_voltage();
         let i = 1.0 / 100e3;
         let slope = (v2 - v1) / h;
-        let want = i * (1.0 + 0.5 * (v1 + v2) / 60.0) / c.c_free();
+        let want = i * (1.0 + 0.5 * (v1 + v2) / 60.0) / c.c_ct;
         assert!((slope / want - 1.0).abs() < 1e-3, "{slope} vs {want}");
     }
 

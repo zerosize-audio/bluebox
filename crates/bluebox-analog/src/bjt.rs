@@ -118,33 +118,43 @@ pub struct BjtCharge {
     pub cbc: f64,
 }
 
-/// Depletion charge and capacitance of a junction (SPICE, with forward-bias
-/// linearisation above `fc·vj`).
+/// Depletion charge and capacitance of a junction (see [`Junction::depletion`]).
 fn depletion(v: f64, cj: f64, vj: f64, m: f64, fc: f64) -> (f64, f64) {
     Junction::new(cj, vj, m, fc).depletion(v)
 }
 
-/// One junction's depletion law with its bias-independent terms precomputed (the
-/// forward-bias linearisation's coefficients are powers of constants, so a device
-/// spends none of its time on them). Evaluates bit-identically to the textbook form.
+/// Width of the smooth transition into the forward-bias continuation, V.
+const FWD_SOFT: f64 = 0.025;
+
+/// One junction's depletion law with its bias-independent terms precomputed.
+///
+/// Below `fc·vj` this is the textbook law `C = cj·(1 − v/vj)^(−m)`. SPICE continues it
+/// above `fc·vj` by a linear capacitance whose slope matches the law at `fc·vj`; that
+/// continuation has a jump in `dC/dv`, which makes trajectories crossing it only C¹ in
+/// time and in their parameters. Here the junction voltage is clamped by a smooth
+/// minimum, `v_s = v_f − δ·ln(1 + e^((v_f − v)/δ))` with `δ` = 25 mV, and the same
+/// linear continuation is added on `v − v_s`:
+///
+/// ```text
+/// q(v) = q_law(v_s) + C_f·(v − v_s) + ½·C_f′·(v − v_s)²
+/// ```
+///
+/// which is analytic everywhere, equals the law to within `e^((v − v_f)/δ)` relative in
+/// reverse bias (below 1e-7 at zero bias; exact in f64 below −0.6 V), and follows
+/// SPICE's continuation in forward bias, where the diffusion charge dominates anyway.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Junction {
     cj: f64,
     vj: f64,
     m: f64,
-    /// `fc·vj`: start of the linearised region (and `vf` of the linearisation).
+    /// `fc·vj`: centre of the transition.
     vf: f64,
     /// `cj·vj/(1 − m)`.
     q_rev: f64,
-    /// `cj·f1`.
-    q_fwd: f64,
-    /// `cj/f2`.
-    c_fwd: f64,
-    f3: f64,
-    /// `m/(2·vj)`.
-    m_2vj: f64,
-    /// `vf²`.
-    vf2: f64,
+    /// Capacitance of the law at `vf`, F.
+    c_f: f64,
+    /// Its slope there, F/V.
+    dc_f: f64,
 }
 
 impl Junction {
@@ -152,21 +162,25 @@ impl Junction {
     /// `m` and forward-bias coefficient `fc`.
     #[must_use]
     pub fn new(cj: f64, vj: f64, m: f64, fc: f64) -> Self {
-        let f1 = vj / (1.0 - m) * (1.0 - (1.0 - fc).powf(1.0 - m));
-        let f2 = (1.0 - fc).powf(1.0 + m);
         let vf = fc * vj;
+        let c_f = cj * (1.0 - fc).powf(-m);
         Self {
             cj,
             vj,
             m,
             vf,
             q_rev: cj * vj / (1.0 - m),
-            q_fwd: cj * f1,
-            c_fwd: cj / f2,
-            f3: 1.0 - fc * (1.0 + m),
-            m_2vj: m / (2.0 * vj),
-            vf2: vf * vf,
+            c_f,
+            dc_f: c_f * m / (vj - vf),
         }
+    }
+
+    /// The law below the transition: charge and capacitance at `v < vj`.
+    #[inline]
+    fn law(&self, v: f64) -> (f64, f64) {
+        let a = 1.0 - v / self.vj;
+        let am = a.powf(-self.m);
+        (self.q_rev * (1.0 - a * am), self.cj * am)
     }
 
     /// Depletion charge and capacitance at junction voltage `v`.
@@ -176,15 +190,20 @@ impl Junction {
         if self.cj == 0.0 {
             return (0.0, 0.0);
         }
-        if v < self.vf {
-            let a = 1.0 - v / self.vj;
-            let am = a.powf(-self.m);
-            (self.q_rev * (1.0 - a * am), self.cj * am)
-        } else {
-            let q = self.q_fwd
-                + self.c_fwd * (self.f3 * (v - self.vf) + self.m_2vj * (v * v - self.vf2));
-            (q, self.c_fwd * (self.f3 + self.m * v / self.vj))
+        let z = (self.vf - v) / FWD_SOFT;
+        if z > 40.0 {
+            // e^−40 is below the f64 resolution of every term below.
+            return self.law(v);
         }
+        // Smooth minimum of v and vf, and its derivative.
+        let vs = self.vf - FWD_SOFT * crate::physics::softplus(z);
+        let ds = crate::physics::logistic(z);
+        let (q, c) = self.law(vs);
+        let d = v - vs;
+        (
+            q + d * self.dc_f.mul_add(0.5 * d, self.c_f),
+            c.mul_add(ds, (1.0 - ds) * self.dc_f.mul_add(d, self.c_f)),
+        )
     }
 }
 

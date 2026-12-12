@@ -12,7 +12,7 @@ mod common;
 use common::{FS, db, reset_train, tone};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::dco::{ConverterEvent, ConverterParams, WaveConverter};
-use bluebox_analog::physics::kelvin;
+use bluebox_analog::physics::{ZERO_CELSIUS, kelvin};
 use bluebox_analog::rng::Rng;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::{Draw, Tolerances};
@@ -295,4 +295,64 @@ fn saw_aliasing_is_suppressed() {
         db(worst / fund)
     );
     assert!(db(worst / fund) < -70.0);
+}
+
+#[test]
+fn output_is_smooth_in_the_thermal_voltage() {
+    // The reset is a smooth function of the unit's parameters: a 1e-12 relative change
+    // of the absolute temperature (and with it V_T) moves ADC1 by far less than
+    // −140 dBFS (codec full scale 3.1 V), at a low and a high pitch, with drifting
+    // control voltages. A solver with adaptive steps, event detection or table lookups
+    // that are not smooth would show jumps here.
+    const T_C: f64 = 31.0;
+    for (f, high_range) in [(110.0, false), (4_000.0, true)] {
+        let run = |rel: f64| {
+            let mut v = quiet_voice(6, Tolerances::typical());
+            let t_k = kelvin(T_C) * (1.0 + rel);
+            v.set_ambient_temperature(t_k - ZERO_CELSIUS);
+            let c = v.components().converter_a;
+            let rt = if high_range {
+                1.0 / (1.0 / c.rt + 1.0 / c.rt_switched)
+            } else {
+                c.rt
+            };
+            let v_ws = 2.5 * rt * (c.ct + c.c_stray) * f;
+            let n = (0.03 * FS) as usize;
+            let edges = reset_train(0.001, 1.0 / f, 2e-6, n as f64 * H);
+            let range = [LogicEdge::new(0.0, high_range)];
+            let droop: Vec<f64> = (0..n)
+                .map(|i| v_ws - 1e-3 * (i as f64 * H * 37.0).fract())
+                .collect();
+            let inputs = VoiceInputs {
+                cv: CvInputs {
+                    wave_shape_a: Signal::Samples(&droop),
+                    wave_select: Signal::Const(1.8),
+                    pulse_width_a: Signal::Const(1.25),
+                    balance: Signal::Const(2.0),
+                    frequency: Signal::Const(3.5),
+                    gain: Signal::Const(3.5),
+                    ..CvInputs::stock()
+                },
+                reset: &edges,
+                range: &range,
+                ..VoiceInputs::default()
+            };
+            let mut out = VoiceOutput::default();
+            v.process(n, &inputs, &mut out, None);
+            out.adc1
+        };
+        let (a, b) = (run(0.0), run(1e-12));
+        let dev = a
+            .iter()
+            .zip(&b)
+            .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+        let level = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        eprintln!(
+            "{f} Hz: ADC1 peak {:.1} dBFS, change for δT/T = 1e-12: {:.1} dBFS",
+            db(level / 3.1),
+            db(dev / 3.1)
+        );
+        assert!(level > 0.03, "the voice must be audible: {level}");
+        assert!(db(dev / 3.1) < -140.0, "{}", db(dev / 3.1));
+    }
 }
