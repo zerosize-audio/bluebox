@@ -143,6 +143,29 @@ impl fmt::Display for Time {
     }
 }
 
+/// `floor(a·b / d)`, in 64-bit arithmetic when every term fits (the usual case: a
+/// 128-bit division is many times slower).
+#[allow(clippy::cast_possible_truncation)]
+const fn mul_div_floor(a: u128, b: u128, d: u128) -> u128 {
+    let p = a * b;
+    if p <= u64::MAX as u128 && d <= u64::MAX as u128 {
+        ((p as u64) / (d as u64)) as u128
+    } else {
+        p / d
+    }
+}
+
+/// `ceil(a·b / d)`, as [`mul_div_floor`].
+#[allow(clippy::cast_possible_truncation)]
+const fn mul_div_ceil(a: u128, b: u128, d: u128) -> u128 {
+    let p = a * b;
+    if p <= u64::MAX as u128 && d <= u64::MAX as u128 {
+        (p as u64).div_ceil(d as u64) as u128
+    } else {
+        p.div_ceil(d)
+    }
+}
+
 const fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -238,7 +261,7 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn time_of(self, n: u64) -> Time {
-        Time((n as u128 * self.num / self.den) as u64)
+        Time(mul_div_floor(n as u128, self.num, self.den) as u64)
     }
 
     /// The first cycle starting strictly after `t` (relative to the origin).
@@ -246,14 +269,14 @@ impl ClockDomain {
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
         // floor(n·num/den) ≥ t+1  ⟺  n ≥ ceil((t+1)·den / num)
-        ((t.0 as u128 + 1) * self.den).div_ceil(self.num) as u64
+        mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64
     }
 
     /// The first cycle starting at or after `t`.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
-        (t.0 as u128 * self.den).div_ceil(self.num) as u64
+        mul_div_ceil(t.0 as u128, self.den, self.num) as u64
     }
 
     /// An incremental cycle counter starting at cycle 0 at `origin`.

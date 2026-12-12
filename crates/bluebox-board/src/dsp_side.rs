@@ -14,6 +14,8 @@ use crate::net::Net;
 use crate::params::BoardParams;
 use crate::time::{ClockDomain, Ticker, Time};
 
+mod fast;
+
 /// DSP CLKIN crystal.
 pub const CLKIN_HZ: u64 = 10_000_000;
 
@@ -50,6 +52,12 @@ pub struct DspSide {
     /// level before the first.
     miso_log: Vec<(Time, Option<bool>)>,
     miso_seen: Option<bool>,
+    /// Fast engine: the latched cycle count (`CNT0`–`CNT3`).
+    cnt_latch: u64,
+    /// Fast engine: timer pin levels and PF6/PF7 output levels noted at the given
+    /// times, waiting to be recorded.
+    pending_timer_pins: Vec<(Time, [bool; 3])>,
+    pending_pf: Vec<(Time, u8)>,
 }
 
 impl std::fmt::Debug for DspSide {
@@ -213,6 +221,9 @@ impl DspSide {
             spi_lane: false,
             miso_log: Vec::new(),
             miso_seen: None,
+            cnt_latch: 0,
+            pending_timer_pins: Vec::new(),
+            pending_pf: Vec::new(),
         }
     }
 
@@ -424,6 +435,8 @@ pub struct DspRunner {
     pub first_irq: [Option<Time>; 16],
     /// Every reset release.
     pub boots: Vec<BootRecord>,
+    /// The fast engine's state while the program runs in it.
+    fast_dsp: Option<Box<fast::FastDsp>>,
 }
 
 impl std::fmt::Debug for DspRunner {
@@ -471,6 +484,7 @@ impl DspRunner {
             pc_hist: HashMap::new(),
             first_irq: [None; 16],
             boots: Vec::new(),
+            fast_dsp: None,
         }
     }
 
@@ -551,6 +565,9 @@ impl DspRunner {
     }
 
     fn assert_reset(&mut self, t: Time) {
+        if self.fast_dsp.take().is_some() {
+            self.chip.sync_from_core();
+        }
         self.state = DspState::Reset;
         self.push_logic(t, LogicNet::DspReset, false);
         // Outputs go three-state; the pull-downs and the base resistors read low.
@@ -563,9 +580,7 @@ impl DspRunner {
                     timer,
                     level: false,
                 });
-                if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
-                    v.timer_edge(timer, t, false);
-                }
+                self.chip.io.board.codec.voice_timer(timer, t, false);
             }
         }
         // The flag outputs float and their pull-downs take the range switches off.
@@ -577,9 +592,7 @@ impl DspRunner {
         ] {
             if pf & bit != 0 {
                 self.push_logic(t + d, net, false);
-                if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
-                    v.range_edge(side, t + d, false);
-                }
+                self.chip.io.board.codec.voice_range(side, t + d, false);
             }
         }
     }
@@ -663,6 +676,15 @@ impl DspRunner {
         self.next_t = t;
         self.last_hclk = self.chip.io.periph.pins.hclk;
         self.publish_map();
+        if self.params.engine == crate::params::Engine::Fast {
+            self.start_fast(t);
+        }
+    }
+
+    /// Whether the program runs in the fast engine.
+    #[must_use]
+    pub fn is_fast(&self) -> bool {
+        self.fast_dsp.is_some()
     }
 
     fn anchor(&mut self, t: Time) {
@@ -730,6 +752,9 @@ impl DspRunner {
     }
 
     fn run(&mut self, until: Time) {
+        if self.fast_dsp.is_some() {
+            return self.run_fast(until);
+        }
         let pc_every = self.params.dsp.pc_sample_cycles.max(1);
         while self.next_t <= until {
             if self.fast && self.run_quiet(until, pc_every) {
@@ -841,9 +866,7 @@ impl DspRunner {
             for ((timer, &level), &last) in (0u8..).zip(&tmr).zip(&self.tmr_last) {
                 if level != last {
                     self.timer_edges.push(TimerEdge { t, timer, level });
-                    if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
-                        v.timer_edge(timer, t, level);
-                    }
+                    self.chip.io.board.codec.voice_timer(timer, t, level);
                 }
             }
             self.tmr_last = tmr;
@@ -856,9 +879,11 @@ impl DspRunner {
             ] {
                 if (pf ^ self.pf_last) & bit != 0 {
                     self.push_logic(t + d, net, pf & bit != 0);
-                    if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
-                        v.range_edge(side, t + d, pf & bit != 0);
-                    }
+                    self.chip
+                        .io
+                        .board
+                        .codec
+                        .voice_range(side, t + d, pf & bit != 0);
                 }
             }
             self.pf_last = pf;

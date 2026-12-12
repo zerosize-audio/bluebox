@@ -53,6 +53,10 @@ pub mod stat {
     pub const TUVF: u16 = 1 << 3;
 }
 
+mod words;
+
+pub use words::{TxEdge, WARMUP_EDGES, WordPort};
+
 /// Serial clocks from enable until frame syncs are honoured (HWR p9-8 "three SCK
 /// cycles").
 const WARMUP: u8 = 3;

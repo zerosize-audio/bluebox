@@ -128,6 +128,21 @@ impl Default for DspParams {
     }
 }
 
+/// How the board is emulated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    /// Transaction level (the product path): the DSP core executes whole instructions
+    /// with approximate cycle costs; SPORT0 moves words at the codec's frame
+    /// positions, the PIC's SPI moves bytes; the codec's converters and the analog
+    /// voices run on worker threads a block of frames behind the digital side (see
+    /// [`crate::pipeline`]).
+    #[default]
+    Fast,
+    /// Cycle-exact reference: every core cycle, HCLK edge and MCLK edge, all on the
+    /// calling thread. Kept as the test oracle.
+    Exact,
+}
+
 /// Everything configurable about the board.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardParams {
@@ -151,6 +166,8 @@ pub struct BoardParams {
     pub quantum: Time,
     /// Maximum number of entries kept in each event log (older entries are dropped).
     pub log_limit: usize,
+    /// Emulation engine.
+    pub engine: Engine,
 }
 
 impl Default for BoardParams {
@@ -165,6 +182,7 @@ impl Default for BoardParams {
             codec: ad1836::Config::default(),
             quantum: Time::from_us(20.0),
             log_limit: 1 << 20,
+            engine: Engine::Fast,
         }
     }
 }

@@ -1,0 +1,730 @@
+//! The DSP at transaction level (fast engine).
+//!
+//! The core executes whole instructions ([`adsp219x::core::Core::run_fast`]) and the
+//! peripherals are brought up to date only when the core touches them or when
+//! something must happen at a known time:
+//!
+//! * **SPORT0** runs a word at a time ([`WordPort`]) on the codec's frame grid: each
+//!   frame drives channel `c` at MCLK phase 32·c, completes its received word at phase
+//!   32·c + 31 and raises the next frame sync at phase 511. Words go to and come from
+//!   the codec's frame-level model ([`crate::codec_side::CodecSide::tx_channel`]).
+//!   The core stops only where the port may request an interrupt (the transmit
+//!   shifter can take a word from the buffer, or a received word arrives while its
+//!   interrupt is unmasked); every other moment is applied in order when the core next
+//!   stops or touches the port.
+//! * **SPI0** exchanges whole bytes with the PIC ([`DspRunner::spi_word`]); the slave
+//!   select is applied at its edges.
+//! * **Timers** count HCLK edges in bulk; the core stops at each edge where a timer does
+//!   more than count (pin changes, interrupts).
+//! * **Flags** follow the slave select and register writes; PF6/PF7 drive the range
+//!   switches.
+//! * The **PLL**: a write that changes the core clock re-anchors the cycle ↔ time map
+//!   (at the bypass rate while the PLL locks).
+//!
+//! Interrupt requests reach the core through the system interrupt controller at the
+//! instruction boundary after the event (see the core's fast execution model for the
+//! approximate cycle costs). DMA, the UART and SPORT1/2 are not followed.
+
+use adsp219x::core::{Access, Bus, ExtRead, FastExit};
+use adsp2191::Source;
+use adsp2191::peripherals::Peripherals;
+use adsp2191::sport::{TxEdge, WordPort};
+
+use super::{DspRunner, DspSide, LogicNet, PF_STRAPS, TimerEdge};
+use crate::pipeline::FrameClock;
+use crate::time::{ClockDomain, Time};
+
+/// The moments of a frame SPORT0 reacts to, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// Driving edge starting channel `c`.
+    Start(u16),
+    /// Sampling edge completing channel `c`.
+    Rx(u16),
+    /// Sampling edge seeing the frame sync of the next frame.
+    Sync,
+}
+
+/// MCLK phase (half periods from the frame start) of each moment.
+const fn phase(m: Moment) -> u64 {
+    match m {
+        Moment::Start(c) => 32 * c as u64,
+        Moment::Rx(c) => 32 * c as u64 + 31,
+        Moment::Sync => 511,
+    }
+}
+
+/// The moments of one frame, in order (16 channels).
+const MOMENTS: [Moment; 33] = {
+    let mut m = [Moment::Sync; 33];
+    let mut c = 0;
+    while c < 16 {
+        #[allow(clippy::cast_possible_truncation)] // c < 16
+        let ch = c as u16;
+        m[2 * c] = Moment::Start(ch);
+        m[2 * c + 1] = Moment::Rx(ch);
+        c += 1;
+    }
+    m
+};
+
+/// The fast engine's state beside the chip.
+#[derive(Debug, Clone)]
+pub(super) struct FastDsp {
+    pub(super) sport: WordPort,
+    /// Core cycle `base` starts at `origin`; cycles run at `cclk`.
+    base: u64,
+    origin: Time,
+    cclk: ClockDomain,
+    /// HCLK edge `h0 + n` falls on core cycle `hc0 + n·div`.
+    hc0: u64,
+    h0: u64,
+    div: u64,
+    /// HCLK edges applied to the timers (absolute).
+    th: u64,
+    /// The codec frame grid followed (by epoch) and the next moment: frame, index.
+    epoch: u64,
+    grid: Option<FrameClock>,
+    frame: u64,
+    moment: usize,
+    /// Half-period index of the drive edge at which a waiting transmit word is moved
+    /// into the idle shifter.
+    idle_refill: Option<u64>,
+    /// Half-period indices at the transmitter's and receiver's enable.
+    tx_en_edge: u64,
+    rx_en_edge: u64,
+    /// Interrupt source pulses not yet delivered.
+    pulses: u16,
+    /// The next cycle at which the core must stop (cached), and whether it must be
+    /// recomputed.
+    stop: u64,
+    stale: bool,
+    /// The PLL finishes locking at this core cycle.
+    lock_end: Option<u64>,
+    /// PLLCTL and lock state the map was made for.
+    pll: (u16, bool),
+    /// Core cycles per drive edge (two MCLK half periods), rounded down.
+    cycles_per_edge: u64,
+    /// Cycle of the last PC sample.
+    sampled_at: u64,
+}
+
+impl FastDsp {
+    fn time_of(&self, cycle: u64) -> Time {
+        self.origin + self.cclk.time_of(cycle.saturating_sub(self.base))
+    }
+
+    fn cycle_at(&self, t: Time) -> u64 {
+        self.base
+            + self
+                .cclk
+                .first_cycle_at_or_after(t.saturating_sub(self.origin))
+    }
+
+    fn hclk_at(&self, cycle: u64) -> u64 {
+        self.h0 + cycle.saturating_sub(self.hc0) / self.div
+    }
+
+    fn hclk_cycle(&self, h: u64) -> u64 {
+        self.hc0 + (h - self.h0) * self.div
+    }
+
+    /// Half-period index of moment `j` of frame `k`.
+    fn index(grid: &FrameClock, k: u64, j: usize) -> u64 {
+        grid.frame_edge(k) + phase(MOMENTS[j])
+    }
+}
+
+/// The core's view of the board in fast execution.
+struct FastBus<'a> {
+    periph: &'a mut Peripherals,
+    board: &'a mut DspSide,
+    f: &'a mut FastDsp,
+    cycle: u64,
+    /// A register write changed the clock: stop after this instruction.
+    pll_write: bool,
+}
+
+impl FastBus<'_> {
+    fn now(&self) -> Time {
+        self.f.time_of(self.cycle)
+    }
+}
+
+impl Bus for FastBus<'_> {
+    fn ext_read(&mut self, addr: u32, access: Access) -> ExtRead {
+        let div = self.periph.clock.hclk_div();
+        self.periph.emi.read(self.board, addr, access, div)
+    }
+
+    fn ext_write(&mut self, addr: u32, value: u32, access: Access) -> u32 {
+        let div = self.periph.clock.hclk_div();
+        let now = self.cycle;
+        self.periph
+            .emi
+            .write(self.board, addr, value, access, div, now)
+    }
+
+    fn io_read(&mut self, page: u8, addr: u16) -> u16 {
+        match (page, addr) {
+            (2, 0x200..=0x21A) => {
+                let t = self.now();
+                catch_up_sport(self.f, self.board, t);
+                self.f.stale = true;
+                self.f.sport.read(addr - 0x200)
+            }
+            (5, 0x200..=0x217) => {
+                timers_to(self.f, self.periph, self.board, self.cycle);
+                self.periph.io_read(page, addr, self.cycle)
+            }
+            (8.., _) => self.periph.emi.io_read(self.board, page, addr),
+            _ => self.periph.io_read(page, addr, self.cycle),
+        }
+    }
+
+    fn io_write(&mut self, page: u8, addr: u16, value: u16) {
+        let cycle = self.cycle;
+        match (page, addr) {
+            (2, 0x200..=0x21A) => {
+                let t = self.now();
+                catch_up_sport(self.f, self.board, t);
+                let f = &mut *self.f;
+                let (was_tx, was_rx) = (f.sport.tx_enabled(), f.sport.rx_enabled());
+                f.sport.write(addr - 0x200, value, cycle);
+                let grid_index = |g: &Option<FrameClock>| {
+                    g.map_or(0, |g| {
+                        g.half.first_cycle_at_or_after(t.saturating_sub(g.origin))
+                    })
+                };
+                if !was_tx && f.sport.tx_enabled() {
+                    f.tx_en_edge = grid_index(&f.grid);
+                }
+                if !was_rx && f.sport.rx_enabled() {
+                    f.rx_en_edge = grid_index(&f.grid);
+                }
+                if f.sport.take_enable_pulse() {
+                    f.pulses |= Source::Sport0Tx.bit();
+                }
+                if addr == 0x202 {
+                    plan_idle_refill(f, t);
+                }
+                f.stale = true;
+            }
+            (5, 0x200..=0x217) => {
+                timers_to(self.f, self.periph, self.board, cycle);
+                self.periph.io_write(page, addr, value, cycle);
+                self.f.stale = true;
+            }
+            (6, 0x000..=0x00D) => {
+                self.periph.io_write(page, addr, value, cycle);
+                let t = self.now();
+                update_flags(self.periph, self.board, t);
+            }
+            (0, 0x200..=0x204) => {
+                self.periph.io_write(page, addr, value, cycle);
+                let c = &self.periph.clock;
+                if (c.read(0x200), c.locking()) != self.f.pll {
+                    self.pll_write = true;
+                }
+            }
+            (8.., _) => self.periph.emi.io_write(self.board, page, addr, value),
+            _ => self.periph.io_write(page, addr, value, cycle),
+        }
+    }
+
+    fn sysreg_read(&mut self, addr: u8) -> u16 {
+        match addr {
+            0x62 => {
+                // CNT0 latches the 64-bit cycle count; CNT1–3 read the latched value.
+                self.board.cnt_latch = self.cycle;
+                (self.cycle & 0xFFFF) as u16
+            }
+            0x63..=0x65 => {
+                ((self.board.cnt_latch >> (16 * u32::from(addr - 0x62))) & 0xFFFF) as u16
+            }
+            _ => 0,
+        }
+    }
+
+    fn pf_inputs(&mut self) -> u16 {
+        self.periph.flags.levels()
+    }
+
+    fn rmode(&mut self) -> bool {
+        self.periph.clock.syscr() & adsp2191::clock::syscr::RMODE != 0
+    }
+
+    fn fast_at(&mut self, cycle: u64) {
+        self.cycle = cycle;
+        self.board.now = self.f.time_of(cycle);
+    }
+
+    fn fast_sync(&mut self) -> (u16, u64) {
+        let bits = deliver(self.f, self.periph);
+        if self.pll_write {
+            return (bits, self.cycle + 1);
+        }
+        if self.f.stale {
+            refresh_stop(self.f, self.periph, self.board, self.cycle);
+        }
+        (bits, self.f.stop)
+    }
+}
+
+/// Interrupt requests from the current source levels and the pulses since the last
+/// call (IRPTL bits).
+fn deliver(f: &mut FastDsp, periph: &mut Peripherals) -> u16 {
+    let src = periph.sources();
+    let pulses = std::mem::take(&mut f.pulses);
+    if pulses == 0 {
+        periph.sic.update(src)
+    } else {
+        periph.sic.update(src | pulses) | periph.sic.update(src)
+    }
+}
+
+/// After a write to the transmit buffer: if the shifter is idle, the word moves into it
+/// on the drive edge after the next one.
+fn plan_idle_refill(f: &mut FastDsp, t: Time) {
+    f.idle_refill = None;
+    let Some(g) = f.grid else { return };
+    if f.sport.tx_busy() || !f.sport.tx_refill_waiting() {
+        return;
+    }
+    let i = g.half.first_cycle_at_or_after(t.saturating_sub(g.origin));
+    // Drive edges sit at even phases of the grid.
+    let d1 = i + ((i + g.e0) % 2);
+    f.idle_refill = Some(d1 + 2);
+}
+
+/// Applies every SPORT0 moment up to board time `t` (frames of the codec included).
+#[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
+fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
+    sync_grid(f, board);
+    let Some(g) = f.grid else { return };
+    loop {
+        let i = FastDsp::index(&g, f.frame, f.moment);
+        if let Some(r) = f.idle_refill
+            && r <= i
+        {
+            let tr = g.edge_time(r);
+            if tr > t {
+                return;
+            }
+            f.idle_refill = None;
+            let prev = f.cycle_at(tr).saturating_sub(f.cycles_per_edge);
+            let (pulse, _) = f.sport.tx_edge(TxEdge::Idle, prev);
+            if pulse {
+                f.pulses |= Source::Sport0Tx.bit();
+            }
+            continue;
+        }
+        let te = g.edge_time(i);
+        if te > t {
+            return;
+        }
+        let m = MOMENTS[f.moment];
+        match m {
+            Moment::Start(c) => {
+                if c == 0 {
+                    // The codec starts this frame (and with it the received words).
+                    board.codec.advance_to(te);
+                    if board.codec.epochs != f.epoch {
+                        sync_grid(f, board);
+                        continue;
+                    }
+                }
+                if f.sport.tx_enabled() {
+                    let prev = f.cycle_at(te).saturating_sub(f.cycles_per_edge);
+                    let (pulse, word) = f.sport.tx_edge(TxEdge::Start(c), prev);
+                    if pulse {
+                        f.pulses |= Source::Sport0Tx.bit();
+                    }
+                    if let Some(w) = word {
+                        board.codec.tx_channel(c, w);
+                    }
+                }
+            }
+            Moment::Rx(c) => {
+                if f.sport.rx_in_frame() {
+                    let raw = board.codec.rx_channel(c);
+                    f.sport.rx_word(c, raw);
+                    if f.sport.take_rx_pulse() {
+                        f.pulses |= Source::Sport0Rx.bit();
+                    }
+                }
+            }
+            Moment::Sync => {
+                let i = i - 1;
+                let tx = i.saturating_sub(f.tx_en_edge) / 2;
+                let rx = i.saturating_sub(f.rx_en_edge) / 2;
+                f.sport.frame_sync(tx, rx);
+            }
+        }
+        f.moment += 1;
+        if f.moment == MOMENTS.len() {
+            f.moment = 0;
+            f.frame += 1;
+        }
+    }
+}
+
+/// Follows the codec's frame grid (a new one each time the codec enters frame mode).
+fn sync_grid(f: &mut FastDsp, board: &DspSide) {
+    if board.codec.epochs == f.epoch && f.grid.is_some() == board.codec.in_frames() {
+        return;
+    }
+    f.epoch = board.codec.epochs;
+    match board.codec.frame_grid() {
+        Some((g, next)) => {
+            // Start with the first frame the codec has not started yet (the running
+            // frame's moments are lost).
+            f.grid = Some(g);
+            f.frame = next;
+            f.moment = 0;
+        }
+        None => f.grid = None,
+    }
+    f.idle_refill = None;
+    f.stale = true;
+}
+
+/// Brings the timers to the HCLK edge at or before `cycle`, recording pin changes.
+fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cycle: u64) {
+    let target = f.hclk_at(cycle);
+    while f.th < target {
+        let q = periph.timers.quiet_edges();
+        if q == u64::MAX || f.th + q > target {
+            periph.timers.advance(target - f.th);
+            f.th = target;
+            break;
+        }
+        periph.timers.advance(q - 1);
+        f.th += q;
+        let c = f.hclk_cycle(f.th);
+        let t = f.time_of(c);
+        let comp = board.codec.comp_out.at(t);
+        periph.timers.tick([false, false, comp], false, c);
+        board.pending_timer_pins.push((t, periph.timers.pins()));
+        f.stale = true;
+    }
+}
+
+/// After a flag write or a change of the PF inputs: the flag state and the PF6/PF7
+/// outputs.
+fn update_flags(periph: &mut Peripherals, board: &mut DspSide, t: Time) {
+    let pf_in = PF_STRAPS | u16::from(board.ss.at(t));
+    periph.pins.pf_in = pf_in;
+    let _ = periph.flags.take_dirty();
+    if periph.flags.needs_tick(pf_in) {
+        periph.flags.tick(pf_in);
+    }
+    let dir = periph.flags.dir();
+    periph.pins.pf_dir = dir;
+    periph.pins.pf_out = periph.flags.out() & dir;
+    board
+        .pending_pf
+        .push((t, (dir & periph.flags.out() & 0xC0) as u8));
+}
+
+/// Recomputes the next cycle at which the core must stop.
+fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64) {
+    f.stale = false;
+    let mut stop = u64::MAX;
+    if let Some(g) = f.grid {
+        // The transmit shifter can take a word: the next drive edge that may move it.
+        if f.sport.tx_refill_waiting() {
+            if let Some(r) = f.idle_refill {
+                stop = stop.min(f.cycle_at(g.edge_time(r)));
+            }
+            if let Some(i) = next_moment(f, &g, |m| matches!(m, Moment::Start(_))) {
+                stop = stop.min(f.cycle_at(g.edge_time(i)));
+            }
+        }
+        // A received word while the receive interrupt is unmasked.
+        if f.sport.rx_enabled()
+            && periph.sic.level(Source::Sport0Rx).is_some()
+            && let Some(i) = next_moment(f, &g, |m| match m {
+                Moment::Rx(c) => f.sport.rx_channel(c),
+                _ => false,
+            })
+        {
+            stop = stop.min(f.cycle_at(g.edge_time(i)));
+        }
+    }
+    let q = periph.timers.quiet_edges();
+    if q != u64::MAX {
+        stop = stop.min(f.hclk_cycle(f.th + q));
+    }
+    if let Some(ts) = board.ss.next_change() {
+        stop = stop.min(f.cycle_at(ts));
+    }
+    if periph.timers.watches_input(2)
+        && let Some(tc) = board.codec.comp_out.next_change()
+    {
+        stop = stop.min(f.cycle_at(tc));
+    }
+    if let Some(l) = f.lock_end {
+        stop = stop.min(l);
+    }
+    f.stop = stop.max(now);
+}
+
+/// The half-period index of the next moment (from the current one, within two frames)
+/// that `want` accepts.
+fn next_moment(f: &FastDsp, g: &FrameClock, want: impl Fn(Moment) -> bool) -> Option<u64> {
+    let (mut k, mut j) = (f.frame, f.moment);
+    for _ in 0..2 * MOMENTS.len() {
+        if want(MOMENTS[j]) {
+            return Some(FastDsp::index(g, k, j));
+        }
+        j += 1;
+        if j == MOMENTS.len() {
+            j = 0;
+            k += 1;
+        }
+    }
+    None
+}
+
+impl DspRunner {
+    /// Sets up the fast engine for a program starting at `t`.
+    pub(super) fn start_fast(&mut self, t: Time) {
+        let periph = &self.chip.io.periph;
+        let clock = &periph.clock;
+        let cycle = self.chip.core.cycles();
+        let cclk = self.cclk_domain(clock.ratio());
+        let lock_end = clock
+            .locking()
+            .then(|| cycle + u64::from(clock.read(0x201)));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let cycles_per_edge =
+            (cclk.hz() / (2.0 * crate::codec_side::MCLK_HZ as f64)).floor() as u64;
+        self.fast_dsp = Some(Box::new(FastDsp {
+            sport: WordPort::new(),
+            base: cycle,
+            origin: t,
+            cclk,
+            hc0: cycle,
+            h0: periph.hclk_count(),
+            div: u64::from(clock.hclk_div()),
+            th: periph.hclk_count(),
+            epoch: u64::MAX,
+            grid: None,
+            frame: 0,
+            moment: 0,
+            idle_refill: None,
+            tx_en_edge: 0,
+            rx_en_edge: 0,
+            pulses: 0,
+            stop: cycle,
+            stale: true,
+            lock_end,
+            pll: (clock.read(0x200), clock.locking()),
+            cycles_per_edge: cycles_per_edge.max(1),
+            sampled_at: cycle,
+        }));
+        let side = &mut self.chip.io.board;
+        update_flags(&mut self.chip.io.periph, side, t);
+        let ss = side.ss.at(t);
+        self.chip.io.periph.spi[0].slave_select(ss);
+        self.flush_fast_pins();
+    }
+
+    /// Re-anchors the cycle ↔ time map at the current cycle (after a clock change).
+    fn reanchor_fast(&mut self) {
+        let Some(f) = self.fast_dsp.as_deref_mut() else {
+            return;
+        };
+        let periph = &mut self.chip.io.periph;
+        let cycle = self.chip.core.cycles();
+        timers_to(f, periph, &mut self.chip.io.board, cycle);
+        let t = f.time_of(cycle);
+        let clock = &periph.clock;
+        let ratio = clock.ratio();
+        let rq = (ratio * 4.0).round().max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cclk = self.clkin.scaled(rq as u64, 4);
+        f.cclk = cclk;
+        f.base = cycle;
+        f.origin = t;
+        f.hc0 = f.hclk_cycle(f.th).max(cycle);
+        f.h0 = f.th;
+        f.div = u64::from(clock.hclk_div());
+        f.pll = (clock.read(0x200), clock.locking());
+        f.lock_end = clock
+            .locking()
+            .then(|| cycle + u64::from(clock.read(0x201)));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let cpe = (cclk.hz() / (2.0 * crate::codec_side::MCLK_HZ as f64)).floor() as u64;
+        f.cycles_per_edge = cpe.max(1);
+        f.stale = true;
+    }
+
+    /// Runs the program up to board time `until` in the fast engine.
+    pub(super) fn run_fast(&mut self, until: Time) {
+        let pc_every = u64::from(self.params.dsp.pc_sample_cycles.max(1));
+        loop {
+            let Some(f) = self.fast_dsp.as_deref_mut() else {
+                return;
+            };
+            let chip = &mut self.chip;
+            let end = f.cycle_at(until);
+            let now = chip.core.cycles();
+            // Moments due by now (the core stopped for one of them, or touched nothing
+            // since the last stop).
+            let t_now = f.time_of(now);
+            catch_up_sport(f, &mut chip.io.board, t_now);
+            timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
+            apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+            if f.lock_end.is_some_and(|l| l <= now) {
+                let left = u64::from(chip.io.periph.clock.read(0x201));
+                chip.io.periph.clock.skip(left.max(1));
+                f.lock_end = None;
+            }
+            let bits = deliver(f, &mut chip.io.periph);
+            chip.core.raise_irq(bits);
+            refresh_stop(f, &chip.io.periph, &chip.io.board, now);
+            self.flush_fast_pins();
+            let Some(f) = self.fast_dsp.as_deref_mut() else {
+                return;
+            };
+            if (
+                self.chip.io.periph.clock.read(0x200),
+                self.chip.io.periph.clock.locking(),
+            ) != f.pll
+            {
+                self.reanchor_fast();
+                continue;
+            }
+            if now >= end {
+                break;
+            }
+            let chip = &mut self.chip;
+            let limit = end.min(f.stop.max(now + 1));
+            let mut bus = FastBus {
+                periph: &mut chip.io.periph,
+                board: &mut chip.io.board,
+                f,
+                cycle: now,
+                pll_write: false,
+            };
+            let exit = chip.core.run_fast(&mut bus, limit);
+            if matches!(exit, FastExit::Idle) && !chip.core.irq_ready() {
+                chip.core.idle_until(limit);
+            }
+            let ran = chip.core.cycles() - now;
+            self.steps += ran;
+            if chip.io.periph.clock.take_soft_reset() {
+                chip.soft_reset();
+            }
+            if let Some(f) = self.fast_dsp.as_deref_mut()
+                && chip.core.cycles() - f.sampled_at >= pc_every
+            {
+                f.sampled_at = chip.core.cycles();
+                let t = f.time_of(f.sampled_at);
+                chip.sync_from_core();
+                self.sample_pc(t);
+            }
+        }
+        self.chip.sync_from_core();
+        let side = &mut self.chip.io.board;
+        if let Some(f) = self.fast_dsp.as_deref_mut() {
+            catch_up_sport(f, side, until);
+        }
+        side.codec.advance_to(until);
+        self.t = until;
+    }
+
+    /// Records timer and flag pin changes noted by the fast engine.
+    fn flush_fast_pins(&mut self) {
+        let side = &mut self.chip.io.board;
+        let timers = std::mem::take(&mut side.pending_timer_pins);
+        let pf = std::mem::take(&mut side.pending_pf);
+        for (t, pins) in timers {
+            let tmr = [pins[0], pins[1]];
+            if tmr != self.tmr_last {
+                for ((timer, &level), &last) in (0u8..).zip(&tmr).zip(&self.tmr_last) {
+                    if level != last {
+                        self.timer_edges.push(TimerEdge { t, timer, level });
+                        self.chip.io.board.codec.voice_timer(timer, t, level);
+                    }
+                }
+                self.tmr_last = tmr;
+            }
+        }
+        for (t, pf) in pf {
+            if pf != self.pf_last {
+                let d = self.params.gates.ahct08;
+                for (side, bit, net) in [
+                    (0, 0x40, LogicNet::OscRaLeft),
+                    (1, 0x80, LogicNet::OscRaRight),
+                ] {
+                    if (pf ^ self.pf_last) & bit != 0 {
+                        self.push_logic(t + d, net, pf & bit != 0);
+                        self.chip
+                            .io
+                            .board
+                            .codec
+                            .voice_range(side, t + d, pf & bit != 0);
+                    }
+                }
+                self.pf_last = pf;
+            }
+        }
+    }
+
+    /// SPI0 as a slave of the PIC: a whole byte has been clocked through. `mosi` holds
+    /// the bits as they arrived (first in bit 7) and `sck_rest` is the level SCK rests
+    /// at after the byte. `last_edge[l]` is the board time at which the DSP's SCK pin
+    /// last went to level `l` (after the inverter): the port receives the word on its
+    /// last sampling edge, and the received word reaches RXS and the interrupt
+    /// controller a few HCLK edges later, as in the bit-level port. Returns the bits
+    /// the DSP drove on MISO, or `None` if it did not drive the line.
+    pub fn spi_word(&mut self, last_edge: [Time; 2], mosi: u8, sck_rest: bool) -> Option<u8> {
+        let cpol = self.chip.io.periph.spi[0].ctl() & adsp2191::spi::ctl::CPOL != 0;
+        // The leading edge (away from CPOL) samples with clock phase 0.
+        let edge = last_edge[usize::from(!cpol)];
+        let t = self.fast_dsp.as_deref().map_or(edge, |f| {
+            // The pin is seen on the next HCLK edge; RXS follows `RXS_LATENCY` edges
+            // later and the interrupt one more.
+            let h = f.hclk_at(f.cycle_at(edge) + f.div - 1);
+            let lat = u64::from(adsp2191::spi::RXS_LATENCY) + 1;
+            f.time_of(f.hclk_cycle(h + lat))
+        });
+        self.advance_to(t);
+        if self.state != super::DspState::Running || self.fast_dsp.is_none() {
+            return None;
+        }
+        let chip = &mut self.chip;
+        if !chip.io.periph.clock.spi_mode() {
+            return None;
+        }
+        let out = chip.io.periph.spi[0].slave_word(u16::from(mosi), sck_rest);
+        if let Some(f) = self.fast_dsp.as_deref_mut() {
+            let bits = deliver(f, &mut chip.io.periph);
+            chip.core.raise_irq(bits);
+        }
+        out.map(|w| (w & 0xFF) as u8)
+    }
+}
+
+/// Applies slave-select changes up to `t` to SPI0 and the flags.
+fn apply_select(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
+    while let Some(ts) = board.ss.next_change()
+        && ts <= t
+    {
+        let level = board.ss.at(ts);
+        periph.spi[0].slave_select(level);
+        update_flags(periph, board, ts);
+        f.stale = true;
+    }
+}

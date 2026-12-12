@@ -109,6 +109,7 @@ pub mod net;
 pub mod panel;
 pub mod params;
 pub mod pic_side;
+pub mod pipeline;
 pub mod time;
 pub mod voices;
 
@@ -118,7 +119,7 @@ pub use dsp_side::{DspRunner, DspState, LogicEvent, LogicNet, TimerEdge};
 pub use machine::{BoardError, Machine, files};
 pub use flash::{Flash, FlashFamily, FlashOp, FlashOpKind, FlashParams, SectorMap};
 pub use panel::{Button, Digit, Panel};
-pub use params::{BoardParams, Crystals, DspParams, GateDelays, PowerParams};
+pub use params::{BoardParams, Crystals, DspParams, Engine, GateDelays, PowerParams};
 pub use pic_side::{PicSide, SpiDevice, SpiRecord};
 pub use time::{ClockDomain, TICK_HZ, Time};
-pub use voices::{AnalogParams, VoiceLink, VoiceLinkParams};
+pub use voices::{AnalogParams, VoiceLink, VoiceLinkParams, VoicesGuard};

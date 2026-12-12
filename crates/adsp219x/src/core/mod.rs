@@ -139,6 +139,7 @@ mod bus;
 mod cache;
 mod effects;
 mod exec;
+mod fast;
 mod ff;
 mod mem;
 pub mod regs;
@@ -146,6 +147,7 @@ mod seq;
 
 pub use bus::{Access, Bus, ExtRead, IrqLines, NullBus};
 pub use cache::ICache;
+pub use fast::FastExit;
 pub use regs::{DagRegs, DataRegs, names};
 
 use crate::decode::{Instr, Reg, decode};
@@ -304,6 +306,9 @@ const INTERLOCK: u64 = 3;
 pub struct Core {
     mem: Box<[u32]>,
     decoded: Box<[Instr]>,
+    /// Words whose predecoded instruction must be redone before it is used (stores
+    /// by the program mark them; decoding is left to the first fetch).
+    stale: Box<[bool]>,
     ext_fetch: Option<(u32, Instr, u32)>,
 
     d: [DataRegs; 2],
@@ -364,6 +369,7 @@ pub struct Core {
     /// Internal memory words changed (for loop fast-forward).
     mem_writes: u64,
     ff: ff::Ff,
+    fast: fast::FastState,
 }
 
 impl Core {
@@ -387,6 +393,7 @@ impl Core {
         let mut core = Self {
             mem: vec![0; INTERNAL_WORDS].into_boxed_slice(),
             decoded: vec![Instr::Nop; INTERNAL_WORDS].into_boxed_slice(),
+            stale: vec![false; INTERNAL_WORDS].into_boxed_slice(),
             ext_fetch: None,
             d: [DataRegs::default(); 2],
             dag: [DagRegs::default(); 2],
@@ -437,6 +444,7 @@ impl Core {
             irq_taken: [0; 16],
             mem_writes: 0,
             ff: ff::Ff::default(),
+            fast: fast::FastState::default(),
         };
         core.load_internal(image);
         core.reset();
@@ -456,6 +464,7 @@ impl Core {
         for a in 0..INTERNAL_WORDS {
             self.redecode(a);
         }
+        self.fast = fast::FastState::default();
     }
 
     /// Puts the core in its documented reset state (HWR Tables A-4, A-6, A-8 and
@@ -575,6 +584,7 @@ impl Core {
         if let Some(prev) = a.checked_sub(1) {
             self.redecode(prev);
         }
+        self.fast.invalidate(a);
     }
 
     /// The active computational register bank (selected by the effective `SEC_REG`).
@@ -763,8 +773,19 @@ impl Core {
         }
     }
 
+    /// The predecoded instruction at internal address `a` (decoding it now if a store
+    /// changed it or the word after it).
+    #[inline]
+    pub(super) fn instr_at(&mut self, a: usize) -> Instr {
+        if self.stale[a] {
+            self.redecode(a);
+        }
+        self.decoded[a]
+    }
+
     /// Predecodes the instruction at internal address `a`.
     fn redecode(&mut self, a: usize) {
+        self.stale[a] = false;
         let w = self.fetch_word(a);
         let next = if a + 1 < INTERNAL_WORDS {
             self.fetch_word(a + 1)

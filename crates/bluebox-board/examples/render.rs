@@ -4,6 +4,7 @@
 //! ```text
 //! cargo run --release -p bluebox-board --example render -- \
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
+//!     [--exact]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -13,6 +14,8 @@
 //!   `48:400,55:400,-:200,60:800`.
 //! * `--tail`: seconds rendered after the last note-off (default 2).
 //! * `--no-voices`: leaves the analog voice board disconnected (for timing comparisons).
+//! * `--exact`: runs the cycle-exact reference engine instead of the fast one (the test
+//!   oracle; about 25 times slower).
 //!
 //! The firmware and the factory programs come from the private directory
 //! (`BLUEBOX_OS_DIR`). The output file must lie outside the repository.
@@ -21,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use bluebox_board::{AudioFrame, BoardParams, Machine, Time, VoiceLinkParams, files};
+use bluebox_board::{AudioFrame, BoardParams, Engine, Machine, Time, VoiceLinkParams, files};
 
 /// AD1836 ADC full scale: 2.18 V rms differential.
 const ADC_FULL_SCALE_PEAK: f64 = 2.18 * std::f64::consts::SQRT_2;
@@ -35,11 +38,12 @@ struct Args {
     tail: f64,
     voices: bool,
     velocity: u8,
+    engine: Engine,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
-     [--velocity <1-127>]"
+     [--velocity <1-127>] [--exact]"
         .to_owned()
 }
 
@@ -89,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
     let mut tail = 2.0;
     let mut voices = true;
     let mut velocity = 100;
+    let mut engine = Engine::Fast;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -103,6 +108,7 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(usage)?;
             }
             "--no-voices" => voices = false,
+            "--exact" => engine = Engine::Exact,
             _ => pos.push(a),
         }
     }
@@ -114,6 +120,7 @@ fn parse_args() -> Result<Args, String> {
         tail,
         voices,
         velocity,
+        engine,
     })
 }
 
@@ -191,7 +198,11 @@ fn run(a: &Args) -> Result<(), String> {
     check_outside_repo(&a.out)?;
     let dump = factory_program(a.program).ok_or("factory programs not available")?;
     let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
-    let mut b = Machine::from_private(BoardParams::default())
+    let board_params = BoardParams {
+        engine: a.engine,
+        ..BoardParams::default()
+    };
+    let mut b = Machine::from_private(board_params)
         .map_err(|e| e.to_string())?
         .ok_or("firmware not available")?;
     if a.voices {
@@ -221,7 +232,7 @@ fn run(a: &Args) -> Result<(), String> {
     let t_setup = b.now();
     let wall_setup = wall.elapsed().as_secs_f64();
     let _ = b.take_audio();
-    if let Some(v) = b.voices_mut() {
+    if let Some(mut v) = b.voices_mut() {
         v.set_capture(true);
     }
 
@@ -278,7 +289,7 @@ fn run(a: &Args) -> Result<(), String> {
             db(p, DAC_FULL_SCALE_PEAK)
         );
     }
-    if let Some(v) = b.voices_mut() {
+    if let Some(mut v) = b.voices_mut() {
         let cap = v.take_capture();
         for (c, name) in ["left", "right"].iter().enumerate() {
             let x: Vec<f64> = cap.iter().map(|s| s[c]).collect();

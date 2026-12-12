@@ -1,9 +1,10 @@
-//! The quiet-run fast path ([`bluebox_board::dsp_side::DspRunner::fast`]) against the
-//! reference path that ticks every peripheral on every HCLK edge: the same firmware
-//! run both ways must agree on everything observable. Skipped when the private
-//! firmware is not available.
+//! The cycle-exact engine's quiet-run shortcut
+//! ([`bluebox_board::dsp_side::DspRunner::fast`]) against its reference path that ticks
+//! every peripheral on every HCLK edge: the same firmware run both ways must agree on
+//! everything observable. Skipped when the private firmware is not available. (The
+//! transaction-level engine is compared with the exact one in `fast_engine.rs`.)
 
-use bluebox_board::{BoardParams, Machine, Time};
+use bluebox_board::{BoardParams, Engine, Machine, Time};
 
 fn state(b: &mut Machine) -> String {
     let dac = b.dsp_mut().side_mut().codec.codec.take_dac_tap();
@@ -44,13 +45,16 @@ fn state(b: &mut Machine) -> String {
 #[ignore = "about 15 seconds of wall time: run with --release -- --ignored"]
 fn fast_path_matches_reference_path() {
     let boards = [true, false].map(|fast| {
-        Machine::from_private(BoardParams::default())
-            .expect("firmware parses")
-            .map(|mut b| {
-                b.dsp_mut().fast = fast;
-                b.dsp_mut().side_mut().codec.codec.set_dac_tap(true);
-                b
-            })
+        Machine::from_private(BoardParams {
+            engine: Engine::Exact,
+            ..BoardParams::default()
+        })
+        .expect("firmware parses")
+        .map(|mut b| {
+            b.dsp_mut().fast = fast;
+            b.dsp_mut().side_mut().codec.codec.set_dac_tap(true);
+            b
+        })
     });
     let [Some(mut fast), Some(mut slow)] = boards else {
         return;

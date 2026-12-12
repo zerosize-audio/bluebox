@@ -6,13 +6,13 @@ use super::{
     Access, BRANCH_BUBBLES, Bus, Core, DB_BUBBLES, Event, INTERNAL_WORDS, LoopEntry,
     SHORT_LOOP_BUBBLES, SHORT_LOOP_LEN, cactl, icntl, term,
 };
-use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand, decode};
+use crate::decode::{Compute, Cond, Dag, Instr, Shift, ShiftSrc, XOperand, YOperand, decode};
 use crate::units::{
     AluDest, Astat, MacMode, Mstat, ShifterState, alu, divq, divs, mac, sat, shift,
 };
 
 /// How the sequencer continues after an instruction.
-enum Flow {
+pub(super) enum Flow {
     /// Next sequential address (with the loop-end test).
     Next,
     /// Taken branch to `target`.
@@ -46,7 +46,7 @@ impl Core {
     ) -> Event {
         let pc = self.pc;
         let instr = if (pc as usize) < INTERNAL_WORDS {
-            self.decoded[pc as usize]
+            self.instr_at(pc as usize)
         } else {
             match self.fetch_external(pc, bus) {
                 Some(i) => i,
@@ -146,7 +146,7 @@ impl Core {
 
     /// The address sequential flow reaches after the instruction at `pc`, running the
     /// loop-end test (count decrement, loop pop) when `pc` ends the innermost loop.
-    fn sequential_next(&mut self, pc: u32, words: u32, now: u64) -> u32 {
+    pub(super) fn sequential_next(&mut self, pc: u32, words: u32, now: u64) -> u32 {
         let seq = (pc + words) & 0xFF_FFFF;
         if self.loop_end.wrapping_sub(pc) >= words {
             return seq;
@@ -224,7 +224,7 @@ impl Core {
 
     /// Earliest cycle at which `instr`'s address registers are usable (HWR p4-21/22:
     /// a load followed by a use in the next instruction costs 2 stalls, one later 1).
-    fn interlock_ready(&self, instr: &Instr) -> u64 {
+    pub(super) fn interlock_ready(&self, instr: &Instr) -> u64 {
         let ri = |i: u8| self.ready_i[usize::from(i)];
         let rm = |m: u8| self.ready_m[usize::from(m)];
         let pg = |i: u8| self.ready_pg[usize::from(i >= 4)];
@@ -251,7 +251,7 @@ impl Core {
 
     /// Memory-block and instruction-fetch conflicts of this cycle's data accesses
     /// (HWR p3-10..3-12, p5-3/5-4; open question 15).
-    fn conflicts(&mut self, pc: u32) {
+    pub(super) fn conflicts(&mut self, pc: u32) {
         let mut extra = 0;
         let acc = &self.acc[..self.acc_n];
         if let [a, b] = acc
@@ -430,13 +430,15 @@ impl Core {
         self.r().dreg(code)
     }
 
+    #[inline]
     fn set_dreg(&mut self, code: u8, v: u16) {
-        self.write_reg(Reg::d(u32::from(code)), v);
+        // (What `write_reg` does for a REG0 register.)
+        self.r_mut().set_dreg(code, v);
     }
 
     /// Executes one instruction's effects.
     #[allow(clippy::too_many_lines)]
-    fn execute<B: Bus>(&mut self, instr: Instr, pc: u32, bus: &mut B) -> Flow {
+    pub(super) fn execute<B: Bus>(&mut self, instr: Instr, pc: u32, bus: &mut B) -> Flow {
         match instr {
             Instr::Nop | Instr::Undefined(_) => {}
             Instr::Idle(_) => return Flow::Idle,

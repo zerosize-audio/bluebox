@@ -159,6 +159,8 @@ pub struct PicSide {
     pub logic: Vec<LogicEvent>,
     /// USART frames the PIC started: `(time, byte)`.
     pub usart_log: Vec<(Time, u8)>,
+    /// The MSSP exchanges whole bytes (fast engine, see [`Board::spi_byte`]).
+    byte_mode: bool,
 }
 
 impl std::fmt::Debug for PicSide {
@@ -199,6 +201,7 @@ impl PicSide {
             panel_log: Vec::new(),
             logic: Vec::new(),
             usart_log: Vec::new(),
+            byte_mode: p.engine == crate::params::Engine::Fast,
         }
     }
 
@@ -257,9 +260,10 @@ impl PicSide {
     /// Hands the CV segments created so far to the analog voice link, if connected.
     /// Must run before the DSP side (which clocks the voices) passes their start.
     fn feed_voices(&mut self) {
-        if let Some(v) = self.dsp.side_mut().codec.voices.as_deref_mut() {
+        let codec = &mut self.dsp.side_mut().codec;
+        if codec.has_voices() {
             for e in self.cv.take_tap() {
-                v.cv_event(e);
+                codec.voice_cv(e);
             }
         }
     }
@@ -382,6 +386,9 @@ impl PicSide {
             self.decoder_inputs(t);
             self.mux_inputs(t);
         }
+        // In byte mode the MSSP moves SCK and SDO only to their final levels at the end
+        // of a byte, after [`Self::spi_byte_edges`] has applied every edge: these
+        // drives then repeat levels already on the nets.
         if ch & (rc::SCK | rc::SDO) != 0 {
             let sck = new & rc::SCK != 0;
             let sdo = new & rc::SDO != 0;
@@ -436,13 +443,94 @@ impl PicSide {
                 });
             }
             // RE1 drives the pole-switch bases directly through 1.5 k.
-            if let Some(v) = self.dsp.side_mut().codec.voices.as_deref_mut() {
-                v.four_pole_edge(t, level);
-            }
+            self.dsp.side_mut().codec.voice_four_pole(t, level);
         }
         if ch & 0x04 != 0 {
             self.log_panel(t);
         }
+    }
+
+    /// A byte-level SPI transfer (fast engine): the SCK and SDO edges reach the CV DAC,
+    /// the LED driver and (while selected) the codec's control port at their times;
+    /// the DSP exchanges the whole byte at its end. Returns the byte on SDI.
+    fn spi_byte_edges(&mut self, x: &SpiTransfer) -> u8 {
+        let t_end = self.time_of(x.t_end);
+        self.drain(t_end);
+        let inv = self.p.gates.lvc04;
+        // RA1 high = CLATCH low (the codec's port listens); RA2 high = DSP selected.
+        let codec_sel = self.pins[0] & ra::CLATCH_N != 0;
+        let dsp_sel = self.pins[0] & ra::DSP_SS_N != 0;
+        let mut sck = self.pins[2] & rc::SCK != 0;
+        let mut sdo = self.pins[2] & rc::SDO != 0;
+        let mut codec_bits = 0xFFu8;
+        let mut k = 0;
+        // When the DSP's (inverted) SCK last went low / high.
+        let mut dsp_edge = [t_end + inv; 2];
+        for s in 0..=16u64 {
+            let t = self.time_of(x.t_start + s * x.half_period);
+            let sample = if x.smp {
+                s >= 2 && s % 2 == 0
+            } else {
+                s % 2 == 1
+            };
+            if sample && codec_sel {
+                let ts = t.saturating_sub(self.p.gates.ahct08);
+                self.advance_dsp(ts);
+                // The DSP side may already be past `ts`: the control edges this byte
+                // drove since then still have to reach the codec's port.
+                let codec = &mut self.dsp.side_mut().codec;
+                codec.advance_to(ts);
+                let cout = codec.cout.at(ts);
+                if cout == Some(false) {
+                    codec_bits &= !(0x80 >> k);
+                }
+            }
+            if sample {
+                k += 1;
+            }
+            let toggles = if x.cke { (1..=16).contains(&s) } else { s < 16 };
+            let new_sck = sck ^ toggles;
+            let new_sdo = if s < 16 && s % 2 == 0 {
+                x.mosi >> (7 - s / 2) & 1 != 0
+            } else {
+                sdo
+            };
+            if new_sck != sck {
+                dsp_edge[usize::from(!new_sck)] = t + inv;
+                // A clock edge sees the data that was on the wire before it.
+                if let Some(frame) = self.dac.set_sclk(new_sck, sdo)
+                    && let Some((tk, g)) = self.cv.dac_write(t, frame)
+                {
+                    self.push(tk, Glue::DacKnee(g));
+                }
+                let de_n = self.decoder & y::LED_DE != 0;
+                if self.mm5450.clock(new_sck, sdo, de_n) {
+                    self.log_panel(t);
+                }
+            }
+            if codec_sel && (new_sck != sck || new_sdo != sdo) {
+                let side = self.dsp.side_mut();
+                side.codec.cclk.drive(t + inv, !new_sck);
+                side.codec.cdata.drive(t + inv, !new_sdo);
+                side.codec.refresh();
+            }
+            sck = new_sck;
+            sdo = new_sdo;
+        }
+        // The nets end at the pins' final levels.
+        let side = self.dsp.side_mut();
+        side.sck.drive(t_end + inv, !sck);
+        side.mosi.drive(t_end + inv, !sdo);
+        side.codec.cclk.drive(t_end + inv, !sck);
+        side.codec.cdata.drive(t_end + inv, !sdo);
+        side.codec.refresh();
+        let dsp_bits = if dsp_sel {
+            self.feed_voices();
+            self.dsp.spi_word(dsp_edge, !x.mosi, !sck).unwrap_or(0xFF)
+        } else {
+            0xFF
+        };
+        dsp_bits & codec_bits
     }
 
     fn device(&self) -> SpiDevice {
@@ -544,6 +632,14 @@ impl Board for PicSide {
             Port::D => self.port_d(t, old, new),
             Port::E => self.port_e(t, old, new),
         }
+    }
+
+    fn spi_byte_mode(&self) -> bool {
+        self.byte_mode
+    }
+
+    fn spi_byte(&mut self, x: &SpiTransfer) -> u8 {
+        self.spi_byte_edges(x)
     }
 
     fn spi_transfer(&mut self, x: &SpiTransfer) {

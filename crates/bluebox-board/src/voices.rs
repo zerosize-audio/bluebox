@@ -53,11 +53,13 @@
 use std::collections::VecDeque;
 
 use bluebox_analog::board::{AnalogBoard, BoardOutput};
-use bluebox_analog::comparator::LogicEdge;
+use bluebox_analog::comparator::{Comparator, ComparatorParams, LogicEdge};
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::linalg::{Discretised, Matrix};
+use bluebox_analog::rng::Rng;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::voice::Probes;
+use bluebox_analog::tolerance::Draw;
+use bluebox_analog::voice::{Probes, VoiceOutput};
 
 use crate::cv::{CvCause, CvEvent, CvLoad, Segment, Side};
 use crate::time::{TICK_HZ, Time};
@@ -354,9 +356,30 @@ impl ReconstructionFilter {
 /// Most DAC2 samples kept beyond the samples already queued.
 const DAC2_QUEUE: usize = 64;
 
+/// Chunks shorter than this (samples) run both voices on the calling thread.
+const PARALLEL_MIN: usize = 32;
+
+/// The comparator [`AnalogBoard::new`] builds for parameters `p` (same random stream,
+/// same reference supply), for running it outside the board.
+fn board_comparator(p: &AnalogParams, board: &AnalogBoard) -> Comparator {
+    let mut d = Draw::new(Rng::stream(p.seed, "board.comparator"), p.tolerances);
+    let mut cp = ComparatorParams::draw(&mut d);
+    cp.v_ref_supply = board.supplies().v5a;
+    Comparator::new(
+        cp,
+        p.sample_rate_hz,
+        bluebox_analog::physics::kelvin(p.temperature_c),
+        p.noise.then_some(p.seed),
+    )
+}
+
 /// The analog voice board on the codec's sample grid.
 pub struct VoiceLink {
     analog: AnalogBoard,
+    /// The board's comparator, run here (the voices are processed on two threads,
+    /// outside [`AnalogBoard::process`]; see [`process_voices`]).
+    comparator_model: Comparator,
+    scratch: [VoiceOutput; 2],
     block: usize,
     /// Board tick (fractional) of analog time zero.
     origin: f64,
@@ -416,10 +439,12 @@ impl VoiceLink {
         cv: impl Fn(Side, u8) -> (Segment, bool),
         hold_cap: f64,
     ) -> Self {
-        let analog = AnalogBoard::new(AnalogParams {
+        let ap = AnalogParams {
             sample_rate_hz: fs,
             ..p.analog
-        });
+        };
+        let analog = AnalogBoard::new(ap);
+        let comparator_model = board_comparator(&ap, &analog);
         let h = 1.0 / fs;
         let ch = std::array::from_fn(|side| {
             std::array::from_fn(|k| {
@@ -430,6 +455,8 @@ impl VoiceLink {
         });
         Self {
             analog,
+            comparator_model,
+            scratch: Default::default(),
             block: p.block.max(1),
             origin,
             h,
@@ -679,11 +706,14 @@ impl VoiceLink {
         let v5a = self.analog.supplies().v5a;
         let left = voice_inputs(&self.cv_buf[0], &self.dac2_buf[0], v5a, r0, g0, fp);
         let right = voice_inputs(&self.cv_buf[1], &self.dac2_buf[1], v5a, r1, g1, fp);
-        self.analog.process(
+        process_voices(
+            &mut self.analog,
+            &mut self.comparator_model,
+            &mut self.scratch,
+            self.probes.as_deref_mut(),
+            &mut self.out,
             n,
             [&left, &right],
-            &mut self.out,
-            self.probes.as_deref_mut(),
         );
         if let Some(p) = &self.probes {
             for (ct, p) in self.ct.iter_mut().zip(p.iter()) {
@@ -706,6 +736,75 @@ impl VoiceLink {
             self.comparator.push((t, e.high));
         }
         self.index += n as u64;
+    }
+}
+
+/// [`AnalogBoard::process`] with the two voices on two threads: each voice depends only
+/// on its own inputs, and the comparator `cmp` then sees both outputs in sample order,
+/// exactly as there.
+fn process_voices(
+    analog: &mut AnalogBoard,
+    cmp: &mut Comparator,
+    scratch: &mut [VoiceOutput; 2],
+    probes: Option<&mut [Probes; 2]>,
+    out: &mut BoardOutput,
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+) {
+    let t0 = analog.voices()[0].time();
+    let h = 1.0 / analog.voices()[0].sample_rate();
+    let [pl, pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+    let [vl, vr] = analog.voices_mut();
+    let [sl, sr] = scratch;
+    // Short chunks are not worth a thread.
+    if n >= PARALLEL_MIN {
+        std::thread::scope(|s| {
+            let right = s.spawn(|| vr.process(n, inputs[1], sr, pr));
+            vl.process(n, inputs[0], sl, pl);
+            right.join().expect("right voice");
+        });
+    } else {
+        vl.process(n, inputs[0], sl, pl);
+        vr.process(n, inputs[1], sr, pr);
+    }
+    out.adc1.clear();
+    out.comparator.clear();
+    out.adc1
+        .extend(sl.adc1.iter().zip(&sr.adc1).map(|(&l, &r)| [l, r]));
+    for (i, (&a, &b)) in (1u32..).zip(sl.iv_out.iter().zip(&sr.iv_out)) {
+        // (As the board computes it: sample i ends at t0 + i·h.)
+        let t_end = f64::from(i).mul_add(h, t0);
+        cmp.step(t_end, a, b, &mut out.comparator);
+    }
+}
+
+/// Access to the voice board wherever it runs: owned by the codec side, or shared with
+/// the voice worker thread of the fast engine (locked, with every frame started so far
+/// computed).
+pub enum VoicesGuard<'a> {
+    /// The board on the calling thread.
+    Owned(&'a mut VoiceLink),
+    /// The board of the voice worker, locked.
+    Shared(std::sync::MutexGuard<'a, Box<VoiceLink>>),
+}
+
+impl std::ops::Deref for VoicesGuard<'_> {
+    type Target = VoiceLink;
+
+    fn deref(&self) -> &VoiceLink {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for VoicesGuard<'_> {
+    fn deref_mut(&mut self) -> &mut VoiceLink {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(g) => g,
+        }
     }
 }
 
@@ -741,6 +840,50 @@ fn voice_inputs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two-thread voice processing gives exactly what the board's own `process`
+    /// gives (voice outputs and comparator edges), for chunks above and below the
+    /// threading threshold.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn parallel_voices_match_the_board() {
+        let p = AnalogParams {
+            sample_rate_hz: 384_000.0,
+            ..AnalogParams::default()
+        };
+        let mut board = AnalogBoard::new(p);
+        let mut split = AnalogBoard::new(p);
+        let mut cmp = board_comparator(&p, &split);
+        let mut scratch: [VoiceOutput; 2] = Default::default();
+        let (mut a, mut b) = (BoardOutput::default(), BoardOutput::default());
+        let v5a = board.supplies().v5a;
+        let mut k = 0usize;
+        for n in [PARALLEL_MIN * 4, 7, PARALLEL_MIN, 300] {
+            // Mid-scale CVs with a slow sweep on the first ones, a tone on DAC2.
+            let cv: [Vec<f64>; 8] = std::array::from_fn(|c| {
+                (0..n)
+                    .map(|i| 2.5 + 0.5 * ((k + i) as f64 * 1e-3 * (c + 1) as f64).sin())
+                    .collect()
+            });
+            let dac2: Vec<f64> = (0..n)
+                .map(|i| 0.8 * ((k + i) as f64 * 0.02).sin())
+                .collect();
+            let inp = voice_inputs(&cv, &dac2, v5a, &[], &[], &[]);
+            board.process(n, [&inp, &inp], &mut a, None);
+            process_voices(
+                &mut split,
+                &mut cmp,
+                &mut scratch,
+                None,
+                &mut b,
+                n,
+                [&inp, &inp],
+            );
+            assert_eq!(a.adc1, b.adc1, "chunk of {n}");
+            assert_eq!(a.comparator, b.comparator, "chunk of {n}");
+            k += n;
+        }
+    }
 
     #[test]
     fn reconstruction_filter_has_unity_dc_gain_and_rolls_off() {

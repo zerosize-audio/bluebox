@@ -372,9 +372,12 @@ impl Core {
         if self.mem[a] != w {
             self.mem[a] = w;
             self.mem_writes += 1;
-            self.redecode(a);
+            self.stale[a] = true;
             if let Some(prev) = a.checked_sub(1) {
-                self.redecode(prev);
+                self.stale[prev] = true;
+            }
+            if addr < DM16_BASE {
+                self.fast.invalidate(a);
             }
         }
     }

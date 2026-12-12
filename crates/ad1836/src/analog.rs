@@ -282,6 +282,18 @@ impl AdcPath {
         peak_code(self.peak[ch]) << 4
     }
 
+    /// The four detectors' magnitudes, clearing them.
+    pub(crate) fn take_peaks(&mut self) -> [f64; 4] {
+        std::mem::take(&mut self.peak)
+    }
+
+    /// Folds magnitudes seen by another instance into the detectors.
+    pub(crate) fn merge_peaks(&mut self, p: [f64; 4]) {
+        for (d, x) in self.peak.iter_mut().zip(p) {
+            *d = d.max(x);
+        }
+    }
+
     /// Peak register value of channel `ch`, clearing the detector (an SPI read).
     pub(crate) fn take_peak(&mut self, ch: usize) -> u16 {
         let v = self.peek_peak(ch);
