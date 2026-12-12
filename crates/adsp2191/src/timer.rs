@@ -84,6 +84,8 @@ pub struct Timers {
     events: Vec<TimerEvent>,
     /// Whether to record pin events.
     pub record: bool,
+    /// Written since the last tick.
+    dirty: bool,
 }
 
 impl Timers {
@@ -159,6 +161,7 @@ impl Timers {
 
     /// Writes a timer register.
     pub fn write(&mut self, addr: u16, v: u16, cycle: u64) {
+        self.dirty = true;
         let n = usize::from((addr - 0x200) / 8);
         match addr & 7 {
             0 => self.write_gsr(v, cycle),
@@ -235,15 +238,20 @@ impl Timers {
     }
 
     /// Advances one HCLK edge. `inputs` are the `TMRx` pin levels, `rxd` the UART input.
-    pub fn tick(&mut self, inputs: [bool; 3], rxd: bool, cycle: u64) {
+    /// Returns whether anything the interrupt sources depend on may have changed
+    /// (a timer flagged, or a register was written since the last tick).
+    pub fn tick(&mut self, inputs: [bool; 3], rxd: bool, cycle: u64) -> bool {
+        let timil = self.timil;
         for (n, pin) in inputs.into_iter().enumerate() {
-            let input = if self.t[n].cfg & cfg::TIN_SEL != 0 {
-                rxd
-            } else {
-                pin
-            };
+            let t = &self.t[n];
+            let input = if t.cfg & cfg::TIN_SEL != 0 { rxd } else { pin };
+            // A stopped timer only tracks its input.
+            if t.phase == Phase::Off && t.prev_in == input {
+                continue;
+            }
             self.tick_one(n, input, cycle);
         }
+        std::mem::replace(&mut self.dirty, false) || self.timil != timil
     }
 
     #[allow(clippy::too_many_lines)]

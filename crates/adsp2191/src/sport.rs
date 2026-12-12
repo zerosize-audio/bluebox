@@ -225,6 +225,10 @@ pub struct Sport {
     /// DMA enabled on the RX / TX channel (set by the DMA controller each HCLK).
     pub(crate) dma_rx: bool,
     pub(crate) dma_tx: bool,
+    /// A register access or DMA transfer since the last tick.
+    dirty: bool,
+    /// Input pins at the last tick (packed, see [`Self::inputs`]).
+    last_in: u8,
 }
 
 impl Default for Sport {
@@ -266,7 +270,40 @@ impl Sport {
             tx_pending: false,
             dma_rx: false,
             dma_tx: false,
+            dirty: true,
+            last_in: 0,
         }
+    }
+
+    const fn inputs(pins: &SportPins) -> u8 {
+        pins.tclk_in as u8
+            | (pins.rclk_in as u8) << 1
+            | (pins.tfs_in as u8) << 2
+            | (pins.rfs_in as u8) << 3
+            | (pins.dr_in as u8) << 4
+    }
+
+    /// Sets the DMA mode of the RX / TX channel.
+    pub(crate) const fn set_dma(&mut self, rx: bool, tx: bool) {
+        if rx != self.dma_rx || tx != self.dma_tx {
+            self.dma_rx = rx;
+            self.dma_tx = tx;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether [`Self::tick`] could change anything: `false` only when the inputs are
+    /// those of the last tick, nothing was accessed since, no one-HCLK pulse is
+    /// pending and no clock is generated internally. A tick in that state is the
+    /// identity (both clocks external without edges, frame syncs already seen).
+    #[inline]
+    pub(crate) fn needs_tick(&self, pins: &SportPins) -> bool {
+        self.dirty
+            || self.tx_pending
+            || self.tx_pulse
+            || self.rx_pulse
+            || (self.tcr | self.rcr) & cr::ICLK != 0
+            || Self::inputs(pins) != self.last_in
     }
 
     const fn mcm(&self) -> bool {
@@ -322,6 +359,7 @@ impl Sport {
 
     /// Reads a register (offset 0x00–0x1A within the block).
     pub fn read(&mut self, off: u16) -> u16 {
+        self.dirty = true;
         match off {
             0x00 => self.tcr,
             0x01 => self.rcr,
@@ -374,6 +412,7 @@ impl Sport {
     // enabled, a write to its TCR/RCR only changes the enable bit; FSDIV, MCMC1 and
     // MCMC2 writes are ignored while either direction is enabled.
     pub fn write(&mut self, off: u16, v: u16) {
+        self.dirty = true;
         let any_en = (self.tcr | self.rcr) & cr::SPEN != 0;
         match off {
             0x00 => {
@@ -485,6 +524,7 @@ impl Sport {
 
     /// DMA: the oldest received entry.
     pub(crate) fn dma_rx_pop(&mut self) -> Option<DmaWord> {
+        self.dirty = true;
         self.rx_fifo
             .pop_front()
             .map(|w| w.map_or(DmaWord::Skip, DmaWord::Data))
@@ -497,6 +537,7 @@ impl Sport {
 
     /// DMA: queues a TX word.
     pub(crate) fn dma_tx_push(&mut self, v: u16) {
+        self.dirty = true;
         self.push_tx(v);
     }
 
@@ -523,8 +564,17 @@ impl Sport {
         (self.mcmc1 >> 1) & 0xF
     }
 
+    /// [`Self::tick`], returning whether the interrupt requests changed.
+    pub(crate) fn tick_irq(&mut self, pins: &mut SportPins) -> bool {
+        let irq = (self.rx_irq(), self.tx_irq());
+        self.tick(pins);
+        (self.rx_irq(), self.tx_irq()) != irq
+    }
+
     /// Advances one HCLK edge.
     pub fn tick(&mut self, pins: &mut SportPins) {
+        self.dirty = false;
+        self.last_in = Self::inputs(pins);
         self.tx_pulse = std::mem::take(&mut self.tx_pending) && self.tcr & cr::SPEN != 0;
         self.rx_pulse = false;
         let tx_en = self.tcr & cr::SPEN != 0;

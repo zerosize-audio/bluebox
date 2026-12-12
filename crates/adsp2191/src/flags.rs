@@ -19,6 +19,8 @@ pub struct Flags {
     /// Synchronised input levels (one HCLK behind the pins).
     sync: u16,
     prev: u16,
+    /// Written since the last [`Self::take_dirty`].
+    dirty: bool,
 }
 
 impl Flags {
@@ -70,6 +72,14 @@ impl Flags {
         self.value() & self.mask_b != 0
     }
 
+    /// Whether [`Self::tick`] with these inputs could change anything: `false` once the
+    /// inputs have been stable for two ticks (synchroniser and edge detector settled).
+    #[inline]
+    #[must_use]
+    pub const fn needs_tick(&self, pins_in: u16) -> bool {
+        pins_in != self.sync || self.sync != self.prev
+    }
+
     /// Samples the PF pins for one HCLK edge.
     pub const fn tick(&mut self, pins_in: u16) {
         // ASSUMPTION(HWR p14-41): one HCLK of
@@ -98,8 +108,14 @@ impl Flags {
         }
     }
 
+    /// Whether a register was written since the last call.
+    pub const fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
     /// Writes a page-6 flag register.
     pub const fn write(&mut self, addr: u16, v: u16) {
+        self.dirty = true;
         match addr {
             0x000 | 0x001 => {
                 // HWR p14-42: a pin switched to output keeps its current level.

@@ -165,6 +165,11 @@ pub struct Dma {
     fifo: VecDeque<u32>,
     /// DMA words moved per channel.
     pub words: [u64; CHANNELS],
+    /// Channels in a state that can make progress (bit n = channel n).
+    live: u16,
+    /// A register was written or a transfer made since the last
+    /// [`Self::take_dirty`].
+    dirty: bool,
 }
 
 /// Memory DMA FIFO depth (HWR p6-10 "four-level deep FIFOs").
@@ -223,6 +228,12 @@ impl Dma {
 
     /// Writes a channel register.
     pub fn write(&mut self, n: usize, off: u16, v: u16) {
+        self.write_reg(n, off, v);
+        self.update_live(n);
+        self.dirty = true;
+    }
+
+    fn write_reg(&mut self, n: usize, off: u16, v: u16) {
         let c = &mut self.c[n];
         let descriptor = matches!(
             c.state,
@@ -302,9 +313,39 @@ impl Dma {
     // transferred"): every DMA memory access, descriptor loads and write-backs included,
     // steals the core for the access's cost (1 cycle internally).
     pub fn service<P: DmaPorts, M: DmaMem>(&mut self, ports: &mut P, mem: &mut M) -> u32 {
-        (0..CHANNELS)
-            .find_map(|n| self.step(n, ports, mem))
-            .unwrap_or(0)
+        // Channels not in `live` (idle or loaded but disabled) never act.
+        let mut live = self.live;
+        while live != 0 {
+            let n = live.trailing_zeros() as usize;
+            live &= live - 1;
+            let r = self.step(n, ports, mem);
+            self.update_live(n);
+            if let Some(cost) = r {
+                self.dirty = true;
+                return cost;
+            }
+        }
+        0
+    }
+
+    /// Whether no channel can make progress (service would return 0 at once).
+    #[must_use]
+    pub const fn idle(&self) -> bool {
+        self.live == 0
+    }
+
+    /// Whether a register was written or a transfer made since the last call.
+    pub const fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    fn update_live(&mut self, n: usize) {
+        let bit = 1u16 << n;
+        self.live = if self.active(n) {
+            self.live | bit
+        } else {
+            self.live & !bit
+        };
     }
 
     fn finish_buffer(c: &mut Channel) {

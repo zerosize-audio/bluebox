@@ -62,7 +62,9 @@ impl Effects {
 
     /// Sets a register's effect immediately and drops any write still pending for it.
     pub fn force(&mut self, r: EffReg, value: u16) {
-        self.cancel(r);
+        if self.len != 0 {
+            self.cancel(r);
+        }
         self.now[r as usize] = value;
     }
 

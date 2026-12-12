@@ -46,6 +46,8 @@ pub struct Uart {
     /// UART DMA enabled on the RX / TX channel.
     pub(crate) dma_rx: bool,
     pub(crate) dma_tx: bool,
+    /// A register access or DMA transfer since the last tick.
+    dirty: bool,
 }
 
 impl Default for Uart {
@@ -75,7 +77,32 @@ impl Uart {
             sent: Vec::new(),
             dma_rx: false,
             dma_tx: false,
+            dirty: true,
         }
+    }
+
+    /// Sets the DMA mode of the RX / TX channel.
+    pub(crate) const fn set_dma(&mut self, rx: bool, tx: bool) {
+        if rx != self.dma_rx || tx != self.dma_tx {
+            self.dma_rx = rx;
+            self.dma_tx = tx;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether [`Self::tick`] with this RXD level could change anything: `false` when
+    /// nothing was accessed since the last tick, nothing is being transmitted and the
+    /// receiver is idle (line high and no break timing) or has already reported the
+    /// break of a line held low.
+    #[inline]
+    pub(crate) const fn needs_tick(&self, rxd: bool) -> bool {
+        let rx_idle = self.mcr & 0x10 != 0
+            || if rxd {
+                !self.break_seen && self.rx_timer == 0
+            } else {
+                self.break_seen
+            };
+        self.dirty || self.thr.is_some() || self.shifting.is_some() || !rx_idle
     }
 
     const fn dlab(&self) -> bool {
@@ -130,6 +157,7 @@ impl Uart {
 
     /// Reads a register (0x000–0x007).
     pub fn read(&mut self, addr: u16) -> u16 {
+        self.dirty = true;
         match addr {
             0 if self.dlab() => self.dll,
             0 => {
@@ -174,6 +202,7 @@ impl Uart {
 
     /// Writes a register.
     pub fn write(&mut self, addr: u16, v: u16) {
+        self.dirty = true;
         let v = v & 0xFF;
         match addr {
             0 if self.dlab() => self.dll = v,
@@ -195,6 +224,7 @@ impl Uart {
     }
 
     pub(crate) const fn dma_take(&mut self) -> Option<u16> {
+        self.dirty = true;
         if self.lsr & lsr::DR != 0 {
             self.lsr &= !lsr::DR;
             Some(self.rbr)
@@ -233,6 +263,7 @@ impl Uart {
     // ASSUMPTION(HWR ch. 11): TXD is not modelled bit by bit; characters are timed and
     // appended to `sent`, and the pin stays at its idle (high) level.
     pub fn tick(&mut self, rxd: bool) {
+        self.dirty = false;
         let ct = self.char_time();
         let loopback = self.mcr & 0x10 != 0;
         // Transmitter: THR → shift register → line.

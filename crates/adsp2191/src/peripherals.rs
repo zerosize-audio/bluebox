@@ -52,6 +52,10 @@ pub struct Peripherals {
     hclk: u64,
     /// IO-register access counts by `(page, addr)`, when enabled.
     pub touches: Option<BTreeMap<(u8, u16), Touch>>,
+    /// The next HCLK must recompute everything (after reset).
+    fresh: bool,
+    /// SYSCR.OPMODE at the last HCLK (selects SPORT2 or the SPIs as sources).
+    last_spi_mode: bool,
 }
 
 struct Ports<'a> {
@@ -108,6 +112,8 @@ impl Peripherals {
             misc: HashMap::new(),
             hclk: 0,
             touches: None,
+            fresh: true,
+            last_spi_mode: false,
         }
     }
 
@@ -258,42 +264,73 @@ impl Peripherals {
 
     /// Advances every peripheral by one HCLK edge at core cycle `cycle`; returns the
     /// IRPTL bits (4–15) to latch.
+    ///
+    /// Each peripheral is stepped only when the step could change something (its inputs
+    /// moved, it was accessed, or it has internal activity); every skipped step would
+    /// have been the identity, so the result is the same as stepping all of them. The
+    /// interrupt sources are re-evaluated only after a step that may have changed them.
     pub fn tick_hclk<B: Board>(&mut self, board: &mut B, cycle: u64) -> u16 {
         self.hclk += 1;
         self.pins.hclk = self.hclk;
         self.pins.cycle = cycle;
         board.hclk(&mut self.pins);
+        let fresh = std::mem::take(&mut self.fresh);
 
         // DMA mode of each port follows its channel's enable.
-        let d = &self.dma;
-        for n in 0..3 {
-            self.sport[n].dma_rx = d.enabled(ch::SP0R + n);
-            self.sport[n].dma_tx = d.enabled(ch::SP0T + n);
+        let dma = self.dma.take_dirty() || fresh;
+        if dma {
+            let d = &self.dma;
+            for n in 0..3 {
+                self.sport[n].set_dma(d.enabled(ch::SP0R + n), d.enabled(ch::SP0T + n));
+            }
+            for n in 0..2 {
+                let c = ch::SPI0 + n;
+                self.spi[n].set_dma(d.enabled(c).then(|| d.enabled_rx(c)));
+            }
+            self.uart
+                .set_dma(d.enabled(ch::UARTR), d.enabled(ch::UARTT));
         }
-        for n in 0..2 {
-            let c = ch::SPI0 + n;
-            self.spi[n].dma_rx = d.enabled(c).then(|| d.enabled_rx(c));
-        }
-        self.uart.dma_rx = d.enabled(ch::UARTR);
-        self.uart.dma_tx = d.enabled(ch::UARTT);
 
         let pins = &mut self.pins;
-        self.flags.tick(pins.pf_in);
-        self.timers.tick(pins.tmr_in, pins.rxd, cycle);
+        let mut changed = dma || self.flags.take_dirty();
+        if fresh || self.flags.needs_tick(pins.pf_in) {
+            self.flags.tick(pins.pf_in);
+            changed = true;
+        }
+        changed |= self.timers.tick(pins.tmr_in, pins.rxd, cycle);
         pins.tmr_out = self.timers.pins();
         let spi_mode = self.clock.spi_mode();
-        self.sport[0].tick(&mut pins.sport[0]);
-        self.sport[1].tick(&mut pins.sport[1]);
-        if spi_mode {
-            for n in 0..2 {
-                let ss = pins.pf_in & (1 << self.spi[n].ss_pf()) != 0;
-                self.spi[n].tick(&mut pins.spi[n], ss);
-            }
-        } else {
-            self.sport[2].tick(&mut pins.sport[2]);
+        if spi_mode != self.last_spi_mode {
+            self.last_spi_mode = spi_mode;
+            changed = true;
         }
-        self.uart.tick(pins.rxd);
+        // A SPORT reaches the PF outputs and the interrupt sources only through its
+        // interrupt requests.
+        for (sport, p) in self.sport[..2].iter_mut().zip(&mut pins.sport) {
+            if fresh || sport.needs_tick(p) {
+                changed |= sport.tick_irq(p) || fresh;
+            }
+        }
+        if spi_mode {
+            for (spi, p) in self.spi.iter_mut().zip(&mut pins.spi) {
+                let ss = pins.pf_in & (1 << spi.ss_pf()) != 0;
+                if fresh || spi.needs_tick(*p, ss) {
+                    spi.tick(p, ss);
+                    changed = true;
+                }
+            }
+        } else if fresh || self.sport[2].needs_tick(&pins.sport[2]) {
+            changed |= self.sport[2].tick_irq(&mut pins.sport[2]) || fresh;
+        }
+        if fresh || self.uart.needs_tick(pins.rxd) {
+            self.uart.tick(pins.rxd);
+            changed = true;
+        }
         pins.txd = true;
+        if !changed {
+            // Every source level and pin output is as at the last HCLK: no new edges.
+            return 0;
+        }
 
         // PF outputs: the flag latch, overridden by SPI master slave-selects.
         let mut dir = self.flags.dir();
