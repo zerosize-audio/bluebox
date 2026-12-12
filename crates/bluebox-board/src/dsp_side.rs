@@ -467,6 +467,7 @@ impl DspRunner {
         let clkin = ClockDomain::from_hz(CLKIN_HZ, params.crystals.dsp_ppm);
         let mut chip = Chip::new(side, Self::config(clkin, Straps::default()));
         chip.io.periph.timers.record = false;
+        chip.core.set_jit(params.dsp.jit);
         Self {
             chip,
             state: DspState::Reset,
@@ -638,6 +639,7 @@ impl DspRunner {
         board.cycle_map = None;
         board.now = t;
         self.chip = Chip::new(board, Self::config(self.clkin, straps));
+        self.chip.core.set_jit(self.params.dsp.jit);
         // Pin edges are taken from the pins themselves; do not keep the chip's own log.
         self.chip.io.periph.timers.record = false;
         let result = self.chip.boot();

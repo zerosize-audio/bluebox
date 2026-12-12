@@ -1,0 +1,2481 @@
+//! Lowering of DSP instructions to Cranelift IR, mirroring [`Core::run_fast`] and
+//! [`Core::execute`] statement by statement.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::mem::{offset_of, size_of};
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{I8, I32, I64};
+use cranelift_codegen::ir::{
+    self, AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
+    StackSlotKind, Value,
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+use super::super::effects::{EffReg, Effects};
+use super::super::fast::{NO_WATCH, POLL_NO};
+use super::super::regs::{DagRegs, DataRegs};
+use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, cactl, icntl, term};
+use super::{Ctx, EXIT_AFTER, EXIT_STOP, JIT_WORDS, Key, MAX_NODES};
+use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
+use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
+
+/// Longest backward transfer the polling check looks at (as in `fast.rs`).
+const POLL_SPAN: u32 = 16;
+
+// ---- state layout ----
+
+fn d_off(bank: usize, field: usize) -> usize {
+    offset_of!(Core, d) + bank * size_of::<DataRegs>() + field
+}
+
+fn dag_off(bank: usize, field: usize, n: usize) -> usize {
+    offset_of!(Core, dag) + bank * size_of::<DagRegs>() + field + 2 * n
+}
+
+fn eff_off(r: EffReg) -> usize {
+    offset_of!(Core, eff) + Effects::now_offset(r)
+}
+
+const CYCLE: usize = offset_of!(Core, cycle);
+const INSTRUCTIONS: usize = offset_of!(Core, stats.instructions);
+const TWO_CYCLE: usize = offset_of!(Core, stats.two_cycle_stalls);
+const INTERLOCK: usize = offset_of!(Core, stats.interlock_stalls);
+const READY_MAX: usize = offset_of!(Core, ready_max);
+const ASTAT: usize = offset_of!(Core, astat);
+const MSTAT: usize = offset_of!(Core, mstat);
+const CNTR: usize = offset_of!(Core, cntr);
+const PX: usize = offset_of!(Core, px);
+const PC: usize = offset_of!(Core, pc);
+const MEM_WRITES: usize = offset_of!(Core, mem_writes);
+const WATCH: usize = offset_of!(Core, fast.watch_head);
+
+fn ready_i(n: usize) -> usize {
+    offset_of!(Core, ready_i) + 8 * n
+}
+fn ready_m(n: usize) -> usize {
+    offset_of!(Core, ready_m) + 8 * n
+}
+fn ready_pg(n: usize) -> usize {
+    offset_of!(Core, ready_pg) + 8 * n
+}
+
+/// Slots stored at the exits rather than on every write.
+const DEFERRED: [usize; 4] = [
+    CYCLE,
+    INSTRUCTIONS,
+    ASTAT,
+    offset_of!(Core, eff) + EFF_ASTAT_IN,
+];
+const EFF_ASTAT_IN: usize = Effects::now_offset(EffReg::Astat);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotTy {
+    U16,
+    I64,
+}
+
+/// Fields kept in Cranelift variables while a region runs. Everything else is read and
+/// written in memory where used (the helpers touch only such fields).
+fn slots() -> Vec<(usize, SlotTy)> {
+    let mut v = Vec::new();
+    for bank in 0..2 {
+        for f in [
+            offset_of!(DataRegs, ax0),
+            offset_of!(DataRegs, ax1),
+            offset_of!(DataRegs, ay0),
+            offset_of!(DataRegs, ay1),
+            offset_of!(DataRegs, ar),
+            offset_of!(DataRegs, af),
+            offset_of!(DataRegs, mx0),
+            offset_of!(DataRegs, mx1),
+            offset_of!(DataRegs, my0),
+            offset_of!(DataRegs, my1),
+            offset_of!(DataRegs, si),
+            offset_of!(DataRegs, se),
+            offset_of!(DataRegs, sb),
+        ] {
+            v.push((d_off(bank, f), SlotTy::U16));
+        }
+        v.push((d_off(bank, offset_of!(DataRegs, mr)), SlotTy::I64));
+        v.push((d_off(bank, offset_of!(DataRegs, sr)), SlotTy::I64));
+        for f in [
+            offset_of!(DagRegs, i),
+            offset_of!(DagRegs, m),
+            offset_of!(DagRegs, l),
+            offset_of!(DagRegs, b),
+        ] {
+            for n in 0..8 {
+                v.push((dag_off(bank, f, n), SlotTy::U16));
+            }
+        }
+    }
+    for o in [
+        PX,
+        ASTAT,
+        MSTAT,
+        CNTR,
+        eff_off(EffReg::Astat),
+        eff_off(EffReg::Mstat),
+        eff_off(EffReg::Cntr),
+    ] {
+        v.push((o, SlotTy::U16));
+    }
+    for o in [CYCLE, INSTRUCTIONS, TWO_CYCLE, INTERLOCK, READY_MAX] {
+        v.push((o, SlotTy::I64));
+    }
+    for n in 0..8 {
+        v.push((ready_i(n), SlotTy::I64));
+        v.push((ready_m(n), SlotTy::I64));
+    }
+    for n in 0..4 {
+        v.push((ready_pg(n), SlotTy::I64));
+    }
+    v
+}
+
+// ---- static compile context ----
+
+/// A delayed-branch target as known at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Tgt {
+    None,
+    Static(u32),
+    /// In the `dst` variable.
+    Dyn,
+}
+
+/// Delay-slot state reached before an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Ds {
+    None,
+    Slot { left: u8, target: Tgt },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Node {
+    addr: u32,
+    mstat: u16,
+    ds: Ds,
+}
+
+#[derive(Clone, Copy)]
+enum Pc {
+    S(u32),
+    D(Value),
+}
+
+/// Internal block of a data access (`4` never occurs: all accesses are internal).
+#[derive(Clone, Copy)]
+enum Blk {
+    S(u8),
+    D(Value),
+}
+
+#[derive(Clone, Copy)]
+struct Access {
+    pm: bool,
+    block: Blk,
+}
+
+/// A data address in page 0.
+#[derive(Clone, Copy)]
+enum Addr {
+    S(u32),
+    D(Value),
+}
+
+/// How the sequencer continues (the interpreter's `Flow`, with compile-time targets).
+#[derive(Clone, Copy)]
+enum Fl {
+    Next,
+    Jump(Pc, bool),
+    Slots,
+}
+
+const fn bank(ms: u16) -> usize {
+    (ms & Mstat::SEC_REG) as usize
+}
+const fn dbank(ms: u16) -> usize {
+    (ms & Mstat::SEC_DAG != 0) as usize
+}
+
+fn trusted() -> MemFlagsData {
+    MemFlagsData::trusted()
+}
+
+/// Whether `instr` at `addr` can be compiled in context `ds`.
+fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool {
+    if addr as usize >= JIT_WORDS || core.hooks.has(addr) {
+        return false;
+    }
+    let words = instr.words();
+    let loop_end = key.loop_end.wrapping_sub(addr) < words;
+    let control = matches!(
+        instr,
+        Instr::BranchRel { .. }
+            | Instr::BranchInd { .. }
+            | Instr::Return { .. }
+            | Instr::LongBranch { .. }
+    );
+    if ds != Ds::None && (control || loop_end) {
+        return false;
+    }
+    let cond_ok = |c: Cond| !matches!(c.0 & 0xF, 0xA | 0xB);
+    let reg_w = |r: Reg| match (r.group & 3, r.code) {
+        (0, _) => true,
+        (1, 12..=14) | (2, 14) => false,
+        (1 | 2, _) => true,
+        (_, 0 | 1 | 4 | 8 | 9) => false,
+        _ => true,
+    };
+    match *instr {
+        Instr::Nop
+        | Instr::Undefined(_)
+        | Instr::DualRead { .. }
+        | Instr::ComputeDm { .. }
+        | Instr::ComputeMove { .. }
+        | Instr::AluStatus(_)
+        | Instr::ShiftDm { .. }
+        | Instr::ShiftMove { .. }
+        | Instr::ShiftImm { .. }
+        | Instr::Modify { .. }
+        | Instr::ModifyImm { .. }
+        | Instr::StoreDm16 { .. }
+        | Instr::StorePm24 { .. }
+        | Instr::Divq { .. }
+        | Instr::Divs { .. }
+        | Instr::Sat { .. }
+        | Instr::DmImmOffset { .. } => true,
+        Instr::CondCompute { cond, .. } | Instr::CondShift { cond, .. } => cond_ok(cond),
+        Instr::DirectDm { reg, write, .. } => write || reg_w(reg),
+        Instr::LoadImm { reg, .. } => reg_w(reg),
+        Instr::Move { dst, .. } => reg_w(dst),
+        Instr::RegMem { reg, write, .. } => write || reg_w(reg),
+        Instr::DagStore { reg, .. } => reg_w(reg),
+        Instr::Mode(t) => t[7].is_none(),
+        Instr::SysReg { addr, write, .. } => addr < 8 || (addr == 0x0F && !write),
+        Instr::BranchRel {
+            cond,
+            call,
+            delayed,
+            ..
+        } => cond_ok(cond) && !(call && !delayed && loop_end),
+        Instr::BranchInd {
+            cond,
+            call,
+            delayed,
+            ..
+        } => cond_ok(cond) && !(call && !delayed && loop_end),
+        Instr::LongBranch { cond, call, .. } => cond_ok(cond) && !(call && loop_end),
+        Instr::Return { rti, cond, .. } => !rti && cond_ok(cond),
+        Instr::Idle(_)
+        | Instr::Do { .. }
+        | Instr::Stack { .. }
+        | Instr::Io { .. }
+        | Instr::IntCtl { .. } => false,
+    }
+}
+
+// ---- helpers called from compiled code ----
+
+/// Store into internal memory below 0x8000. Returns 1 if compiled code was discarded.
+unsafe extern "C" fn h_store(core: *mut Core, addr: u32, w: u32) -> u32 {
+    // SAFETY: called by compiled code with the core it runs on; no other reference to
+    // it is live while compiled code runs.
+    let c = unsafe { &mut *core };
+    let before = c.jit.stats.invalidated;
+    c.store_internal(addr, w);
+    u32::from(c.jit.stats.invalidated != before)
+}
+
+/// Fetch conflict: cache lookup and fill (`Core::conflicts`). Returns the extra cycles.
+unsafe extern "C" fn h_conflict(core: *mut Core, fetch: u32, pm: u32, dm: u32, same: u32) -> u32 {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &mut *core };
+    let mut extra = same;
+    if (pm | dm) != 0 && !c.cache.lookup(fetch) {
+        extra += 1;
+        let cc = c.eff.get(EffReg::Cactl);
+        if cc & cactl::CFZ == 0
+            && ((pm != 0 && cc & cactl::CPE != 0) || (dm != 0 && cc & cactl::CDE != 0))
+        {
+            c.cache.fill(fetch);
+        }
+    }
+    c.stats.conflict_stalls += u64::from(extra);
+    extra
+}
+
+/// PC stack push. Returns 1 if IRPTL changed (the stack interrupt was requested).
+unsafe extern "C" fn h_push(core: *mut Core, v: u32) -> u32 {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &mut *core };
+    let before = c.irptl;
+    c.pc_push(v);
+    u32::from(c.irptl != before)
+}
+
+/// PC stack pop: the value in the low 32 bits, bit 32 set if IRPTL changed.
+unsafe extern "C" fn h_pop(core: *mut Core) -> u64 {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &mut *core };
+    let before = c.irptl;
+    let v = c.pc_pop();
+    u64::from(v) | u64::from(c.irptl != before) << 32
+}
+
+/// The loop-end test of `Core::sequential_next` for the innermost loop, with `astat`
+/// the effective flags. 0: the loop ended (popped); 1: loop back; 2: loop back with
+/// the short-loop refill.
+unsafe extern "C" fn h_loop_end(core: *mut Core, astat: u32, now: u64) -> u32 {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &mut *core };
+    let k = c.loop_sp - 1;
+    let top = c.loops[k];
+    let again = match top.term {
+        term::FOREVER => true,
+        term::CE => {
+            if top.count == 1 {
+                false
+            } else {
+                c.loops[k].count = top.count.wrapping_sub(1);
+                true
+            }
+        }
+        t => {
+            let saved = c.eff.get(EffReg::Astat);
+            c.eff.force(EffReg::Astat, astat as u16);
+            let r = !c.cond_no_bus(Cond(t));
+            c.eff.force(EffReg::Astat, saved);
+            r
+        }
+    };
+    if again {
+        if top.short_setup {
+            c.loops[k].short_setup = false;
+            c.irq_ok_at = now + 2 + u64::from(super::super::SHORT_LOOP_BUBBLES);
+            2
+        } else {
+            1
+        }
+    } else {
+        c.loop_pop();
+        0
+    }
+}
+
+/// Leaves a delayed branch in progress for the interpreter.
+unsafe extern "C" fn h_set_ds(core: *mut Core, left: u32, target: u32, has: u32) {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &mut *core };
+    c.ds_left = left as u8;
+    c.ds_target = (has != 0).then_some(target);
+}
+
+/// `SSTAT`.
+unsafe extern "C" fn h_sstat(core: *mut Core) -> u32 {
+    // SAFETY: as for `h_store`.
+    let c = unsafe { &*core };
+    u32::from(c.sstat())
+}
+
+#[repr(C)]
+struct ShOut {
+    sr: i64,
+    se: u32,
+    sb: u32,
+    astat: u32,
+}
+
+/// The shifter with the code from SE (or an immediate if `imm` is not `i32::MIN`).
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn h_shift(
+    sf: u32,
+    x: u32,
+    imm: i32,
+    sr: i64,
+    se: u32,
+    sb: u32,
+    astat: u32,
+    out: *mut ShOut,
+) {
+    let st = ShifterState {
+        sr: Acc40::new(sr),
+        se: se as u16,
+        sb: sb as u16,
+        astat: Astat(astat as u16),
+    };
+    let imm = (imm != i32::MIN).then(|| imm as i8);
+    let r = shift(sf as u8, x as u16, imm, st);
+    // SAFETY: `out` points at a stack slot of the calling region.
+    unsafe {
+        out.write(ShOut {
+            sr: r.sr.value(),
+            se: u32::from(r.se),
+            sb: u32::from(r.sb),
+            astat: u32::from(r.astat.0),
+        });
+    }
+}
+
+struct Sigs {
+    store: SigRef,
+    conflict: SigRef,
+    push: SigRef,
+    pop: SigRef,
+    loop_end: SigRef,
+    set_ds: SigRef,
+    sstat: SigRef,
+    shift: SigRef,
+}
+
+// ---- the emitter ----
+
+struct Em<'a, 'c> {
+    b: FunctionBuilder<'a>,
+    core: &'c mut Core,
+    key: Key,
+    ptr: ir::Type,
+    p_core: Value,
+    p_lim: Value,
+    mem: Value,
+    stale: Value,
+    poll: Value,
+    vars: HashMap<usize, (Variable, SlotTy)>,
+    dirty: BTreeSet<usize>,
+    nodes: HashMap<Node, Block>,
+    queue: VecDeque<(Node, Instr)>,
+    v_dst: Variable,
+    sigs: Sigs,
+    shout: ir::StackSlot,
+    covered: Vec<u32>,
+    exit_blk: Block,
+    /// Whether another region already starts at a key (the walk stops there).
+    elsewhere: &'c dyn Fn(Key) -> bool,
+    entries: Vec<(u32, u16)>,
+}
+
+/// Builds the region for `key` into `func` (whose signature has the right calling
+/// convention and no parameters yet). Returns the addresses it was built from, or
+/// `None` if the entry instruction can't be compiled.
+pub(super) fn build(
+    core: &mut Core,
+    func: &mut ir::Function,
+    fctx: &mut FunctionBuilderContext,
+    key: Key,
+    cfg: cranelift_codegen::isa::TargetFrontendConfig,
+    elsewhere: &dyn Fn(Key) -> bool,
+) -> Option<Built> {
+    let ptr = cfg.pointer_type();
+    let entry_instr = core.instr_at(key.pc as usize);
+    if !compilable(core, &key, key.pc, &entry_instr, Ds::None) {
+        return None;
+    }
+    let cc = func.signature.call_conv;
+    let mut b = FunctionBuilder::new(func, fctx);
+    let sig = |params: &[ir::Type], ret: Option<ir::Type>| {
+        let mut s = Signature::new(cc);
+        s.params = params.iter().map(|&t| AbiParam::new(t)).collect();
+        s.returns = ret.into_iter().map(AbiParam::new).collect();
+        s
+    };
+    let sigs = Sigs {
+        store: b.import_signature(sig(&[ptr, I32, I32], Some(I32))),
+        conflict: b.import_signature(sig(&[ptr, I32, I32, I32, I32], Some(I32))),
+        push: b.import_signature(sig(&[ptr, I32], Some(I32))),
+        pop: b.import_signature(sig(&[ptr], Some(I64))),
+        loop_end: b.import_signature(sig(&[ptr, I32, I64], Some(I32))),
+        set_ds: b.import_signature(sig(&[ptr, I32, I32, I32], None)),
+        sstat: b.import_signature(sig(&[ptr], Some(I32))),
+        shift: b.import_signature(sig(&[I32, I32, I32, I64, I32, I32, I32, ptr], None)),
+    };
+    let shout = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        u32::try_from(size_of::<ShOut>()).expect("small"),
+        3,
+    ));
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let p_core = b.block_params(entry)[0];
+    let p_ctx = b.block_params(entry)[1];
+    let p_lim = b.block_params(entry)[2];
+    let p_idx = b.block_params(entry)[3];
+    let mem = b.ins().load(
+        ptr,
+        trusted(),
+        p_ctx,
+        i32::try_from(offset_of!(Ctx, mem)).expect("offset"),
+    );
+    let stale = b.ins().load(
+        ptr,
+        trusted(),
+        p_ctx,
+        i32::try_from(offset_of!(Ctx, stale)).expect("offset"),
+    );
+    let poll = b.ins().load(
+        ptr,
+        trusted(),
+        p_ctx,
+        i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
+    );
+    let mut vars = HashMap::new();
+    for (off, ty) in slots() {
+        if !DEFERRED.contains(&off) {
+            vars.insert(off, (Variable::from_u32(u32::MAX), ty));
+            continue;
+        }
+        let o = i32::try_from(off).expect("offset");
+        let (var, val) = match ty {
+            SlotTy::U16 => (
+                b.declare_var(I32),
+                b.ins().uload16(I32, trusted(), p_core, o),
+            ),
+            SlotTy::I64 => (b.declare_var(I64), b.ins().load(I64, trusted(), p_core, o)),
+        };
+        b.def_var(var, val);
+        vars.insert(off, (var, ty));
+    }
+    let v_dst = b.declare_var(I32);
+    let zero = b.ins().iconst(I32, 0);
+    b.def_var(v_dst, zero);
+    let exit_blk = b.create_block();
+    b.append_block_param(exit_blk, I32);
+    b.append_block_param(exit_blk, I64);
+    let mut em = Em {
+        b,
+        core,
+        key,
+        ptr,
+        p_core,
+        p_lim,
+        mem,
+        stale,
+        poll,
+        vars,
+        dirty: BTreeSet::new(),
+        nodes: HashMap::new(),
+        queue: VecDeque::new(),
+        v_dst,
+        sigs,
+        shout,
+        covered: Vec::new(),
+        exit_blk,
+        elsewhere,
+        entries: Vec::new(),
+    };
+    let dispatch = em.b.create_block();
+    em.b.ins().jump(dispatch, &[]);
+    em.goto(key.pc, key.mstat, Ds::None)
+        .expect("entry is compilable");
+    while let Some((node, instr)) = em.queue.pop_front() {
+        let blk = em.nodes[&node];
+        em.b.switch_to_block(blk);
+        em.node(node, instr);
+    }
+    // Every node outside delay slots is an entry point, selected by the index argument.
+    em.b.switch_to_block(dispatch);
+    let calls: Vec<ir::BlockCall> = em
+        .entries
+        .iter()
+        .map(|&(addr, mstat)| {
+            let blk = em.nodes[&Node {
+                addr,
+                mstat,
+                ds: Ds::None,
+            }];
+            em.b.func.dfg.block_call(blk, &[])
+        })
+        .collect();
+    let first = em.nodes[&Node {
+        addr: key.pc,
+        mstat: key.mstat,
+        ds: Ds::None,
+    }];
+    let default = em.b.func.dfg.block_call(first, &[]);
+    let jt =
+        em.b.create_jump_table(ir::JumpTableData::new(default, &calls));
+    em.b.ins().br_table(p_idx, jt);
+    em.emit_exit();
+    em.b.seal_all_blocks();
+    let built = Built {
+        covered: std::mem::take(&mut em.covered),
+        entries: std::mem::take(&mut em.entries),
+    };
+    em.b.finalize(cfg);
+    Some(built)
+}
+
+/// What a region was built from.
+pub(super) struct Built {
+    /// The instruction words it was translated from.
+    pub covered: Vec<u32>,
+    /// Its entry points (address, effective MSTAT), by entry index; the first is the
+    /// region's own key.
+    pub entries: Vec<(u32, u16)>,
+}
+
+impl Em<'_, '_> {
+    // ---- small IR helpers ----
+
+    fn c32(&mut self, v: i64) -> Value {
+        self.b.ins().iconst(I32, v)
+    }
+
+    fn c64(&mut self, v: i64) -> Value {
+        self.b.ins().iconst(I64, v)
+    }
+
+    fn get(&mut self, off: usize) -> Value {
+        let (var, ty) = self.vars[&off];
+        if DEFERRED.contains(&off) {
+            return self.b.use_var(var);
+        }
+        let o = i32::try_from(off).expect("offset");
+        match ty {
+            SlotTy::U16 => self.b.ins().uload16(I32, trusted(), self.p_core, o),
+            SlotTy::I64 => self.b.ins().load(I64, trusted(), self.p_core, o),
+        }
+    }
+
+    /// Writes a slot. Most are written through to memory at once (so exits and
+    /// helpers need no write-back); the few written by nearly every instruction are
+    /// stored at the exits only.
+    fn set(&mut self, off: usize, v: Value) {
+        let (var, ty) = self.vars[&off];
+        if DEFERRED.contains(&off) {
+            self.b.def_var(var, v);
+            self.dirty.insert(off);
+            return;
+        }
+        let o = i32::try_from(off).expect("offset");
+        match ty {
+            SlotTy::U16 => self.b.ins().istore16(trusted(), v, self.p_core, o),
+            SlotTy::I64 => self.b.ins().store(trusted(), v, self.p_core, o),
+        };
+    }
+
+    fn ld16(&mut self, off: usize) -> Value {
+        let o = i32::try_from(off).expect("offset");
+        self.b.ins().uload16(I32, trusted(), self.p_core, o)
+    }
+
+    fn st16(&mut self, off: usize, v: Value) {
+        let o = i32::try_from(off).expect("offset");
+        self.b.ins().istore16(trusted(), v, self.p_core, o);
+    }
+
+    /// Bitwise NOT within 16 bits.
+    fn not16(&mut self, v: Value) -> Value {
+        self.b.ins().bxor_imm_s(v, 0xFFFF)
+    }
+
+    fn mask16(&mut self, v: Value) -> Value {
+        self.b.ins().band_imm_s(v, 0xFFFF)
+    }
+
+    /// `b ? 1 : 0` as I32.
+    fn b32(&mut self, b: Value) -> Value {
+        self.b.ins().uextend(I32, b)
+    }
+
+    /// The 16-bit value `v` sign-extended to I64.
+    fn sext16_64(&mut self, v: Value) -> Value {
+        let t = self.b.ins().ishl_imm_s(v, 16);
+        let t = self.b.ins().sshr_imm_s(t, 16);
+        self.b.ins().sextend(I64, t)
+    }
+
+    /// `Acc40::new`: wraps to 40 bits, sign-extended.
+    fn wrap40(&mut self, v: Value) -> Value {
+        let t = self.b.ins().ishl_imm_s(v, 24);
+        self.b.ins().sshr_imm_s(t, 24)
+    }
+
+    fn r0(&mut self, acc: Value) -> Value {
+        let t = self.b.ins().ireduce(I32, acc);
+        self.mask16(t)
+    }
+
+    fn r1(&mut self, acc: Value) -> Value {
+        let t = self.b.ins().sshr_imm_s(acc, 16);
+        let t = self.b.ins().ireduce(I32, t);
+        self.mask16(t)
+    }
+
+    fn r2(&mut self, acc: Value) -> Value {
+        let t = self.b.ins().sshr_imm_s(acc, 32);
+        let t = self.b.ins().ireduce(I32, t);
+        self.mask16(t)
+    }
+
+    /// `Acc40::overflows` as an I8 boolean.
+    fn overflows(&mut self, acc: Value) -> Value {
+        let lo = self.b.ins().ireduce(I32, acc);
+        let s = self.b.ins().sextend(I64, lo);
+        self.b.ins().icmp(IntCC::NotEqual, s, acc)
+    }
+
+    fn call(&mut self, sig: SigRef, f: usize, args: &[Value]) -> Option<Value> {
+        let callee = self.b.ins().iconst(self.ptr, f as i64);
+        let inst = self.b.ins().call_indirect(sig, callee, args);
+        self.b.inst_results(inst).first().copied()
+    }
+
+    // ---- registers ----
+
+    fn data_field(code: u8) -> Option<usize> {
+        Some(match code & 0xF {
+            0 => offset_of!(DataRegs, ax0),
+            1 => offset_of!(DataRegs, ax1),
+            2 => offset_of!(DataRegs, mx0),
+            3 => offset_of!(DataRegs, mx1),
+            4 => offset_of!(DataRegs, ay0),
+            5 => offset_of!(DataRegs, ay1),
+            6 => offset_of!(DataRegs, my0),
+            7 => offset_of!(DataRegs, my1),
+            10 => offset_of!(DataRegs, ar),
+            11 => offset_of!(DataRegs, si),
+            _ => return None,
+        })
+    }
+
+    fn mr(ms: u16) -> usize {
+        d_off(bank(ms), offset_of!(DataRegs, mr))
+    }
+    fn sr(ms: u16) -> usize {
+        d_off(bank(ms), offset_of!(DataRegs, sr))
+    }
+    fn dfield(ms: u16, f: usize) -> usize {
+        d_off(bank(ms), f)
+    }
+
+    fn dreg(&mut self, ms: u16, code: u8) -> Value {
+        if let Some(f) = Self::data_field(code) {
+            return self.get(Self::dfield(ms, f));
+        }
+        let (acc, part) = match code & 0xF {
+            8 => (Self::mr(ms), 2),
+            9 => (Self::sr(ms), 2),
+            12 => (Self::mr(ms), 1),
+            13 => (Self::sr(ms), 1),
+            14 => (Self::mr(ms), 0),
+            _ => (Self::sr(ms), 0),
+        };
+        let a = self.get(acc);
+        match part {
+            0 => self.r0(a),
+            1 => self.r1(a),
+            _ => self.r2(a),
+        }
+    }
+
+    fn set_dreg(&mut self, ms: u16, code: u8, v: Value) {
+        if let Some(f) = Self::data_field(code) {
+            self.set(Self::dfield(ms, f), v);
+            return;
+        }
+        let (acc, part) = match code & 0xF {
+            8 => (Self::mr(ms), 2),
+            9 => (Self::sr(ms), 2),
+            12 => (Self::mr(ms), 1),
+            13 => (Self::sr(ms), 1),
+            14 => (Self::mr(ms), 0),
+            _ => (Self::sr(ms), 0),
+        };
+        let a = self.get(acc);
+        let n = match part {
+            0 => {
+                let hi = self.b.ins().band_imm_s(a, !0xFFFF);
+                let lo = self.b.ins().uextend(I64, v);
+                self.b.ins().bor(hi, lo)
+            }
+            1 => {
+                let s = self.sext16_64(v);
+                let s = self.b.ins().ishl_imm_s(s, 16);
+                let lo = self.b.ins().band_imm_s(a, 0xFFFF);
+                self.b.ins().bor(s, lo)
+            }
+            _ => {
+                let hi = self.b.ins().uextend(I64, v);
+                let hi = self.b.ins().ishl_imm_s(hi, 32);
+                let lo = self.b.ins().band_imm_s(a, 0xFFFF_FFFF);
+                let t = self.b.ins().bor(hi, lo);
+                self.wrap40(t)
+            }
+        };
+        self.set(acc, n);
+    }
+
+    fn dag_reg(ms: u16, kind: usize, n: usize) -> usize {
+        let f = match kind {
+            0 => offset_of!(DagRegs, i),
+            1 => offset_of!(DagRegs, m),
+            2 => offset_of!(DagRegs, l),
+            _ => offset_of!(DagRegs, b),
+        };
+        dag_off(dbank(ms), f, n)
+    }
+
+    /// `Core::read_reg`.
+    fn read_reg(&mut self, ms: u16, r: Reg) -> Value {
+        match r.group & 3 {
+            0 => self.dreg(ms, r.code),
+            g @ (1 | 2) => {
+                let base = if g == 2 { 4 } else { 0 };
+                let n = base + usize::from(r.code & 3);
+                match r.code {
+                    0..=3 => self.get(Self::dag_reg(ms, 0, n)),
+                    4..=7 => self.get(Self::dag_reg(ms, 1, n)),
+                    8..=11 => self.get(Self::dag_reg(ms, 2, n)),
+                    c => match (g, c) {
+                        (1, 12) => self.ld16(offset_of!(Core, imask)),
+                        (1, 13) => self.ld16(offset_of!(Core, irptl)),
+                        (1, 14) => self.ld16(offset_of!(Core, icntl)),
+                        (1, _) => self.ld16(offset_of!(Core, stacka)),
+                        (_, 14) => self.get(CNTR),
+                        (_, 15) => self.ld16(offset_of!(Core, lpstacka)),
+                        _ => self.c32(0),
+                    },
+                }
+            }
+            _ => match r.code {
+                0 => self.get(ASTAT),
+                1 => self.get(MSTAT),
+                2 => {
+                    let core = self.p_core;
+                    self.call(self.sigs.sstat, h_sstat as *const () as usize, &[core])
+                        .expect("result")
+                }
+                3 => self.ld16(offset_of!(Core, lpstackp)),
+                4 => self.ld16(offset_of!(Core, ccode)),
+                5 => self.get(Self::dfield(ms, offset_of!(DataRegs, se))),
+                6 => self.get(Self::dfield(ms, offset_of!(DataRegs, sb))),
+                7 => self.get(PX),
+                8 => self.ld16(offset_of!(Core, dmpg1)),
+                9 => self.ld16(offset_of!(Core, dmpg2)),
+                10 => self.ld16(offset_of!(Core, iopg)),
+                11 => self.ld16(offset_of!(Core, ijpg)),
+                15 => self.ld16(offset_of!(Core, stackp)),
+                _ => self.c32(0),
+            },
+        }
+    }
+
+    /// `Core::write_reg` for the registers [`compilable`] allows.
+    fn write_reg(&mut self, ms: u16, r: Reg, v: Value, now: Value) {
+        match r.group & 3 {
+            0 => self.set_dreg(ms, r.code, v),
+            g @ (1 | 2) => {
+                let base = if g == 2 { 4 } else { 0 };
+                let n = base + usize::from(r.code & 3);
+                let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                match r.code {
+                    0..=3 | 8..=11 => {
+                        let kind = if r.code < 4 { 0 } else { 2 };
+                        self.set(Self::dag_reg(ms, kind, n), v);
+                        self.set(ready_i(n), ready);
+                        self.set(READY_MAX, ready);
+                    }
+                    4..=7 => {
+                        self.set(Self::dag_reg(ms, 1, n), v);
+                        self.set(ready_m(n), ready);
+                        self.set(READY_MAX, ready);
+                    }
+                    c => match (g, c) {
+                        (1, 15) => self.st16(offset_of!(Core, stacka), v),
+                        (2, 15) => self.st16(offset_of!(Core, lpstacka), v),
+                        (1, _) | (2, 14) => unreachable!("not compilable"),
+                        _ => {}
+                    },
+                }
+            }
+            _ => match r.code {
+                3 => {
+                    let m = self.b.ins().band_imm_s(v, 0x80FF);
+                    self.st16(offset_of!(Core, lpstackp), m);
+                }
+                5 => self.set(Self::dfield(ms, offset_of!(DataRegs, se)), v),
+                6 => self.set(Self::dfield(ms, offset_of!(DataRegs, sb)), v),
+                7 => {
+                    let m = self.b.ins().band_imm_s(v, 0xFF);
+                    self.set(PX, m);
+                }
+                c @ (10 | 11) => {
+                    let m = self.b.ins().band_imm_s(v, 0xFF);
+                    let f = if c == 10 {
+                        offset_of!(Core, iopg)
+                    } else {
+                        offset_of!(Core, ijpg)
+                    };
+                    self.st16(f, m);
+                    let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                    self.set(ready_pg(usize::from(c - 8)), ready);
+                    self.set(READY_MAX, ready);
+                }
+                15 => {
+                    let m = self.b.ins().band_imm_s(v, 0xFF);
+                    self.st16(offset_of!(Core, stackp), m);
+                }
+                0 | 1 | 4 | 8 | 9 => unreachable!("not compilable"),
+                _ => {}
+            },
+        }
+    }
+
+    fn set_astat(&mut self, v: Value) {
+        self.set(ASTAT, v);
+        self.set(eff_off(EffReg::Astat), v);
+    }
+
+    // ---- DAGs and memory ----
+
+    /// Signed value of M`m`.
+    fn mreg(&mut self, ms: u16, m: u8) -> Value {
+        let v = self.get(Self::dag_reg(ms, 1, usize::from(m)));
+        let t = self.b.ins().ishl_imm_s(v, 16);
+        self.b.ins().sshr_imm_s(t, 16)
+    }
+
+    /// `Core::modify` with modify value `m` (I32, signed; `ms` static sign if known).
+    fn modify(&mut self, ms: u16, i: usize, m: Value, msign: Option<bool>) {
+        let iv = self.get(Self::dag_reg(ms, 0, i));
+        let l = self.get(Self::dag_reg(ms, 2, i));
+        let bv = self.get(Self::dag_reg(ms, 3, i));
+        let t = self.b.ins().iadd(iv, m);
+        let t_minus = self.b.ins().isub(t, l);
+        let t_plus = self.b.ins().iadd(t, l);
+        let bl = self.b.ins().iadd(bv, l);
+        let ge = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, t, bl);
+        let lt = self.b.ins().icmp(IntCC::SignedLessThan, t, bv);
+        let wrapped = match msign {
+            Some(true) => self.b.ins().select(ge, t_minus, t),
+            Some(false) => self.b.ins().select(lt, t_plus, t),
+            None => {
+                let mpos = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, m, 0);
+                let over = self.b.ins().band(mpos, ge);
+                let mneg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, m, 0);
+                let under = self.b.ins().band(mneg, lt);
+                let u = self.b.ins().select(under, t_plus, t);
+                self.b.ins().select(over, t_minus, u)
+            }
+        };
+        let lz = self.b.ins().icmp_imm_s(IntCC::Equal, l, 0);
+        let r = self.b.ins().select(lz, t, wrapped);
+        let r = self.mask16(r);
+        self.set(Self::dag_reg(ms, 0, i), r);
+    }
+
+    /// `Core::dag_addr` (page 0).
+    fn dag_addr(&mut self, ms: u16, i: usize, m: Value, msign: Option<bool>, update: bool) -> Addr {
+        let iv = self.get(Self::dag_reg(ms, 0, i));
+        let out = if update {
+            self.modify(ms, i, m, msign);
+            iv
+        } else {
+            let t = self.b.ins().iadd(iv, m);
+            self.mask16(t)
+        };
+        let out = if i < 4 && ms & Mstat::BIT_REV != 0 {
+            let r = self.b.ins().bitrev(out);
+            self.b.ins().ushr_imm_s(r, 16)
+        } else {
+            out
+        };
+        Addr::D(out)
+    }
+
+    fn dag_m(&mut self, ms: u16, d: Dag, update: bool) -> Addr {
+        let m = self.mreg(ms, d.m);
+        self.dag_addr(ms, usize::from(d.i), m, None, update)
+    }
+
+    fn block(&mut self, a: Addr) -> Blk {
+        match a {
+            Addr::S(a) => Blk::S(((a >> 14) & 3) as u8),
+            Addr::D(v) => {
+                let t = self.b.ins().ushr_imm_s(v, 14);
+                Blk::D(self.b.ins().band_imm_s(t, 3))
+            }
+        }
+    }
+
+    /// Address of `mem[a]`.
+    fn mem_ptr(&mut self, a: Addr) -> (Value, i32) {
+        match a {
+            Addr::S(a) => (self.mem, i32::try_from(a * 4).expect("offset")),
+            Addr::D(v) => {
+                let w = self.b.ins().uextend(self.ptr, v);
+                let o = self.b.ins().ishl_imm_s(w, 2);
+                (self.b.ins().iadd(self.mem, o), 0)
+            }
+        }
+    }
+
+    fn below_16k_blocks(&mut self, a: Addr) -> Option<Value> {
+        match a {
+            Addr::S(_) => None,
+            Addr::D(v) => Some(self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, v, 0x8000)),
+        }
+    }
+
+    fn dm_read(&mut self, a: Addr, acc: &mut Vec<Access>) -> Value {
+        let block = self.block(a);
+        acc.push(Access { pm: false, block });
+        let (p, o) = self.mem_ptr(a);
+        let w = self.b.ins().load(I32, trusted(), p, o);
+        match a {
+            Addr::S(s) if s < 0x8000 => self.b.ins().ushr_imm_s(w, 8),
+            Addr::S(_) => w,
+            Addr::D(_) => {
+                let lo = self.below_16k_blocks(a).expect("dynamic");
+                let sh = self.b.ins().ushr_imm_s(w, 8);
+                let v = self.b.ins().select(lo, sh, w);
+                self.mask16(v)
+            }
+        }
+    }
+
+    fn pm_read(&mut self, a: Addr, acc: &mut Vec<Access>) -> Value {
+        let block = self.block(a);
+        acc.push(Access { pm: true, block });
+        let (p, o) = self.mem_ptr(a);
+        let w = self.b.ins().load(I32, trusted(), p, o);
+        let px24 = self.b.ins().band_imm_s(w, 0xFF);
+        let v24 = self.b.ins().ushr_imm_s(w, 8);
+        let v16 = self.mask16(w);
+        match a {
+            Addr::S(s) if s < 0x8000 => {
+                self.set(PX, px24);
+                v24
+            }
+            Addr::S(_) => {
+                let z = self.c32(0);
+                self.set(PX, z);
+                v16
+            }
+            Addr::D(_) => {
+                let lo = self.below_16k_blocks(a).expect("dynamic");
+                let z = self.c32(0);
+                let px = self.b.ins().select(lo, px24, z);
+                self.set(PX, px);
+                self.b.ins().select(lo, v24, v16)
+            }
+        }
+    }
+
+    /// `Core::store_internal` of the word `w` (already in memory format). Returns the
+    /// "code discarded" flag (I32) if the store can reach the 24-bit blocks.
+    fn store(&mut self, a: Addr, w: Value) -> Option<Value> {
+        match a {
+            Addr::S(s) if s >= 0x8000 => {
+                self.store16(a, w);
+                None
+            }
+            Addr::S(s) => {
+                let core = self.p_core;
+                let av = self.c32(i64::from(s));
+                self.call(
+                    self.sigs.store,
+                    h_store as *const () as usize,
+                    &[core, av, w],
+                )
+            }
+            Addr::D(v) => {
+                let lo = self.below_16k_blocks(a).expect("dynamic");
+                let slow = self.b.create_block();
+                let fast = self.b.create_block();
+                let join = self.b.create_block();
+                let flag = self.b.append_block_param(join, I32);
+                self.b.ins().brif(lo, slow, &[], fast, &[]);
+                self.b.switch_to_block(slow);
+                let core = self.p_core;
+                let r = self
+                    .call(
+                        self.sigs.store,
+                        h_store as *const () as usize,
+                        &[core, v, w],
+                    )
+                    .expect("result");
+                self.b.ins().jump(join, &[r.into()]);
+                self.b.switch_to_block(fast);
+                self.store16(a, w);
+                let z = self.c32(0);
+                self.b.ins().jump(join, &[z.into()]);
+                self.b.switch_to_block(join);
+                Some(flag)
+            }
+        }
+    }
+
+    /// The part of `store_internal` for addresses in the 16-bit blocks.
+    fn store16(&mut self, a: Addr, w: Value) {
+        let (p, o) = self.mem_ptr(a);
+        let old = self.b.ins().load(I32, trusted(), p, o);
+        let ne = self.b.ins().icmp(IntCC::NotEqual, old, w);
+        let wr = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(ne, wr, &[], done, &[]);
+        self.b.switch_to_block(wr);
+        self.b.ins().store(trusted(), w, p, o);
+        let mw = self.b.ins().load(
+            I64,
+            trusted(),
+            self.p_core,
+            i32::try_from(MEM_WRITES).expect("o"),
+        );
+        let mw = self.b.ins().iadd_imm_s(mw, 1);
+        self.b.ins().store(
+            trusted(),
+            mw,
+            self.p_core,
+            i32::try_from(MEM_WRITES).expect("o"),
+        );
+        let one = self.b.ins().iconst(I8, 1);
+        match a {
+            Addr::S(s) => {
+                self.b
+                    .ins()
+                    .istore8(trusted(), one, self.stale, i32::try_from(s).expect("o"));
+                self.b
+                    .ins()
+                    .istore8(trusted(), one, self.stale, i32::try_from(s - 1).expect("o"));
+            }
+            Addr::D(v) => {
+                let w = self.b.ins().uextend(self.ptr, v);
+                let p = self.b.ins().iadd(self.stale, w);
+                self.b.ins().istore8(trusted(), one, p, 0);
+                self.b.ins().istore8(trusted(), one, p, -1);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    fn dm_write(&mut self, a: Addr, v: Value, acc: &mut Vec<Access>) -> Option<Value> {
+        let block = self.block(a);
+        acc.push(Access { pm: false, block });
+        let w = match a {
+            Addr::S(s) if s < 0x8000 => self.b.ins().ishl_imm_s(v, 8),
+            Addr::S(_) => v,
+            Addr::D(_) => {
+                let lo = self.below_16k_blocks(a).expect("dynamic");
+                let sh = self.b.ins().ishl_imm_s(v, 8);
+                self.b.ins().select(lo, sh, v)
+            }
+        };
+        self.store(a, w)
+    }
+
+    fn pm_write24(&mut self, a: Addr, w: Value, acc: &mut Vec<Access>) -> Option<Value> {
+        let block = self.block(a);
+        acc.push(Access { pm: true, block });
+        let w = match a {
+            Addr::S(s) if s < 0x8000 => w,
+            Addr::S(_) => self.b.ins().ushr_imm_s(w, 8),
+            Addr::D(_) => {
+                let lo = self.below_16k_blocks(a).expect("dynamic");
+                let sh = self.b.ins().ushr_imm_s(w, 8);
+                self.b.ins().select(lo, w, sh)
+            }
+        };
+        self.store(a, w)
+    }
+
+    fn pm_write(&mut self, a: Addr, v: Value, acc: &mut Vec<Access>) -> Option<Value> {
+        let hi = self.b.ins().ishl_imm_s(v, 8);
+        let px = self.get(PX);
+        let w = self.b.ins().bor(hi, px);
+        self.pm_write24(a, w, acc)
+    }
+
+    // ---- computational units ----
+
+    fn xop_common(&mut self, ms: u16, k: u8) -> Value {
+        match k {
+            2 => self.get(Self::dfield(ms, offset_of!(DataRegs, ar))),
+            3 => self.dreg(ms, 14),
+            4 => self.dreg(ms, 12),
+            5 => self.dreg(ms, 8),
+            6 => self.dreg(ms, 15),
+            _ => self.dreg(ms, 13),
+        }
+    }
+
+    fn xop(&mut self, ms: u16, c: Compute) -> Value {
+        match c.x {
+            XOperand::Reg(k) => self.dreg(ms, k),
+            XOperand::Xop(k) => match k & 7 {
+                0 => self.dreg(ms, if c.is_mac() { 2 } else { 0 }),
+                1 => self.dreg(ms, if c.is_mac() { 3 } else { 1 }),
+                k => self.xop_common(ms, k),
+            },
+        }
+    }
+
+    fn yop(&mut self, ms: u16, c: Compute, x: Value) -> Value {
+        match c.y {
+            YOperand::Yop(k) => match (k & 3, c.is_mac()) {
+                (0, false) => self.dreg(ms, 4),
+                (1, false) => self.dreg(ms, 5),
+                (2, false) => self.get(Self::dfield(ms, offset_of!(DataRegs, af))),
+                (0, true) => self.dreg(ms, 6),
+                (1, true) => self.dreg(ms, 7),
+                (2, true) => self.dreg(ms, 13),
+                _ => self.c32(0),
+            },
+            YOperand::Const(k) => self.c32(i64::from(k)),
+            YOperand::Reg(k) => self.dreg(ms, k),
+            YOperand::Zero => self.c32(0),
+            YOperand::Square => x,
+        }
+    }
+
+    /// 16-bit adder: `(r, ac, av)` with `ac`, `av` as I32 0/1.
+    fn add(&mut self, a: Value, b: Value, cin: Value) -> (Value, Value, Value) {
+        let s = self.b.ins().iadd(a, b);
+        let full = self.b.ins().iadd(s, cin);
+        let a7 = self.b.ins().band_imm_s(a, 0x7FFF);
+        let b7 = self.b.ins().band_imm_s(b, 0x7FFF);
+        let s7 = self.b.ins().iadd(a7, b7);
+        let s7 = self.b.ins().iadd(s7, cin);
+        let into15 = self.b.ins().ushr_imm_s(s7, 15);
+        let ac = self.b.ins().ushr_imm_s(full, 16);
+        let ac = self.b.ins().band_imm_s(ac, 1);
+        let av = self.b.ins().bxor(into15, ac);
+        let r = self.mask16(full);
+        (r, ac, av)
+    }
+
+    /// `units::alu`; `sat_ar` = destination AR with `AR_SAT`.
+    fn alu(
+        &mut self,
+        amf: u8,
+        x: Value,
+        y: Value,
+        astat: Value,
+        ms: u16,
+        sat_ar: bool,
+    ) -> (Value, Value) {
+        let c = {
+            let t = self.b.ins().ushr_imm_s(astat, 3);
+            self.b.ins().band_imm_s(t, 1)
+        };
+        let zero = self.c32(0);
+        let one = self.c32(1);
+        let (r, ac, av) = match amf {
+            0x10 => (y, zero, zero),
+            0x11 => self.add(y, one, zero),
+            0x12 => self.add(x, y, c),
+            0x13 => self.add(x, y, zero),
+            0x14 => (self.not16(y), zero, zero),
+            0x15 => {
+                let ny = self.not16(y);
+                self.add(zero, ny, one)
+            }
+            0x16 => {
+                let ny = self.not16(y);
+                self.add(x, ny, c)
+            }
+            0x17 => {
+                let ny = self.not16(y);
+                self.add(x, ny, one)
+            }
+            0x18 => {
+                let ff = self.c32(0xFFFF);
+                self.add(y, ff, zero)
+            }
+            0x19 => {
+                let nx = self.not16(x);
+                self.add(y, nx, one)
+            }
+            0x1A => {
+                let nx = self.not16(x);
+                self.add(y, nx, c)
+            }
+            0x1B => (self.not16(x), zero, zero),
+            0x1C => (self.b.ins().band(x, y), zero, zero),
+            0x1D => (self.b.ins().bor(x, y), zero, zero),
+            0x1E => (self.b.ins().bxor(x, y), zero, zero),
+            0x1F => {
+                let neg = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, x, 0x8000);
+                let n = self.b.ins().ineg(x);
+                let n = self.mask16(n);
+                let r = self.b.ins().select(neg, n, x);
+                let is8 = self.b.ins().icmp_imm_s(IntCC::Equal, x, 0x8000);
+                let av = self.b32(is8);
+                (r, zero, av)
+            }
+            _ => unreachable!("ALU function"),
+        };
+        let av_out = if ms & Mstat::AV_LATCH != 0 {
+            let t = self.b.ins().ushr_imm_s(astat, 2);
+            let latched = self.b.ins().band_imm_s(t, 1);
+            self.b.ins().bor(av, latched)
+        } else {
+            av
+        };
+        let az = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+        let az = self.b32(az);
+        let an = self.b.ins().ushr_imm_s(r, 15);
+        let mut out = self.b.ins().band_imm_s(astat, !0xF & 0xFFFF);
+        out = self.b.ins().bor(out, az);
+        let t = self.b.ins().ishl_imm_s(an, 1);
+        out = self.b.ins().bor(out, t);
+        let t = self.b.ins().ishl_imm_s(av_out, 2);
+        out = self.b.ins().bor(out, t);
+        let t = self.b.ins().ishl_imm_s(ac, 3);
+        out = self.b.ins().bor(out, t);
+        if amf == 0x1F {
+            out = self.b.ins().band_imm_s(out, !i64::from(Astat::AS) & 0xFFFF);
+            let s = self.b.ins().ushr_imm_s(x, 15);
+            let s = self.b.ins().ishl_imm_s(s, 4);
+            out = self.b.ins().bor(out, s);
+        }
+        let r = if sat_ar && ms & Mstat::AR_SAT != 0 {
+            let lim_neg = self.c32(0x8000);
+            let lim_pos = self.c32(0x7FFF);
+            let acb = self.b.ins().icmp_imm_s(IntCC::NotEqual, ac, 0);
+            let s = self.b.ins().select(acb, lim_neg, lim_pos);
+            let avb = self.b.ins().icmp_imm_s(IntCC::NotEqual, av, 0);
+            self.b.ins().select(avb, s, r)
+        } else {
+            r
+        };
+        (r, out)
+    }
+
+    /// `units::mac`: the new 40-bit value and the overflow flag (I8).
+    fn mac(&mut self, amf: u8, x: Value, y: Value, acc: Value, ms: u16) -> (Value, Value) {
+        let rnd = amf <= 0x03;
+        let (xu, yu) = if rnd {
+            (false, false)
+        } else {
+            (amf & 2 != 0, amf & 1 != 0)
+        };
+        let xv = if xu {
+            self.b.ins().uextend(I64, x)
+        } else {
+            self.sext16_64(x)
+        };
+        let yv = if yu {
+            self.b.ins().uextend(I64, y)
+        } else {
+            self.sext16_64(y)
+        };
+        let mut p = self.b.ins().imul(xv, yv);
+        if ms & Mstat::M_MODE == 0 {
+            p = self.b.ins().ishl_imm_s(p, 1);
+        }
+        let op = if rnd { amf } else { amf >> 2 };
+        let raw = match op {
+            1 => p,
+            2 => self.b.ins().iadd(acc, p),
+            _ => self.b.ins().isub(acc, p),
+        };
+        let mut res = self.wrap40(raw);
+        if rnd && (crate::units::mac::RND_IN_INTEGER_MODE || ms & Mstat::M_MODE == 0) {
+            let ic = self.ld16(eff_off(EffReg::Icntl));
+            let biased = self.b.ins().band_imm_s(ic, i64::from(icntl::BIASRND));
+            let unbiased = self.b.ins().icmp_imm_s(IntCC::Equal, biased, 0);
+            let sum = self.b.ins().iadd_imm_s(res, 0x8000);
+            let sum = self.wrap40(sum);
+            let lo = self.b.ins().band_imm_s(res, 0xFFFF);
+            let mid = self.b.ins().icmp_imm_s(IntCC::Equal, lo, 0x8000);
+            let even = self.b.ins().band(unbiased, mid);
+            let cleared = self.b.ins().band_imm_s(sum, !0x1_0000);
+            let cleared = self.wrap40(cleared);
+            res = self.b.ins().select(even, cleared, sum);
+        }
+        let ov = self.overflows(res);
+        (res, ov)
+    }
+
+    fn with_flag(&mut self, astat: Value, flag: u16, on: Value) -> Value {
+        let cleared = self.b.ins().band_imm_s(astat, !i64::from(flag) & 0xFFFF);
+        let bit = self.b32(on);
+        let bit = self
+            .b
+            .ins()
+            .ishl_imm_s(bit, i64::from(flag.trailing_zeros()));
+        self.b.ins().bor(cleared, bit)
+    }
+
+    /// `Core::compute`.
+    fn compute(&mut self, ms: u16, c: Compute) {
+        if c.amf == 0 {
+            return;
+        }
+        let x = self.xop(ms, c);
+        let y = self.yop(ms, c, x);
+        let astat = self.get(eff_off(EffReg::Astat));
+        if c.is_mac() {
+            let dst = if c.z { Self::sr(ms) } else { Self::mr(ms) };
+            let acc = self.get(dst);
+            let (res, ov) = self.mac(c.amf, x, y, acc, ms);
+            self.set(dst, res);
+            let flag = if c.z { Astat::SV } else { Astat::MV };
+            let st = self.with_flag(astat, flag, ov);
+            self.set_astat(st);
+        } else {
+            let (r, st) = self.alu(c.amf, x, y, astat, ms, !c.z);
+            let f = if c.z {
+                offset_of!(DataRegs, af)
+            } else {
+                offset_of!(DataRegs, ar)
+            };
+            self.set(Self::dfield(ms, f), r);
+            self.set_astat(st);
+        }
+    }
+
+    /// `Core::compute_status`.
+    fn compute_status(&mut self, ms: u16, c: Compute) {
+        let x = self.xop(ms, c);
+        let y = self.yop(ms, c, x);
+        let astat = self.get(eff_off(EffReg::Astat));
+        if c.is_mac() {
+            if c.amf != 0 {
+                let acc = if c.z { Self::sr(ms) } else { Self::mr(ms) };
+                let acc = self.get(acc);
+                let (_, ov) = self.mac(c.amf, x, y, acc, ms);
+                let flag = if c.z { Astat::SV } else { Astat::MV };
+                let st = self.with_flag(astat, flag, ov);
+                self.set_astat(st);
+            }
+        } else {
+            let (_, st) = self.alu(c.amf, x, y, astat, ms, false);
+            self.set_astat(st);
+        }
+    }
+
+    /// `Core::shift_op`.
+    fn shift_op(&mut self, ms: u16, s: Shift, imm: Option<i8>) {
+        let x = match s.x {
+            ShiftSrc::Reg(k) => self.dreg(ms, k),
+            ShiftSrc::Xop(k) => match k & 7 {
+                0 => self.dreg(ms, 11),
+                1 => self.dreg(ms, 9),
+                k => self.xop_common(ms, k),
+            },
+        };
+        let sr_off = Self::sr(ms);
+        let se_off = Self::dfield(ms, offset_of!(DataRegs, se));
+        let sb_off = Self::dfield(ms, offset_of!(DataRegs, sb));
+        let sr = self.get(sr_off);
+        let se = self.get(se_off);
+        let sb = self.get(sb_off);
+        let astat = self.get(eff_off(EffReg::Astat));
+        if let Some(code) = imm
+            && s.sf < 8
+        {
+            // LSHIFT/ASHIFT by an immediate (no SE involved).
+            let hi = s.sf & 2 == 0;
+            let or = s.sf & 1 != 0;
+            let pos = i32::from(code) + if hi { 16 } else { 0 };
+            let xv = self.b.ins().uextend(I64, x);
+            let v = if s.sf >> 2 == 1 {
+                let neg = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, x, 0x8000);
+                let ext = self.b.ins().bor_imm_s(xv, !0xFFFF);
+                self.b.ins().select(neg, ext, xv)
+            } else {
+                xv
+            };
+            let placed = match pos {
+                40.. => self.c64(0),
+                0.. => {
+                    let t = self.b.ins().ishl_imm_s(v, i64::from(pos));
+                    self.wrap40(t)
+                }
+                _ => {
+                    let t = self.b.ins().sshr_imm_s(v, i64::from((-pos).min(63)));
+                    self.wrap40(t)
+                }
+            };
+            let res = if or {
+                let mask = (1i64 << 40) - 1;
+                let a = self.b.ins().band_imm_s(placed, mask);
+                let b = self.b.ins().band_imm_s(sr, mask);
+                let t = self.b.ins().bor(a, b);
+                self.wrap40(t)
+            } else {
+                placed
+            };
+            let ov = self.overflows(res);
+            let st = self.with_flag(astat, Astat::SV, ov);
+            self.set(sr_off, res);
+            self.set(se_off, se);
+            self.set(sb_off, sb);
+            self.set_astat(st);
+            return;
+        }
+        let slot = self.shout;
+        let out = self.b.ins().stack_addr(self.ptr, slot, 0);
+        let sf = self.c32(i64::from(s.sf));
+        let im = self.c32(imm.map_or(i64::from(i32::MIN), i64::from));
+        self.call(
+            self.sigs.shift,
+            h_shift as *const () as usize,
+            &[sf, x, im, sr, se, sb, astat, out],
+        );
+        let f = trusted();
+        let sr_n = self.b.ins().load(
+            I64,
+            f,
+            out,
+            i32::try_from(offset_of!(ShOut, sr)).expect("o"),
+        );
+        let se_n = self.b.ins().load(
+            I32,
+            f,
+            out,
+            i32::try_from(offset_of!(ShOut, se)).expect("o"),
+        );
+        let sb_n = self.b.ins().load(
+            I32,
+            f,
+            out,
+            i32::try_from(offset_of!(ShOut, sb)).expect("o"),
+        );
+        let st = self.b.ins().load(
+            I32,
+            f,
+            out,
+            i32::try_from(offset_of!(ShOut, astat)).expect("o"),
+        );
+        self.set(sr_off, sr_n);
+        self.set(se_off, se_n);
+        self.set(sb_off, sb_n);
+        self.set_astat(st);
+    }
+
+    /// `Core::cond` (codes 0xA/0xB are never compiled). An I8 boolean.
+    fn cond(&mut self, c: Cond) -> Value {
+        let code = c.0 & 0xF;
+        if code == 0xF {
+            return self.b.ins().iconst(I8, 1);
+        }
+        if code == 0xE {
+            let v = self.get(eff_off(EffReg::Cntr));
+            let next = self.b.ins().iadd_imm_s(v, -1);
+            let next = self.mask16(next);
+            self.set(CNTR, next);
+            self.set(eff_off(EffReg::Cntr), next);
+            return self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 1);
+        }
+        let a = self.get(eff_off(EffReg::Astat));
+        let mut bit = |n: i64| {
+            let t = self.b.ins().ushr_imm_s(a, n);
+            self.b.ins().band_imm_s(t, 1)
+        };
+        let az = bit(0);
+        let an = bit(1);
+        let av = bit(2);
+        let ac = bit(3);
+        let mv = bit(6);
+        let lt = self.b.ins().bxor(an, av);
+        let le = self.b.ins().bor(lt, az);
+        let (v, neg) = match code {
+            0x0 => (az, false),
+            0x1 => (az, true),
+            0x2 => (le, true),
+            0x3 => (le, false),
+            0x4 => (lt, false),
+            0x5 => (lt, true),
+            0x6 => (av, false),
+            0x7 => (av, true),
+            0x8 => (ac, false),
+            0x9 => (ac, true),
+            0xC => (mv, false),
+            _ => (mv, true),
+        };
+        let cc = if neg { IntCC::Equal } else { IntCC::NotEqual };
+        self.b.ins().icmp_imm_s(cc, v, 0)
+    }
+
+    // ---- control ----
+
+    /// The node for `addr` in context `(mstat, ds)`: existing, newly queued, or `None`
+    /// if it can't be compiled or the region is full.
+    fn goto(&mut self, addr: u32, mstat: u16, ds: Ds) -> Option<Block> {
+        let node = Node { addr, mstat, ds };
+        if let Some(&b) = self.nodes.get(&node) {
+            return Some(b);
+        }
+        if self.nodes.len() >= MAX_NODES || addr as usize >= JIT_WORDS {
+            return None;
+        }
+        if ds == Ds::None
+            && !self.nodes.is_empty()
+            && (self.elsewhere)(Key {
+                pc: addr,
+                mstat,
+                ..self.key
+            })
+        {
+            return None;
+        }
+        let instr = self.core.instr_at(addr as usize);
+        if !compilable(self.core, &self.key, addr, &instr, ds) {
+            return None;
+        }
+        let b = self.b.create_block();
+        self.nodes.insert(node, b);
+        self.queue.push_back((node, instr));
+        self.covered.push(addr);
+        if ds == Ds::None {
+            self.entries.push((addr, mstat));
+        }
+        if instr.words() == 2 {
+            self.covered.push(addr + 1);
+        }
+        Some(b)
+    }
+
+    /// Leaves the region from the current block: `pc` next, delay-slot state `ds`.
+    fn exit(&mut self, code: u64, pc: Pc, ds: Ds) {
+        if let Ds::Slot { left, target } = ds {
+            let core = self.p_core;
+            let l = self.c32(i64::from(left));
+            let (t, has) = match target {
+                Tgt::None => (self.c32(0), self.c32(0)),
+                Tgt::Static(t) => (self.c32(i64::from(t)), self.c32(1)),
+                Tgt::Dyn => (self.b.use_var(self.v_dst), self.c32(1)),
+            };
+            self.call(
+                self.sigs.set_ds,
+                h_set_ds as *const () as usize,
+                &[core, l, t, has],
+            );
+        }
+        let pcv = match pc {
+            Pc::S(a) => self.c32(i64::from(a)),
+            Pc::D(v) => v,
+        };
+        let c = self.c64(code as i64);
+        self.b.ins().jump(self.exit_blk, &[pcv.into(), c.into()]);
+    }
+
+    /// The shared exit: stores the deferred slots and the PC, returns the code.
+    fn emit_exit(&mut self) {
+        self.b.switch_to_block(self.exit_blk);
+        let pcv = self.b.block_params(self.exit_blk)[0];
+        let c = self.b.block_params(self.exit_blk)[1];
+        for off in DEFERRED {
+            let (var, ty) = self.vars[&off];
+            let v = self.b.use_var(var);
+            let o = i32::try_from(off).expect("offset");
+            match ty {
+                SlotTy::U16 => self.b.ins().istore16(trusted(), v, self.p_core, o),
+                SlotTy::I64 => self.b.ins().store(trusted(), v, self.p_core, o),
+            };
+        }
+        self.b.ins().store(
+            trusted(),
+            pcv,
+            self.p_core,
+            i32::try_from(PC).expect("offset"),
+        );
+        self.b.ins().return_(&[c]);
+    }
+
+    /// A block that stops in front of the instruction at `addr`.
+    fn stop_block(&mut self, addr: u32, ds: Ds) -> Block {
+        let cur = self.b.current_block().expect("in a block");
+        let blk = self.b.create_block();
+        self.b.switch_to_block(blk);
+        self.exit(EXIT_STOP, Pc::S(addr), ds);
+        self.b.switch_to_block(cur);
+        blk
+    }
+
+    fn interlock_ready(&mut self, ms: u16, instr: &Instr) -> Option<Value> {
+        let _ = ms;
+        let ri = |em: &mut Self, i: u8| em.get(ready_i(usize::from(i)));
+        let rm = |em: &mut Self, m: u8| em.get(ready_m(usize::from(m)));
+        let pg = |em: &mut Self, i: u8| em.get(ready_pg(usize::from(i >= 4)));
+        let dag = |em: &mut Self, d: Dag| {
+            let a = em.get(ready_i(usize::from(d.i)));
+            let b = em.get(ready_m(usize::from(d.m)));
+            let c = em.get(ready_pg(usize::from(d.i >= 4)));
+            let t = em.b.ins().umax(a, b);
+            em.b.ins().umax(t, c)
+        };
+        Some(match *instr {
+            Instr::DualRead { dm, pm, .. } => {
+                let a = dag(self, dm);
+                let b = dag(self, pm);
+                self.b.ins().umax(a, b)
+            }
+            Instr::DirectDm { .. } => self.get(ready_pg(0)),
+            Instr::ComputeDm { dag: d, .. }
+            | Instr::ShiftDm { dag: d, .. }
+            | Instr::RegMem { dag: d, .. }
+            | Instr::DagStore { dag: d, .. }
+            | Instr::StoreDm16 { dag: d, .. }
+            | Instr::StorePm24 { dag: d, .. } => dag(self, d),
+            Instr::Modify { dag: d } => {
+                let a = ri(self, d.i);
+                let b = rm(self, d.m);
+                self.b.ins().umax(a, b)
+            }
+            Instr::ModifyImm { i, .. } => ri(self, i),
+            Instr::DmImmOffset { i, .. } => {
+                let a = ri(self, i);
+                let b = pg(self, i);
+                self.b.ins().umax(a, b)
+            }
+            Instr::BranchInd { i, .. } => {
+                let a = ri(self, i);
+                let b = self.get(ready_pg(3));
+                self.b.ins().umax(a, b)
+            }
+            _ => return None,
+        })
+    }
+
+    /// One instruction: limit check, interlock, effects, conflicts, sequencing.
+    #[allow(clippy::too_many_lines)]
+    fn node(&mut self, node: Node, instr: Instr) {
+        let Node {
+            addr,
+            mstat: ms,
+            ds,
+        } = node;
+        let words = instr.words();
+        let now0 = self.get(CYCLE);
+        let stop = self.stop_block(addr, ds);
+        let body = self.b.create_block();
+        let over = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, self.p_lim);
+        self.b.ins().brif(over, stop, &[], body, &[]);
+        self.b.switch_to_block(body);
+        if let Some(r) = self.interlock_ready(ms, &instr) {
+            let rm = self.get(READY_MAX);
+            let c1 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, rm, now0);
+            let c2 = self.b.ins().icmp(IntCC::UnsignedGreaterThan, r, now0);
+            let st = self.b.ins().band(c1, c2);
+            let stall = self.b.create_block();
+            let go = self.b.create_block();
+            self.b.ins().brif(st, stall, &[], go, &[]);
+            self.b.switch_to_block(stall);
+            let d = self.b.ins().isub(r, now0);
+            let s = self.get(INTERLOCK);
+            let s = self.b.ins().iadd(s, d);
+            self.set(INTERLOCK, s);
+            self.set(CYCLE, r);
+            let over = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, r, self.p_lim);
+            self.b.ins().brif(over, stop, &[], go, &[]);
+            self.b.switch_to_block(go);
+        }
+        let now = self.get(CYCLE);
+        let n = self.get(INSTRUCTIONS);
+        let n = self.b.ins().iadd_imm_s(n, 1);
+        self.set(INSTRUCTIONS, n);
+        if words == 2 {
+            let t = self.get(TWO_CYCLE);
+            let t = self.b.ins().iadd_imm_s(t, 1);
+            self.set(TWO_CYCLE, t);
+        }
+        match instr {
+            Instr::BranchRel {
+                offset,
+                cond,
+                call,
+                delayed,
+            } => {
+                let target = addr.wrapping_add_signed(offset) & 0xFF_FFFF;
+                let ret = if delayed { addr + 3 } else { addr + 1 } & 0xFF_FFFF;
+                self.branch(
+                    node,
+                    now,
+                    cond,
+                    call.then_some(ret),
+                    Pc::S(target),
+                    delayed,
+                    words,
+                );
+            }
+            Instr::LongBranch {
+                addr: t,
+                cond,
+                call,
+            } => {
+                let ret = (addr + 2) & 0xFF_FFFF;
+                self.branch(node, now, cond, call.then_some(ret), Pc::S(t), false, words);
+            }
+            Instr::BranchInd {
+                i,
+                cond,
+                call,
+                delayed,
+            } => {
+                let ij = self.ld16(offset_of!(Core, ijpg));
+                let hi = self.b.ins().ishl_imm_s(ij, 16);
+                let iv = self.get(Self::dag_reg(ms, 0, usize::from(i)));
+                let t = self.b.ins().bor(hi, iv);
+                let ret = if delayed { addr + 3 } else { addr + 1 } & 0xFF_FFFF;
+                self.branch(
+                    node,
+                    now,
+                    cond,
+                    call.then_some(ret),
+                    Pc::D(t),
+                    delayed,
+                    words,
+                );
+            }
+            Instr::Return { cond, delayed, .. } => {
+                let c = self.cond(cond);
+                let taken = self.b.create_block();
+                let not = self.b.create_block();
+                self.b.ins().brif(c, taken, &[], not, &[]);
+                self.b.switch_to_block(not);
+                let fl = if delayed { Fl::Slots } else { Fl::Next };
+                self.sequence(node, now, words, fl, None, ms, None);
+                self.b.switch_to_block(taken);
+                let core = self.p_core;
+                let r = self
+                    .call(self.sigs.pop, h_pop as *const () as usize, &[core])
+                    .expect("result");
+                let t = self.b.ins().ireduce(I32, r);
+                let raised = self.b.ins().ushr_imm_s(r, 32);
+                let raised = self.b.ins().ireduce(I32, raised);
+                self.sequence(
+                    node,
+                    now,
+                    words,
+                    Fl::Jump(Pc::D(t), delayed),
+                    None,
+                    ms,
+                    Some(raised),
+                );
+            }
+            _ => {
+                let mut acc = Vec::new();
+                let (ms2, force) = self.exec(ms, instr, now, &mut acc);
+                let extra = self.conflicts(addr, &acc);
+                self.sequence(node, now, words, Fl::Next, extra, ms2, force);
+            }
+        }
+    }
+
+    /// JUMP/CALL through `Core::branch` (the target is computed by the caller).
+    #[allow(clippy::too_many_arguments)]
+    fn branch(
+        &mut self,
+        node: Node,
+        now: Value,
+        cond: Cond,
+        call_ret: Option<u32>,
+        target: Pc,
+        delayed: bool,
+        words: u32,
+    ) {
+        let c = self.cond(cond);
+        let taken = self.b.create_block();
+        let not = self.b.create_block();
+        self.b.ins().brif(c, taken, &[], not, &[]);
+        self.b.switch_to_block(not);
+        let fl = if delayed { Fl::Slots } else { Fl::Next };
+        self.sequence(node, now, words, fl, None, node.mstat, None);
+        self.b.switch_to_block(taken);
+        let force = call_ret.map(|ret| {
+            let core = self.p_core;
+            let r = self.c32(i64::from(ret));
+            let raised = self
+                .call(self.sigs.push, h_push as *const () as usize, &[core, r])
+                .expect("result");
+            // Subroutines are regions of their own (not copied into every caller).
+            if delayed { raised } else { self.c32(1) }
+        });
+        self.sequence(
+            node,
+            now,
+            words,
+            Fl::Jump(target, delayed),
+            None,
+            node.mstat,
+            force,
+        );
+    }
+
+    /// Memory-block and fetch conflicts (`Core::conflicts`): the extra cycles (I64).
+    fn conflicts(&mut self, addr: u32, acc: &[Access]) -> Option<Value> {
+        if acc.is_empty() {
+            return None;
+        }
+        let mut a = addr;
+        for _ in 0..3 {
+            a = if a == self.key.loop_end {
+                self.key.loop_begin
+            } else {
+                (a + 1) & 0xFF_FFFF
+            };
+        }
+        let fetch = a;
+        let fb = if fetch >> 16 == 0 {
+            ((fetch >> 14) & 3) as u8
+        } else {
+            4
+        };
+        // Each term: a static boolean or a dynamic I8.
+        let same: Result<bool, Value> = match acc {
+            [x, y] => match (x.block, y.block) {
+                (Blk::S(p), Blk::S(q)) => Ok(p == q && p < 4),
+                (p, q) => {
+                    let pv = self.blk_val(p);
+                    let qv = self.blk_val(q);
+                    Err(self.b.ins().icmp(IntCC::Equal, pv, qv))
+                }
+            },
+            _ => Ok(false),
+        };
+        let pm = acc.iter().any(|a| a.pm);
+        let mut dm: Result<bool, Value> = Ok(false);
+        for a in acc.iter().filter(|a| !a.pm) {
+            let hit: Result<bool, Value> = match a.block {
+                Blk::S(p) => Ok(p == fb),
+                Blk::D(v) => Err(self.b.ins().icmp_imm_s(IntCC::Equal, v, i64::from(fb))),
+            };
+            dm = match (dm, hit) {
+                (Ok(x), Ok(y)) => Ok(x || y),
+                (Ok(true), _) | (_, Ok(true)) => Ok(true),
+                (Ok(false), Err(v)) | (Err(v), Ok(false)) => Err(v),
+                (Err(x), Err(y)) => Err(self.b.ins().bor(x, y)),
+            };
+        }
+        if same == Ok(false) && !pm && dm == Ok(false) {
+            return None;
+        }
+        let to_i8 = |em: &mut Self, r: Result<bool, Value>| match r {
+            Ok(b) => em.b.ins().iconst(I8, i64::from(b)),
+            Err(v) => v,
+        };
+        let same_v = to_i8(self, same);
+        let dm_v = to_i8(self, dm);
+        let pm_v = self.b.ins().iconst(I8, i64::from(pm));
+        let any = self.b.ins().bor(same_v, dm_v);
+        let any = self.b.ins().bor(any, pm_v);
+        let call = self.b.create_block();
+        let join = self.b.create_block();
+        let extra = self.b.append_block_param(join, I64);
+        let z = self.c64(0);
+        self.b.ins().brif(any, call, &[], join, &[z.into()]);
+        self.b.switch_to_block(call);
+        let core = self.p_core;
+        let f = self.c32(i64::from(fetch));
+        let pmi = self.b32(pm_v);
+        let dmi = self.b32(dm_v);
+        let samei = self.b32(same_v);
+        let r = self
+            .call(
+                self.sigs.conflict,
+                h_conflict as *const () as usize,
+                &[core, f, pmi, dmi, samei],
+            )
+            .expect("result");
+        let r = self.b.ins().uextend(I64, r);
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        Some(extra)
+    }
+
+    fn blk_val(&mut self, b: Blk) -> Value {
+        match b {
+            Blk::S(s) => self.c32(i64::from(s)),
+            Blk::D(v) => v,
+        }
+    }
+
+    /// The end of `run_fast`'s loop body after an instruction: next PC, cycle cost,
+    /// delay slots, the polling check, and the transfer to the next node or the exit.
+    #[allow(clippy::too_many_arguments)]
+    fn sequence(
+        &mut self,
+        node: Node,
+        now: Value,
+        words: u32,
+        flow: Fl,
+        extra: Option<Value>,
+        ms2: u16,
+        force: Option<Value>,
+    ) {
+        let addr = node.addr;
+        let seq = (addr + words) & 0xFF_FFFF;
+        let mut cost = i64::from(words);
+        let (mut next, mut ds2) = match flow {
+            Fl::Jump(t, false) => {
+                cost += i64::from(BRANCH_BUBBLES);
+                (t, Ds::None)
+            }
+            Fl::Jump(t, true) => {
+                let target = match t {
+                    Pc::S(a) => Tgt::Static(a & 0xFF_FFFF),
+                    Pc::D(v) => {
+                        let m = self.b.ins().band_imm_s(v, 0xFF_FFFF);
+                        self.b.def_var(self.v_dst, m);
+                        Tgt::Dyn
+                    }
+                };
+                (Pc::S(seq), Ds::Slot { left: 2, target })
+            }
+            Fl::Slots => (
+                Pc::S(seq),
+                Ds::Slot {
+                    left: 2,
+                    target: Tgt::None,
+                },
+            ),
+            Fl::Next => {
+                if self.key.loop_end.wrapping_sub(addr) < words {
+                    // The innermost loop's last instruction (never in a delay slot).
+                    self.loop_end(node, now, cost, extra, ms2, force);
+                    return;
+                }
+                (Pc::S(seq), Ds::None)
+            }
+        };
+        if let Ds::Slot { left, target } = node.ds {
+            if left == 1 {
+                ds2 = Ds::None;
+                match target {
+                    Tgt::None => {}
+                    Tgt::Static(t) => {
+                        next = Pc::S(t);
+                        cost += i64::from(DB_BUBBLES);
+                    }
+                    Tgt::Dyn => {
+                        next = Pc::D(self.b.use_var(self.v_dst));
+                        cost += i64::from(DB_BUBBLES);
+                    }
+                }
+            } else {
+                ds2 = Ds::Slot {
+                    left: left - 1,
+                    target,
+                };
+            }
+        }
+        let next = match next {
+            Pc::S(a) => Pc::S(a & 0xFF_FFFF),
+            Pc::D(v) => Pc::D(self.b.ins().band_imm_s(v, 0xFF_FFFF)),
+        };
+        let mut c = self.b.ins().iadd_imm_s(now, cost);
+        if let Some(e) = extra {
+            c = self.b.ins().iadd(c, e);
+        }
+        self.set(CYCLE, c);
+        self.finish(addr, next, ds2, ms2, force);
+    }
+
+    /// The loop-end test (`Core::sequential_next`) through `h_loop_end`.
+    fn loop_end(
+        &mut self,
+        node: Node,
+        now: Value,
+        cost: i64,
+        extra: Option<Value>,
+        ms2: u16,
+        force: Option<Value>,
+    ) {
+        let core = self.p_core;
+        let astat = self.get(eff_off(EffReg::Astat));
+        let r = self
+            .call(
+                self.sigs.loop_end,
+                h_loop_end as *const () as usize,
+                &[core, astat, now],
+            )
+            .expect("result");
+        let mut c = self.b.ins().iadd_imm_s(now, cost);
+        if let Some(e) = extra {
+            c = self.b.ins().iadd(c, e);
+        }
+        let again = self.b.create_block();
+        let out = self.b.create_block();
+        self.b.ins().brif(r, again, &[], out, &[]);
+        self.b.switch_to_block(out);
+        self.set(CYCLE, c);
+        // `cost` is the instruction's length here.
+        let seq = (node.addr + u32::try_from(cost).expect("words")) & 0xFF_FFFF;
+        self.exit(EXIT_AFTER | u64::from(node.addr), Pc::S(seq), Ds::None);
+        self.b.switch_to_block(again);
+        let short = self.b.ins().icmp_imm_s(IntCC::Equal, r, 2);
+        let bub = self.c64(i64::from(super::super::SHORT_LOOP_BUBBLES));
+        let z = self.c64(0);
+        let bub = self.b.ins().select(short, bub, z);
+        let c2 = self.b.ins().iadd(c, bub);
+        self.set(CYCLE, c2);
+        self.finish(node.addr, Pc::S(self.key.loop_begin), Ds::None, ms2, force);
+    }
+
+    /// Continue at `next` (a node of this region) or leave.
+    fn finish(&mut self, addr: u32, next: Pc, ds2: Ds, ms2: u16, force: Option<Value>) {
+        let after = EXIT_AFTER | u64::from(addr);
+        if let Some(f) = force {
+            let leave = self.b.create_block();
+            let stay = self.b.create_block();
+            self.b.ins().brif(f, leave, &[], stay, &[]);
+            self.b.switch_to_block(leave);
+            self.exit(after, next, ds2);
+            self.b.switch_to_block(stay);
+        }
+        let Pc::S(t) = next else {
+            self.exit(after, next, ds2);
+            return;
+        };
+        let Some(blk) = self.goto(t, ms2, ds2) else {
+            self.exit(after, next, ds2);
+            return;
+        };
+        if t <= addr && addr - t < POLL_SPAN && ds2 == Ds::None {
+            // The polling check: a loop head known not to poll only clears the watch;
+            // anything else is left to the interpreter's check.
+            let p = self
+                .b
+                .ins()
+                .uload8(I32, trusted(), self.poll, i32::try_from(t).expect("o"));
+            let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
+            let cont = self.b.create_block();
+            let leave = self.b.create_block();
+            self.b.ins().brif(no, cont, &[], leave, &[]);
+            self.b.switch_to_block(leave);
+            self.exit(after, next, ds2);
+            self.b.switch_to_block(cont);
+            let w = self.c32(i64::from(NO_WATCH));
+            self.b
+                .ins()
+                .store(trusted(), w, self.p_core, i32::try_from(WATCH).expect("o"));
+        }
+        self.b.ins().jump(blk, &[]);
+    }
+
+    /// The effects of a non-control instruction (`Core::execute`). Returns the
+    /// effective MSTAT afterwards and the "code discarded" flag of a PM store.
+    #[allow(clippy::too_many_lines)]
+    fn exec(
+        &mut self,
+        ms: u16,
+        instr: Instr,
+        now: Value,
+        acc: &mut Vec<Access>,
+    ) -> (u16, Option<Value>) {
+        let mut force = None;
+        let mut ms2 = ms;
+        match instr {
+            Instr::Nop | Instr::Undefined(_) => {}
+            Instr::DualRead {
+                compute,
+                dm_dst,
+                pm_dst,
+                dm,
+                pm,
+            } => {
+                let a = self.dag_m(ms, dm, true);
+                let dv = self.dm_read(a, acc);
+                let a = self.dag_m(ms, pm, true);
+                let pv = self.pm_read(a, acc);
+                if let Some(c) = compute {
+                    self.compute(ms, c);
+                }
+                self.set_dreg(ms, dm_dst, dv);
+                self.set_dreg(ms, pm_dst + 4, pv);
+            }
+            Instr::DirectDm { reg, addr, write } => {
+                let a = Addr::S(u32::from(addr));
+                if write {
+                    let v = self.read_reg(ms, reg);
+                    force = self.dm_write(a, v, acc);
+                } else {
+                    let v = self.dm_read(a, acc);
+                    self.write_reg(ms, reg, v, now);
+                }
+            }
+            Instr::ComputeDm {
+                compute,
+                dreg,
+                write,
+                dag,
+            } => {
+                let a = self.dag_m(ms, dag, true);
+                if write {
+                    let v = self.dreg(ms, dreg);
+                    if let Some(c) = compute {
+                        self.compute(ms, c);
+                    }
+                    force = self.dm_write(a, v, acc);
+                } else {
+                    let v = self.dm_read(a, acc);
+                    if let Some(c) = compute {
+                        self.compute(ms, c);
+                    }
+                    self.set_dreg(ms, dreg, v);
+                }
+            }
+            Instr::LoadImm { reg, value } => {
+                let v = self.c32(i64::from(value));
+                self.write_reg(ms, reg, v, now);
+            }
+            Instr::ComputeMove { compute, dst, src } => {
+                let v = self.dreg(ms, src);
+                if let Some(c) = compute {
+                    self.compute(ms, c);
+                }
+                self.set_dreg(ms, dst, v);
+            }
+            Instr::AluStatus(c) => self.compute_status(ms, c),
+            Instr::CondCompute { compute, cond } => {
+                if cond.is_always() {
+                    self.compute(ms, compute);
+                } else {
+                    let c = self.cond(cond);
+                    let then = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.ins().brif(c, then, &[], join, &[]);
+                    self.b.switch_to_block(then);
+                    self.compute(ms, compute);
+                    self.b.ins().jump(join, &[]);
+                    self.b.switch_to_block(join);
+                }
+            }
+            Instr::ShiftDm {
+                shift,
+                dreg,
+                write,
+                dag,
+            } => {
+                let a = self.dag_m(ms, dag, true);
+                if write {
+                    let v = self.dreg(ms, dreg);
+                    self.shift_op(ms, shift, None);
+                    force = self.dm_write(a, v, acc);
+                } else {
+                    let v = self.dm_read(a, acc);
+                    self.shift_op(ms, shift, None);
+                    self.set_dreg(ms, dreg, v);
+                }
+            }
+            Instr::ShiftMove { shift, dst, src } => {
+                let v = self.dreg(ms, src);
+                self.shift_op(ms, shift, None);
+                self.set_dreg(ms, dst, v);
+            }
+            Instr::ShiftImm { shift, exp } => self.shift_op(ms, shift, Some(exp)),
+            Instr::CondShift { shift, cond } => {
+                if cond.is_always() {
+                    self.shift_op(ms, shift, None);
+                } else {
+                    let c = self.cond(cond);
+                    let then = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.ins().brif(c, then, &[], join, &[]);
+                    self.b.switch_to_block(then);
+                    self.shift_op(ms, shift, None);
+                    self.b.ins().jump(join, &[]);
+                    self.b.switch_to_block(join);
+                }
+            }
+            Instr::Move { dst, src } => {
+                let v = self.read_reg(ms, src);
+                self.write_reg(ms, dst, v, now);
+            }
+            Instr::Mode(t) => {
+                for (&bit, &on) in MODE_BITS.iter().zip(&t) {
+                    if let Some(on) = on {
+                        let m = self.get(MSTAT);
+                        let m = if on {
+                            self.b.ins().bor_imm_s(m, i64::from(bit))
+                        } else {
+                            self.b.ins().band_imm_s(m, !i64::from(bit) & 0xFFFF)
+                        };
+                        self.set(MSTAT, m);
+                        ms2 = if on { ms2 | bit } else { ms2 & !bit };
+                    }
+                }
+                let e = self.c32(i64::from(ms2));
+                self.set(eff_off(EffReg::Mstat), e);
+            }
+            Instr::Modify { dag } => {
+                let m = self.mreg(ms, dag.m);
+                self.modify(ms, usize::from(dag.i), m, None);
+            }
+            Instr::ModifyImm { i, imm } => {
+                let m = self.c32(i64::from(imm));
+                self.modify(ms, usize::from(i), m, Some(imm >= 0));
+            }
+            Instr::StoreDm16 { dag, value } => {
+                let a = self.dag_m(ms, dag, true);
+                let v = self.c32(i64::from(value));
+                force = self.dm_write(a, v, acc);
+            }
+            Instr::StorePm24 { dag, value } => {
+                let a = self.dag_m(ms, dag, true);
+                let v = self.c32(i64::from(value));
+                force = self.pm_write24(a, v, acc);
+            }
+            Instr::Divq { xop } => {
+                let x = self.div_x(ms, xop);
+                let af = self.get(Self::dfield(ms, offset_of!(DataRegs, af)));
+                let ay0 = self.dreg(ms, 4);
+                let astat = self.get(eff_off(EffReg::Astat));
+                let aq = self.b.ins().band_imm_s(astat, i64::from(Astat::AQ));
+                let aq = self.b.ins().icmp_imm_s(IntCC::NotEqual, aq, 0);
+                let sum = self.b.ins().iadd(af, x);
+                let dif = self.b.ins().isub(af, x);
+                let r = self.b.ins().select(aq, sum, dif);
+                let r = self.mask16(r);
+                let t = self.b.ins().bxor(x, r);
+                let t = self.b.ins().ushr_imm_s(t, 15);
+                let nq = self.b.ins().bxor_imm_s(t, 1);
+                self.div_result(ms, r, ay0, nq, t, astat);
+            }
+            Instr::Divs { xop, yop } => {
+                let x = self.div_x(ms, xop);
+                let y = match yop & 3 {
+                    0 => self.dreg(ms, 4),
+                    1 => self.dreg(ms, 5),
+                    2 => self.get(Self::dfield(ms, offset_of!(DataRegs, af))),
+                    _ => self.c32(0),
+                };
+                let ay0 = self.dreg(ms, 4);
+                let astat = self.get(eff_off(EffReg::Astat));
+                let t = self.b.ins().bxor(y, x);
+                let aq = self.b.ins().ushr_imm_s(t, 15);
+                self.div_result(ms, y, ay0, aq, aq, astat);
+            }
+            Instr::Sat { sr } => {
+                let off = if sr { Self::sr(ms) } else { Self::mr(ms) };
+                let a = self.get(off);
+                let ov = self.overflows(a);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, a, 0);
+                let lo = self.c64(-0x8000_0000);
+                let hi = self.c64(0x7FFF_FFFF);
+                let s = self.b.ins().select(neg, lo, hi);
+                let r = self.b.ins().select(ov, s, a);
+                self.set(off, r);
+            }
+            Instr::DmImmOffset {
+                dreg,
+                i,
+                imm,
+                update,
+                write,
+            } => {
+                let m = self.c32(i64::from(imm));
+                let a = self.dag_addr(ms, usize::from(i), m, Some(imm >= 0), update);
+                if write {
+                    let v = self.dreg(ms, dreg);
+                    force = self.dm_write(a, v, acc);
+                } else {
+                    let v = self.dm_read(a, acc);
+                    self.set_dreg(ms, dreg, v);
+                }
+            }
+            Instr::RegMem {
+                reg,
+                dag,
+                pm,
+                update,
+                write,
+            } => {
+                let a = self.dag_m(ms, dag, update);
+                match (write, pm) {
+                    (true, false) => {
+                        let v = self.read_reg(ms, reg);
+                        force = self.dm_write(a, v, acc);
+                    }
+                    (true, true) => {
+                        let v = self.read_reg(ms, reg);
+                        force = self.pm_write(a, v, acc);
+                    }
+                    (false, false) => {
+                        let v = self.dm_read(a, acc);
+                        self.write_reg(ms, reg, v, now);
+                    }
+                    (false, true) => {
+                        let v = self.pm_read(a, acc);
+                        self.write_reg(ms, reg, v, now);
+                    }
+                }
+            }
+            Instr::DagStore { reg, dag, update } => {
+                let v = self.read_reg(ms, reg);
+                let iv = self.get(Self::dag_reg(ms, 0, usize::from(dag.i)));
+                let a = self.dag_m(ms, dag, update);
+                force = self.dm_write(a, v, acc);
+                self.write_reg(ms, reg, iv, now);
+            }
+            Instr::SysReg { dreg, addr, write } => {
+                let n = usize::from(addr);
+                if write {
+                    let v = self.dreg(ms, dreg);
+                    self.set(Self::dag_reg(ms, 3, n), v);
+                    let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                    self.set(ready_i(n), ready);
+                    self.set(READY_MAX, ready);
+                } else {
+                    let v = if addr < 8 {
+                        self.get(Self::dag_reg(ms, 3, n))
+                    } else {
+                        self.ld16(offset_of!(Core, cactl))
+                    };
+                    self.set_dreg(ms, dreg, v);
+                }
+            }
+            _ => unreachable!("not compilable: {instr:?}"),
+        }
+        (ms2, force)
+    }
+
+    fn div_x(&mut self, ms: u16, xop: u8) -> Value {
+        match xop & 7 {
+            0 => self.dreg(ms, 0),
+            1 => self.dreg(ms, 1),
+            k => self.xop_common(ms, k),
+        }
+    }
+
+    /// `shift_in` and `Core::div_result`: AF = R << 1 | AY0 >> 15, AY0 = AY0 << 1 | q,
+    /// AQ = `aq` (q and aq as I32 0/1).
+    fn div_result(&mut self, ms: u16, r: Value, ay0: Value, q: Value, aq: Value, astat: Value) {
+        let t = self.b.ins().ishl_imm_s(r, 1);
+        let top = self.b.ins().ushr_imm_s(ay0, 15);
+        let af = self.b.ins().bor(t, top);
+        let af = self.mask16(af);
+        let t = self.b.ins().ishl_imm_s(ay0, 1);
+        let y = self.b.ins().bor(t, q);
+        let y = self.mask16(y);
+        self.set(Self::dfield(ms, offset_of!(DataRegs, af)), af);
+        self.set(Self::dfield(ms, offset_of!(DataRegs, ay0)), y);
+        let on = self.b.ins().icmp_imm_s(IntCC::NotEqual, aq, 0);
+        let st = self.with_flag(astat, Astat::AQ, on);
+        self.set_astat(st);
+    }
+}
+
+/// Bits of MSTAT controlled by ENA/DIS, in `Instr::Mode` order (as in `exec.rs`).
+const MODE_BITS: [u16; 7] = [
+    Mstat::TIMER,
+    Mstat::M_MODE,
+    Mstat::AR_SAT,
+    Mstat::AV_LATCH,
+    Mstat::BIT_REV,
+    Mstat::SEC_REG,
+    Mstat::SEC_DAG,
+];

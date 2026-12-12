@@ -40,6 +40,13 @@ pub struct Effects {
 }
 
 impl Effects {
+    /// Byte offset of the effective value of `r` inside [`Effects`] (compiled code
+    /// reads and writes it directly while no write is pending).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub const fn now_offset(r: EffReg) -> usize {
+        std::mem::offset_of!(Self, now) + 2 * r as usize
+    }
+
     pub const fn new() -> Self {
         Self {
             now: [0; REGS],

@@ -134,6 +134,7 @@ pub const ICNTL_BIASRND: u16 = 1 << 7;
 /// assert_eq!((mr.r2(), mr.r1(), mr.r0()), (0xFFFF, 0x8000, 0));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
 pub struct Acc40(i64);
 
 impl Acc40 {

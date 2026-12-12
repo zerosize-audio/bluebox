@@ -141,6 +141,12 @@ mod effects;
 mod exec;
 mod fast;
 mod ff;
+mod hooks;
+#[cfg(feature = "jit")]
+mod jit;
+#[cfg(not(feature = "jit"))]
+#[path = "jit_off.rs"]
+mod jit;
 mod mem;
 pub mod regs;
 mod seq;
@@ -148,6 +154,8 @@ mod seq;
 pub use bus::{Access, Bus, ExtRead, IrqLines, NullBus};
 pub use cache::ICache;
 pub use fast::FastExit;
+pub use hooks::{HookAction, HookFn};
+pub use jit::{JitConfig, JitStats};
 pub use regs::{DagRegs, DataRegs, names};
 
 use crate::decode::{Instr, Reg, decode};
@@ -370,6 +378,9 @@ pub struct Core {
     mem_writes: u64,
     ff: ff::Ff,
     fast: fast::FastState,
+    hooks: hooks::Hooks,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    jit: jit::Jit,
 }
 
 impl Core {
@@ -445,6 +456,8 @@ impl Core {
             mem_writes: 0,
             ff: ff::Ff::default(),
             fast: fast::FastState::default(),
+            hooks: hooks::Hooks::default(),
+            jit: jit::Jit::default(),
         };
         core.load_internal(image);
         core.reset();
@@ -465,6 +478,7 @@ impl Core {
             self.redecode(a);
         }
         self.fast = fast::FastState::default();
+        self.jit_reset();
     }
 
     /// Puts the core in its documented reset state (HWR Tables A-4, A-6, A-8 and
@@ -585,6 +599,7 @@ impl Core {
             self.redecode(prev);
         }
         self.fast.invalidate(a);
+        self.jit_invalidate(a);
     }
 
     /// The active computational register bank (selected by the effective `SEC_REG`).
@@ -608,6 +623,12 @@ impl Core {
     #[must_use]
     pub fn dag(&self) -> &DagRegs {
         self.g()
+    }
+
+    /// Mutable access to the active DAG register bank (hooks, debugger use: no
+    /// interlock or effect latency).
+    pub fn dag_mut(&mut self) -> &mut DagRegs {
+        self.g_mut()
     }
 
     /// A DAG register bank: `false` = primary, `true` = secondary.

@@ -1,0 +1,716 @@
+//! Native-code translation for [`Core::run_fast`] with Cranelift.
+//!
+//! # Contract
+//!
+//! Compiled code is a drop-in replacement for the fast interpreter's loop body: after
+//! it returns, the architectural state, the cycle counter and every statistic are
+//! exactly what the interpreter would have produced executing the same instructions
+//! (see the differential tests in `tests/jit.rs`). It covers the instructions that need
+//! nothing outside the core and returns to the interpreter for everything else.
+//!
+//! # Regions
+//!
+//! A region is the code reachable from an entry address along fall-through and static
+//! branch targets (up to [`MAX_NODES`] instructions), compiled into one native function
+//! `fn(*mut Core, *const Ctx, limit) -> exit`. Each node is an instruction address plus
+//! the static context it is reached with: the effective `MSTAT` (register banks,
+//! `BIT_REV`, saturation and multiplier modes are constants in the code; ENA/DIS
+//! changes it statically) and the delayed-branch slot state. Regions are keyed by the
+//! entry address, the effective `MSTAT` and the innermost loop's end and start
+//! addresses, so the loop-end test and the fetch-conflict address are static too.
+//!
+//! Registers live in Cranelift variables, loaded on entry (dead loads are removed) and
+//! the written ones stored on exit.
+//!
+//! # When compiled code runs
+//!
+//! [`Core::jit_dispatch`] enters a region only at an instruction boundary where the
+//! interpreter would execute the next instruction with: no register effect pending, no
+//! delay slot in progress, no interrupt that could be serviced, `DMPG1 = DMPG2 = 0`
+//! (all data accesses internal) and the address below 0x8000. Inside a region none of
+//! these can change: the instructions that could (writes to latency registers, IRPTL,
+//! IMASK, ICNTL, the page registers, stack and loop instructions, RTI, I/O, system
+//! registers on the bus, `SWCOND`, IDLE) are not compiled; the region stops in front of
+//! them, or right after a CALL/RTS, and the interpreter takes over.
+//!
+//! Each instruction checks the cycle limit first and charges exactly what the
+//! interpreter charges: words, interlock stalls (from the same ready times), memory
+//! block and fetch conflicts (the cache is consulted through a helper), branch and
+//! short-loop refills.
+//!
+//! # Self-modifying code
+//!
+//! Every store into the 24-bit blocks (the only ones compiled code runs from) goes
+//! through [`Core::jit_invalidate`]: regions are registered per 64-word page of the
+//! code (and following word) they were built from and are discarded when such a page
+//! is written; a region that discards code stops after the storing instruction.
+
+mod emit;
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::ManuallyDrop;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
+use cranelift_codegen::{Context, ir, settings, settings::Configurable};
+use cranelift_frontend::FunctionBuilderContext;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module, default_libcall_names};
+
+use super::{Core, effects::EffReg};
+
+/// Addresses that can hold compiled code (the 24-bit internal blocks 0 and 1).
+pub(super) const JIT_WORDS: usize = 0x8000;
+/// Code invalidation granularity (words, log2).
+const PAGE_SHIFT: usize = 6;
+const PAGES: usize = JIT_WORDS >> PAGE_SHIFT;
+/// Entry visits before a region is compiled.
+const HOT: u8 = 3;
+/// Instructions per region.
+pub(super) const MAX_NODES: usize = 96;
+/// Discarded regions after which all code is dropped and memory reclaimed.
+const DEAD_LIMIT: usize = 4096;
+
+/// Exit code: stopped before the instruction at `pc` (no completed instruction left
+/// unprocessed).
+pub(super) const EXIT_STOP: u64 = 0;
+/// Exit code: the instruction at the address in the low 32 bits completed and set `pc`;
+/// the caller runs the polling-loop check for it.
+pub(super) const EXIT_AFTER: u64 = 1 << 32;
+
+/// Translator statistics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Regions compiled.
+    pub compiled: u64,
+    /// Calls into compiled code.
+    pub calls: u64,
+    /// Instructions executed by compiled code.
+    pub instructions: u64,
+    /// Regions discarded because the code under them changed.
+    pub invalidated: u64,
+    /// Times all compiled code was dropped.
+    pub resets: u64,
+    /// Bytes of native code generated.
+    pub code_bytes: u64,
+    /// Wall time spent compiling, in nanoseconds.
+    pub compile_ns: u64,
+    /// Instructions translated (an instruction in several regions counts in each).
+    pub translated: u64,
+}
+
+/// What a region is specialised on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Key {
+    pub pc: u32,
+    pub mstat: u16,
+    pub loop_end: u32,
+    pub loop_begin: u32,
+}
+
+/// Raw pointers compiled code needs besides the core.
+#[repr(C)]
+pub(super) struct Ctx {
+    pub mem: *mut u32,
+    pub stale: *mut bool,
+    pub poll: *const u8,
+}
+
+type RegionFn = unsafe extern "C" fn(*mut Core, *const Ctx, u64, u32) -> u64;
+
+/// How regions get compiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitConfig {
+    /// Entry visits before a region is compiled.
+    pub hot: u8,
+    /// Compile on the calling thread (deterministic: the region runs from the visit
+    /// that requested it). Otherwise a worker thread compiles and the interpreter runs
+    /// meanwhile; the results are identical either way, only the speed differs.
+    pub sync: bool,
+}
+
+impl Default for JitConfig {
+    fn default() -> Self {
+        Self {
+            hot: HOT,
+            sync: false,
+        }
+    }
+}
+
+struct Region {
+    /// The keys it is entered with, by entry index (the first is the one it was built
+    /// for).
+    keys: Vec<Key>,
+    f: RegionFn,
+    alive: bool,
+}
+
+/// Where a key enters compiled code.
+#[derive(Clone, Copy)]
+struct Entry {
+    rid: u32,
+    idx: u32,
+}
+
+/// Per-address cache of the last entry used there.
+#[derive(Clone, Copy)]
+struct Cached {
+    key: Key,
+    f: RegionFn,
+    rid: u32,
+    idx: u32,
+}
+
+/// A region on its way through the compiler.
+struct Pending {
+    key: Key,
+    built: emit::Built,
+    /// Versions of the pages it was built from, when it was built.
+    vers: Vec<(usize, u32)>,
+}
+
+struct Job {
+    id: u32,
+    func: ir::Function,
+}
+
+struct Done {
+    id: u32,
+    code: Option<(Vec<u8>, u64)>,
+}
+
+/// FNV-style hasher for region keys (the default SipHash shows up in profiles).
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn write_u16(&mut self, v: u16) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+}
+
+type KeyMap<V> = HashMap<Key, V, BuildHasherDefault<KeyHasher>>;
+
+/// Compiles functions on a worker thread.
+struct Worker {
+    tx: Sender<Job>,
+    rx: Receiver<Done>,
+}
+
+impl Worker {
+    fn new(isa: OwnedTargetIsa) -> Self {
+        let (tx, jobs) = channel::<Job>();
+        let (done, rx) = channel::<Done>();
+        std::thread::Builder::new()
+            .name("dsp-jit".into())
+            .spawn(move || {
+                let mut ctx = Context::new();
+                while let Ok(job) = jobs.recv() {
+                    let code = compile_bytes(&mut ctx, &*isa, job.func);
+                    if done.send(Done { id: job.id, code }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn the compiler thread");
+        Self { tx, rx }
+    }
+}
+
+/// Compiles `func` to position-independent bytes (regions have no relocations: helper
+/// addresses are constants) and their alignment.
+fn compile_bytes(
+    ctx: &mut Context,
+    isa: &dyn TargetIsa,
+    func: ir::Function,
+) -> Option<(Vec<u8>, u64)> {
+    ctx.clear();
+    ctx.func = func;
+    let code = ctx.compile(isa, &mut ControlPlane::default()).ok()?;
+    if !code.buffer.relocs().is_empty() {
+        return None;
+    }
+    let align = u64::from(code.buffer.min_alignment)
+        .max(u64::from(isa.function_alignment().minimum))
+        .max(isa.symbol_alignment());
+    Some((code.code_buffer().to_vec(), align))
+}
+
+/// Compiled code and its bookkeeping.
+struct State {
+    module: ManuallyDrop<JITModule>,
+    isa: OwnedTargetIsa,
+    /// For synchronous compilation.
+    ctx: Context,
+    fctx: FunctionBuilderContext,
+    worker: Option<Worker>,
+    regions: Vec<Region>,
+    map: KeyMap<Entry>,
+    /// Per address: the entry most recently used there.
+    entry: Box<[Option<Cached>]>,
+    heat: Box<[u8]>,
+    /// The instruction at this address can't start a region.
+    nojit: Box<[bool]>,
+    /// Per page: regions built from it, and a counter bumped on every write.
+    pages: Vec<Vec<u32>>,
+    page_ver: Box<[u32]>,
+    /// Keys being compiled, and the jobs by id.
+    queued: KeyMap<()>,
+    jobs: HashMap<u32, Pending>,
+    next_job: u32,
+    dead: usize,
+    names: u32,
+}
+
+impl State {
+    fn new(sync: bool) -> Self {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").expect("flag");
+        flags.set("use_colocated_libcalls", "false").expect("flag");
+        flags.set("is_pic", "false").expect("flag");
+        flags
+            .set(
+                "enable_verifier",
+                if cfg!(debug_assertions) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .expect("flag");
+        let isa = cranelift_native::builder()
+            .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
+            .finish(settings::Flags::new(flags))
+            .expect("ISA");
+        let module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
+        Self {
+            ctx: module.make_context(),
+            module: ManuallyDrop::new(module),
+            worker: (!sync).then(|| Worker::new(isa.clone())),
+            isa,
+            fctx: FunctionBuilderContext::new(),
+            regions: Vec::new(),
+            map: KeyMap::default(),
+            entry: vec![None; JIT_WORDS].into_boxed_slice(),
+            heat: vec![0; JIT_WORDS].into_boxed_slice(),
+            nojit: vec![false; JIT_WORDS].into_boxed_slice(),
+            pages: vec![Vec::new(); PAGES],
+            page_ver: vec![0; PAGES].into_boxed_slice(),
+            queued: KeyMap::default(),
+            jobs: HashMap::new(),
+            next_job: 0,
+            dead: 0,
+            names: 0,
+        }
+    }
+
+    /// Page `p` was written: discards the regions built from it; returns how many
+    /// were alive.
+    fn kill_page(&mut self, p: usize) -> usize {
+        self.page_ver[p] = self.page_ver[p].wrapping_add(1);
+        if self.pages[p].is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for id in std::mem::take(&mut self.pages[p]) {
+            let r = &mut self.regions[id as usize];
+            if r.alive {
+                r.alive = false;
+                for k in &r.keys {
+                    if self.map.get(k).is_some_and(|e| e.rid == id) {
+                        self.map.remove(k);
+                    }
+                }
+                self.dead += 1;
+                n += 1;
+            }
+        }
+        let lo = (p << PAGE_SHIFT).saturating_sub(1);
+        let hi = ((p + 1) << PAGE_SHIFT).min(JIT_WORDS);
+        for a in lo..hi {
+            self.nojit[a] = false;
+        }
+        n
+    }
+
+    /// The pages (and their versions) of the words in `covered`.
+    fn page_versions(&self, covered: &[u32]) -> Vec<(usize, u32)> {
+        let mut pages: Vec<usize> = covered
+            .iter()
+            .flat_map(|&a| [a as usize >> PAGE_SHIFT, (a as usize + 1) >> PAGE_SHIFT])
+            .filter(|&p| p < PAGES)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages.into_iter().map(|p| (p, self.page_ver[p])).collect()
+    }
+
+    /// Puts compiled bytes into executable memory and registers the region, unless
+    /// the code it was built from changed meanwhile.
+    fn install(&mut self, job: Pending, bytes: &[u8], align: u64, stats: &mut JitStats) -> bool {
+        self.unqueue(&job);
+        if job.vers.iter().any(|&(p, v)| self.page_ver[p] != v) || self.map.contains_key(&job.key) {
+            return false;
+        }
+        self.names += 1;
+        let name = format!("r{}", self.names);
+        let sig = region_signature(&*self.module);
+        let fid = self
+            .module
+            .declare_function(&name, Linkage::Local, &sig)
+            .expect("declare region");
+        self.module
+            .define_function_bytes(fid, align, bytes, &[])
+            .expect("define region");
+        self.module.finalize_definitions().expect("finalize region");
+        let code = self.module.get_finalized_function(fid);
+        // SAFETY: the bytes were compiled from a function with the signature of
+        // `RegionFn` (see `emit::build`) for this host.
+        let f = unsafe { std::mem::transmute::<*const u8, RegionFn>(code) };
+        stats.compiled += 1;
+        stats.code_bytes += bytes.len() as u64;
+        stats.translated += job.built.covered.len() as u64;
+        let id = u32::try_from(self.regions.len()).expect("region count");
+        let keys: Vec<Key> = job
+            .built
+            .entries
+            .iter()
+            .map(|&(pc, mstat)| Key {
+                pc,
+                mstat,
+                ..job.key
+            })
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            let idx = u32::try_from(i).expect("entry count");
+            if i == 0 || !self.map.contains_key(k) {
+                self.map.insert(*k, Entry { rid: id, idx });
+            }
+        }
+        self.regions.push(Region {
+            keys,
+            f,
+            alive: true,
+        });
+        for (p, _) in job.vers {
+            self.pages[p].push(id);
+        }
+        true
+    }
+
+    /// The keys a queued region will serve.
+    fn job_keys(job: &Pending) -> impl Iterator<Item = Key> + '_ {
+        job.built.entries.iter().map(|&(pc, mstat)| Key {
+            pc,
+            mstat,
+            ..job.key
+        })
+    }
+
+    fn unqueue(&mut self, job: &Pending) {
+        for k in Self::job_keys(job) {
+            self.queued.remove(&k);
+        }
+    }
+
+    /// Installs what the worker finished.
+    fn collect(&mut self, stats: &mut JitStats) {
+        let Some(w) = &self.worker else {
+            return;
+        };
+        let done: Vec<Done> = w.rx.try_iter().collect();
+        for d in done {
+            let Some(job) = self.jobs.remove(&d.id) else {
+                continue;
+            };
+            match d.code {
+                Some((bytes, align)) => {
+                    self.install(job, &bytes, align, stats);
+                }
+                None => {
+                    self.unqueue(&job);
+                    self.nojit[job.key.pc as usize] = true;
+                }
+            }
+        }
+    }
+}
+
+fn region_signature(m: &dyn Module) -> ir::Signature {
+    let ptr = m.target_config().pointer_type();
+    let mut sig = m.make_signature();
+    sig.params = vec![
+        ir::AbiParam::new(ptr),
+        ir::AbiParam::new(ptr),
+        ir::AbiParam::new(ir::types::I64),
+        ir::AbiParam::new(ir::types::I32),
+    ];
+    sig.returns = vec![ir::AbiParam::new(ir::types::I64)];
+    sig
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here.
+        let module = unsafe { ManuallyDrop::take(&mut self.module) };
+        // SAFETY: no function pointer into this module survives: regions are dropped
+        // with the state, and no compiled code is running (the state is only dropped
+        // through `&mut Core` outside of compiled code).
+        unsafe { module.free_memory() };
+    }
+}
+
+/// The translator attached to a core.
+pub(super) struct Jit {
+    on: bool,
+    cfg: JitConfig,
+    st: Option<Box<State>>,
+    stats: JitStats,
+}
+
+impl Default for Jit {
+    fn default() -> Self {
+        Self {
+            on: true,
+            cfg: JitConfig::default(),
+            st: None,
+            stats: JitStats::default(),
+        }
+    }
+}
+
+impl Clone for Jit {
+    /// A clone starts without compiled code.
+    fn clone(&self) -> Self {
+        Self {
+            on: self.on,
+            cfg: self.cfg,
+            st: None,
+            stats: JitStats::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Jit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jit")
+            .field("on", &self.on)
+            .field("cfg", &self.cfg)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the compiled code and the module's memory are owned by this value alone and
+// only used through `&mut Core`; nothing in it refers to thread-local state (the
+// worker thread only ever sees IR and returns bytes).
+unsafe impl Send for Jit {}
+
+impl Core {
+    /// Turns native-code translation in [`Core::run_fast`] on (the default) or off.
+    /// Results are identical either way; off is for diagnostics and as the oracle of
+    /// the translator's tests.
+    pub fn set_jit(&mut self, on: bool) {
+        self.jit.on = on;
+        if !on {
+            self.jit.st = None;
+        }
+    }
+
+    /// Sets how regions get compiled (drops the code compiled so far).
+    pub fn set_jit_config(&mut self, cfg: JitConfig) {
+        self.jit.cfg = cfg;
+        self.jit.st = None;
+    }
+
+    /// Whether the fast engine uses native-code translation.
+    #[must_use]
+    pub const fn jit_enabled(&self) -> bool {
+        self.jit.on
+    }
+
+    /// Translator statistics.
+    #[must_use]
+    pub const fn jit_stats(&self) -> JitStats {
+        self.jit.stats
+    }
+
+    /// Drops all compiled code (internal memory was replaced).
+    pub(super) fn jit_reset(&mut self) {
+        if self.jit.st.take().is_some() {
+            self.jit.stats.resets += 1;
+        }
+    }
+
+    /// Internal memory word `addr` changed: discards the code built from it. Returns
+    /// whether any region was discarded.
+    pub(super) fn jit_invalidate(&mut self, addr: usize) -> bool {
+        let Some(st) = self.jit.st.as_deref_mut() else {
+            return false;
+        };
+        if addr >= JIT_WORDS {
+            return false;
+        }
+        let n = st.kill_page(addr >> PAGE_SHIFT);
+        self.jit.stats.invalidated += n as u64;
+        n > 0
+    }
+
+    /// Runs compiled code from the current state if possible. `None`: not applicable,
+    /// interpret the next instruction. `Some(None)`: ran, nothing left to do.
+    /// `Some(Some(pc))`: ran; the instruction at `pc` completed last and the polling
+    /// check is due for it.
+    pub(super) fn jit_dispatch(&mut self, lim: u64) -> Option<Option<u32>> {
+        if !self.jit.on {
+            return None;
+        }
+        let pc = self.pc;
+        if pc as usize >= JIT_WORDS
+            || self.ds_left != 0
+            || !self.eff.is_empty()
+            || self.dmpg1 != 0
+            || self.dmpg2 != 0
+            || (self.irptl != 0 && self.irq_candidate().is_some())
+        {
+            return None;
+        }
+        let key = Key {
+            pc,
+            mstat: self.eff.get(EffReg::Mstat),
+            loop_end: self.loop_end,
+            loop_begin: self
+                .loop_sp
+                .checked_sub(1)
+                .map_or(0, |k| self.loops[k].begin),
+        };
+        let (f, idx) = self.jit_lookup(key)?;
+        let ctx = Ctx {
+            mem: self.mem.as_mut_ptr(),
+            stale: self.stale.as_mut_ptr(),
+            poll: self.fast.poll.as_ptr(),
+        };
+        let before = self.stats.instructions;
+        self.jit.stats.calls += 1;
+        // SAFETY: `f` was compiled for this core layout; it accesses the core only through
+        // the pointer and the helpers, and `ctx` points into buffers the core owns that
+        // are neither moved nor resized while it runs.
+        let r = unsafe { f(std::ptr::from_mut(self), &raw const ctx, lim, idx) };
+        self.jit.stats.instructions += self.stats.instructions - before;
+        Some((r & EXIT_AFTER != 0).then_some(r as u32))
+    }
+
+    fn jit_lookup(&mut self, key: Key) -> Option<(RegionFn, u32)> {
+        let pc = key.pc as usize;
+        if let Some(st) = self.jit.st.as_deref() {
+            if st.nojit[pc] {
+                return None;
+            }
+            if let Some(c) = st.entry[pc]
+                && c.key == key
+                && st.regions[c.rid as usize].alive
+            {
+                return Some((c.f, c.idx));
+            }
+        }
+        self.jit_lookup_slow(key)
+    }
+
+    #[cold]
+    fn jit_lookup_slow(&mut self, key: Key) -> Option<(RegionFn, u32)> {
+        let pc = key.pc as usize;
+        let mut st = match self.jit.st.take() {
+            Some(st) if st.dead < DEAD_LIMIT => st,
+            Some(_) => {
+                self.jit.stats.resets += 1;
+                Box::new(State::new(self.jit.cfg.sync))
+            }
+            None => Box::new(State::new(self.jit.cfg.sync)),
+        };
+        st.collect(&mut self.jit.stats);
+        let found = (|| {
+            if let Some(e) = st.map.get(&key).copied() {
+                let f = st.regions[e.rid as usize].f;
+                st.entry[pc] = Some(Cached {
+                    key,
+                    f,
+                    rid: e.rid,
+                    idx: e.idx,
+                });
+                return Some((f, e.idx));
+            }
+            if st.nojit[pc] || st.queued.contains_key(&key) {
+                return None;
+            }
+            st.heat[pc] = st.heat[pc].saturating_add(1);
+            if st.heat[pc] < self.jit.cfg.hot {
+                return None;
+            }
+            st.heat[pc] = 0;
+            let t0 = Instant::now();
+            self.request(&mut st, key);
+            self.jit.stats.compile_ns += u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+            let e = st.map.get(&key).copied()?;
+            Some((st.regions[e.rid as usize].f, e.idx))
+        })();
+        self.jit.st = Some(st);
+        found
+    }
+
+    /// Builds the region for `key` and compiles it (or hands it to the worker).
+    fn request(&mut self, st: &mut State, key: Key) {
+        let mut func = ir::Function::with_name_signature(
+            ir::UserFuncName::default(),
+            region_signature(&*st.module),
+        );
+        let cfg = st.module.target_config();
+        let (map, queued) = (&st.map, &st.queued);
+        let elsewhere = |k: Key| map.contains_key(&k) || queued.contains_key(&k);
+        let Some(built) = emit::build(self, &mut func, &mut st.fctx, key, cfg, &elsewhere) else {
+            st.nojit[key.pc as usize] = true;
+            return;
+        };
+        let job = Pending {
+            key,
+            vers: st.page_versions(&built.covered),
+            built,
+        };
+        if let Some(w) = &st.worker {
+            let id = st.next_job;
+            st.next_job = st.next_job.wrapping_add(1);
+            if w.tx.send(Job { id, func }).is_ok() {
+                for k in State::job_keys(&job) {
+                    st.queued.insert(k, ());
+                }
+                st.jobs.insert(id, job);
+            } else {
+                // The compiler thread is gone (it panicked): stop translating.
+                self.jit.on = false;
+            }
+            return;
+        }
+        let isa = st.isa.clone();
+        let Some((bytes, align)) = compile_bytes(&mut st.ctx, &*isa, func) else {
+            st.nojit[key.pc as usize] = true;
+            return;
+        };
+        st.install(job, &bytes, align, &mut self.jit.stats);
+    }
+}

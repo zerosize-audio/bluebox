@@ -367,7 +367,7 @@ impl Core {
         }
     }
 
-    fn store_internal(&mut self, addr: u32, w: u32) {
+    pub(super) fn store_internal(&mut self, addr: u32, w: u32) {
         let a = addr as usize;
         if self.mem[a] != w {
             self.mem[a] = w;
@@ -378,6 +378,7 @@ impl Core {
             }
             if addr < DM16_BASE {
                 self.fast.invalidate(a);
+                self.jit_invalidate(a);
             }
         }
     }

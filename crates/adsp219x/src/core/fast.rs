@@ -56,23 +56,29 @@ const POLL_SPAN: u32 = 16;
 
 /// Per-address classification of polling-loop heads.
 const POLL_UNKNOWN: u8 = 0;
-const POLL_NO: u8 = 1;
+pub(super) const POLL_NO: u8 = 1;
 const POLL_YES: u8 = 2;
+/// [`FastState::watch_head`] when no pass is watched.
+pub(super) const NO_WATCH: u32 = u32::MAX;
 
 /// Fast-execution state kept in the core (not part of the architectural state).
 #[derive(Debug, Clone)]
 pub(super) struct FastState {
     /// Polling-loop classification of each loop head, keyed by address.
-    poll: Box<[u8]>,
-    /// The loop head of the pass being watched and the state at its start.
-    watch: Option<(u32, PollSnap)>,
+    pub(super) poll: Box<[u8]>,
+    /// The loop head of the pass being watched ([`NO_WATCH`] if none); compiled code
+    /// clears it directly.
+    pub(super) watch_head: u32,
+    /// The state at the start of the watched pass (meaningful while `watch_head` is set).
+    watch_snap: Option<PollSnap>,
 }
 
 impl Default for FastState {
     fn default() -> Self {
         Self {
             poll: vec![POLL_UNKNOWN; INTERNAL_WORDS].into_boxed_slice(),
-            watch: None,
+            watch_head: NO_WATCH,
+            watch_snap: None,
         }
     }
 }
@@ -297,7 +303,7 @@ impl Core {
             self.bubbles = 0;
             self.cycle += 1 + u64::from(IDLE_WAKE_BUBBLES);
             self.irq_ok_at = self.cycle + 1;
-            self.fast.watch = None;
+            self.fast.watch_head = NO_WATCH;
         }
         while self.cycle < lim {
             let now = self.cycle;
@@ -315,10 +321,20 @@ impl Core {
                 self.bubbles = 0;
                 self.cycle = now + 1 + u64::from(BRANCH_BUBBLES);
                 self.irq_ok_at = self.cycle + 1;
-                self.fast.watch = None;
+                self.fast.watch_head = NO_WATCH;
                 continue;
             }
             let pc = self.pc;
+            // Compiled code, where it applies (it stops wherever the interpreter has to
+            // take over, with the same state the interpreter would have reached).
+            if let Some(after) = self.jit_dispatch(lim) {
+                if let Some(last) = after
+                    && self.poll_after(last, lim)
+                {
+                    return FastExit::Polling;
+                }
+                continue;
+            }
             let instr = if (pc as usize) < INTERNAL_WORDS {
                 self.instr_at(pc as usize)
             } else {
@@ -351,6 +367,7 @@ impl Core {
             self.acc_n = 0;
             self.stats.instructions += 1;
             tap.cycle = now;
+            let instr = self.hooked(pc, instr);
             let flow = self.execute(instr, pc, &mut tap);
             if words == 2 {
                 self.stats.two_cycle_stalls += 1;
@@ -406,38 +423,50 @@ impl Core {
                 let (bits, l) = tap.bus.fast_sync();
                 self.raise_irq(bits);
                 lim = lim.min(l);
-                self.fast.watch = None;
+                self.fast.watch_head = NO_WATCH;
             }
             if matches!(flow, Flow::Idle) {
                 self.idle = true;
                 return FastExit::Idle;
             }
-            // Polling loops: a short backward transfer to a side-effect-free body,
-            // arriving at its head twice with nothing changed.
-            let next = self.pc;
-            if next <= pc
-                && pc - next < POLL_SPAN
-                && self.ds_left == 0
-                && (pc as usize) < INTERNAL_WORDS
-            {
-                let snap = if self.classify_poll(next, pc) {
-                    self.poll_snap()
-                } else {
-                    None
-                };
-                match (self.fast.watch.take(), snap) {
-                    (Some((head, old)), Some(new)) if head == next && old == new => {
-                        if lim != u64::MAX {
-                            self.idle_until(lim);
-                            return FastExit::Polling;
-                        }
-                    }
-                    (_, Some(new)) => self.fast.watch = Some((next, new)),
-                    (_, None) => {}
-                }
+            if self.poll_after(pc, lim) {
+                return FastExit::Polling;
             }
         }
         FastExit::Limit
+    }
+
+    /// Polling loops, after the instruction at `pc` completed: a short backward transfer
+    /// to a side-effect-free body, arriving at its head twice with nothing changed.
+    /// Returns whether the run ends here (the cycle counter then is at `lim`).
+    pub(super) fn poll_after(&mut self, pc: u32, lim: u64) -> bool {
+        let next = self.pc;
+        if next <= pc
+            && pc - next < POLL_SPAN
+            && self.ds_left == 0
+            && (pc as usize) < INTERNAL_WORDS
+        {
+            let snap = if self.classify_poll(next, pc) {
+                self.poll_snap()
+            } else {
+                None
+            };
+            let prev = std::mem::replace(&mut self.fast.watch_head, NO_WATCH);
+            match snap {
+                Some(new) if prev == next && self.fast.watch_snap.as_ref() == Some(&new) => {
+                    if lim != u64::MAX {
+                        self.idle_until(lim);
+                        return true;
+                    }
+                }
+                Some(new) => {
+                    self.fast.watch_head = next;
+                    self.fast.watch_snap = Some(new);
+                }
+                None => {}
+            }
+        }
+        false
     }
 
     /// The effective `MSTAT` bits that select register banks and modes (for callers that
