@@ -329,7 +329,7 @@ fn output_is_smooth_in_the_thermal_voltage() {
                     wave_select: Signal::Const(1.8),
                     pulse_width_a: Signal::Const(1.25),
                     balance: Signal::Const(2.0),
-                    frequency: Signal::Const(3.5),
+                    frequency: Signal::Const(-2.9),
                     gain: Signal::Const(3.5),
                     ..CvInputs::stock()
                 },

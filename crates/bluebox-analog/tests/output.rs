@@ -112,7 +112,7 @@ fn quiet_input<'a>() -> VoiceInputs<'a> {
             pulse_width_a: Signal::Const(-1.0),
             pulse_width_b: Signal::Const(-1.0),
             balance: Signal::Const(-5.0),
-            frequency: Signal::Const(4.0),
+            frequency: Signal::Const(-3.4),
             gain: Signal::Const(4.5),
             ..CvInputs::stock()
         },
@@ -197,7 +197,8 @@ fn same_seed_is_bit_identical_and_seeds_differ() {
         c.2 * 1e9
     );
     assert!((a.1 / c.1 - 1.0).abs() > 1e-3);
-    // Units spread like the data sheet: f(0 V) at 20 °C within 500..980 Hz.
+    // Units spread like the data sheet: f(0 V) at 20 °C within 500..980 Hz, read as the
+    // −3 dB point of the four-pole response (0.435 × the pole frequency).
     let f0: Vec<f64> = (0..24)
         .map(|seed| {
             let mut v = Voice::new(VoiceParams {
@@ -213,7 +214,7 @@ fn same_seed_is_bit_identical_and_seeds_differ() {
                 &mut VoiceOutput::default(),
                 None,
             );
-            v.filter().cutoff_hz()
+            0.435 * v.filter().cutoff_hz()
         })
         .collect();
     let (lo, hi) = f0

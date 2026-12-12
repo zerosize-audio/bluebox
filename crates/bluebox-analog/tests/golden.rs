@@ -127,7 +127,7 @@ fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
                 cv[1].push(0.4f64.mul_add(lfo, 2.4));
                 cv[2].push(1.8 - droop);
                 cv[3].push(2.0 + droop);
-                cv[4].push(1.2f64.mul_add(lfo, 2.5));
+                cv[4].push((-1.2f64).mul_add(lfo, -1.9));
                 cv[5].push(seg.resonance + droop);
                 cv[6].push(gain - droop);
                 cv[7].push(1.0 + droop);
@@ -189,6 +189,12 @@ fn reference_quiet_voice_run_is_bit_exact() {
 /// edge, smoothed junction depletion law, exact free-run charge balance). The earlier
 /// numerics (commit c194e09) were off the converged reset by up to −8 dBFS at 30 Hz and
 /// −30 dBFS at 440 Hz.
-const GOLDEN: u64 = 0x9221_f138_84d8_97f0;
+///
+/// Re-recorded after the filter rework: the FREQ pin's sense is inverted (a higher
+/// voltage lowers the cutoff, as the factory calibration requires; the stimulus's
+/// frequency CV was mirrored so the sweep covers the same cutoffs), the expo reference
+/// was refitted to the calibration targets, and the resonance pair now amplifies output
+/// minus input (DC-free loop, so the filter self-oscillates with pin-15 DC).
+const GOLDEN: u64 = 0x8efa_7ced_87bd_f189;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xc8cf_4bdb_2c71_467a;
+const GOLDEN_QUIET: u64 = 0x418b_647d_2967_b774;

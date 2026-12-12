@@ -125,7 +125,8 @@ impl Stimulus {
             let t = t0 + i as f64 / self.fs;
             // Sample-and-hold droop: a 1 mV sawtooth at 37 Hz on every pin.
             let droop = d * 1e-3 * (t * 37.0).fract();
-            let sweep = 1.5f64.mul_add((std::f64::consts::TAU * 0.5 * t).sin(), 2.5);
+            // Filter sweep ≈ 3 kHz … 50 kHz (a higher FREQ voltage lowers the cutoff).
+            let sweep = (-1.5f64).mul_add((std::f64::consts::TAU * 0.5 * t).sin(), -1.9);
             self.cv[0].push(v_ws - droop);
             self.cv[1].push(2.4 - droop);
             self.cv[2].push(1.8 + droop);
