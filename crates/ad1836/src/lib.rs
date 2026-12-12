@@ -76,8 +76,10 @@
 //!     full scale), −60 dB minimum, cleared detector reads −60 dB.
 //! 13. **ADC2 PGA** (`analog`): gain applies only when ADC Control 3 routes ADC2
 //!     through the PGA; single-ended inputs share the differential full scale.
-//! 14. **Overload** (`analog`): the modulator input clips at ±full scale; the decimated
-//!     word saturates at 24 bits.
+//! 14. **Overload** (`analog`, `dsp::clip`): the modulator input clips at ±full scale;
+//!     the 8·fs stream's clip is anti-aliased (first-order ADAA on the clip's residual,
+//!     standing in for the 64·fs modulator; samples inside full scale pass bit-exactly);
+//!     the decimated word saturates at 24 bits.
 //! 15. **De-emphasis** (`dsp::iir`): a first-order minimax fit per setting (≤0.093 dB
 //!     error), designed for the setting's nominal rate.
 //! 16. **Power-down and reset**: power-down bits zero the digital signal while the
