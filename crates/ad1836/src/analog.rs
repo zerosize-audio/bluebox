@@ -5,7 +5,7 @@
 use std::f64::consts::SQRT_2;
 
 use crate::dsp::iir::{deemphasis_filter, high_pass};
-use crate::dsp::{Decimator, FirstOrder, Gaussian, Interpolator, Oversampling};
+use crate::dsp::{Clipper, Decimator, FirstOrder, Gaussian, Interpolator, Oversampling};
 use crate::regs::{Adc2Input, Deemphasis, Registers};
 
 /// Analog parameters of the converters. [`AnalogParams::typical`] (the default) uses
@@ -236,6 +236,7 @@ impl DacPath {
 #[derive(Debug, Clone)]
 pub(crate) struct AdcPath {
     dec: Vec<Decimator>,
+    clip: [Clipper; 4],
     hpf: [FirstOrder; 4],
     hpf_on: bool,
     noise: Vec<Gaussian>,
@@ -262,6 +263,7 @@ impl AdcPath {
     pub(crate) fn new(os: Oversampling, seed: u64) -> Self {
         Self {
             dec: (0..4).map(|_| Decimator::new(os)).collect(),
+            clip: [Clipper::new(); 4],
             hpf: [high_pass(); 4],
             hpf_on: false,
             noise: (0..4u64)
@@ -331,7 +333,8 @@ impl AdcPath {
     // on ADC2 only and only when ADC Control 3 routes it through the MUX/PGA; a
     // single-ended MUX input has the same full scale (relative to VREF) as a
     // differential one. The modulator overloads at full scale, so the oversampled input
-    // is clipped to ±1 before decimation and the decimated word saturates at 24 bits.
+    // is clipped to ±1 before decimation (anti-aliased, see `dsp::clip`; untouched while
+    // inside full scale) and the decimated word saturates at 24 bits.
     // The peak detectors see the decimated word before the high-pass filter (which
     // "does not remove these offsets from the peak level measurement").
     #[allow(clippy::needless_range_loop)]
@@ -358,7 +361,7 @@ impl AdcPath {
                     v += sigma * self.noise[ch].sample();
                 }
                 let x = v / fs_peak;
-                let x = (x + k3 * x * x * x).clamp(-1.0, 1.0);
+                let x = self.clip[ch].process(x + k3 * x * x * x);
                 if let Some(o) = self.dec[ch].push(x) {
                     y[ch] = o;
                 }

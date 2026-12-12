@@ -11,7 +11,7 @@
 use std::f64::consts::{PI, SQRT_2};
 
 use ad1836::analog::{unit_to_word, word_to_unit};
-use ad1836::dsp::{FilterKind, Oversampling};
+use ad1836::dsp::{Clipper, Decimator, FilterKind, Oversampling};
 use ad1836::{Ad1836, AnalogIn, AnalogParams, Config, Reg};
 
 const FS: f64 = 48_000.0;
@@ -166,6 +166,105 @@ fn adc_full_scale_and_clipping() {
             );
         }
     }
+}
+
+/// ADC1 left words for `input` (fractions of full scale at 8·fs) through an ideal X8
+/// codec.
+fn adc_words_x8(input: &[f64]) -> Vec<i32> {
+    let p = AnalogParams::ideal();
+    let fs_v = p.adc_full_scale_peak();
+    let mut c = codec(p, Oversampling::X8);
+    c.adc_in(input.iter().map(|&x| AnalogIn {
+        adc1: [x * fs_v, 0.0],
+        ..AnalogIn::default()
+    }));
+    (0..input.len() / 8).map(|_| c.adc_frame()[0]).collect()
+}
+
+/// A sine of `amp` (fraction of full scale) at `f`, at 8·fs.
+fn sine_x8(amp: f64, f: f64, n48: usize) -> Vec<f64> {
+    (0..8 * n48)
+        .map(|n| amp * (2.0 * PI * f * n as f64 / (8.0 * FS)).sin())
+        .collect()
+}
+
+/// Power off the in-band harmonics of `f0` (odd ones up to 20 kHz) and DC, relative
+/// to the fundamental, dB: the folded products of an overload. `y` spans a whole
+/// number of periods of `f0`.
+fn off_harmonic_db(y: &[f64], f0: f64) -> f64 {
+    let n = y.len() as f64;
+    let total: f64 = y.iter().map(|v| v * v).sum();
+    let mean = y.iter().sum::<f64>() / n;
+    let mut fitted = mean * mean * n;
+    let mut fund = 0.0;
+    let mut k = 1u32;
+    while f64::from(k) * f0 < 20_000.0 {
+        let (mut c, mut s) = (0.0, 0.0);
+        for (i, v) in y.iter().enumerate() {
+            let ph = 2.0 * PI * f0 * f64::from(k) * i as f64 / FS;
+            c += v * ph.cos();
+            s += v * ph.sin();
+        }
+        let a2 = (c * c + s * s) * 4.0 / (n * n);
+        fitted += a2 * n / 2.0;
+        if k == 1 {
+            fund = a2 / 2.0;
+        }
+        k += 2;
+    }
+    10.0 * (((total - fitted) / n).max(1e-30) / fund).log10()
+}
+
+/// Inside full scale the overload limiter leaves the stream untouched: the words are
+/// those of the plain decimation filter, bit for bit.
+#[test]
+fn adc_inside_full_scale_is_bit_identical_to_plain_decimation() {
+    let n48 = 4800;
+    let x: Vec<f64> = (0..8 * n48)
+        .map(|n| {
+            let t = f64::from(n) / (8.0 * FS);
+            0.6 * (2.0 * PI * 997.0 * t).sin() + 0.399_999 * (2.0 * PI * 13_001.0 * t).sin()
+        })
+        .collect();
+    assert!(x.iter().all(|v| v.abs() <= 1.0));
+    let got = adc_words_x8(&x);
+    let mut dec = Decimator::new(Oversampling::X8);
+    let want: Vec<i32> = x
+        .iter()
+        .filter_map(|&v| dec.push(v))
+        .map(unit_to_word)
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A sine 3 dB over full scale into the modulator's limit and the X8 decimation
+/// filter: the clip's harmonics above 4·fs no longer fold into the audio band as they
+/// did with a plain clip of the 8·fs stream (−75 dBc here, −105 dBc with the limiter; a
+/// clip at the 64·fs modulator rate gives −117 dBc at 2.5 kHz and −111 dBc at 4.2 kHz). The sine's odd harmonics are in the pass band (3.7, 11.1,
+/// 18.5 kHz) or in the stop band (25.9 kHz on), and 37 periods span 480 samples, so
+/// whatever is off them is folded. (The codec's own output then also saturates at the
+/// 24-bit word, as the decimated waveform overshoots full scale.)
+#[test]
+fn adc_overload_does_not_fold_the_clip_harmonics() {
+    let f0 = 3_700.0;
+    let n48 = 480 * 40;
+    let skip = 480;
+    let x = sine_x8(10f64.powf(3.0 / 20.0), f0, n48 + skip);
+    let run = |f: &mut dyn FnMut(f64) -> f64| {
+        let mut dec = Decimator::new(Oversampling::X8);
+        let y: Vec<f64> = x
+            .iter()
+            .filter_map(|&v| dec.push(f(v)))
+            .skip(skip)
+            .collect();
+        off_harmonic_db(&y, f0)
+    };
+    let mut clip = Clipper::new();
+    let soft = run(&mut |v| clip.process(v));
+    let plain = run(&mut |v| v.clamp(-1.0, 1.0));
+    eprintln!("off-harmonic power: {soft:.1} dBc (plain clip at 8·fs {plain:.1} dBc)");
+    assert!(soft < -100.0, "{soft:.1} dBc");
+    assert!(soft < plain - 25.0);
 }
 
 #[test]
