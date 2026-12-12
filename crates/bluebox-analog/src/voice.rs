@@ -1,0 +1,575 @@
+//! One analog voice: the voice chip (two waveform converters, wave select, balance
+//! mixer, VCF, VCA, pan) with the external parts the instrument hangs on it, and the I/V
+//! return path to the codec.
+
+use crate::cv::{CvPin, CvPins};
+use crate::dco::{ConverterEvent, ConverterParams, Moments, WaveConverter};
+use crate::filter::{Filter, FilterParams};
+use crate::output::{OutputParams, OutputStage};
+use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
+use crate::rng::Rng;
+use crate::signal::VoiceInputs;
+use crate::tolerance::{Draw, Tolerances};
+use crate::vca::{Vca, VcaParams};
+
+/// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
+pub const DEFAULT_SAMPLE_RATE: f64 = 384_000.0;
+
+/// Supply rails seen by a voice, V.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Supplies {
+    /// Chip positive supply (+12 V regulator).
+    pub vcc: f64,
+    /// Chip and op-amp negative supply (−5 V charge pump).
+    pub vee: f64,
+    /// +5 V analog rail (op-amps, comparator reference, pulse-width B tie).
+    pub v5a: f64,
+    /// Op-amp bias = codec reference (FILTR).
+    pub v_bias: f64,
+}
+
+impl Supplies {
+    /// Nominal rails.
+    pub const NOMINAL: Self = Self {
+        vcc: 12.0,
+        vee: -5.0,
+        v5a: 5.0,
+        v_bias: 2.25,
+    };
+
+    /// Draws a board's rails: LM2940-12 (±3 %), 7805 (±4 %), LM2662 charge pump
+    /// (≈ −(5 V − drop)), AD1836 reference.
+    #[must_use]
+    pub fn draw(d: &mut Draw) -> Self {
+        Self {
+            vcc: d.supply(12.0, 0.03),
+            vee: d.supply(-4.9, 0.02),
+            v5a: d.supply(5.0, 0.04),
+            v_bias: d.supply(2.25, 0.02),
+        }
+    }
+}
+
+/// Self-heating of the voice chip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thermal {
+    /// Model the chip's junction temperature rise.
+    pub enabled: bool,
+    /// Junction-to-ambient thermal resistance (SOIC-28 wide on FR-4), K/W.
+    pub theta_ja: f64,
+    /// Thermal time constant of chip plus surrounding board, s.
+    pub tau_s: f64,
+    /// Dissipation (15 mA from +12 V, 12 mA from −5 V typical), W.
+    pub power_w: f64,
+    /// Start at thermal equilibrium instead of cold (power-on drift).
+    pub start_warm: bool,
+}
+
+impl Default for Thermal {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // ASSUMPTION: θJA 60 K/W and a 60 s time constant (package + local copper).
+            theta_ja: 60.0,
+            tau_s: 60.0,
+            power_w: 0.24,
+            start_warm: true,
+        }
+    }
+}
+
+impl Thermal {
+    /// No self-heating: the chip sits at ambient.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Construction parameters of a voice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceParams {
+    /// Seed for component tolerances and noise.
+    pub seed: u64,
+    /// Ambient temperature, °C.
+    pub temperature_c: f64,
+    /// Tolerance scaling.
+    pub tolerances: Tolerances,
+    /// Internal (oversampled) sample rate, Hz.
+    pub sample_rate_hz: f64,
+    /// Enable all noise sources.
+    pub noise: bool,
+    /// Chip self-heating.
+    pub thermal: Thermal,
+}
+
+impl Default for VoiceParams {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            temperature_c: 25.0,
+            tolerances: Tolerances::typical(),
+            sample_rate_hz: DEFAULT_SAMPLE_RATE,
+            noise: true,
+            thermal: Thermal::default(),
+        }
+    }
+}
+
+/// On-chip mixer: wave select (four-level), balance VCA and their feedthroughs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixerParams {
+    /// Wave-select thresholds: A turns off (rising from "A and B"), B turns off, A turns
+    /// on again (CEM3396: −0.30, +1.3, +2.6 V typ).
+    pub thresholds: [f64; 3],
+    /// Transition width of the select comparators, V.
+    pub select_width: f64,
+    /// DC feedthrough of the slope switches (normalised; −30 dB typ, −15 dB max).
+    pub select_ft: [f64; 2],
+    /// Balance offset, V, and slope in units of V_T at 20 °C per volt.
+    pub bal_offset: f64,
+    /// See `bal_offset`.
+    pub bal_slope: f64,
+    /// Balance control feedthrough (normalised; −30 dB typ).
+    pub bal_ft: f64,
+    /// Pulse amplitude relative to the slope maximum, converters A and B.
+    pub pulse_gain: [f64; 2],
+}
+
+impl MixerParams {
+    fn draw(d: &mut Draw) -> Self {
+        let vt0 = thermal_voltage(T_REF_CURTIS);
+        Self {
+            thresholds: [
+                -0.30 + d.offset(0.075, Some(0.15)),
+                1.30 + d.offset(0.1, Some(0.2)),
+                2.60 + d.offset(0.2, Some(0.4)),
+            ],
+            select_width: 0.02,
+            select_ft: [d.signed_typ(0.03, 0.18), d.signed_typ(0.03, 0.18)],
+            bal_offset: d.offset(0.03, None),
+            // 80 dB at ±2 V: ln(10⁴)/2 V per volt.
+            bal_slope: 10_000f64.ln() / 2.0 * vt0,
+            bal_ft: d.signed_typ(0.03, 0.18),
+            // ASSUMPTION: pulse and slope full-scale amplitudes equal (not specified).
+            pulse_gain: [d.relative(1.0, 0.02, None), d.relative(1.0, 0.02, None)],
+        }
+    }
+}
+
+/// All drawn parameters of a voice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceComponents {
+    /// Supply rails.
+    pub supplies: Supplies,
+    /// Converter A and its timing network.
+    pub converter_a: ConverterParams,
+    /// Converter B's comparator offset and shaper (its CT pin is grounded).
+    pub converter_b: ConverterParams,
+    /// Mixer.
+    pub mixer: MixerParams,
+    /// Filter.
+    pub filter: FilterParams,
+    /// VCA.
+    pub vca: VcaParams,
+    /// Return path.
+    pub output: OutputParams,
+    /// Control pins.
+    pub pins: CvPins,
+}
+
+impl VoiceComponents {
+    /// Draws all components from the seed's component stream with `supplies`.
+    #[must_use]
+    pub fn draw(seed: u64, tol: Tolerances, supplies: Supplies) -> Self {
+        let mut d = Draw::new(Rng::stream(seed, "components"), tol);
+        Self {
+            supplies,
+            converter_a: ConverterParams::draw(&mut d, supplies.vcc),
+            converter_b: ConverterParams::draw(&mut d, supplies.vcc),
+            mixer: MixerParams::draw(&mut d),
+            filter: FilterParams::draw(&mut d, supplies.vcc, supplies.vee),
+            vca: VcaParams::draw(&mut d),
+            output: OutputParams::draw(&mut d, supplies.v_bias, supplies.v5a, supplies.vee),
+            pins: CvPins::draw(&mut d, supplies.vcc, supplies.vee),
+        }
+    }
+}
+
+/// Per-sample outputs of a block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceOutput {
+    /// Differential voltage at the codec's ADC1 input for this channel, V.
+    pub adc1: Vec<f64>,
+    /// I/V converter output (comparator input), V.
+    pub iv_out: Vec<f64>,
+}
+
+/// Optional internal signals for inspection.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Probes {
+    /// Timing-capacitor voltage at the end of each sample, V.
+    pub ct: Vec<f64>,
+    /// Normalised mixer output (band-limited), before the pin-15 network.
+    pub mix: Vec<f64>,
+    /// Pin-15 voltage, V.
+    pub pin15: Vec<f64>,
+    /// Filter-output pin voltage, V.
+    pub vcf_out: Vec<f64>,
+    /// VCA output current (pin 26), A.
+    pub vca_out: Vec<f64>,
+}
+
+impl Probes {
+    fn clear(&mut self) {
+        self.ct.clear();
+        self.mix.clear();
+        self.pin15.clear();
+        self.vcf_out.clear();
+        self.vca_out.clear();
+    }
+}
+
+/// One voice chip with its external circuit.
+#[derive(Debug, Clone)]
+pub struct Voice {
+    comp: VoiceComponents,
+    params: VoiceParams,
+    fs: f64,
+    h: f64,
+    sample: u64,
+    t_ambient: f64,
+    t_chip: f64,
+    conv_a: WaveConverter,
+    filter: Filter,
+    vca: Vca,
+    out: OutputStage,
+    pins: CvPins,
+    four_pole: bool,
+    m_prev: f64,
+    rng_dco: Rng,
+    rng_vcf: Rng,
+    sigma_pin15: f64,
+    events: Vec<(f64, ConverterEvent)>,
+    last_cv: [f64; 11],
+    vt: f64,
+}
+
+impl Voice {
+    /// Builds a voice with its own drawn supplies.
+    #[must_use]
+    pub fn new(params: VoiceParams) -> Self {
+        let mut d = Draw::new(Rng::stream(params.seed, "supplies"), params.tolerances);
+        let supplies = Supplies::draw(&mut d);
+        Self::with_supplies(params, supplies)
+    }
+
+    /// Builds a voice on given supply rails (a board shares them between voices).
+    #[must_use]
+    pub fn with_supplies(params: VoiceParams, supplies: Supplies) -> Self {
+        let comp = VoiceComponents::draw(params.seed, params.tolerances, supplies);
+        Self::from_components(params, comp)
+    }
+
+    /// Builds a voice from explicit components.
+    #[must_use]
+    pub fn from_components(params: VoiceParams, comp: VoiceComponents) -> Self {
+        let fs = params.sample_rate_hz;
+        let t_ambient = kelvin(params.temperature_c);
+        let th = params.thermal;
+        let t_chip = if th.enabled && th.start_warm {
+            t_ambient + th.power_w * th.theta_ja
+        } else {
+            t_ambient
+        };
+        let noise_seed = params.noise.then_some(params.seed);
+        let mut pins = comp.pins.clone();
+        pins.set_temperature(t_chip);
+        let mut v = Self {
+            conv_a: WaveConverter::new(comp.converter_a, t_ambient),
+            filter: Filter::new(comp.filter, fs, t_chip, t_ambient, params.noise),
+            vca: Vca::new(comp.vca, fs, t_chip, params.noise),
+            out: OutputStage::new(comp.output, fs, t_ambient, noise_seed),
+            pins,
+            comp,
+            params,
+            fs,
+            h: 1.0 / fs,
+            sample: 0,
+            t_ambient,
+            t_chip,
+            four_pole: false,
+            m_prev: 0.0,
+            rng_dco: Rng::stream(params.seed, "noise.dco"),
+            rng_vcf: Rng::stream(params.seed, "noise.vcf"),
+            sigma_pin15: 0.0,
+            events: Vec::with_capacity(8),
+            last_cv: [0.0; 11],
+            vt: thermal_voltage(t_chip),
+        };
+        v.sigma_pin15 = if params.noise {
+            sample_sigma(v.filter.pin15_noise_psd(), fs)
+        } else {
+            0.0
+        };
+        v
+    }
+
+    /// Drawn components.
+    #[must_use]
+    pub const fn components(&self) -> &VoiceComponents {
+        &self.comp
+    }
+
+    /// Construction parameters.
+    #[must_use]
+    pub const fn params(&self) -> &VoiceParams {
+        &self.params
+    }
+
+    /// Internal sample rate, Hz.
+    #[must_use]
+    pub const fn sample_rate(&self) -> f64 {
+        self.fs
+    }
+
+    /// Time at the start of the next block, s.
+    #[must_use]
+    pub fn time(&self) -> f64 {
+        self.sample as f64 * self.h
+    }
+
+    /// Samples processed so far.
+    #[must_use]
+    pub const fn sample_index(&self) -> u64 {
+        self.sample
+    }
+
+    /// Chip junction temperature, °C.
+    #[must_use]
+    pub fn chip_temperature_c(&self) -> f64 {
+        self.t_chip - crate::physics::ZERO_CELSIUS
+    }
+
+    /// Changes the ambient temperature (°C). External parts follow at once; the chip
+    /// follows with its thermal time constant if self-heating is enabled.
+    pub fn set_ambient_temperature(&mut self, t_c: f64) {
+        self.t_ambient = kelvin(t_c);
+        self.conv_a.set_temperature(self.t_ambient);
+        if !self.params.thermal.enabled {
+            self.t_chip = self.t_ambient;
+        }
+        self.apply_chip_temperature();
+    }
+
+    fn apply_chip_temperature(&mut self) {
+        self.filter.set_temperature(self.t_chip, self.t_ambient);
+        self.vca.set_temperature(self.t_chip);
+        self.pins.set_temperature(self.t_chip);
+        self.vt = thermal_voltage(self.t_chip);
+    }
+
+    /// The filter (for inspection).
+    #[must_use]
+    pub const fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
+    /// Converter A (for inspection).
+    #[must_use]
+    pub const fn converter(&self) -> &WaveConverter {
+        &self.conv_a
+    }
+
+    /// The VCA (for inspection).
+    #[must_use]
+    pub const fn vca(&self) -> &Vca {
+        &self.vca
+    }
+
+    /// The return path (for inspection).
+    #[must_use]
+    pub const fn output_stage(&self) -> &OutputStage {
+        &self.out
+    }
+
+    /// Current into control pin `pin` at voltage `v`, A (negative: out of the pin).
+    #[must_use]
+    pub fn cv_pin_current(&self, pin: CvPin, v: f64) -> f64 {
+        self.pins.current(pin, v)
+    }
+
+    /// Currents into all control pins at the voltages of the last processed sample.
+    #[must_use]
+    pub fn cv_pin_currents(&self) -> [(CvPin, f64); 11] {
+        CvPin::ALL.map(|p| (p, self.pins.current(p, self.last_cv[p as usize])))
+    }
+
+    /// Wave-select enables (A, B) at `v`.
+    fn select(&self, v: f64) -> (f64, f64) {
+        let m = &self.comp.mixer;
+        let w = m.select_width;
+        let [t1, t2, t3] = m.thresholds;
+        let ea = logistic(-(v - t1) / w) + logistic((v - t3) / w);
+        let eb = logistic(-(v - t2) / w);
+        (ea, eb)
+    }
+
+    /// Processes `n` samples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a sample stream in `inputs` is shorter than `n`.
+    #[allow(clippy::too_many_lines)] // one fused per-sample loop over all blocks
+    pub fn process(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        out: &mut VoiceOutput,
+        mut probes: Option<&mut Probes>,
+    ) {
+        assert!(inputs.len_ok(n), "input streams shorter than the block");
+        out.adc1.clear();
+        out.iv_out.clear();
+        out.adc1.reserve(n);
+        out.iv_out.reserve(n);
+        if let Some(p) = probes.as_deref_mut() {
+            p.clear();
+        }
+        self.update_thermal(n);
+        let h = self.h;
+        let cv = &inputs.cv;
+        let (mut ri, mut gi, mut fi) = (0, 0, 0);
+        let b = &self.comp.converter_b;
+        let mx = self.comp.mixer;
+        for i in 0..n {
+            let t0 = (self.sample + i as u64) as f64 * h;
+            let t1 = t0 + h;
+            // Converter events inside this sample, merged in time order.
+            self.events.clear();
+            loop {
+                let r = inputs.reset.get(ri).filter(|e| e.time < t1);
+                let g = inputs.range.get(gi).filter(|e| e.time < t1);
+                let (e, ev) = match (r, g) {
+                    (Some(r), Some(g)) if g.time < r.time => {
+                        gi += 1;
+                        (g, ConverterEvent::Range(g.high))
+                    }
+                    (Some(r), _) => {
+                        ri += 1;
+                        (r, ConverterEvent::Timer(r.high))
+                    }
+                    (None, Some(g)) => {
+                        gi += 1;
+                        (g, ConverterEvent::Range(g.high))
+                    }
+                    (None, None) => break,
+                };
+                debug_assert!(e.time >= t0 - h, "edge before the block start");
+                self.events.push(((e.time - t0).max(0.0), ev));
+            }
+            while let Some(e) = inputs.four_pole.get(fi).filter(|e| e.time < t0 + 0.5 * h) {
+                self.four_pole = e.high;
+                fi += 1;
+            }
+            let v_ws_a = cv.wave_shape_a.at(i);
+            let v_pw_a = cv.pulse_width_a.at(i);
+            let v_pw_b = cv.pulse_width_b.at(i);
+            let v_wsel = cv.wave_select.at(i);
+            let v_bal = cv.balance.at(i);
+            let v_mod = cv.filter_mod.at(i);
+            let v_res = cv.resonance.at(i);
+            let v_freq = cv.frequency.at(i);
+            let v_gain = cv.gain.at(i);
+            let v_pan = cv.pan.at(i);
+            self.last_cv = [
+                v_pan,
+                v_ws_a,
+                v_pw_a,
+                v_wsel,
+                v_pw_b,
+                cv.wave_shape_b.at(i),
+                v_mod,
+                v_bal,
+                v_res,
+                v_freq,
+                v_gain,
+            ];
+
+            // Converter A over the sample, converter B with its CT pin grounded.
+            let ma: Moments = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
+            if self.params.noise {
+                let z = self.rng_dco.gaussian();
+                self.conv_a.add_shot_noise(h, z);
+            }
+            let s_b = b.shaper(0.0);
+            let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
+            let (ea, eb) = self.select(v_wsel);
+            let ga = logistic((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
+            let gb = 1.0 - ga;
+            let dc =
+                mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
+            let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
+            let ka = ga * ea;
+            let kp = ga * mx.pulse_gain[0];
+            let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
+            let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
+            // Triangular (linear B-spline) kernel centred on the sample boundary.
+            let mix = (self.m_prev + h.mul_add(b0, -b1)) / (h * h);
+            self.m_prev = b1;
+
+            let i_n15 = if self.sigma_pin15 > 0.0 {
+                self.sigma_pin15 * self.rng_vcf.gaussian()
+            } else {
+                0.0
+            };
+            let v15 = self.filter.pin15(mix, inputs.dac2.at(i), i_n15);
+            let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
+            let z = if self.params.noise {
+                std::array::from_fn(|_| self.rng_vcf.gaussian())
+            } else {
+                [0.0; 4]
+            };
+            let vcf = self
+                .filter
+                .step(v15, v_freq, v_res, v_mod, fm, self.four_pole, z);
+            let zv = if self.params.noise {
+                self.rng_vcf.gaussian()
+            } else {
+                0.0
+            };
+            let vo = self.vca.step(vcf, v_gain, v_pan, zv);
+            let o = self.out.step(vo.left);
+            out.adc1.push(o.adc_diff);
+            out.iv_out.push(o.v_iv);
+            if let Some(p) = probes.as_deref_mut() {
+                p.ct.push(self.conv_a.ct_voltage());
+                p.mix.push(mix);
+                p.pin15.push(v15);
+                p.vcf_out.push(vcf);
+                p.vca_out.push(vo.left);
+            }
+        }
+        // Edges past the block end belong to the next block.
+        debug_assert!(ri == inputs.reset.len(), "reset edges beyond the block");
+        debug_assert!(gi == inputs.range.len(), "range edges beyond the block");
+        self.sample += n as u64;
+    }
+
+    fn update_thermal(&mut self, n: usize) {
+        let th = self.params.thermal;
+        if !th.enabled {
+            return;
+        }
+        let target = self.t_ambient + th.power_w * th.theta_ja;
+        let dt = n as f64 * self.h;
+        let new = target + (self.t_chip - target) * (-dt / th.tau_s).exp();
+        if (new - self.t_chip).abs() > 1e-4 {
+            self.t_chip = new;
+            self.apply_chip_temperature();
+        }
+    }
+}

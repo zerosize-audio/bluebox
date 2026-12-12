@@ -1,0 +1,12 @@
+[package]
+name = "bluebox-analog"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Component-level physical model of the instrument analog voice: Curtis-style DCO waveform converter with transistor reset, OTA-cascade VCF, current-mode VCA, I/V output stage and the autotune comparator"
+
+[dependencies]
+
+[lints]
+workspace = true
