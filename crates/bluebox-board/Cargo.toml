@@ -12,6 +12,7 @@ adsp2191 = { path = "../adsp2191" }
 adsp219x = { path = "../adsp219x" }
 ad1836 = { path = "../ad1836" }
 bluebox-os = { path = "../bluebox-os" }
+bluebox-analog = { path = "../bluebox-analog" }
 
 [lints]
 workspace = true

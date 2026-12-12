@@ -263,6 +263,18 @@ impl DspRunner {
         self.t
     }
 
+    /// Timer 0 and 1 pin levels as last seen.
+    #[must_use]
+    pub const fn timer_pins(&self) -> [bool; 2] {
+        self.tmr_last
+    }
+
+    /// Range-switch drives (PF6, PF7) as last seen.
+    #[must_use]
+    pub const fn range_pins(&self) -> [bool; 2] {
+        [self.pf_last & 0x40 != 0, self.pf_last & 0x80 != 0]
+    }
+
     fn push_logic(&mut self, t: Time, net: LogicNet, level: bool) {
         if self.logic.len() < self.params.log_limit {
             self.logic.push(LogicEvent { t, net, level });
@@ -316,9 +328,25 @@ impl DspRunner {
                     timer,
                     level: false,
                 });
+                if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
+                    v.timer_edge(timer, t, false);
+                }
             }
         }
-        self.pf_last = 0;
+        // The flag outputs float and their pull-downs take the range switches off.
+        let d = self.params.gates.ahct08;
+        let pf = std::mem::take(&mut self.pf_last);
+        for (side, bit, net) in [
+            (0, 0x40, LogicNet::OscRaLeft),
+            (1, 0x80, LogicNet::OscRaRight),
+        ] {
+            if pf & bit != 0 {
+                self.push_logic(t + d, net, false);
+                if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
+                    v.range_edge(side, t + d, false);
+                }
+            }
+        }
     }
 
     fn release(&mut self, t: Time) {
@@ -454,15 +482,24 @@ impl DspRunner {
             for ((timer, &level), &last) in (0u8..).zip(&tmr).zip(&self.tmr_last) {
                 if level != last {
                     self.timer_edges.push(TimerEdge { t, timer, level });
+                    if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
+                        v.timer_edge(timer, t, level);
+                    }
                 }
             }
             self.tmr_last = tmr;
         }
         if pf != self.pf_last {
             let d = self.params.gates.ahct08;
-            for (bit, net) in [(0x40, LogicNet::OscRaLeft), (0x80, LogicNet::OscRaRight)] {
+            for (side, bit, net) in [
+                (0, 0x40, LogicNet::OscRaLeft),
+                (1, 0x80, LogicNet::OscRaRight),
+            ] {
                 if (pf ^ self.pf_last) & bit != 0 {
                     self.push_logic(t + d, net, pf & bit != 0);
+                    if let Some(v) = self.chip.io.board.codec.voices.as_deref_mut() {
+                        v.range_edge(side, t + d, pf & bit != 0);
+                    }
                 }
             }
             self.pf_last = pf;

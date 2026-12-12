@@ -7,8 +7,10 @@ use std::collections::VecDeque;
 use ad1836::Ad1836;
 
 use crate::analog::{AnalogSource, AudioFrame, Comparator, Silence};
+use crate::cv::{Segment, Side};
 use crate::net::Net;
 use crate::time::{ClockDomain, Ticker, Time};
+use crate::voices::{VoiceLink, VoiceLinkParams};
 
 /// MCLK nominal frequency.
 pub const MCLK_HZ: u64 = 12_288_000;
@@ -17,6 +19,8 @@ pub const MCLK_HZ: u64 = 12_288_000;
 pub struct CodecSide {
     /// The codec model.
     pub codec: Ad1836,
+    /// MCLK half periods.
+    half: ClockDomain,
     mclk: Ticker,
     next_edge: Time,
     edges: u64,
@@ -37,6 +41,9 @@ pub struct CodecSide {
     pub cout: Net<Option<bool>>,
     cout_delay: Time,
     source: Box<dyn AnalogSource + Send>,
+    /// The analog voice board, when connected (otherwise the voice return comes from
+    /// `source`).
+    pub voices: Option<Box<VoiceLink>>,
     comparator: Comparator,
     comp_delay: Time,
     /// Comparator output (`COMPOUT`, into DSP TMR2), delay included.
@@ -78,9 +85,8 @@ impl CodecSide {
         comp_delay: Time,
     ) -> Self {
         // One tick per MCLK half period.
-        let mclk = ClockDomain::from_hz(MCLK_HZ, ppm)
-            .scaled(2, 1)
-            .ticker(mclk_start);
+        let half = ClockDomain::from_hz(MCLK_HZ, ppm).scaled(2, 1);
+        let mclk = half.ticker(mclk_start);
         let l = cfg.oversampling.factor() as u64;
         // 256 MCLK = 512 half periods per 48 kHz frame.
         let edges_per_sample = 512 / l;
@@ -90,6 +96,7 @@ impl CodecSide {
         codec.pins.pd_rst = false;
         Self {
             codec,
+            half,
             next_edge: mclk.now(),
             mclk,
             edges: 0,
@@ -104,6 +111,7 @@ impl CodecSide {
             cout: Net::new(None),
             cout_delay,
             source: Box::new(Silence),
+            voices: None,
             comparator: Comparator::default(),
             comp_delay,
             comp_out: Net::new(false),
@@ -134,6 +142,29 @@ impl CodecSide {
     /// Replaces the analog source.
     pub fn set_source(&mut self, source: Box<dyn AnalogSource + Send>) {
         self.source = source;
+    }
+
+    /// Connects the analog voice board on the codec's sample grid from the next analog
+    /// sample instant on. `cv` gives each channel's hold segment and switch state now.
+    pub fn attach_voices(
+        &mut self,
+        p: VoiceLinkParams,
+        cv: impl Fn(Side, u8) -> (Segment, bool),
+        hold_cap: f64,
+    ) {
+        let eps = self.edges_per_sample;
+        // The k-th sample instant is the (k·eps)-th MCLK half period, which starts at
+        // half-period index k·eps − 1 of the ticker.
+        let k = self.edges / eps;
+        #[allow(clippy::cast_precision_loss)]
+        let origin =
+            self.mclk.origin().0 as f64 + ((k * eps) as f64 - 1.0) * self.half.period_ticks();
+        let start = (k * eps).checked_sub(1).map_or(self.mclk.origin(), |n| {
+            self.mclk.origin() + self.half.time_of(n)
+        });
+        #[allow(clippy::cast_precision_loss)]
+        let fs = self.half.hz() / eps as f64;
+        self.voices = Some(Box::new(VoiceLink::new(p, origin, fs, start, cv, hold_cap)));
     }
 
     /// Sets the maximum number of undrained audio frames kept.
@@ -217,16 +248,39 @@ impl CodecSide {
 
     fn sample(&mut self, t: Time) {
         let inp = self.source.sample(t);
+        // The ADC converts the last L samples at each frame start. While the codec is
+        // held in reset or initialising it converts nothing; keeping only one frame's
+        // worth then keeps the conversion on the newest samples afterwards.
         let l = self.codec.config().oversampling.factor();
-        if self.codec.adc_backlog() < 4 * l {
-            self.codec.adc_in(std::iter::once(inp.codec_in()));
-        }
-        if let Some(tc) = self.comparator.eval(t, inp.voice_iv) {
-            self.comp_out
-                .drive(tc + self.comp_delay, self.comparator.out);
+        if let Some(v) = self.voices.as_deref_mut() {
+            v.instant(t);
+            v.flush();
+            let mut ci = inp.codec_in();
+            for adc1 in v.take_adc1() {
+                ci.adc1 = adc1;
+                if self.codec.adc_backlog() < l {
+                    self.codec.adc_in(std::iter::once(ci));
+                }
+            }
+            for (tc, level) in v.take_comparator() {
+                self.comp_out.drive(tc, level);
+            }
+        } else {
+            if self.codec.adc_backlog() < l {
+                self.codec.adc_in(std::iter::once(inp.codec_in()));
+            }
+            if let Some(tc) = self.comparator.eval(t, inp.voice_iv) {
+                self.comp_out
+                    .drive(tc + self.comp_delay, self.comparator.out);
+            }
         }
         self.scratch.clear();
         self.scratch.extend(self.codec.dac_out());
+        if let Some(v) = self.voices.as_deref_mut() {
+            for f in &self.scratch {
+                v.push_dac2([f[2], f[3]]);
+            }
+        }
         let n = self.scratch.len() as u64;
         for (i, &f) in (0u64..).zip(&self.scratch) {
             let ts = Time(t.0.saturating_sub((n - 1 - i) * self.sample_period.0));
@@ -243,5 +297,38 @@ impl CodecSide {
                 to_filter: [f[2], f[3]],
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adc_converts_the_newest_samples_after_reset() {
+        // Regression: the input queue used to fill to four frames while the codec was
+        // held in reset, so every later conversion lagged the analog input by three
+        // frames.
+        let mut c = CodecSide::new(
+            ad1836::Config::default(),
+            Time::ZERO,
+            0.0,
+            Time::ZERO,
+            Time::ZERO,
+        );
+        let l = c.codec.config().oversampling.factor();
+        c.advance_to(Time::from_ms(2.0));
+        assert!(c.codec.adc_backlog() <= l);
+        c.reset_n.drive(Time::from_ms(2.0), true);
+        c.refresh();
+        let mut max_after = 0;
+        for k in 1..=400u32 {
+            c.advance_to(Time::from_ms(2.0) + Time::from_us(f64::from(k) * 5.0));
+            if c.frames > 2 {
+                max_after = max_after.max(c.codec.adc_backlog());
+            }
+        }
+        assert!(c.frames > 2, "the codec runs frames");
+        assert!(max_after <= l, "backlog {max_after} > one frame ({l})");
     }
 }

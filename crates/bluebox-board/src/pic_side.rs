@@ -254,10 +254,32 @@ impl PicSide {
         }
     }
 
+    /// Hands the CV segments created so far to the analog voice link, if connected.
+    /// Must run before the DSP side (which clocks the voices) passes their start.
+    fn feed_voices(&mut self) {
+        if let Some(v) = self.dsp.side_mut().codec.voices.as_deref_mut() {
+            for e in self.cv.take_tap() {
+                v.cv_event(e);
+            }
+        }
+    }
+
+    /// Advances the DSP side (and the voices it clocks) to `t`.
+    fn advance_dsp(&mut self, t: Time) {
+        self.feed_voices();
+        self.dsp.advance_to(t);
+    }
+
+    /// The pole-switch drive (RE1) level.
+    #[must_use]
+    pub const fn four_pole(&self) -> bool {
+        self.pins[4] & 0x02 != 0
+    }
+
     /// Brings everything (glue and the DSP side) up to `t`.
     pub fn sync(&mut self, t: Time) {
         self.drain(t);
-        self.dsp.advance_to(t);
+        self.advance_dsp(t);
         self.inputs.advance(t);
     }
 
@@ -404,12 +426,19 @@ impl PicSide {
 
     fn port_e(&mut self, t: Time, old: u8, new: u8) {
         let ch = old ^ new;
-        if ch & 0x02 != 0 && self.logic.len() < self.p.log_limit {
-            self.logic.push(LogicEvent {
-                t,
-                net: LogicNet::FourPole,
-                level: new & 0x02 != 0,
-            });
+        if ch & 0x02 != 0 {
+            let level = new & 0x02 != 0;
+            if self.logic.len() < self.p.log_limit {
+                self.logic.push(LogicEvent {
+                    t,
+                    net: LogicNet::FourPole,
+                    level,
+                });
+            }
+            // RE1 drives the pole-switch bases directly through 1.5 k.
+            if let Some(v) = self.dsp.side_mut().codec.voices.as_deref_mut() {
+                v.four_pole_edge(t, level);
+            }
         }
         if ch & 0x04 != 0 {
             self.log_panel(t);
@@ -449,7 +478,7 @@ impl Board for PicSide {
             }
             Port::C => {
                 let ts = t.saturating_sub(self.p.gates.ahct08);
-                self.dsp.advance_to(ts);
+                self.advance_dsp(ts);
                 let dsp = self.dsp.miso.at(ts);
                 let codec = self.dsp.side_mut().codec.cout.at(ts);
                 let miso = match (dsp, codec) {

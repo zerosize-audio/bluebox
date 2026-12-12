@@ -361,6 +361,8 @@ pub struct CvBank {
     code: u16,
     ch: [[Channel; 8]; 2],
     events: VecDeque<CvEvent>,
+    /// Second copy of the event stream for the analog voice link (unbounded while on).
+    tap: Option<Vec<CvEvent>>,
     samples: Vec<CvSample>,
     log_limit: usize,
 }
@@ -382,6 +384,7 @@ impl CvBank {
             code: 0,
             ch: [[ch; 8]; 2],
             events: VecDeque::new(),
+            tap: None,
             samples: Vec::new(),
             log_limit: 1 << 20,
         }
@@ -449,7 +452,21 @@ impl CvBank {
         self.resegment(t, side, ch, CvCause::Load);
     }
 
+    /// Starts or stops copying every new segment into the tap ([`Self::take_tap`]),
+    /// which, unlike [`Self::take_events`], is never truncated.
+    pub fn set_tap(&mut self, on: bool) {
+        self.tap = on.then(Vec::new);
+    }
+
+    /// Takes the tapped segment changes since the last call (empty while the tap is off).
+    pub fn take_tap(&mut self) -> Vec<CvEvent> {
+        self.tap.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     fn push_event(&mut self, ev: CvEvent) {
+        if let Some(tap) = &mut self.tap {
+            tap.push(ev);
+        }
         if self.events.len() >= self.log_limit {
             self.events.pop_front();
         }
