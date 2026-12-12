@@ -1,0 +1,190 @@
+//! Bit-exactness guard: a deterministic multi-second voice run (noise on, drifting
+//! control voltages, pitch, range, pole and resonance changes, a closing VCA) hashed
+//! over the f64 bits of every ADC1 and I/V sample. The reference numerics must keep
+//! this hash; a change that moves it changes the board's golden outputs.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+
+use bluebox_analog::comparator::LogicEdge;
+use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
+use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams};
+
+const FS: f64 = 384_000.0;
+const BLOCK: usize = 384;
+
+/// FNV-1a over 64-bit words.
+struct Fnv(u64);
+
+impl Fnv {
+    fn word(&mut self, w: u64) {
+        for b in w.to_le_bytes() {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+}
+
+/// One scripted segment of the run.
+struct Segment {
+    pitch: f64,
+    high_range: bool,
+    four_pole: bool,
+    resonance: f64,
+    gain: (f64, f64),
+}
+
+const SEGMENTS: [Segment; 4] = [
+    Segment {
+        pitch: 110.0,
+        high_range: false,
+        four_pole: true,
+        resonance: 1.5,
+        gain: (3.0, 3.0),
+    },
+    Segment {
+        pitch: 880.0,
+        high_range: false,
+        four_pole: false,
+        resonance: 3.8,
+        gain: (3.5, 2.5),
+    },
+    Segment {
+        pitch: 4000.0,
+        high_range: true,
+        four_pole: true,
+        resonance: 0.0,
+        gain: (4.5, 4.0),
+    },
+    Segment {
+        pitch: 7900.0,
+        high_range: true,
+        four_pole: false,
+        resonance: 2.5,
+        gain: (2.0, 0.0),
+    },
+];
+
+/// Runs `seconds_per_segment` of every segment through `voice` and hashes the outputs.
+fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
+    let blocks_per_seg = (seconds_per_segment * FS / BLOCK as f64) as usize;
+    let mut hash = Fnv(0xCBF2_9CE4_8422_2325);
+    let mut out = VoiceOutput::default();
+    let mut cv = [const { Vec::new() }; 9];
+    let mut resets = Vec::new();
+    let mut carry: Vec<LogicEdge> = Vec::new();
+    let mut next_reset = 1e-3;
+    let mut range_edge = Vec::new();
+    let mut pole_edge = Vec::new();
+    let mut high = false;
+    let mut four = false;
+    for (s, seg) in SEGMENTS.iter().enumerate() {
+        for b in 0..blocks_per_seg {
+            let blk = s * blocks_per_seg + b;
+            let t0 = (blk * BLOCK) as f64 / FS;
+            let t1 = ((blk + 1) * BLOCK) as f64 / FS;
+            range_edge.clear();
+            pole_edge.clear();
+            if seg.high_range != high {
+                high = seg.high_range;
+                range_edge.push(LogicEdge::new(t0 + 0.3 / FS, high));
+            }
+            if seg.four_pole != four {
+                four = seg.four_pole;
+                pole_edge.push(LogicEdge::new(t0, four));
+            }
+            // A slight vibrato on the reset timer.
+            resets.clear();
+            resets.append(&mut carry);
+            while next_reset < t1 {
+                let width = 2e-6;
+                for e in [
+                    LogicEdge::new(next_reset, true),
+                    LogicEdge::new(next_reset + width, false),
+                ] {
+                    if e.time < t1 {
+                        resets.push(e);
+                    } else {
+                        carry.push(e);
+                    }
+                }
+                let vib = 0.004 * (std::f64::consts::TAU * 5.0 * next_reset).sin();
+                next_reset += (1.0 + vib) / seg.pitch;
+            }
+            let r_t = if high { 18.2e3 } else { 100e3 };
+            let progress = b as f64 / blocks_per_seg as f64;
+            let gain = seg.gain.0 + (seg.gain.1 - seg.gain.0) * progress;
+            for v in &mut cv {
+                v.clear();
+            }
+            for i in 0..BLOCK {
+                let t = t0 + i as f64 / FS;
+                let droop = 1e-3 * (t * 37.0).fract();
+                let lfo = (std::f64::consts::TAU * 0.7 * t).sin();
+                cv[0].push((2.5 * r_t * 10e-9 * seg.pitch).min(5.0) - droop);
+                cv[1].push(0.4f64.mul_add(lfo, 2.4));
+                cv[2].push(1.8 - droop);
+                cv[3].push(2.0 + droop);
+                cv[4].push(1.2f64.mul_add(lfo, 2.5));
+                cv[5].push(seg.resonance + droop);
+                cv[6].push(gain - droop);
+                cv[7].push(1.0 + droop);
+                cv[8].push(0.05 * (std::f64::consts::TAU * 330.0 * t).sin());
+            }
+            let inputs = VoiceInputs {
+                cv: CvInputs {
+                    wave_shape_a: Signal::Samples(&cv[0]),
+                    pulse_width_a: Signal::Samples(&cv[1]),
+                    wave_select: Signal::Samples(&cv[2]),
+                    balance: Signal::Samples(&cv[3]),
+                    frequency: Signal::Samples(&cv[4]),
+                    resonance: Signal::Samples(&cv[5]),
+                    gain: Signal::Samples(&cv[6]),
+                    filter_mod: Signal::Samples(&cv[7]),
+                    ..CvInputs::stock()
+                },
+                reset: &resets,
+                range: &range_edge,
+                four_pole: &pole_edge,
+                dac2: Signal::Samples(&cv[8]),
+            };
+            voice.process(BLOCK, &inputs, &mut out, None);
+            for (&a, &v) in out.adc1.iter().zip(&out.iv_out) {
+                hash.word(a.to_bits());
+                hash.word(v.to_bits());
+            }
+        }
+    }
+    hash.0
+}
+
+#[test]
+fn reference_voice_run_is_bit_exact() {
+    let mut voice = Voice::new(VoiceParams {
+        seed: 0x5EED,
+        ..VoiceParams::default()
+    });
+    let hash = run(&mut voice, 0.5);
+    assert_eq!(hash, GOLDEN, "reference voice output changed: {hash:#018x}");
+}
+
+#[test]
+fn reference_quiet_voice_run_is_bit_exact() {
+    let mut voice = Voice::new(VoiceParams {
+        seed: 0x00C0_FFEE,
+        noise: false,
+        ..VoiceParams::default()
+    });
+    let hash = run(&mut voice, 0.25);
+    assert_eq!(
+        hash, GOLDEN_QUIET,
+        "reference voice output changed: {hash:#018x}"
+    );
+}
+
+/// Recorded with the numerics of commit c194e09.
+const GOLDEN: u64 = 0xaebb_6e6e_739b_3fa4;
+/// Recorded with the numerics of commit c194e09.
+const GOLDEN_QUIET: u64 = 0xbc22_8774_1788_fb65;

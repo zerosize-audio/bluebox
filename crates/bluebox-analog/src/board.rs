@@ -2,6 +2,7 @@
 //! and the comparator on their summed I/V outputs.
 
 use crate::comparator::{Comparator, ComparatorParams, LogicEdge};
+use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::VoiceInputs;
 use crate::tolerance::{Draw, Tolerances};
@@ -24,6 +25,8 @@ pub struct BoardParams {
     pub noise: bool,
     /// Chip self-heating.
     pub thermal: Thermal,
+    /// Numerics of both voices (see [`Precision`]).
+    pub precision: Precision,
 }
 
 impl Default for BoardParams {
@@ -35,6 +38,7 @@ impl Default for BoardParams {
             sample_rate_hz: DEFAULT_SAMPLE_RATE,
             noise: true,
             thermal: Thermal::default(),
+            precision: Precision::Reference,
         }
     }
 }
@@ -73,6 +77,7 @@ impl AnalogBoard {
                     sample_rate_hz: p.sample_rate_hz,
                     noise: p.noise,
                     thermal: p.thermal,
+                    precision: p.precision,
                 },
                 supplies,
             )

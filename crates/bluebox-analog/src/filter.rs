@@ -31,6 +31,7 @@
 
 use crate::bjt::{BjtModel, Q2N3904};
 use crate::physics::{ELEMENTARY_CHARGE, T_REF_CURTIS, sample_sigma, softplus, thermal_voltage};
+use crate::precision::Precision;
 use crate::tolerance::Draw;
 
 /// The transconductance cell law: output current for differential input `vd`, tail
@@ -186,6 +187,15 @@ impl FilterParams {
     }
 }
 
+/// Control values of one sample (see [`Filter::control`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Control {
+    /// Cell tail current, A.
+    i_f: f64,
+    /// Resonance loop gain.
+    k: f64,
+}
+
 /// Switch state of one switched pole capacitor.
 #[derive(Debug, Clone, Copy, Default)]
 struct Switch {
@@ -216,12 +226,28 @@ pub struct Filter<C: Cell = BipolarPair> {
     k: f64,
     mod_key: u64,
     mod_depth: f64,
+    // Per-unit and per-temperature constants.
+    /// `√gm_ratio` of each cell (noise scale).
+    sqrt_gm: [f64; 4],
+    /// Expo reference current at the present chip temperature, and its logarithm.
+    i_ref_t: f64,
+    ln_ref: f64,
+    /// Resonance law at 4.0 V (the normalisation point).
+    res_law_4: f64,
+    precision: Precision,
+    /// Fast mode: `ln(i_f)` kept alongside `i_f`, and the previous sample's node
+    /// voltages (Newton predictor).
+    ln_i_f: f64,
+    v_prev: [f64; 4],
+    u_prev: f64,
 }
 
 /// Softness of the output buffer's swing limits, V.
 const OUT_SOFT: f64 = 0.05;
 /// Newton tolerance on node voltages, V.
 const TOL: f64 = 1e-11;
+/// Fast mode: Newton step below which the iterate is converged to ~2e-10 V.
+const TOL_FAST: f64 = 3e-6;
 /// Bottom-plate leakage of an open switch, S.
 const G_LEAK: f64 = 1e-11;
 
@@ -265,6 +291,14 @@ impl<C: Cell> Filter<C> {
             k: 0.0,
             mod_key: u64::MAX,
             mod_depth: 0.0,
+            sqrt_gm: p.gm_ratio.map(f64::sqrt),
+            i_ref_t: 0.0,
+            ln_ref: 0.0,
+            res_law_4: 0.0,
+            precision: Precision::Reference,
+            ln_i_f: p.i_ref.ln(),
+            v_prev: [0.0; 4],
+            u_prev: 0.0,
         };
         f.set_temperature(t_chip, t_board);
         f
@@ -287,8 +321,32 @@ impl<C: Cell> Filter<C> {
                 c_off: q.cje + self.p.c_bottom,
             };
         }
+        let p = &self.p;
+        self.i_ref_t = p.i_ref * p.i_ref_tc.mul_add(self.t_k - T_REF_CURTIS, 1.0);
+        self.ln_ref = self.i_ref_t.ln();
+        self.res_law_4 = self.res_law(4.0);
+        self.ln_i_f = self.i_f.ln();
         self.expo_key = (u64::MAX, u64::MAX);
         self.res_key = u64::MAX;
+    }
+
+    /// The resonance VCA's control law: linear with a V_T-wide toe at its onset.
+    fn res_law(&self, v: f64) -> f64 {
+        self.vt * softplus((v - self.p.res_v0) / self.vt)
+    }
+
+    /// Selects the numerics (see [`Precision`]); the reference by default.
+    pub fn set_precision(&mut self, precision: Precision) {
+        self.precision = precision;
+        self.ln_i_f = self.i_f.ln();
+        self.v_prev = self.v;
+        self.u_prev = self.u;
+    }
+
+    /// The numerics in use.
+    #[must_use]
+    pub const fn precision(&self) -> Precision {
+        self.precision
     }
 
     /// Drawn parameters.
@@ -345,12 +403,16 @@ impl<C: Cell> Filter<C> {
             return;
         }
         self.expo_key = key;
+        if self.precision == Precision::Fast {
+            self.update_expo_fast(x_volts);
+            return;
+        }
         let p = &self.p;
-        let i_ref = p.i_ref * p.i_ref_tc.mul_add(self.t_k - T_REF_CURTIS, 1.0);
+        let i_ref = self.i_ref_t;
         let x = (x_volts + p.expo_vos) / self.vt;
         let rv = p.r_bulk / self.vt;
         // Solve ln(I/I_ref) + (I − I_ref)·r/V_T = x in the log domain.
-        let ln_ref = i_ref.ln();
+        let ln_ref = self.ln_ref;
         let mut y = self.i_f.max(1e-15).ln();
         for _ in 0..30 {
             let e = y.exp();
@@ -364,6 +426,36 @@ impl<C: Cell> Filter<C> {
         self.i_f = y.exp();
     }
 
+    /// The expo solve warm-started from the previous solution with its exponential
+    /// known. Once the Newton step is below 1e-4 a Halley step finishes it (remaining
+    /// error ~ step³ < 1e-12 in ln I) and the new exponential comes from the series of
+    /// `e^−d` (exact to 1e-22), so a slowly moving control voltage costs no
+    /// transcendental call at all.
+    fn update_expo_fast(&mut self, x_volts: f64) {
+        const SMALL: f64 = 1e-4;
+        let p = &self.p;
+        let x = (x_volts + p.expo_vos) / self.vt;
+        let rv = p.r_bulk / self.vt;
+        let (mut y, mut e) = (self.ln_i_f, self.i_f);
+        for _ in 0..30 {
+            // g(y) = y − ln I_ref + (eʸ − I_ref)·r/V_T − x, g′ = 1 + eʸ·r/V_T = g″ + 1.
+            let g = y - self.ln_ref + (e - self.i_ref_t) * rv - x;
+            let g1 = e.mul_add(rv, 1.0);
+            let dy = g / g1;
+            if dy.abs() < SMALL {
+                let d = g / (0.5 * dy).mul_add(-(e * rv), g1);
+                y -= d;
+                let em1 = d * d.mul_add(d.mul_add(d.mul_add(1.0 / 24.0, -1.0 / 6.0), 0.5), -1.0);
+                e = e.mul_add(em1, e);
+                break;
+            }
+            y -= dy.clamp(-2.0, 2.0);
+            e = y.exp();
+        }
+        self.ln_i_f = y;
+        self.i_f = e;
+    }
+
     fn update_res(&mut self, v_res: f64) {
         if v_res.to_bits() == self.res_key {
             return;
@@ -371,9 +463,7 @@ impl<C: Cell> Filter<C> {
         self.res_key = v_res.to_bits();
         // Linear VCA with a V_T-wide toe at its onset; normalised so that the loop gain
         // is 4 (the oscillation point of four equal poles) at 4.0 V.
-        let p = &self.p;
-        let law = |v: f64| self.vt * softplus((v - p.res_v0) / self.vt);
-        self.k = 4.0 * p.res_scale * law(v_res) / law(4.0);
+        self.k = 4.0 * self.p.res_scale * self.res_law(v_res) / self.res_law_4;
     }
 
     fn update_mod(&mut self, v_mod: f64) {
@@ -395,7 +485,7 @@ impl<C: Cell> Filter<C> {
     /// * `z`: four unit-variance noise samples for the cells.
     ///
     /// Returns the filter-output pin voltage, V.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         v15: f64,
@@ -406,23 +496,45 @@ impl<C: Cell> Filter<C> {
         four_pole: bool,
         z: [f64; 4],
     ) -> f64 {
+        let c = self.control(v_freq, v_res, v_mod, fm);
+        self.step_controlled(v15, c, four_pole, z)
+    }
+
+    /// The control laws of one sample: resonance loop gain, FM depth and the expo
+    /// solve (which depends only on the previous solution), as [`Filter::step`] applies
+    /// them. A caller may run these ahead of the signal path.
+    pub(crate) fn control(&mut self, v_freq: f64, v_res: f64, v_mod: f64, fm: f64) -> Control {
         self.update_res(v_res);
         self.update_mod(v_mod);
         let x_expo = v_freq.mul_add(self.p.cv_div, self.mod_depth * self.p.fm_full * fm);
         self.update_expo(x_expo);
+        Control {
+            i_f: self.i_f,
+            k: self.k,
+        }
+    }
+
+    /// The signal path of one sample under control values `c` from
+    /// [`Filter::control`].
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn step_controlled(
+        &mut self,
+        v15: f64,
+        c: Control,
+        four_pole: bool,
+        z: [f64; 4],
+    ) -> f64 {
+        let i_f = c.i_f;
         let h = self.h;
-        let k = self.k;
+        let k = c.k;
         let k4 = self.p.k4;
         let vt = self.vt;
         let in_g = v15 * self.p.in_div * self.p.comp.mul_add(k, 1.0);
-        let i_tail: [f64; 4] = std::array::from_fn(|i| self.i_f * self.p.gm_ratio[i]);
+        let i_tail: [f64; 4] = std::array::from_fn(|i| i_f * self.p.gm_ratio[i]);
         let g_o: [f64; 4] =
             std::array::from_fn(|i| i_tail[i] / if i == 3 { self.p.v_a4 } else { self.p.v_a });
         let sig = if self.noise_scale > 0.0 {
-            sample_sigma(
-                2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * self.i_f,
-                self.fs,
-            )
+            sample_sigma(2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * i_f, self.fs)
         } else {
             0.0
         };
@@ -437,7 +549,7 @@ impl<C: Cell> Filter<C> {
             let c = self.p.c_ext[i];
             let cp = self.p.c_node[i];
             let lin_g = i_tail[i] / (2.0 * vt) / if i == 3 { k4 } else { 1.0 };
-            let n = sig * z[i] * self.p.gm_ratio[i].sqrt();
+            let n = sig * z[i] * self.sqrt_gm[i];
             if i < 2 {
                 let s = self.sw[i];
                 let (gs, vs) = if four_pole {
@@ -468,11 +580,25 @@ impl<C: Cell> Filter<C> {
         }
 
         // Newton on the loop with O(N) resolution.
+        let fast = self.precision == Precision::Fast;
         let vl = 2.0 * vt * self.p.fb_range;
-        let mut v = self.v;
-        let mut u = self.u;
+        let (mut v, mut u, tol) = if fast {
+            // Start from the linear extrapolation of the last two samples (the cells'
+            // shot noise makes its error ~1e-6 V), and stop once a step is below 3e-6 V:
+            // with quadratic convergence (cell curvature ~1/(2V_T)) the iterate is then
+            // within ~2e-10 V, which reaches ADC1 below −180 dBFS.
+            (
+                std::array::from_fn(|i| 2.0f64.mul_add(self.v[i], -self.v_prev[i])),
+                2.0f64.mul_add(self.u, -self.u_prev),
+                TOL_FAST,
+            )
+        } else {
+            (self.v, self.u, TOL)
+        };
         let mut aa = [0.0; 4];
         let mut bb = [0.0; 4];
+        // Each cell's (v_d, i, ∂i/∂v_d) at the last linearisation point.
+        let mut lin = [(0.0, 0.0, 0.0); 4];
         for _ in 0..12 {
             for i in 0..4 {
                 let x = if i == 0 { u } else { v[i - 1] };
@@ -482,6 +608,7 @@ impl<C: Cell> Filter<C> {
                     (x - v[i], 1.0)
                 };
                 let (ic, g) = self.cell.current(vd, i_tail[i], vt);
+                lin[i] = (vd, ic, g);
                 let f0 = ic - g_o[i] * v[i];
                 let fv = -g * dvd_dv - g_o[i];
                 let ht = h * th[i];
@@ -512,14 +639,27 @@ impl<C: Cell> Filter<C> {
             }
             v = nv;
             u = un;
-            if err < TOL {
+            if err < tol {
                 break;
             }
         }
         for i in 0..4 {
             let x = if i == 0 { u } else { v[i - 1] };
             let vd = if i == 3 { x - v[i] / k4 } else { x - v[i] };
-            self.f_prev[i] = self.cell.current(vd, i_tail[i], vt).0 - g_o[i] * v[i];
+            let ic = if fast {
+                // The cell current from the last linearisation (the converged step moved
+                // v_d by < 3e-6 V, so the neglected curvature term is < 1e-8 relative,
+                // which moves the next step's nodes by < 1e-14 V).
+                let (vd0, ic0, g0) = lin[i];
+                g0.mul_add(vd - vd0, ic0)
+            } else {
+                self.cell.current(vd, i_tail[i], vt).0
+            };
+            self.f_prev[i] = ic - g_o[i] * v[i];
+        }
+        if fast {
+            self.v_prev = self.v;
+            self.u_prev = self.u;
         }
         for i in 0..2 {
             self.w[i] = alpha[i].mul_add(v[i], beta[i]);
@@ -528,8 +668,13 @@ impl<C: Cell> Filter<C> {
         self.u = u;
         let out = self.p.out_gain.mul_add(-v[3], self.p.v_out_q);
         let (lo, hi) = self.p.out_rails;
-        out - OUT_SOFT * softplus((out - hi) / OUT_SOFT)
-            + OUT_SOFT * softplus((lo - out) / OUT_SOFT)
+        let (a_hi, a_lo) = ((out - hi) / OUT_SOFT, (lo - out) / OUT_SOFT);
+        if fast && a_hi < -35.0 && a_lo < -35.0 {
+            // Both soft limits are below 0.05·e^−35 ≈ 3e-17 V.
+            out
+        } else {
+            out - OUT_SOFT * softplus(a_hi) + OUT_SOFT * softplus(a_lo)
+        }
     }
 }
 

@@ -4,9 +4,10 @@
 
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, WaveConverter};
-use crate::filter::{Filter, FilterParams};
+use crate::filter::{Control, Filter, FilterParams};
 use crate::output::{OutputParams, OutputStage};
 use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
+use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::VoiceInputs;
 use crate::tolerance::{Draw, Tolerances};
@@ -104,6 +105,9 @@ pub struct VoiceParams {
     pub noise: bool,
     /// Chip self-heating.
     pub thermal: Thermal,
+    /// Numerics: the bit-reproducible reference (default) or the faster near-identical
+    /// evaluation.
+    pub precision: Precision,
 }
 
 impl Default for VoiceParams {
@@ -115,6 +119,7 @@ impl Default for VoiceParams {
             sample_rate_hz: DEFAULT_SAMPLE_RATE,
             noise: true,
             thermal: Thermal::default(),
+            precision: Precision::Reference,
         }
     }
 }
@@ -285,6 +290,24 @@ pub struct Voice {
     events: Vec<(f64, ConverterEvent)>,
     last_cv: [f64; 11],
     vt: f64,
+    /// Noise drawn ahead for a block: converter shot noise, and the filter-side stream
+    /// (pin-15 current, four cells, VCA per sample).
+    noise_dco: Vec<f64>,
+    noise_vcf: Vec<f64>,
+    /// Converter-side results of a block for the filter-side pass.
+    stage: Vec<Staged>,
+}
+
+/// One sample's converter-side results.
+#[derive(Debug, Clone, Copy)]
+struct Staged {
+    v15: f64,
+    control: Control,
+    four_pole: bool,
+    ct: f64,
+    mix: f64,
+    /// Filter-output pin voltage (filled by the filter pass).
+    vcf: f64,
 }
 
 impl Voice {
@@ -338,7 +361,12 @@ impl Voice {
             events: Vec::with_capacity(8),
             last_cv: [0.0; 11],
             vt: thermal_voltage(t_chip),
+            noise_dco: Vec::new(),
+            noise_vcf: Vec::new(),
+            stage: Vec::new(),
         };
+        v.filter.set_precision(params.precision);
+        v.vca.set_precision(params.precision);
         v.sigma_pin15 = if params.noise {
             sample_sigma(v.filter.pin15_noise_psd(), fs)
         } else {
@@ -469,11 +497,34 @@ impl Voice {
             p.clear();
         }
         self.update_thermal(n);
+        // Every noise stream is drawn ahead for the block, in the order the samples
+        // consume it.
+        let noise = self.params.noise;
+        let pin15_noise = self.sigma_pin15 > 0.0;
+        let vcf_per_sample = usize::from(pin15_noise) + 5 * usize::from(noise);
+        self.noise_dco.resize(if noise { n } else { 0 }, 0.0);
+        self.noise_vcf.resize(vcf_per_sample * n, 0.0);
+        let (dco, rng_dco) = (&mut self.noise_dco, &mut self.rng_dco);
+        let (vcf, rng_vcf) = (&mut self.noise_vcf, &mut self.rng_vcf);
+        // One loop over all five generators, so their dependency chains overlap.
+        self.out.prepare_noise_with(n, |i, zig| {
+            if let Some(z) = dco.get_mut(i) {
+                *z = rng_dco.gaussian_in(zig);
+            }
+            for z in &mut vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample] {
+                *z = rng_vcf.gaussian_in(zig);
+            }
+        });
         let h = self.h;
         let cv = &inputs.cv;
         let (mut ri, mut gi, mut fi) = (0, 0, 0);
         let b = &self.comp.converter_b;
         let mx = self.comp.mixer;
+        // Converter, mixer and the filter's control laws for the whole block first:
+        // none of them depends on the signal path that follows, their dependency chains
+        // are independent of each other (so the core overlaps them), and two short loops
+        // keep each chain visible to the out-of-order window.
+        self.stage.clear();
         for i in 0..n {
             let t0 = (self.sample + i as u64) as f64 * h;
             let t1 = t0 + h;
@@ -509,30 +560,11 @@ impl Voice {
             let v_pw_b = cv.pulse_width_b.at(i);
             let v_wsel = cv.wave_select.at(i);
             let v_bal = cv.balance.at(i);
-            let v_mod = cv.filter_mod.at(i);
-            let v_res = cv.resonance.at(i);
-            let v_freq = cv.frequency.at(i);
-            let v_gain = cv.gain.at(i);
-            let v_pan = cv.pan.at(i);
-            self.last_cv = [
-                v_pan,
-                v_ws_a,
-                v_pw_a,
-                v_wsel,
-                v_pw_b,
-                cv.wave_shape_b.at(i),
-                v_mod,
-                v_bal,
-                v_res,
-                v_freq,
-                v_gain,
-            ];
 
             // Converter A over the sample, converter B with its CT pin grounded.
             let ma: Moments = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
-            if self.params.noise {
-                let z = self.rng_dco.gaussian();
-                self.conv_a.add_shot_noise(h, z);
+            if noise {
+                self.conv_a.add_shot_noise(h, self.noise_dco[i]);
             }
             let s_b = b.shaper(0.0);
             let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
@@ -549,43 +581,69 @@ impl Voice {
             // Triangular (linear B-spline) kernel centred on the sample boundary.
             let mix = (self.m_prev + h.mul_add(b0, -b1)) / (h * h);
             self.m_prev = b1;
-
-            let i_n15 = if self.sigma_pin15 > 0.0 {
-                self.sigma_pin15 * self.rng_vcf.gaussian()
+            let i_n15 = if pin15_noise {
+                self.sigma_pin15 * self.noise_vcf[i * vcf_per_sample]
             } else {
                 0.0
             };
             let v15 = self.filter.pin15(mix, inputs.dac2.at(i), i_n15);
             let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
-            let z = if self.params.noise {
-                std::array::from_fn(|_| self.rng_vcf.gaussian())
+            let control = self.filter.control(
+                cv.frequency.at(i),
+                cv.resonance.at(i),
+                cv.filter_mod.at(i),
+                fm,
+            );
+            self.stage.push(Staged {
+                v15,
+                control,
+                four_pole: self.four_pole,
+                ct: self.conv_a.ct_voltage(),
+                mix,
+                vcf: 0.0,
+            });
+        }
+        // Filter for the block (its Newton chain is the long one), then VCA and return
+        // path, whose short chains then run at throughput.
+        let first_z = usize::from(pin15_noise);
+        for (i, st) in self.stage.iter_mut().enumerate() {
+            let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
+            let z = if noise {
+                std::array::from_fn(|k| zs[first_z + k])
             } else {
                 [0.0; 4]
             };
-            let vcf = self
+            st.vcf = self
                 .filter
-                .step(v15, v_freq, v_res, v_mod, fm, self.four_pole, z);
-            let zv = if self.params.noise {
-                self.rng_vcf.gaussian()
-            } else {
-                0.0
-            };
-            let vo = self.vca.step(vcf, v_gain, v_pan, zv);
+                .step_controlled(st.v15, st.control, st.four_pole, z);
+        }
+        for (i, st) in self.stage.iter().enumerate() {
+            let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
+            let zv = if noise { zs[first_z + 4] } else { 0.0 };
+            let vo = self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv);
             let o = self.out.step(vo.left);
             out.adc1.push(o.adc_diff);
             out.iv_out.push(o.v_iv);
             if let Some(p) = probes.as_deref_mut() {
-                p.ct.push(self.conv_a.ct_voltage());
-                p.mix.push(mix);
-                p.pin15.push(v15);
-                p.vcf_out.push(vcf);
+                p.ct.push(st.ct);
+                p.mix.push(st.mix);
+                p.pin15.push(st.v15);
+                p.vcf_out.push(st.vcf);
                 p.vca_out.push(vo.left);
                 p.dac2.push(inputs.dac2.at(i));
                 p.vca_in.push(vo.input);
                 p.iv_out.push(o.v_iv);
                 p.adc1.push(o.adc_diff);
-                p.cv.push([v_bal, v_freq, v_res, v_gain]);
+                p.cv.push([
+                    cv.balance.at(i),
+                    cv.frequency.at(i),
+                    cv.resonance.at(i),
+                    cv.gain.at(i),
+                ]);
             }
+        }
+        if let Some(last) = n.checked_sub(1) {
+            self.last_cv = CvPin::ALL.map(|p| cv.pin(p).at(last));
         }
         // Edges past the block end belong to the next block.
         debug_assert!(ri == inputs.reset.len(), "reset edges beyond the block");

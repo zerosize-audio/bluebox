@@ -178,6 +178,7 @@ pub mod filter;
 pub mod linalg;
 pub mod output;
 pub mod physics;
+pub mod precision;
 pub mod rng;
 pub mod signal;
 pub mod tolerance;

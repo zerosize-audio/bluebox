@@ -16,7 +16,7 @@
 
 use crate::linalg::{Discretised, Matrix};
 use crate::physics::{logistic, sample_sigma, softplus, thermal_current_psd};
-use crate::rng::{FlickerNoise, Rng};
+use crate::rng::{FlickerNoise, Rng, Ziggurat};
 use crate::tolerance::Draw;
 
 const N: usize = 6;
@@ -192,8 +192,10 @@ pub struct OutputSample {
 #[derive(Debug, Clone)]
 pub struct OutputStage {
     p: OutputParams,
-    phi: [[f64; N]; N],
-    g0: [[f64; M]; N],
+    /// Transition matrix, column-major (`phi_t[j][i] = Φ[i][j]`).
+    phi_t: [[f64; N]; N],
+    /// Zero-order input matrix, column-major (`g0_t[j][i] = Γ₀[i][j]`).
+    g0_t: [[f64; N]; M],
     g1_chip: [f64; N],
     x: [f64; N],
     u_chip: f64,
@@ -203,6 +205,9 @@ pub struct OutputStage {
     s_rf: f64,
     s_r2: f64,
     noise_rng: Rng,
+    /// Noise inputs `[e1, i_rf, e2, i_r2]` drawn ahead for a block, and the next one.
+    noise: Vec<[f64; 4]>,
+    noise_next: usize,
     /// Mass matrix inverse, for the nonlinear fallback.
     m_inv: [[f64; N]; N],
     k: Matrix,
@@ -228,18 +233,9 @@ impl OutputStage {
         let m_inv = std::array::from_fn(|i| std::array::from_fn(|j| m_inv_m[(i, j)]));
         let b = m_inv_m.mul(&l);
         let d = Discretised::new(&a, &b, h);
-        let mut phi = [[0.0; N]; N];
-        let mut g0 = [[0.0; M]; N];
-        let mut g1_chip = [0.0; N];
-        for (i, ((pr, gr), g1)) in phi.iter_mut().zip(&mut g0).zip(&mut g1_chip).enumerate() {
-            for (j, v) in pr.iter_mut().enumerate() {
-                *v = d.phi[(i, j)];
-            }
-            for (j, v) in gr.iter_mut().enumerate() {
-                *v = d.gamma0[(i, j)];
-            }
-            *g1 = d.gamma1[(i, I_CHIP)];
-        }
+        let phi_t = std::array::from_fn(|j| std::array::from_fn(|i| d.phi[(i, j)]));
+        let g0_t = std::array::from_fn(|j| std::array::from_fn(|i| d.gamma0[(i, j)]));
+        let g1_chip = std::array::from_fn(|i| d.gamma1[(i, I_CHIP)]);
         // TLC2272: 9 nV/√Hz white, 50 nV/√Hz at 10 Hz ⇒ 1/f corner ≈ 300 Hz.
         let en2 = 9e-9f64.powi(2);
         let (n_e1, n_e2, s_rf, s_r2, noise_rng) = match noise {
@@ -265,8 +261,8 @@ impl OutputStage {
         };
         let mut s = Self {
             p,
-            phi,
-            g0,
+            phi_t,
+            g0_t,
             g1_chip,
             x: [0.0; N],
             u_chip: 0.0,
@@ -276,6 +272,8 @@ impl OutputStage {
             s_rf,
             s_r2,
             noise_rng,
+            noise: Vec::new(),
+            noise_next: 0,
             m_inv,
             k,
             l,
@@ -309,34 +307,97 @@ impl OutputStage {
         std::array::from_fn(|i| x[(i, 0)])
     }
 
+    /// Draws the noise of the next `n` samples ahead in one pass: the same values the
+    /// samples would draw one by one, provided the previous batch has been used up.
+    pub fn prepare_noise(&mut self, n: usize) {
+        self.prepare_noise_with(n, |_, _| {});
+    }
+
+    /// [`OutputStage::prepare_noise`], calling `also(i, tables)` for every sample so a
+    /// caller can draw its own streams in the same loop (independent generators then
+    /// run side by side instead of one after the other).
+    pub(crate) fn prepare_noise_with(&mut self, n: usize, mut also: impl FnMut(usize, &Ziggurat)) {
+        let zig = crate::rng::ziggurat();
+        let (s_rf, s_r2) = (self.s_rf, self.s_r2);
+        self.noise.clear();
+        self.noise.reserve(n);
+        for i in 0..n {
+            also(i, zig);
+            // Each generator in the order `step` draws: e1, i_rf, e2, i_r2.
+            let e1 = self.n_e1.sample_in(zig);
+            let rf = s_rf
+                * if s_rf > 0.0 {
+                    self.noise_rng.gaussian_in(zig)
+                } else {
+                    0.0
+                };
+            let e2 = self.n_e2.sample_in(zig);
+            let r2 = s_r2
+                * if s_r2 > 0.0 {
+                    self.noise_rng.gaussian_in(zig)
+                } else {
+                    0.0
+                };
+            self.noise.push([e1, rf, e2, r2]);
+        }
+        self.noise_next = 0;
+    }
+
+    /// One resistor-noise current of rms `s`, as `step` draws it.
+    #[inline]
+    fn draw_resistor(&mut self, s: f64) -> f64 {
+        s * if s > 0.0 {
+            self.noise_rng.gaussian()
+        } else {
+            0.0
+        }
+    }
+
+    /// The noise inputs of this sample: drawn ahead by [`OutputStage::prepare_noise`],
+    /// or now.
+    #[inline]
+    fn next_noise(&mut self) -> [f64; 4] {
+        if let Some(&z) = self.noise.get(self.noise_next) {
+            self.noise_next += 1;
+            z
+        } else {
+            let e1 = self.n_e1.sample();
+            let rf = self.draw_resistor(self.s_rf);
+            let e2 = self.n_e2.sample();
+            let r2 = self.draw_resistor(self.s_r2);
+            [e1, rf, e2, r2]
+        }
+    }
+
     /// Advances one sample with the chip output current `i_chip` (into the summing
     /// node) at the end of the step; the current is taken as linear across the step.
     pub fn step(&mut self, i_chip: f64) -> OutputSample {
+        let [e1, i_rf, e2, i_r2] = self.next_noise();
         let u = [
             self.u_chip,
             self.p.v_bias,
-            self.p.u_iv.vos + self.n_e1.sample(),
-            self.s_rf
-                * if self.s_rf > 0.0 {
-                    self.noise_rng.gaussian()
-                } else {
-                    0.0
-                },
-            self.p.u_inv.vos + self.n_e2.sample(),
-            self.s_r2
-                * if self.s_r2 > 0.0 {
-                    self.noise_rng.gaussian()
-                } else {
-                    0.0
-                },
+            self.p.u_iv.vos + e1,
+            i_rf,
+            self.p.u_inv.vos + e2,
+            i_r2,
         ];
         let du = i_chip - self.u_chip;
-        let mut nx = [0.0; N];
-        for (i, out) in nx.iter_mut().enumerate() {
-            let lin: f64 = self.phi[i].iter().zip(&self.x).map(|(a, b)| a * b).sum();
-            let drive: f64 = self.g0[i].iter().zip(&u).map(|(a, b)| a * b).sum();
-            *out = self.g1_chip[i].mul_add(du, lin + drive);
+        // Φ·x and Γ₀·u, each row summed left to right from −0 (as `Iterator::sum`), with
+        // the rows side by side so the column updates vectorise.
+        let mut lin = [-0.0f64; N];
+        for (col, &xj) in self.phi_t.iter().zip(&self.x) {
+            for (acc, &a) in lin.iter_mut().zip(col) {
+                *acc += a * xj;
+            }
         }
+        let mut drive = [-0.0f64; N];
+        for (col, &uj) in self.g0_t.iter().zip(&u) {
+            for (acc, &a) in drive.iter_mut().zip(col) {
+                *acc += a * uj;
+            }
+        }
+        let mut nx: [f64; N] =
+            std::array::from_fn(|i| self.g1_chip[i].mul_add(du, lin[i] + drive[i]));
         // Both ends of the step must be in the linear region (a clipped or slewing
         // state can extrapolate linearly to a plausible-looking but wrong point).
         if !(self.linear_ok(&self.x, &u) && self.linear_ok(&nx, &u)) {

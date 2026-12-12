@@ -24,7 +24,7 @@
 //!   triangular-kernel (linear B-spline) average, which band-limits the reset
 //!   discontinuity with a sinc² response.
 
-use crate::bjt::{BjtModel, Q2N3904};
+use crate::bjt::{BjtCharge, BjtModel, BjtOp, Junctions, Q2N3904};
 use crate::physics::{ELEMENTARY_CHARGE, exprel, softplus};
 use crate::tolerance::Draw;
 
@@ -109,11 +109,38 @@ impl ConverterParams {
     /// Normalised waveshaper transfer (0 = minimum, 1 = maximum) at CT voltage `v`.
     #[must_use]
     pub fn shaper(&self, v: f64) -> f64 {
-        let e = self.corner / self.v_peak;
+        Shaper::new(self).eval(v)
+    }
+}
+
+/// The waveshaper with its per-unit constants evaluated once (bit-identical to
+/// [`ConverterParams::shaper`]).
+#[derive(Debug, Clone, Copy)]
+struct Shaper {
+    v_peak: f64,
+    v_zero: f64,
+    /// Corner half-width in units of `v_peak`.
+    e: f64,
+    /// `v_zero − v_peak`.
+    fall_span: f64,
+}
+
+impl Shaper {
+    fn new(p: &ConverterParams) -> Self {
+        Self {
+            v_peak: p.v_peak,
+            v_zero: p.v_zero,
+            e: p.corner / p.v_peak,
+            fall_span: p.v_zero - p.v_peak,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, v: f64) -> f64 {
         let rise = v / self.v_peak;
-        let fall = (self.v_zero - v) / (self.v_zero - self.v_peak);
-        let tri = rise - soft_ramp(rise - fall, e);
-        soft_ramp(tri, e)
+        let fall = (self.v_zero - v) / self.fall_span;
+        let tri = rise - soft_ramp(rise - fall, self.e);
+        soft_ramp(tri, self.e)
     }
 }
 
@@ -160,8 +187,13 @@ impl Moments {
 #[derive(Debug, Clone)]
 pub struct WaveConverter {
     p: ConverterParams,
+    shaper: Shaper,
+    /// `C_T + C_stray`.
+    c_fixed: f64,
     vt: f64,
     q: BjtModel,
+    /// `q`'s depletion laws with their constant terms precomputed.
+    jn: Junctions,
     /// Range switch large-signal equivalent (r_on, v_off).
     range_sw: (f64, f64),
     v: f64,
@@ -182,8 +214,11 @@ impl WaveConverter {
     pub fn new(p: ConverterParams, t_k: f64) -> Self {
         let mut c = Self {
             p,
+            shaper: Shaper::new(&p),
+            c_fixed: p.ct + p.c_stray,
             vt: 0.0,
             q: p.q_reset,
+            jn: p.q_reset.junctions(),
             range_sw: (0.0, 0.0),
             v: 0.0,
             vb: 0.0,
@@ -203,6 +238,7 @@ impl WaveConverter {
     pub fn set_temperature(&mut self, t_k: f64) {
         self.vt = crate::physics::thermal_voltage(t_k);
         self.q = self.p.q_reset.at_temperature(t_k);
+        self.jn = self.q.junctions();
         let qr = self.p.q_range.at_temperature(t_k);
         self.range_sw =
             qr.inverted_switch(self.p.v_range_high, self.p.r_base_range, 200e-6, self.vt);
@@ -241,7 +277,7 @@ impl WaveConverter {
         let q = &self.q;
         let vbc = -self.v.max(0.0);
         let cj = q.cjc * (1.0 - vbc / q.vjc).powf(-q.mjc);
-        self.p.ct + self.p.c_stray + cj
+        self.c_fixed + cj
     }
 
     fn update_current(&mut self, v_ws: f64) {
@@ -345,7 +381,7 @@ impl WaveConverter {
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.
             let vm = 0.5 * (v0 + v_end);
-            m.add_const(self.p.shaper(vm), f64::from(u8::from(vm < v_pw)), a, b);
+            m.add_const(self.shaper.eval(vm), f64::from(u8::from(vm < v_pw)), a, b);
             self.v = v_end;
             return;
         }
@@ -389,15 +425,18 @@ impl WaveConverter {
         let r = 0.5 * (b - a);
         let mut sb = 0.0;
         let mut sm = 0.0;
+        // The middle node sits exactly on `c` (r·0 + c), whose voltage the pulse also
+        // needs.
+        let v_mid = v_at(c);
         for (x, w) in [(-X, 5.0 / 9.0), (0.0, 8.0 / 9.0), (X, 5.0 / 9.0)] {
             let t = r.mul_add(x, c);
-            let s = self.p.shaper(v_at(t));
+            let s = self.shaper.eval(if x == 0.0 { v_mid } else { v_at(t) });
             sb += w * s;
             sm += w * s * t;
         }
         m.slope[0] += r * sb;
         m.slope[1] += r * sm;
-        let p = f64::from(u8::from(v_at(c) < v_pw));
+        let p = f64::from(u8::from(v_mid < v_pw));
         m.pulse[0] += p * (b - a);
         m.pulse[1] += p * 0.5 * (b * b - a * a);
     }
@@ -422,7 +461,7 @@ impl WaveConverter {
     /// Trapezoidal moments of a step from (t0, v0) to (t1, v1), with the pulse edge
     /// placed by linear interpolation.
     fn trap(&self, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &mut Moments) {
-        let (s0, s1) = (self.p.shaper(v0), self.p.shaper(v1));
+        let (s0, s1) = (self.shaper.eval(v0), self.shaper.eval(v1));
         let dt = t1 - t0;
         m.slope[0] += 0.5 * dt * (s0 + s1);
         m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
@@ -458,10 +497,12 @@ impl WaveConverter {
         let rb = self.p.r_base_reset + self.q.rb;
         let vd = if self.drive { self.p.v_timer_high } else { 0.0 };
         let sys = ActiveSystem { c, rb, vd };
+        // The device at the start of the step (the previous step's end point).
+        let mut n0 = self.node(&sys, (self.v, self.vb));
         while t < b {
             let dt = self.dt_active.min(b - t);
             let x0 = (self.v, self.vb);
-            let (q0, f0) = self.charge_and_flow(&sys, x0);
+            let (q0, f0) = (n0.q, n0.f);
             // Trapezoidal stage to t + γh.
             let k1 = 0.5 * GAMMA * dt;
             let r1 = (q0.0 + k1 * f0.0, q0.1 + k1 * f0.1);
@@ -474,7 +515,8 @@ impl WaveConverter {
                 self.dt_active = (dt * 0.25).max(1e-13);
                 continue;
             };
-            let (qg, fg) = self.charge_and_flow(&sys, xg);
+            let ng = self.node(&sys, xg);
+            let (qg, fg) = (ng.q, ng.f);
             // BDF2 stage to t + h.
             let w = 1.0 / (GAMMA * (2.0 - GAMMA));
             let w0 = (1.0 - GAMMA).powi(2) * w;
@@ -485,14 +527,14 @@ impl WaveConverter {
                 self.dt_active = (dt * 0.25).max(1e-13);
                 continue;
             };
-            let (_, f1) = self.charge_and_flow(&sys, x1);
+            let n1 = self.node(&sys, x1);
+            let f1 = n1.f;
             // Embedded error estimate (Hosea & Shampine 1996), in charge units, scaled to
             // volts by the node capacitances.
             let ke = (-3.0 * GAMMA).mul_add(GAMMA, 4.0 * GAMMA - 2.0) / (6.0 * (2.0 - GAMMA)) * dt;
             let e0 = ke * (f0.0 / GAMMA - fg.0 / (GAMMA * (1.0 - GAMMA)) + f1.0 / (1.0 - GAMMA));
             let e1 = ke * (f0.1 / GAMMA - fg.1 / (GAMMA * (1.0 - GAMMA)) + f1.1 / (1.0 - GAMMA));
-            let op = self.q.eval(x1.1, x1.1 - x1.0, self.vt);
-            let ch = self.q.charges(x1.1, x1.1 - x1.0, &op);
+            let (op, ch) = (n1.op, n1.ch);
             let ev = (e0 / c).abs() / RTOL_V.mul_add(x1.0.abs(), ATOL_V);
             let eb = (e1 / (ch.cbe + ch.cbc + 1e-12)).abs() / RTOL_B.mul_add(x1.1.abs(), ATOL_B);
             let err = ev.max(eb);
@@ -506,25 +548,29 @@ impl WaveConverter {
             t += dt;
             self.dt_active = (dt * (0.8 / err.max(1e-6).cbrt()).min(2.0)).min(1e-5);
             // Turned off: drive low, base discharged, collector current negligible.
-            let (i_src, _) = self.i_src(self.v);
-            if !self.drive && self.vb < 0.35 && op.ic.abs() < 1e-4 * i_src.abs().max(1e-7) {
+            if !self.drive && self.vb < 0.35 && op.ic.abs() < 1e-4 * n1.i_src.abs().max(1e-7) {
                 self.active = false;
                 self.vb = 0.0;
                 break;
             }
+            n0 = n1;
         }
         t
     }
 
-    /// Charges `(C·v − q_bc, q_be + q_bc)` and their rates of change at `(v, v_b)`.
-    fn charge_and_flow(&self, s: &ActiveSystem, (v, vb): (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    /// The device, the source and the node charges and flows at `(v, v_b)`.
+    #[inline]
+    fn node(&self, s: &ActiveSystem, (v, vb): (f64, f64)) -> Node {
         let op = self.q.eval(vb, vb - v, self.vt);
-        let ch = self.q.charges(vb, vb - v, &op);
+        let ch = self.q.charges_with(&self.jn, vb, vb - v, &op);
         let (is, _) = self.i_src(v);
-        (
-            (s.c.mul_add(v, -ch.qbc), ch.qbe + ch.qbc),
-            (is - op.ic, (s.vd - vb) / s.rb - op.ib),
-        )
+        Node {
+            q: (s.c.mul_add(v, -ch.qbc), ch.qbe + ch.qbc),
+            f: (is - op.ic, (s.vd - vb) / s.rb - op.ib),
+            op,
+            ch,
+            i_src: is,
+        }
     }
 
     /// Solves `Q(x) − k·F(x) = r` by Newton from `x`.
@@ -538,7 +584,7 @@ impl WaveConverter {
         for _ in 0..40 {
             let (vbe, vbc) = (vb, vb - v);
             let op = self.q.eval(vbe, vbc, self.vt);
-            let ch = self.q.charges(vbe, vbc, &op);
+            let ch = self.q.charges_with(&self.jn, vbe, vbc, &op);
             let (is, dis) = self.i_src(v);
             let [g0, g1, g2, g3] = op.gcc;
             // Residuals divided by k (currents), as in a backward-Euler step.
@@ -566,6 +612,19 @@ impl WaveConverter {
         }
         None
     }
+}
+
+/// The reset network evaluated at one state.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    /// Node charges `(C·v − q_bc, q_be + q_bc)`.
+    q: (f64, f64),
+    /// Their rates of change.
+    f: (f64, f64),
+    op: BjtOp,
+    ch: BjtCharge,
+    /// Charging current into the node.
+    i_src: f64,
 }
 
 /// Fixed quantities of the reset network during one active stretch.
