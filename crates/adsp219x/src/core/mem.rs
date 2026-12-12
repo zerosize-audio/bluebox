@@ -371,6 +371,7 @@ impl Core {
         let a = addr as usize;
         if self.mem[a] != w {
             self.mem[a] = w;
+            self.mem_writes += 1;
             self.redecode(a);
             if let Some(prev) = a.checked_sub(1) {
                 self.redecode(prev);

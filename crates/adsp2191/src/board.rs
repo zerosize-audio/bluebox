@@ -12,6 +12,8 @@
 
 use std::collections::VecDeque;
 
+use crate::peripherals::Peripherals;
+
 /// An external memory space, selected by `MS3–0`, `BMS` or `IOMS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Space {
@@ -114,6 +116,23 @@ pub trait Board {
     /// Called on every HCLK rising edge, before the peripherals sample their inputs.
     fn hclk(&mut self, pins: &mut Pins) {
         let _ = pins;
+    }
+
+    /// Called when the chip applies HCLK edges in bulk during a quiet run
+    /// ([`crate::Chip::run_quiet`]): `n` edges at core cycles `first`, `first + div`, …
+    /// (`hclk` = the HCLK count before the first). A board may change the inputs of
+    /// SPORT0 and SPI0 at these edges, ticking those ports itself as
+    /// [`Peripherals::tick_hclk`] would; such ticks must not request interrupts (see
+    /// [`crate::sport::Sport::quiet_clock_edges`], [`crate::spi::Spi::quiet_slave_edges`]).
+    fn skipped_hclks(&mut self, first: u64, n: u64, div: u64, hclk: u64, periph: &mut Peripherals) {
+        let _ = (first, n, div, hclk, periph);
+    }
+
+    /// Called before an external-memory or external-IO access made while the chip runs
+    /// without per-edge work ([`crate::Chip::run_quiet`]): `cycle` is the core cycle of
+    /// the access, for boards that keep their own time.
+    fn at_cycle(&mut self, cycle: u64) {
+        let _ = cycle;
     }
 }
 

@@ -310,6 +310,17 @@ impl Ticker {
         self.origin
     }
 
+    /// Moves `k` cycles ahead and returns the start of the cycle reached (the same as
+    /// `k` calls of [`Self::advance`]).
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn advance_by(&mut self, k: u64) -> Time {
+        self.n += k;
+        let rem = self.rem as u128 + k as u128 * self.r as u128;
+        self.t.0 += k * self.q + (rem / self.den as u128) as u64;
+        self.rem = (rem % self.den as u128) as u64;
+        self.t
+    }
+
     /// Moves to the next cycle and returns its start.
     #[inline]
     pub const fn advance(&mut self) -> Time {
@@ -350,6 +361,20 @@ mod tests {
         let mut tk = d.ticker(Time(1000));
         for n in 1..100_000u64 {
             assert_eq!(tk.advance(), Time(1000) + d.time_of(n));
+        }
+    }
+
+    #[test]
+    fn ticker_advance_by_matches_steps() {
+        let d = ClockDomain::from_hz(160_000_000, 23.7);
+        let mut a = d.ticker(Time(77));
+        let mut b = a;
+        for k in [0u64, 1, 2, 5, 1000, 3, 123_457] {
+            for _ in 0..k {
+                a.advance();
+            }
+            assert_eq!(b.advance_by(k), a.now());
+            assert_eq!(b, a);
         }
     }
 

@@ -297,7 +297,8 @@ impl Sport {
     /// pending and no clock is generated internally. A tick in that state is the
     /// identity (both clocks external without edges, frame syncs already seen).
     #[inline]
-    pub(crate) fn needs_tick(&self, pins: &SportPins) -> bool {
+    #[must_use]
+    pub fn needs_tick(&self, pins: &SportPins) -> bool {
         self.dirty
             || self.tx_pending
             || self.tx_pulse
@@ -562,6 +563,101 @@ impl Sport {
 
     const fn mfd(&self) -> u16 {
         (self.mcmc1 >> 1) & 0xF
+    }
+
+    /// For a port in core-mode multichannel operation on external clocks and frame
+    /// sync (data driven on rising and sampled on falling clock edges): how many
+    /// upcoming driving (rising) and sampling (falling) clock edges are certain to
+    /// change nothing but the port's own state (no interrupt request, no frame
+    /// boundary), assuming no register access and a frame sync that does not rise
+    /// within them. `None` when the port is in any other configuration.
+    #[must_use]
+    pub fn quiet_clock_edges(&self) -> Option<(u32, u32)> {
+        let ext = |cr: u16| cr & (cr::ICLK | cr::IFS | cr::CKRE) == 0;
+        if !self.mcm()
+            || self.dma_tx
+            || self.dma_rx
+            || !ext(self.tcr)
+            || !ext(self.rcr)
+            || self.tx_pending
+            || self.tx_pulse
+            || self.rx_pulse
+            || self.dirty
+        {
+            return None;
+        }
+        Some((self.tx_quiet_edges(), self.rx_quiet_edges()))
+    }
+
+    fn tx_quiet_edges(&self) -> u32 {
+        if self.tcr & cr::SPEN == 0 {
+            return u32::MAX;
+        }
+        let n = Self::slen(self.tcr);
+        let Xfer::Run(mut b) = self.tx.state else {
+            return 0;
+        };
+        if !self.tx.in_frame || self.tx.warm > 0 {
+            return 0;
+        }
+        let full = !self.tx_fifo.is_empty();
+        let (mut busy, mut next, mut ready) = (self.tx_busy, self.tx_next.is_some(), self.tx_ready);
+        let mut chan = self.tx.chan;
+        let frame = self.frame_chans();
+        let mut safe = 0;
+        // Each pass mirrors one drive edge of `tx_step`; stop at the first that may
+        // refill (and so request an interrupt) or end the frame.
+        while safe < 4096 {
+            if b + 1 >= n {
+                busy = false;
+            }
+            if ready && !busy && !next && full {
+                return safe;
+            }
+            ready = full;
+            if b + 1 < n {
+                b += 1;
+            } else {
+                chan += 1;
+                if chan >= frame {
+                    return safe;
+                }
+                if self.chan_sel(chan, &self.mtcs).1 {
+                    busy = true;
+                    next = false;
+                }
+                b = 0;
+            }
+            safe += 1;
+        }
+        safe
+    }
+
+    fn rx_quiet_edges(&self) -> u32 {
+        if self.rcr & cr::SPEN == 0 {
+            return u32::MAX;
+        }
+        let n = u32::from(Self::slen(self.rcr));
+        let Xfer::Run(b) = self.rx.state else {
+            return 0;
+        };
+        if !self.rx.in_frame || self.rx.warm > 0 {
+            return 0;
+        }
+        // Edges that only shift bits in, up to the one completing a word that is kept
+        // or that ends the frame.
+        let mut safe = n - 1 - u32::from(b);
+        let mut chan = self.rx.chan;
+        loop {
+            if self.chan_sel(chan, &self.mrcs).1 {
+                return safe;
+            }
+            chan += 1;
+            if chan >= self.frame_chans() {
+                return safe;
+            }
+            safe += n;
+        }
     }
 
     /// [`Self::tick`], returning whether the interrupt requests changed.

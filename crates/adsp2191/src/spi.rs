@@ -146,13 +146,64 @@ impl Spi {
     /// accessed since and no received word, SPIF delay or RXS → interrupt delay in
     /// flight. A tick in that state is the identity.
     #[inline]
-    pub(crate) fn needs_tick(&self, pins: SpiPins, ss: bool) -> bool {
+    #[must_use]
+    pub fn needs_tick(&self, pins: SpiPins, ss: bool) -> bool {
         self.dirty
             || self.rx_pending.is_some()
             || self.spif_timer != 0
             || self.rxs_seen != (self.st & st::RXS != 0)
             || (self.enabled() && self.master())
             || Self::inputs(pins, ss) != self.last_in
+    }
+
+    /// Whether a tick with the slave select high (`ss`) ignores SCK, MOSI and MISO
+    /// apart from remembering SCK for the next tick (a disabled port or a slave).
+    #[must_use]
+    pub const fn deaf_while_deselected(&self) -> bool {
+        !(self.enabled() && self.master())
+    }
+
+    /// For an enabled slave with clock phase 0 and nothing in flight (no access since
+    /// the last tick, no received word or interrupt delay pending, no DMA): which of
+    /// the upcoming SCK changes only shift a bit in
+    /// or out, given the select stays low: the index in `levels` (SCK after each
+    /// change) of the first change that does more, or the number of levels if none
+    /// does. `None` in any other state.
+    #[must_use]
+    pub fn quiet_slave_edges(&self, levels: impl IntoIterator<Item = bool>) -> Option<u32> {
+        if !self.enabled()
+            || self.master()
+            || self.ctl & ctl::CPHA != 0
+            || self.dirty
+            || self.rx_pending.is_some()
+            || self.spif_timer != 0
+            || self.rxs_seen != (self.st & st::RXS != 0)
+            || self.dma_rx.is_some()
+        {
+            return None;
+        }
+        let cpol = self.ctl & ctl::CPOL != 0;
+        let n = self.bits();
+        let (mut bit, mut prev) = (self.bit, self.prev_sck);
+        let mut safe = 0;
+        for sck in levels {
+            if sck == prev {
+                safe += 1;
+                continue;
+            }
+            prev = sck;
+            if sck != cpol {
+                // Leading: loads a word when idle, completes one on its last bit.
+                if !self.active || bit + 1 >= n {
+                    return Some(safe);
+                }
+                bit += 1;
+            } else if !self.active && bit == n {
+                return Some(safe);
+            }
+            safe += 1;
+        }
+        Some(safe)
     }
 
     /// SPICTL.

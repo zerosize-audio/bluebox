@@ -12,7 +12,6 @@ use crate::cv::{CvBank, CvEvent, CvLoad, Side};
 use crate::dsp_side::{DspRunner, DspSide, LogicEvent, TimerEdge};
 use crate::flash::Flash;
 use crate::midi::MidiByte;
-use crate::net::Net;
 use crate::panel::{Button, Panel};
 use crate::params::BoardParams;
 use crate::pic_side::{PicSide, SpiRecord};
@@ -145,15 +144,7 @@ impl Machine {
             p.gates.codec_cout,
             p.gates.comparator,
         );
-        let side = DspSide {
-            flash,
-            codec,
-            now: Time::ZERO,
-            sck: Net::new(true),
-            mosi: Net::new(true),
-            ss: Net::new(true),
-            boot_reads: 0,
-        };
+        let side = DspSide::new(flash, codec);
         let dsp = DspRunner::new(side, &p);
         let board = PicSide::new(dsp, p.power.pic_start(), &p);
         // ASSUMPTION: the configuration words are not in the HEX file; HS-PLL, WDT off.

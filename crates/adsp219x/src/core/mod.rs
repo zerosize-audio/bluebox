@@ -139,6 +139,7 @@ mod bus;
 mod cache;
 mod effects;
 mod exec;
+mod ff;
 mod mem;
 pub mod regs;
 mod seq;
@@ -358,6 +359,11 @@ pub struct Core {
     acc_n: usize,
     cache: ICache,
     stats: Stats,
+    /// Interrupts taken, by IRPTL bit (kept apart from [`Stats`]).
+    irq_taken: [u64; 16],
+    /// Internal memory words changed (for loop fast-forward).
+    mem_writes: u64,
+    ff: ff::Ff,
 }
 
 impl Core {
@@ -428,6 +434,9 @@ impl Core {
             acc_n: 0,
             cache: ICache::new(),
             stats: Stats::default(),
+            irq_taken: [0; 16],
+            mem_writes: 0,
+            ff: ff::Ff::default(),
         };
         core.load_internal(image);
         core.reset();
@@ -523,6 +532,18 @@ impl Core {
         &self.stats
     }
 
+    /// Loop passes skipped by fast-forward so far.
+    #[must_use]
+    pub const fn passes_skipped(&self) -> u64 {
+        self.ff.skipped
+    }
+
+    /// Interrupts taken since construction, by IRPTL bit (not cleared by [`Self::reset`]).
+    #[must_use]
+    pub const fn interrupts_by_bit(&self) -> &[u64; 16] {
+        &self.irq_taken
+    }
+
     /// The instruction cache (tags and hit/miss counters).
     #[must_use]
     pub const fn cache(&self) -> &ICache {
@@ -544,6 +565,7 @@ impl Core {
     /// Writes internal memory as a debugger would (no PX, no timing) and re-predecodes.
     pub fn write_mem(&mut self, addr: u16, value: u32) {
         let a = usize::from(addr);
+        self.mem_writes += 1;
         self.mem[a] = if u32::from(addr) < DM16_BASE {
             value & 0xFF_FFFF
         } else {
@@ -658,6 +680,15 @@ impl Core {
     /// Runs `cycles` cycles.
     pub fn run<B: Bus>(&mut self, bus: &mut B, cycles: u64) {
         for _ in 0..cycles {
+            self.step(bus);
+        }
+    }
+
+    /// Steps until the cycle counter reaches `limit` or [`Bus::keep_running`] turns
+    /// false (checked before every cycle). Each cycle is exactly a [`Self::step`].
+    pub fn run_until<B: Bus>(&mut self, bus: &mut B, limit: u64) {
+        while self.cycle < limit && bus.keep_running() {
+            self.fast_forward(bus, limit);
             self.step(bus);
         }
     }

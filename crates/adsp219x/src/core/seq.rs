@@ -230,6 +230,7 @@ impl Core {
         // Recognition resumes once the first vector instruction has executed.
         self.irq_ok_at = self.cycle + 2 + u64::from(BRANCH_BUBBLES);
         self.stats.interrupts += 1;
+        self.irq_taken[usize::from(n & 15)] += 1;
     }
 
     /// RTI: leaves the highest-priority (most recently entered) service routine.

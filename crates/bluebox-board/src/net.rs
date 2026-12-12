@@ -87,6 +87,11 @@ impl<T: Copy + PartialEq> Net<T> {
         self.last
     }
 
+    /// The pending changes, oldest first.
+    pub fn pending(&self) -> impl Iterator<Item = (Time, T)> + '_ {
+        self.pending.iter().copied()
+    }
+
     /// Time of the next pending change.
     #[must_use]
     pub fn next_change(&self) -> Option<Time> {

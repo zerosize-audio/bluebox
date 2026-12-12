@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 
+use adsp2191::peripherals::Peripherals;
+use adsp2191::spi::Spi;
+use adsp2191::sport::Sport;
 use adsp2191::{Board, BootReport, Chip, ChipConfig, Pins, Space, Straps};
 
 use crate::codec_side::CodecSide;
@@ -34,6 +37,19 @@ pub struct DspSide {
     pub ss: Net,
     /// Boot-space reads since the last reset (for boot timing).
     pub boot_reads: u64,
+    /// Core cycle ↔ board time while running: cycle `base + n` starts at
+    /// `origin + domain.time_of(n)`.
+    cycle_map: Option<(u64, Time, ClockDomain)>,
+    /// Codec edges processed when the chip last sampled the codec's pins.
+    seen_edges: u64,
+    /// The HCLK count at the last [`Board::hclk`] call.
+    seen_hclk: u64,
+    /// Whether [`Board::skipped_hclks`] follows SCK and MOSI for SPI0.
+    spi_lane: bool,
+    /// MISO levels driven at HCLK edges ticked by [`Board::skipped_hclks`], and the
+    /// level before the first.
+    miso_log: Vec<(Time, Option<bool>)>,
+    miso_seen: Option<bool>,
 }
 
 impl std::fmt::Debug for DspSide {
@@ -65,9 +81,96 @@ impl Board for DspSide {
         }
     }
 
+    fn skipped_hclks(&mut self, first: u64, n: u64, div: u64, hclk: u64, periph: &mut Peripherals) {
+        let Some((base, origin, domain)) = self.cycle_map else {
+            return;
+        };
+        let saved = self.now;
+        // HCLK edge `h` (from `first`, every `div` cycles) starts at `tk.now()`.
+        let mut tk = domain.ticker(origin);
+        tk.advance_by(first - base);
+        let mut h = first;
+        let last = first + (n - 1) * div;
+        let t_last = origin + domain.time_of(last - base);
+        let spi_ss = 1 << periph.spi[0].ss_pf();
+        loop {
+            // The next change the ports have not seen: a codec edge, or SCK/MOSI when
+            // SPI0 follows them here.
+            let codec = self.codec.edge_time(self.seen_edges);
+            let spi = if self.spi_lane {
+                [self.sck.next_change(), self.mosi.next_change()]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            } else {
+                None
+            };
+            let te = spi.map_or(codec, |t| t.min(codec));
+            if te > t_last {
+                break;
+            }
+            // The HCLK edge that first sees it, and what `hclk` does there for the codec,
+            // SPORT0 and SPI0 (nothing else changes within a quiet run).
+            while tk.now() < te {
+                for _ in 0..div {
+                    tk.advance();
+                }
+                h += div;
+            }
+            let t = tk.now();
+            self.now = t;
+            self.seen_hclk = hclk + (h - first) / div + 1;
+            let pins = &mut periph.pins;
+            if self.spi_lane {
+                let (sck, mosi) = (self.sck.at(t), self.mosi.at(t));
+                pins.spi[0].sck_in = sck;
+                pins.spi[0].mosi_in = mosi;
+                pins.sport[2].tclk_in = sck;
+                pins.sport[2].tfs_in = mosi;
+            }
+            let s0 = &mut pins.sport[0];
+            self.codec.dt = s0.dt_en && s0.dt_out;
+            self.codec.advance_to(t);
+            self.seen_edges = self.codec.edges();
+            let cp = self.codec.codec.pins;
+            s0.tclk_in = cp.abclk;
+            s0.rclk_in = cp.abclk;
+            s0.rfs_in = cp.alrclk;
+            s0.tfs_in = false;
+            s0.dr_in = cp.asdata[0];
+            let sport = &mut periph.sport[0];
+            if sport.needs_tick(s0) {
+                sport.tick(s0);
+                debug_assert!(
+                    !sport.tx_irq() && !sport.rx_irq(),
+                    "SPORT0 lane tick at {h}"
+                );
+            }
+            if self.spi_lane {
+                let ss = pins.pf_in & spi_ss != 0;
+                let (spi, sp) = (&mut periph.spi[0], &mut pins.spi[0]);
+                if spi.needs_tick(*sp, ss) {
+                    spi.tick(sp, ss);
+                    let miso = sp.miso_en.then_some(sp.miso_out);
+                    if self.miso_log.last().map_or(self.miso_seen, |&(_, m)| m) != miso {
+                        self.miso_log.push((t, miso));
+                    }
+                }
+            }
+        }
+        self.now = saved;
+    }
+
+    fn at_cycle(&mut self, cycle: u64) {
+        if let Some((base, origin, domain)) = self.cycle_map {
+            self.now = origin + domain.time_of(cycle - base);
+        }
+    }
+
     #[inline]
     fn hclk(&mut self, pins: &mut Pins) {
         let t = self.now;
+        self.seen_hclk = pins.hclk;
         let sck = self.sck.at(t);
         let mosi = self.mosi.at(t);
         let ss = self.ss.at(t);
@@ -82,6 +185,7 @@ impl Board for DspSide {
         let s0 = &mut pins.sport[0];
         self.codec.dt = s0.dt_en && s0.dt_out;
         self.codec.advance_to(t);
+        self.seen_edges = self.codec.edges();
         let c = self.codec.codec.pins;
         s0.tclk_in = c.abclk;
         s0.rclk_in = c.abclk;
@@ -89,6 +193,122 @@ impl Board for DspSide {
         s0.tfs_in = false;
         s0.dr_in = c.asdata[0];
     }
+}
+
+impl DspSide {
+    /// A board around the chip with the given flash and codec, nets at rest.
+    #[must_use]
+    pub fn new(flash: Flash, codec: CodecSide) -> Self {
+        Self {
+            flash,
+            codec,
+            now: Time::ZERO,
+            sck: Net::new(true),
+            mosi: Net::new(true),
+            ss: Net::new(true),
+            boot_reads: 0,
+            cycle_map: None,
+            seen_edges: 0,
+            seen_hclk: 0,
+            spi_lane: false,
+            miso_log: Vec::new(),
+            miso_seen: None,
+        }
+    }
+
+    /// The earliest time after which an input pin the chip samples on its HCLK edges
+    /// may change (nets from the PIC, the codec's serial pins, and the comparator when
+    /// `comparator` is set). With `lane` the codec's serial clock edges are left to
+    /// [`Board::skipped_hclks`] instead, and with `spi_lane` SCK and MOSI.
+    fn next_input_change(&self, comparator: bool, lane: bool, spi_lane: bool) -> Option<Time> {
+        let c = &self.codec;
+        if !lane && c.edges() != self.seen_edges {
+            // Edges processed after the last sample (at the end of a run).
+            return Some(Time::ZERO);
+        }
+        let spi = |n: &Net| if spi_lane { None } else { n.next_change() };
+        [
+            spi(&self.sck),
+            spi(&self.mosi),
+            self.ss.next_change(),
+            if lane {
+                c.next_register_change()
+            } else {
+                c.next_pin_change()
+            },
+            comparator.then(|| c.next_edge_time()),
+            if comparator {
+                c.comp_out.next_change()
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Whether [`Self::skipped_hclks`] can follow SCK and MOSI for SPI0 (`spi`, with
+    /// the select at `ss`), and if so up to when. `gap` is an HCLK period: SCK
+    /// changes closer than that are left to full edges.
+    fn spi_lane(&self, spi: &Spi, ss: bool, gap: Time) -> SpiLane {
+        const SCAN: usize = 64;
+        if ss {
+            return if spi.deaf_while_deselected() {
+                SpiLane::Until(None)
+            } else {
+                SpiLane::Off
+            };
+        }
+        let levels = self.sck.pending().take(SCAN).map(|(_, l)| l);
+        let Some(idx) = spi.quiet_slave_edges(levels) else {
+            return SpiLane::Off;
+        };
+        let mut prev: Option<Time> = None;
+        for (k, (t, _)) in self.sck.pending().take(SCAN).enumerate() {
+            if prev.is_some_and(|p| t.saturating_sub(p) <= gap) {
+                return SpiLane::Until(prev);
+            }
+            if k == idx as usize || k + 1 == SCAN {
+                return SpiLane::Until(Some(t));
+            }
+            prev = Some(t);
+        }
+        SpiLane::Until(None)
+    }
+
+    /// When the codec clocks SPORT0 in a configuration [`Self::skipped_hclks`] can
+    /// follow: the time of the first codec edge whose HCLK edge must run in full (one
+    /// that may make the port request an interrupt, or end its frame).
+    fn lane_limit(&self, sport: &Sport) -> Option<Time> {
+        let c = &self.codec;
+        let p = u64::from(c.codec.packed_aux_phase()?);
+        let (drive, sample) = sport.quiet_clock_edges()?;
+        if c.edges() != self.seen_edges {
+            // An edge processed at the end of a run: let the port see it in full.
+            return Some(c.edge_time(self.seen_edges));
+        }
+        // The next edge raises ABCLK (drives) at an even phase, lowers it (samples) at
+        // an odd one; edges then alternate.
+        let off = |k: u32, rising: bool| {
+            let k = u64::from(k);
+            if (p % 2 == 0) == rising {
+                2 * k
+            } else {
+                2 * k + 1
+            }
+        };
+        Some(c.edge_time(c.edges() + off(drive, true).min(off(sample, false))))
+    }
+}
+
+/// Whether a quiet run leaves SPI0's inputs to [`DspSide::skipped_hclks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpiLane {
+    /// SCK and MOSI changes run their HCLK edges in full.
+    Off,
+    /// Followed in the quiet run, up to the SCK change at the given time (exclusive).
+    Until(Option<Time>),
 }
 
 /// DSP execution state.
@@ -172,7 +392,17 @@ pub struct DspRunner {
     /// MISO0 as driven (`None` = three-state), output delay included.
     pub miso: Net<Option<bool>>,
     t: Time,
+    /// Run stretches of cycles that need no peripheral work without per-cycle
+    /// overhead (the result is identical either way; off = the reference path).
+    pub fast: bool,
+    /// `(until, ticker origin, ticker cycle of the first cycle after until)`.
+    until_rel: (Time, Time, u64),
+    /// Cycles run quietly, and the number of quiet runs (statistics).
+    pub quiet_cycles: u64,
+    /// See `quiet_cycles`.
+    pub quiet_runs: u64,
     clkin: ClockDomain,
+    cclk: ClockDomain,
     ticker: Ticker,
     next_t: Time,
     last_hclk: u64,
@@ -220,7 +450,12 @@ impl DspRunner {
             opmode: Net::new(true),
             miso: Net::new(None),
             t: Time::ZERO,
+            fast: true,
+            until_rel: (Time::MAX, Time::MAX, 0),
+            quiet_cycles: 0,
+            quiet_runs: 0,
             clkin,
+            cclk: clkin,
             ticker: clkin.ticker(Time::ZERO),
             next_t: Time::MAX,
             last_hclk: 0,
@@ -361,17 +596,16 @@ impl DspRunner {
             bypass: false,
             boot_mode: u8::from(opmode) << 2 | 0b01,
         };
-        let placeholder = DspSide {
-            flash: Flash::from_contents(vec![0xFF; crate::flash::FLASH_SIZE], side.flash.params()),
-            codec: CodecSide::placeholder(),
-            now: t,
-            sck: Net::new(false),
-            mosi: Net::new(false),
-            ss: Net::new(true),
-            boot_reads: 0,
-        };
+        let mut placeholder = DspSide::new(
+            Flash::from_contents(vec![0xFF; crate::flash::FLASH_SIZE], side.flash.params()),
+            CodecSide::placeholder(),
+        );
+        placeholder.now = t;
+        placeholder.sck = Net::new(false);
+        placeholder.mosi = Net::new(false);
         let mut board = std::mem::replace(&mut self.chip.io.board, placeholder);
         board.boot_reads = 0;
+        board.cycle_map = None;
         board.now = t;
         self.chip = Chip::new(board, Self::config(self.clkin, straps));
         // Pin edges are taken from the pins themselves; do not keep the chip's own log.
@@ -428,17 +662,79 @@ impl DspRunner {
         self.anchor(t);
         self.next_t = t;
         self.last_hclk = self.chip.io.periph.pins.hclk;
+        self.publish_map();
     }
 
     fn anchor(&mut self, t: Time) {
         let clock = &self.chip.io.periph.clock;
         self.last_pll = (clock.read(0x200), clock.locking());
-        self.ticker = self.cclk_domain(clock.ratio()).ticker(t);
+        self.cclk = self.cclk_domain(clock.ratio());
+        self.ticker = self.cclk.ticker(t);
+        self.until_rel = (Time::MAX, Time::MAX, 0);
+    }
+
+    /// Records the cycle ↔ time map of the current ticker on the board (`next_t` must
+    /// be the start of cycle `chip.cycle()`).
+    fn publish_map(&mut self) {
+        let base = self.chip.cycle() - self.ticker.cycle();
+        self.chip.io.board.cycle_map = Some((base, self.ticker.origin(), self.cclk));
+    }
+
+    /// The first core cycle (absolute, at or after the next one) starting at or after
+    /// board time `t`.
+    fn cycle_at_or_after(&self, t: Time) -> u64 {
+        let rel = self
+            .cclk
+            .first_cycle_at_or_after(t.saturating_sub(self.ticker.origin()));
+        self.chip.cycle() + rel.saturating_sub(self.ticker.cycle())
+    }
+
+    /// The first cycle whose tick must run in full: the chip's own horizon, or the
+    /// first HCLK edge that sees a board input change.
+    /// The first cycle whose tick must run in full (the chip's own horizon, or the
+    /// first HCLK edge that sees a board input change), and whether SPI0 follows SCK
+    /// and MOSI in [`Board::skipped_hclks`] until then.
+    fn horizon(&self) -> (u64, bool) {
+        let chip = &self.chip;
+        let h = chip.quiet_horizon();
+        if h <= chip.cycle() {
+            return (h, false);
+        }
+        let side = &chip.io.board;
+        let periph = &chip.io.periph;
+        let cmp = periph.timers.watches_input(2);
+        let lane = side.lane_limit(&periph.sport[0]);
+        let spi = &periph.spi[0];
+        let spi_lane = if periph.clock.spi_mode() && spi.ss_pf() == 0 {
+            let gap = self.cclk.time_of(u64::from(periph.clock.hclk_div()));
+            side.spi_lane(spi, periph.pins.pf_in & 1 != 0, gap)
+        } else {
+            SpiLane::Off
+        };
+        let (spi_on, spi_limit) = match spi_lane {
+            SpiLane::Off => (false, None),
+            SpiLane::Until(t) => (true, t),
+        };
+        let t = [
+            side.next_input_change(cmp, lane.is_some(), spi_on),
+            lane,
+            spi_limit,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let h = t.map_or(h, |t| {
+            h.min(chip.hclk_cycle_at_or_after(self.cycle_at_or_after(t)))
+        });
+        (h, spi_on)
     }
 
     fn run(&mut self, until: Time) {
         let pc_every = self.params.dsp.pc_sample_cycles.max(1);
         while self.next_t <= until {
+            if self.fast && self.run_quiet(until, pc_every) {
+                continue;
+            }
             let t = self.next_t;
             self.chip.io.board.now = t;
             self.chip.step();
@@ -450,16 +746,79 @@ impl DspRunner {
             self.sample_count += 1;
             if self.sample_count >= pc_every {
                 self.sample_count = 0;
-                *self.pc_hist.entry(self.chip.core.pc()).or_insert(0) += 1;
-                for (i, n) in self.chip.stats.interrupts.iter().enumerate() {
-                    if *n > 0 && self.first_irq[i].is_none() {
-                        self.first_irq[i] = Some(t);
-                    }
-                }
+                self.sample_pc(t);
             }
         }
-        self.chip.io.board.codec.advance_to(until);
+        let p = &self.chip.io.periph.pins;
+        let board = &mut self.chip.io.board;
+        if p.hclk != board.seen_hclk {
+            // HCLK edges skipped since the last call would each have passed the
+            // current DT0 level to the codec.
+            board.seen_hclk = p.hclk;
+            board.codec.dt = p.sport[0].dt_en && p.sport[0].dt_out;
+        }
+        board.codec.advance_to(until);
         self.t = until;
+    }
+
+    /// Runs the cycles up to the next one that needs its tick in full (or to `until`, or
+    /// to the next PC sample) without per-cycle work; `false` if there are none.
+    fn run_quiet(&mut self, until: Time, pc_every: u32) -> bool {
+        let c = self.chip.cycle();
+        let origin = self.ticker.origin();
+        let end_rel = match self.until_rel {
+            (u, o, rel) if u == until && o == origin => rel,
+            _ => {
+                let rel = self.cclk.first_cycle_after(until.saturating_sub(origin));
+                self.until_rel = (until, origin, rel);
+                rel
+            }
+        };
+        let window = end_rel.saturating_sub(self.ticker.cycle());
+        let to_sample = u64::from(pc_every.saturating_sub(self.sample_count).max(1));
+        let (hz, spi_lane) = self.horizon();
+        let end = hz.min(c + window).min(c + to_sample);
+        if end <= c {
+            return false;
+        }
+        self.chip.io.board.spi_lane = spi_lane;
+        self.chip.io.board.miso_seen = self.miso_last;
+        let k = self.chip.run_quiet(end);
+        let side = &mut self.chip.io.board;
+        side.spi_lane = false;
+        for (t, m) in side.miso_log.drain(..) {
+            if m != self.miso_last {
+                self.miso_last = m;
+                self.miso.drive(t + self.params.gates.dsp_spi_out, m);
+            }
+        }
+        if k == 0 {
+            return false;
+        }
+        self.steps += k;
+        self.quiet_cycles += k;
+        self.quiet_runs += 1;
+        let t = self.ticker.advance_by(k - 1);
+        self.next_t = self.ticker.advance();
+        self.chip.io.board.now = t;
+        if self.chip.io.periph.pins.hclk != self.last_hclk {
+            self.inspect(t);
+        }
+        self.sample_count += u32::try_from(k).unwrap_or(u32::MAX);
+        if self.sample_count >= pc_every {
+            self.sample_count = 0;
+            self.sample_pc(t);
+        }
+        true
+    }
+
+    fn sample_pc(&mut self, t: Time) {
+        *self.pc_hist.entry(self.chip.core.pc()).or_insert(0) += 1;
+        for (i, n) in self.chip.stats.interrupts.iter().enumerate() {
+            if *n > 0 && self.first_irq[i].is_none() {
+                self.first_irq[i] = Some(t);
+            }
+        }
     }
 
     fn inspect(&mut self, t: Time) {
@@ -508,6 +867,7 @@ impl DspRunner {
             // The cycle just executed ran at the old rate; the next one at the new.
             self.anchor(t);
             self.next_t = self.ticker.advance();
+            self.publish_map();
         }
     }
 }
