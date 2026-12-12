@@ -412,6 +412,9 @@ pub struct VoiceLink {
     stages: Option<Box<[Probes; 2]>>,
     /// Comparator edges produced so far.
     pub comparator_edges: u64,
+    /// Logic edges (timer, range, pole switch) that arrived after the sample holding
+    /// them had been computed, and were applied at the start of the next one instead.
+    pub late_edges: u64,
 }
 
 impl std::fmt::Debug for VoiceLink {
@@ -482,6 +485,7 @@ impl VoiceLink {
             ct: Default::default(),
             stages: None,
             comparator_edges: 0,
+            late_edges: 0,
         }
     }
 
@@ -689,9 +693,14 @@ impl VoiceLink {
         let t_last = (self.index + n as u64 - 1) as f64 * h;
         let t_end = t_last + h;
         let t_pole = 0.5f64.mul_add(h, t_last);
-        let take = |q: &mut VecDeque<LogicEdge>, buf: &mut Vec<LogicEdge>, until: f64| {
+        let mut late = 0;
+        let mut take = |q: &mut VecDeque<LogicEdge>, buf: &mut Vec<LogicEdge>, until: f64| {
             buf.clear();
             while let Some(e) = q.front().filter(|e| e.time < until) {
+                // (Within a nanosecond: board-time rounding.)
+                if e.time < t_start - 1e-9 {
+                    late += 1;
+                }
                 buf.push(LogicEdge::new(e.time.max(t_start), e.high));
                 q.pop_front();
             }
@@ -702,6 +711,7 @@ impl VoiceLink {
         take(&mut self.range[0], g0, t_end);
         take(&mut self.range[1], g1, t_end);
         take(&mut self.four_pole, fp, t_pole);
+        self.late_edges += late;
 
         let v5a = self.analog.supplies().v5a;
         let left = voice_inputs(&self.cv_buf[0], &self.dac2_buf[0], v5a, r0, g0, fp);
@@ -780,7 +790,7 @@ fn process_voices(
 
 /// Access to the voice board wherever it runs: owned by the codec side, or shared with
 /// the voice worker thread of the fast engine (locked, with every frame started so far
-/// computed).
+/// computed but the last [`crate::pipeline::VOICE_LAG`]).
 pub enum VoicesGuard<'a> {
     /// The board on the calling thread.
     Owned(&'a mut VoiceLink),
@@ -976,7 +986,9 @@ mod tests {
     fn run_link(block: usize, samples: u64) -> Run {
         let fs = 384_000.0;
         let period = Time(20_000);
-        let volts = [2.5, 2.0, 4.0, 5.0, 3.0, 0.0, 0.0, 4.5];
+        // Converter A only, filter open (FREQ −3 V), so the output is a tone the comparator
+        // follows rather than a settling transient.
+        let volts = [2.5, 2.0, 4.0, 5.0, -3.0, 0.0, 0.0, 4.5];
         let mut link = VoiceLink::new(
             VoiceLinkParams {
                 analog: AnalogParams {

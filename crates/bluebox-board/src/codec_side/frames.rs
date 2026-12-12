@@ -164,7 +164,8 @@ impl CodecSide {
                 .is_some_and(|fm| fm.pipeline.has_voices())
     }
 
-    /// The voice board, after every frame started so far has gone through it.
+    /// The voice board, after every frame started so far (in frame mode, but the last
+    /// [`crate::pipeline::VOICE_LAG`]) has gone through it.
     pub fn voices_mut(&mut self) -> Option<crate::voices::VoicesGuard<'_>> {
         match &mut self.frame_mode {
             Some(fm) => fm.pipeline.voices().map(crate::voices::VoicesGuard::Shared),
@@ -183,9 +184,11 @@ impl CodecSide {
         self.voices.take()
     }
 
-    /// In frame mode: drives `COMPOUT` with the comparator edges up to `t` (waiting for
-    /// the workers as needed). Returns the time up to which the comparator is known
-    /// without waiting for frames not started yet.
+    /// In frame mode: drives `COMPOUT` with every comparator edge delivered so far,
+    /// waiting for the workers until the edges up to `t` are known (as far as the
+    /// frames already started allow). Returns the time up to which `COMPOUT` is
+    /// complete (`Time::MAX` outside frame mode, where the codec drives it edge by
+    /// edge).
     pub fn sync_comparator(&mut self, t: Time) -> Time {
         let Some(fm) = &mut self.frame_mode else {
             return Time::MAX;

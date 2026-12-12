@@ -195,6 +195,10 @@ fn reference_quiet_voice_run_is_bit_exact() {
 /// frequency CV was mirrored so the sweep covers the same cutoffs), the expo reference
 /// was refitted to the calibration targets, and the resonance pair now amplifies output
 /// minus input (DC-free loop, so the filter self-oscillates with pin-15 DC).
-const GOLDEN: u64 = 0x8efa_7ced_87bd_f189;
+///
+/// Re-recorded after the VCA output sign change: pin 26 sinks the signal current, so
+/// the I/V output (and ADC1) follow the filter-output pin instead of mirroring it (the
+/// polarity the oscillator calibration's comparator needs).
+const GOLDEN: u64 = 0x9f3b_7fdf_6ee2_7e78;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0x418b_647d_2967_b774;
+const GOLDEN_QUIET: u64 = 0xac2c_206f_f92d_5a52;

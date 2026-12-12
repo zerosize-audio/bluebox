@@ -15,7 +15,11 @@
 //! * **SPI0** exchanges whole bytes with the PIC ([`DspRunner::spi_word`]); the slave
 //!   select is applied at its edges.
 //! * **Timers** count HCLK edges in bulk; the core stops at each edge where a timer does
-//!   more than count (pin changes, interrupts).
+//!   more than count (pin changes, interrupts) and, while TMR2 captures, at each edge
+//!   that sees a comparator change (the voice worker's comparator stream, which runs
+//!   [`crate::pipeline::VOICE_DELAY`] frames late, is put on `COMPOUT` as it arrives).
+//!   Timer and flag pin changes reach the voice board before the codec starts the
+//!   frame that holds them.
 //! * **Flags** follow the slave select and register writes; PF6/PF7 drive the range
 //!   switches.
 //! * The **PLL**: a write that changes the core clock re-anchors the cycle ↔ time map
@@ -82,6 +86,8 @@ pub(super) struct FastDsp {
     div: u64,
     /// HCLK edges applied to the timers (absolute).
     th: u64,
+    /// Every comparator edge up to this time is on `COMPOUT` (frame mode).
+    cmp_known: Time,
     /// The codec frame grid followed (by epoch) and the next moment: frame, index.
     epoch: u64,
     grid: Option<FrameClock>,
@@ -127,6 +133,13 @@ impl FastDsp {
 
     fn hclk_cycle(&self, h: u64) -> u64 {
         self.hc0 + (h - self.h0) * self.div
+    }
+
+    /// The first HCLK edge (absolute) whose cycle starts at or after board time `t`:
+    /// the edge on which the timers first see an input change made at `t`.
+    fn hclk_seeing(&self, t: Time) -> u64 {
+        let c = self.cycle_at(t);
+        self.h0 + c.saturating_sub(self.hc0).div_ceil(self.div)
     }
 
     /// Half-period index of moment `j` of frame `k`.
@@ -327,7 +340,9 @@ fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
         match m {
             Moment::Start(c) => {
                 if c == 0 {
-                    // The codec starts this frame (and with it the received words).
+                    // The codec starts this frame (and with it the received words);
+                    // the voice board must have every pin change before it.
+                    board.forward_voice_pins();
                     board.codec.advance_to(te);
                     if board.codec.epochs != f.epoch {
                         sync_grid(f, board);
@@ -390,23 +405,80 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
 }
 
 /// Brings the timers to the HCLK edge at or before `cycle`, recording pin changes.
+///
+/// Between the edges that [`adsp2191::timer::Timers::quiet_edges`] asks for, the
+/// timers only count, provided their input pins hold. While timer 2 watches its pin
+/// (`TMR2`, the comparator), every HCLK edge that sees a `COMPOUT` change is ticked in
+/// full as well, as the cycle-exact engine does.
 fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cycle: u64) {
     let target = f.hclk_at(cycle);
+    sync_comparator(f, board, f.time_of(cycle));
     while f.th < target {
         let q = periph.timers.quiet_edges();
-        if q == u64::MAX || f.th + q > target {
+        let mut next = f.th.saturating_add(q);
+        if periph.timers.watches_input(2)
+            && let Some(tc) = board.codec.comp_out.next_change()
+        {
+            // A change already passed (made while the pin was ignored) is seen on the
+            // next edge.
+            next = next.min(f.hclk_seeing(tc).max(f.th + 1));
+        }
+        if next > target {
             periph.timers.advance(target - f.th);
             f.th = target;
             break;
         }
-        periph.timers.advance(q - 1);
-        f.th += q;
+        periph.timers.advance(next - f.th - 1);
+        f.th = next;
         let c = f.hclk_cycle(f.th);
         let t = f.time_of(c);
         let comp = board.codec.comp_out.at(t);
         periph.timers.tick([false, false, comp], false, c);
         board.pending_timer_pins.push((t, periph.timers.pins()));
         f.stale = true;
+    }
+    if !periph.timers.watches_input(2) {
+        // Nothing samples the pin: let its past changes go.
+        let t = f.time_of(f.hclk_cycle(f.th));
+        board.codec.comp_out.at(t);
+    }
+}
+
+/// In frame mode: puts every comparator edge the voice board has delivered on
+/// `COMPOUT`, waiting for it as far as needed to know the edges up to `t`.
+fn sync_comparator(f: &mut FastDsp, board: &mut DspSide, t: Time) {
+    f.cmp_known = board.codec.sync_comparator(t);
+}
+
+impl DspSide {
+    /// Queues the timer and PF6/PF7 pin changes noted since the last call for the voice
+    /// board (they stay pending for [`DspRunner::flush_fast_pins`] to record). Called
+    /// before the codec starts a frame: the voice worker computes a block of frames as
+    /// soon as the codec has started them, and an edge arriving after its sample has
+    /// been computed would be applied late.
+    fn forward_voice_pins(&mut self) {
+        let (ft, fp) = self.voice_fwd;
+        for k in ft..self.pending_timer_pins.len() {
+            let (t, pins) = self.pending_timer_pins[k];
+            for timer in 0..2u8 {
+                let level = pins[usize::from(timer)];
+                if level != self.voice_tmr[usize::from(timer)] {
+                    self.voice_tmr[usize::from(timer)] = level;
+                    self.codec.voice_timer(timer, t, level);
+                }
+            }
+        }
+        for k in fp..self.pending_pf.len() {
+            let (t, pf) = self.pending_pf[k];
+            for (side, bit) in [(0, 0x40), (1, 0x80)] {
+                if (pf ^ self.voice_pf) & bit != 0 {
+                    self.codec
+                        .voice_range(side, t + self.pf_delay, pf & bit != 0);
+                }
+            }
+            self.voice_pf = pf;
+        }
+        self.voice_fwd = (self.pending_timer_pins.len(), self.pending_pf.len());
     }
 }
 
@@ -459,10 +531,15 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
     if let Some(ts) = board.ss.next_change() {
         stop = stop.min(f.cycle_at(ts));
     }
-    if periph.timers.watches_input(2)
-        && let Some(tc) = board.codec.comp_out.next_change()
-    {
-        stop = stop.min(f.cycle_at(tc));
+    if periph.timers.watches_input(2) {
+        // The next comparator change, and the end of the edges known so far (the
+        // stream must be synced again before the core runs past it).
+        if let Some(tc) = board.codec.comp_out.next_change() {
+            stop = stop.min(f.hclk_cycle(f.hclk_seeing(tc).max(f.th + 1)));
+        }
+        if f.cmp_known < Time::MAX {
+            stop = stop.min(f.cycle_at(f.cmp_known));
+        }
     }
     if let Some(l) = f.lock_end {
         stop = stop.min(l);
@@ -513,6 +590,7 @@ impl DspRunner {
             h0: periph.hclk_count(),
             div: u64::from(clock.hclk_div()),
             th: periph.hclk_count(),
+            cmp_known: Time::ZERO,
             epoch: u64::MAX,
             grid: None,
             frame: 0,
@@ -529,6 +607,10 @@ impl DspRunner {
             sampled_at: cycle,
         }));
         let side = &mut self.chip.io.board;
+        side.voice_fwd = (0, 0);
+        side.voice_tmr = self.tmr_last;
+        side.voice_pf = self.pf_last;
+        side.pf_delay = self.params.gates.ahct08;
         update_flags(&mut self.chip.io.periph, side, t);
         let ss = side.ss.at(t);
         self.chip.io.periph.spi[0].slave_select(ss);
@@ -582,8 +664,10 @@ impl DspRunner {
             // Moments due by now (the core stopped for one of them, or touched nothing
             // since the last stop).
             let t_now = f.time_of(now);
-            catch_up_sport(f, &mut chip.io.board, t_now);
+            // Timers first: their pin changes up to now reach the voice board before
+            // the codec starts the frames up to now.
             timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
+            catch_up_sport(f, &mut chip.io.board, t_now);
             apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
             if f.lock_end.is_some_and(|l| l <= now) {
                 let left = u64::from(chip.io.periph.clock.read(0x201));
@@ -645,8 +729,10 @@ impl DspRunner {
     }
 
     /// Records timer and flag pin changes noted by the fast engine.
-    fn flush_fast_pins(&mut self) {
+    pub(super) fn flush_fast_pins(&mut self) {
         let side = &mut self.chip.io.board;
+        side.forward_voice_pins();
+        side.voice_fwd = (0, 0);
         let timers = std::mem::take(&mut side.pending_timer_pins);
         let pf = std::mem::take(&mut side.pending_pf);
         for (t, pins) in timers {
@@ -655,7 +741,6 @@ impl DspRunner {
                 for ((timer, &level), &last) in (0u8..).zip(&tmr).zip(&self.tmr_last) {
                     if level != last {
                         self.timer_edges.push(TimerEdge { t, timer, level });
-                        self.chip.io.board.codec.voice_timer(timer, t, level);
                     }
                 }
                 self.tmr_last = tmr;
@@ -664,17 +749,9 @@ impl DspRunner {
         for (t, pf) in pf {
             if pf != self.pf_last {
                 let d = self.params.gates.ahct08;
-                for (side, bit, net) in [
-                    (0, 0x40, LogicNet::OscRaLeft),
-                    (1, 0x80, LogicNet::OscRaRight),
-                ] {
+                for (bit, net) in [(0x40, LogicNet::OscRaLeft), (0x80, LogicNet::OscRaRight)] {
                     if (pf ^ self.pf_last) & bit != 0 {
                         self.push_logic(t + d, net, pf & bit != 0);
-                        self.chip
-                            .io
-                            .board
-                            .codec
-                            .voice_range(side, t + d, pf & bit != 0);
                     }
                 }
                 self.pf_last = pf;

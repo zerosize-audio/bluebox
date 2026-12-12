@@ -45,6 +45,11 @@ const BLOCK_FRAMES: usize = BLOCK as usize;
 pub const ADC_LEAD: u64 = 2 * BLOCK;
 /// Frames by which the voice return is delayed with the voices connected.
 pub const VOICE_DELAY: u64 = 3 * BLOCK;
+/// Frames by which the voice worker trails the DAC worker. The analog samples of frame
+/// *h* run up to the start of frame *h* + 1, while the digital side starts frame *h*
+/// (and may send it) as soon as it reaches that frame's start: the DSP's timer and flag
+/// edges up to the end of a frame are only known once it has run past it.
+pub const VOICE_LAG: u64 = 2;
 /// MCLK half periods per frame.
 pub const FRAME_EDGES: u64 = 512;
 /// MCLK half periods per analog sample instant (8× oversampling).
@@ -387,7 +392,7 @@ impl Pipeline {
         }
         self.dac_sent += n;
         if let Some(v) = &mut self.voice {
-            v.send(self.dac_sent);
+            v.send(self.dac_sent.saturating_sub(VOICE_LAG));
         }
     }
 
@@ -427,19 +432,29 @@ impl Pipeline {
         self.source_covered = d.covered;
     }
 
-    /// Takes the comparator edges into TMR2 (`time`, level) up to `t`, waiting for the
-    /// workers as far as frames already started allow. Also returns the time up to
-    /// which every edge is known.
+    /// Takes the comparator edges into TMR2 (`time`, level) received so far, waiting
+    /// for the workers until every edge up to `t` is known (as far as the frames
+    /// already committed allow). Also returns a time up to which every edge is known
+    /// (at or after `t` whenever the frames started allow it); the edges returned may
+    /// run past it.
+    ///
+    /// The returned time depends only on the frames started, never on how far the
+    /// workers have got, so that callers may stop on it deterministically: with the
+    /// voices, it reaches as far ahead of `t` as the voice return's delay guarantees
+    /// ([`VOICE_DELAY`] less a block and [`VOICE_LAG`] that the voice worker may not
+    /// have been sent yet).
     pub fn comparator_until(&mut self, t: Time) -> (Vec<(Time, bool)>, Time) {
-        let mut v = Vec::new();
         if let Some(vs) = &mut self.voice {
-            while vs.covered(&self.clock) <= t && vs.recv < vs.sent {
+            let lead = self
+                .clock
+                .half
+                .time_of(FRAME_EDGES * (VOICE_DELAY - BLOCK - VOICE_LAG - 1));
+            let want = t + lead;
+            while vs.covered(&self.clock) <= want && vs.recv < vs.sent {
                 vs.recv_one();
             }
-            while vs.comparator.front().is_some_and(|&(te, _)| te <= t) {
-                v.extend(vs.comparator.pop_front());
-            }
-            (v, vs.covered(&self.clock))
+            let known = vs.covered(&self.clock).min(want);
+            (vs.comparator.drain(..).collect(), known)
         } else {
             while self.source_covered < t && self.adc_committed > self.adc_base {
                 // The source is evaluated as the worker converts frames.
@@ -449,14 +464,10 @@ impl Pipeline {
                 }
                 self.recv_adc();
             }
-            while self
-                .source_comparator
-                .front()
-                .is_some_and(|&(te, _)| te <= t)
-            {
-                v.extend(self.source_comparator.pop_front());
-            }
-            (v, self.source_covered)
+            (
+                self.source_comparator.drain(..).collect(),
+                self.source_covered.min(t),
+            )
         }
     }
 
@@ -497,8 +508,8 @@ impl Pipeline {
         self.out.drain(..).collect()
     }
 
-    /// Waits for every frame started so far to go through the voice board and returns
-    /// it, locked.
+    /// Waits for every frame sent to the voice worker (all started so far but the last
+    /// [`VOICE_LAG`]) to go through the voice board and returns it, locked.
     ///
     /// # Panics
     /// If the voice worker panicked.
@@ -518,6 +529,10 @@ impl Pipeline {
     /// If a worker panicked.
     pub fn finish(mut self) -> (Finished, FrameOutput) {
         let out = self.take_output();
+        if let Some(v) = &mut self.voice {
+            // The frames the voice worker trails by.
+            v.send(self.dac_sent);
+        }
         self.dac_tx = None;
         self.adc_tx = None;
         let dac = self
