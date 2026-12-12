@@ -90,6 +90,10 @@ pub struct Spi {
     spif_timer: u16,
     /// DMA direction while TIMOD = DMA: `Some(true)` = receive.
     pub(crate) dma_rx: Option<bool>,
+    /// A register access or DMA transfer since the last tick.
+    dirty: bool,
+    /// Inputs at the last tick (packed, see [`Self::inputs`]).
+    last_in: u8,
 }
 
 impl Spi {
@@ -120,7 +124,35 @@ impl Spi {
             mosi: false,
             spif_timer: 0,
             dma_rx: None,
+            dirty: true,
+            last_in: 0,
         }
+    }
+
+    const fn inputs(pins: SpiPins, ss: bool) -> u8 {
+        pins.sck_in as u8 | (pins.mosi_in as u8) << 1 | (pins.miso_in as u8) << 2 | (ss as u8) << 3
+    }
+
+    /// Sets the DMA mode (`Some(rx)` while the port's channel is enabled).
+    pub(crate) fn set_dma(&mut self, rx: Option<bool>) {
+        if rx != self.dma_rx {
+            self.dma_rx = rx;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether [`Self::tick`] could change anything: `false` only for a disabled port
+    /// or an enabled slave whose inputs are those of the last tick, with nothing
+    /// accessed since and no received word, SPIF delay or RXS → interrupt delay in
+    /// flight. A tick in that state is the identity.
+    #[inline]
+    pub(crate) fn needs_tick(&self, pins: SpiPins, ss: bool) -> bool {
+        self.dirty
+            || self.rx_pending.is_some()
+            || self.spif_timer != 0
+            || self.rxs_seen != (self.st & st::RXS != 0)
+            || (self.enabled() && self.master())
+            || Self::inputs(pins, ss) != self.last_in
     }
 
     /// SPICTL.
@@ -207,6 +239,7 @@ impl Spi {
 
     /// Reads a register (offset 0–6 within the port's block).
     pub fn read(&mut self, off: u16) -> u16 {
+        self.dirty = true;
         match off {
             0 => self.ctl,
             1 => self.flg,
@@ -242,6 +275,7 @@ impl Spi {
 
     /// Writes a register.
     pub fn write(&mut self, off: u16, v: u16) {
+        self.dirty = true;
         match off {
             0 => {
                 let mut v = v;
@@ -336,6 +370,7 @@ impl Spi {
     /// whole word with SPISS low; returns the word shifted out on MISO. RXS, RBSY, TXS,
     /// TXE and SPIF update as for a bit-level transfer, without the RXS latency.
     pub fn slave_exchange(&mut self, mosi: u16) -> u16 {
+        self.dirty = true;
         self.load();
         let out = self.tx;
         self.active = false;
@@ -347,6 +382,7 @@ impl Spi {
 
     /// DMA: takes a received word (receive DMA).
     pub(crate) const fn dma_take(&mut self) -> Option<u16> {
+        self.dirty = true;
         if self.st & st::RXS != 0 {
             self.st &= !st::RXS;
             self.rxs_seen = false;
@@ -368,6 +404,8 @@ impl Spi {
 
     /// Advances one HCLK edge. `ss` is the SPISS pin level (PF0/PF1).
     pub fn tick(&mut self, pins: &mut SpiPins, ss: bool) {
+        self.dirty = false;
+        self.last_in = Self::inputs(*pins, ss);
         // Received-word latency and the one-HCLK RXS → interrupt delay.
         self.rxs_seen = self.st & st::RXS != 0;
         if let Some((v, k)) = self.rx_pending {

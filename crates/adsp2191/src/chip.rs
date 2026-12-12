@@ -291,8 +291,8 @@ impl<B: Board> Chip<B> {
         // granted access holds the core off for its whole cost; interrupts raised while
         // the core is held are delivered on its next cycle.
         let hclk = self.io.periph.hclk();
-        if hclk != self.dma_hclk {
-            self.dma_hclk = hclk;
+        let new_hclk = std::mem::replace(&mut self.dma_hclk, hclk) != hclk;
+        if new_hclk && !self.io.periph.dma.idle() {
             let mut mem = ChipMem {
                 core: &mut self.core,
                 board: &mut self.io.board,

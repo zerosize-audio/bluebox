@@ -230,6 +230,7 @@ pub struct Ad1836 {
     out: VecDeque<[f64; 6]>,
     inp: VecDeque<AnalogIn>,
     test_adc: Option<[i32; 4]>,
+    dac_tap: Option<Vec<[i32; 6]>>,
 }
 
 impl Ad1836 {
@@ -262,6 +263,7 @@ impl Ad1836 {
             out: VecDeque::new(),
             inp: VecDeque::new(),
             test_adc: None,
+            dac_tap: None,
             cfg,
         }
     }
@@ -421,6 +423,20 @@ impl Ad1836 {
         self.adc_words.map(serial::sext24)
     }
 
+    /// Starts or stops recording every DAC frame received (`[1L, 1R, 2L, 2R, 3L, 3R]`,
+    /// as passed to the DAC path). Recording survives resets.
+    pub fn set_dac_tap(&mut self, on: bool) {
+        self.dac_tap = on.then(Vec::new);
+    }
+
+    /// Takes the DAC frames recorded since the last call.
+    pub fn take_dac_tap(&mut self) -> Vec<[i32; 6]> {
+        self.dac_tap
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Current ramped gain of DAC channel `ch` (0–1).
     #[must_use]
     pub const fn dac_gain(&self, ch: usize) -> f64 {
@@ -431,6 +447,9 @@ impl Ad1836 {
     /// (`[1L, 1R, 2L, 2R, 3L, 3R]`) as if received on the serial port.
     pub fn dac_frame(&mut self, words: [i32; 6]) {
         self.dac_words = words;
+        if let Some(tap) = self.dac_tap.as_mut() {
+            tap.push(words);
+        }
         let rate = self.dac_rate();
         self.dac
             .process(words, &self.regs, &self.cfg.analog, rate, &mut self.out);
@@ -524,11 +543,13 @@ impl Ad1836 {
         let keep_out = std::mem::take(&mut self.out);
         let keep_in = std::mem::take(&mut self.inp);
         let test = self.test_adc;
+        let tap = self.dac_tap.take();
         let control = self.control;
         *self = Self::new(self.cfg);
         self.out = keep_out;
         self.inp = keep_in;
         self.test_adc = test;
+        self.dac_tap = tap;
         self.control = ControlPins {
             cout_en: false,
             ..control
