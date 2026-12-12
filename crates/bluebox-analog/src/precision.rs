@@ -9,9 +9,9 @@
 /// predicted Newton starts with a quadratic-convergence stop, linearised end-of-step
 /// currents, warm-started expo solve, closed-form identities — whose deviation from the
 /// reference stays far below the codec's noise floor (see the crate's real-time example
-/// for the measured bound). The waveform converter itself is always computed exactly:
-/// its adaptive reset integration amplifies any rounding change into a different step
-/// sequence.
+/// for the measured bound). The waveform converter itself is always computed the same
+/// way: its resets come from tables of converged integrations, which are already the
+/// cheap path, and its free run is in closed form.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Precision {
     /// The defining numerics, bit-reproducible.

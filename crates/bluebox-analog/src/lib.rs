@@ -54,11 +54,19 @@
 //! # Numerics
 //!
 //! * The timing capacitor is integrated in closed form while the reset transistor is
-//!   off (exact exponential with the mirror's Early effect); breakpoints of the shaper
-//!   and pulse comparator are located analytically. While the transistor conducts, the
-//!   charge-form device equations are integrated with adaptive TR-BDF2 (L-stable,
-//!   second order) with an embedded error estimate. Timer edges carry sub-sample time
-//!   stamps; a reset delayed by 0.37 sample shifts the ramp by 0.37 sample.
+//!   off (exact charge balance with the mirror's Early effect and the reset
+//!   transistor's collector junction); breakpoints of the shaper and pulse comparator
+//!   are located analytically. A reset (rising timer edge to a fixed hand-off 2 µs after
+//!   the falling edge) is a pure function of the capacitor voltage, the charging current
+//!   and the pulse width. It is taken from lazily built, process-wide tables of
+//!   converged Radau IIA (order 5) integrations of the charge-form Gummel–Poon
+//!   equations, interpolated by tensor Chebyshev series, so the result is converged
+//!   (below −170 dBFS at ADC1 against the integrations, which agree among themselves
+//!   to −150…−178 dBFS) and a smooth function of every input and parameter. Resets
+//!   outside the tables fall back to the same integrator. The depletion charges use a
+//!   smooth (analytic) continuation into forward bias instead of SPICE's kinked one.
+//!   Timer edges carry sub-sample time stamps; a reset delayed by 0.37 sample shifts
+//!   the ramp by 0.37 sample.
 //! * The converter output is integrated against a triangular (linear B-spline) kernel
 //!   from the per-sample moments of the exact waveform, so discontinuities are
 //!   band-limited without oversampling inside the converter.
@@ -159,6 +167,15 @@
 //!    converter A's slope.
 //! 9. **Pin currents** of the resonance input (unspecified) and the buffers' voltage
 //!    dependence.
+//! 10. **Reset modelling choices.** The reset tables assume the base charge follows
+//!     the base resistor quasi-statically once the transistor is off (a ≈10 ps lag,
+//!     far below any audible effect), and the forward-bias depletion continuation is
+//!     smoothed over 25 mV (SPICE's linear continuation has a kink there). The first
+//!     reset at a new pulse width, temperature or unit builds a table cell (≈ 0.1–0.3 s
+//!     on all cores); the tables cover capacitor voltages of 0.2–7.6 V, charging
+//!     currents up to 0.6 mA and pulses long enough to complete the discharge.
+//!     Whether the real reset pulse (2 µs in play, 3 µs during the factory
+//!     calibration) and the timer pin's drive match the model is unverified.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -179,6 +196,8 @@ pub mod linalg;
 pub mod output;
 pub mod physics;
 pub mod precision;
+pub mod reset;
+pub mod reset_table;
 pub mod rng;
 pub mod signal;
 pub mod tolerance;

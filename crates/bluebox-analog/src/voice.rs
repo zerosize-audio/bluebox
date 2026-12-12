@@ -441,6 +441,11 @@ impl Voice {
         &self.conv_a
     }
 
+    /// Selects how the converter integrates its resets (default: the tables).
+    pub fn set_reset_solver(&mut self, solver: crate::dco::ResetSolver) {
+        self.conv_a.set_reset_solver(solver);
+    }
+
     /// The VCA (for inspection).
     #[must_use]
     pub const fn vca(&self) -> &Vca {

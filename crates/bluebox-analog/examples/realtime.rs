@@ -14,6 +14,12 @@
 //! * `--fast` — [`Precision::Fast`] numerics (default: the reference);
 //! * `--const-cv` — constant control voltages (default: per-sample drift, as the board's
 //!   sample-and-holds deliver them);
+//! * `--pulse US` — width of the oscillator-reset pulses, µs (default 2; the firmware's
+//!   factory calibration uses 3);
+//! * `--seed N` — the voice's tolerance draw (default 1);
+//! * `--temp C` — ambient temperature, °C (default: the voice's default);
+//! * `--reset-direct TOL` — integrate every reset directly at per-step tolerance `TOL` V
+//!   (the reference the reset tables are checked against; very slow);
 //! * `--dump DIR` — write each configuration's ADC1 samples (little-endian f64) to `DIR`;
 //! * `--compare DIR` — compare each configuration's ADC1 with a dump in `DIR` and report
 //!   the largest deviation in dB relative to the codec full scale (3.1 V peak).
@@ -29,7 +35,9 @@ use std::time::Instant;
 
 use bluebox_analog::board::{AnalogBoard, BoardOutput, BoardParams};
 use bluebox_analog::comparator::LogicEdge;
+use bluebox_analog::dco::ResetSolver;
 use bluebox_analog::precision::Precision;
+use bluebox_analog::reset::OracleTolerance;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams};
 
@@ -60,6 +68,7 @@ impl Config {
 /// Block-wise stimulus: reset train, drifting CVs and the first block's switch edges.
 struct Stimulus {
     cfg: Config,
+    pulse: f64,
     drift: bool,
     fs: f64,
     next_reset: f64,
@@ -69,9 +78,10 @@ struct Stimulus {
 }
 
 impl Stimulus {
-    fn new(cfg: Config, drift: bool, fs: f64) -> Self {
+    fn new(cfg: Config, drift: bool, fs: f64, pulse: f64) -> Self {
         Self {
             cfg,
+            pulse,
             drift,
             fs,
             next_reset: 1.0 / cfg.pitch,
@@ -88,13 +98,13 @@ impl Stimulus {
         let c = self.cfg;
         let t0 = (b * BLOCK) as f64 / self.fs;
         let t1 = ((b + 1) * BLOCK) as f64 / self.fs;
-        // 2 µs reset pulses from the timer, split across blocks where they straddle.
+        // Reset pulses from the timer, split across blocks where they straddle.
         self.resets.clear();
         self.resets.append(&mut self.carry);
         while self.next_reset < t1 {
             for e in [
                 LogicEdge::new(self.next_reset, true),
-                LogicEdge::new(self.next_reset + 2e-6, false),
+                LogicEdge::new(self.next_reset + self.pulse, false),
             ] {
                 if e.time < t1 {
                     self.resets.push(e);
@@ -152,6 +162,10 @@ impl Stimulus {
 
 struct Options {
     noise: bool,
+    seed: u64,
+    temp: Option<f64>,
+    pulse: f64,
+    reset: ResetSolver,
     precision: Precision,
     drift: bool,
     seconds: f64,
@@ -165,6 +179,10 @@ struct Options {
 fn options() -> Options {
     let mut o = Options {
         noise: true,
+        seed: 1,
+        temp: None,
+        pulse: 2e-6,
+        reset: ResetSolver::Tabulated,
         precision: Precision::Reference,
         drift: true,
         seconds: 1.0,
@@ -183,6 +201,16 @@ fn options() -> Options {
             "--seconds" => o.seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0),
             "--res" => o.resonance = args.next().and_then(|s| s.parse().ok()).unwrap_or(3.6),
             "--repeat" => o.repeat = args.next().and_then(|s| s.parse().ok()).unwrap_or(1),
+            "--seed" => o.seed = args.next().and_then(|s| s.parse().ok()).unwrap_or(1),
+            "--temp" => o.temp = args.next().and_then(|s| s.parse().ok()),
+            "--pulse" => o.pulse = args.next().and_then(|s| s.parse().ok()).unwrap_or(2.0) * 1e-6,
+            "--reset-direct" => {
+                let tol: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1e-13);
+                o.reset = ResetSolver::Direct(OracleTolerance {
+                    v: tol,
+                    vb: tol * 1e3,
+                });
+            }
             "--dump" => o.dump = args.next().map(PathBuf::from),
             "--compare" => o.compare = args.next().map(PathBuf::from),
             other => o.pitch = other.parse().ok(),
@@ -206,14 +234,18 @@ fn run_voice(o: &Options, cfg: Config) -> (f64, Vec<f64>) {
 
 fn run_voice_once(o: &Options, cfg: Config) -> (f64, Vec<f64>) {
     let mut voice = Voice::new(VoiceParams {
-        seed: 1,
+        seed: o.seed,
         noise: o.noise,
         precision: o.precision,
         ..VoiceParams::default()
     });
+    if let Some(t) = o.temp {
+        voice.set_ambient_temperature(t);
+    }
+    voice.set_reset_solver(o.reset);
     let fs = voice.sample_rate();
     let blocks = (o.seconds * fs / BLOCK as f64) as usize;
-    let mut stim = Stimulus::new(cfg, o.drift, fs);
+    let mut stim = Stimulus::new(cfg, o.drift, fs, o.pulse);
     let mut out = VoiceOutput::default();
     let mut adc = Vec::with_capacity(blocks * BLOCK);
     let mut busy = 0.0;
@@ -256,7 +288,7 @@ fn run_board(o: &Options, pitch: f64) -> f64 {
         resonance: 1.5,
         four_pole: true,
     };
-    let mut stim = Stimulus::new(cfg, o.drift, fs);
+    let mut stim = Stimulus::new(cfg, o.drift, fs, o.pulse);
     let blocks = (o.seconds * fs / BLOCK as f64) as usize;
     let mut out = BoardOutput::default();
     let start = Instant::now();
