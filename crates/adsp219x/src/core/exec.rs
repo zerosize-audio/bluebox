@@ -72,7 +72,8 @@ impl Core {
         self.ext_fetch = None;
         self.stats.instructions += 1;
 
-        let flow = self.execute(instr, pc, bus);
+        let exec = self.hooked(pc, instr);
+        let flow = self.execute(exec, pc, bus);
 
         if words == 2 {
             self.stall += 1;
@@ -184,7 +185,7 @@ impl Core {
     }
 
     /// Condition evaluation for loop terminators, where no bus is at hand.
-    fn cond_no_bus(&mut self, c: Cond) -> bool {
+    pub(super) fn cond_no_bus(&mut self, c: Cond) -> bool {
         self.cond(c, &mut super::NullBus)
     }
 

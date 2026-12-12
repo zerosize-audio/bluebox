@@ -16,6 +16,11 @@
 //! * `--no-voices`: leaves the analog voice board disconnected (for timing comparisons).
 //! * `--exact`: runs the cycle-exact reference engine instead of the fast one (the test
 //!   oracle; about 25 times slower).
+//! * `--no-jit`: the fast engine interprets the DSP program instead of translating it to
+//!   native code (identical results; for comparisons).
+//!
+//! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
+//! DAC1 output, so runs can be compared for identity.
 //!
 //! The firmware and the factory programs come from the private directory
 //! (`BLUEBOX_OS_DIR`). The output file must lie outside the repository.
@@ -39,11 +44,12 @@ struct Args {
     voices: bool,
     velocity: u8,
     engine: Engine,
+    jit: bool,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
-     [--velocity <1-127>] [--exact]"
+     [--velocity <1-127>] [--exact] [--no-jit]"
         .to_owned()
 }
 
@@ -94,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
     let mut voices = true;
     let mut velocity = 100;
     let mut engine = Engine::Fast;
+    let mut jit = true;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -109,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-voices" => voices = false,
             "--exact" => engine = Engine::Exact,
+            "--no-jit" => jit = false,
             _ => pos.push(a),
         }
     }
@@ -121,6 +129,7 @@ fn parse_args() -> Result<Args, String> {
         voices,
         velocity,
         engine,
+        jit,
     })
 }
 
@@ -198,10 +207,11 @@ fn run(a: &Args) -> Result<(), String> {
     check_outside_repo(&a.out)?;
     let dump = factory_program(a.program).ok_or("factory programs not available")?;
     let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
-    let board_params = BoardParams {
+    let mut board_params = BoardParams {
         engine: a.engine,
         ..BoardParams::default()
     };
+    board_params.dsp.jit = a.jit;
     let mut b = Machine::from_private(board_params)
         .map_err(|e| e.to_string())?
         .ok_or("firmware not available")?;
@@ -310,6 +320,36 @@ fn run(a: &Args) -> Result<(), String> {
         }
     );
     println!("  wrote {}", a.out.display());
+    let spi: Vec<String> = b.spi_log().iter().map(|r| format!("{r:?}")).collect();
+    let cv: Vec<String> = b
+        .take_cv_events()
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect();
+    let dac: Vec<String> = frames.iter().map(|f| format!("{:?}", f.main)).collect();
+    println!(
+        "  digests: spi {:016x} ({} records), cv {:016x} ({} events), dac {:016x}",
+        digest(&spi),
+        spi.len(),
+        digest(&cv),
+        cv.len(),
+        digest(&dac)
+    );
+    let js = b.dsp_mut().chip.core.jit_stats();
+    if js.calls > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let ms = js.compile_ns as f64 / 1e6;
+        println!(
+            "  jit: {} regions, {} words ({} KiB, {ms:.0} ms), {} invalidated, {} resets; {} calls, {} instructions",
+            js.compiled,
+            js.translated,
+            js.code_bytes / 1024,
+            js.invalidated,
+            js.resets,
+            js.calls,
+            js.instructions
+        );
+    }
     println!(
         "  speed ({}): {emulated:.2} s emulated in {wall_total:.2} s wall, real-time factor {:.3}; \
          phrase only {phrase_s:.2} s in {:.2} s, factor {:.3}",
@@ -323,6 +363,17 @@ fn run(a: &Args) -> Result<(), String> {
         phrase_s / (wall_total - wall_setup)
     );
     Ok(())
+}
+
+/// FNV-1a over the lines.
+fn digest(lines: &[String]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for l in lines {
+        for &b in l.as_bytes().iter().chain(b"\n") {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 fn main() -> ExitCode {

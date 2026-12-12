@@ -116,6 +116,9 @@ pub struct DspParams {
     pub pll_lock_clkin: u32,
     /// Core cycles between PC histogram samples.
     pub pc_sample_cycles: u32,
+    /// Fast engine: translate the DSP program to native code (results are identical
+    /// with and without; off is for diagnostics and as the translator's oracle).
+    pub jit: bool,
 }
 
 impl Default for DspParams {
@@ -124,6 +127,7 @@ impl Default for DspParams {
             model_boot_time: true,
             pll_lock_clkin: 512,
             pc_sample_cycles: 4096,
+            jit: true,
         }
     }
 }
