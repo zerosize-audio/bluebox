@@ -504,6 +504,8 @@ struct Em<'a, 'c> {
     entry_seen: std::collections::HashSet<(u32, u16)>,
     /// The return prediction of the node being translated.
     cur_ret: Ret,
+    /// Blocks that stop in front of an instruction, filled after the nodes.
+    stops: Vec<(Block, u32, Ds)>,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -583,7 +585,8 @@ pub(super) fn build(
     let mut vars = HashMap::new();
     for (off, ty) in slots() {
         if !DEFERRED.contains(&off) {
-            vars.insert(off, (Variable::from_u32(u32::MAX), ty));
+            // Never used as a variable: slots outside DEFERRED live in memory.
+            vars.insert(off, (Variable::from_u32(u32::MAX - 1), ty));
             continue;
         }
         let o = i32::try_from(off).expect("offset");
@@ -625,6 +628,7 @@ pub(super) fn build(
         entry_blocks: Vec::new(),
         entry_seen: std::collections::HashSet::new(),
         cur_ret: Ret::default(),
+        stops: Vec::new(),
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -634,6 +638,10 @@ pub(super) fn build(
         let blk = em.nodes[&node];
         em.b.switch_to_block(blk);
         em.node(node, instr);
+    }
+    for (blk, addr, ds) in std::mem::take(&mut em.stops) {
+        em.b.switch_to_block(blk);
+        em.exit(EXIT_STOP, Pc::S(addr), ds);
     }
     // Every node outside delay slots is an entry point, selected by the index argument.
     em.b.switch_to_block(dispatch);
@@ -1173,14 +1181,14 @@ impl Em<'_, '_> {
         self.b.ins().store(fm(), w, p, o);
         let mw = self.b.ins().load(
             I64,
-            fm(),
+            fc(),
             self.p_core,
             i32::try_from(MEM_WRITES).expect("o"),
         );
         let mw = self.b.ins().iadd_imm_s(mw, 1);
         self.b
             .ins()
-            .store(fm(), mw, self.p_core, i32::try_from(MEM_WRITES).expect("o"));
+            .store(fc(), mw, self.p_core, i32::try_from(MEM_WRITES).expect("o"));
         let one = self.b.ins().iconst(I8, 1);
         match a {
             Addr::S(s) => {
@@ -1835,11 +1843,8 @@ impl Em<'_, '_> {
 
     /// A block that stops in front of the instruction at `addr`.
     fn stop_block(&mut self, addr: u32, ds: Ds) -> Block {
-        let cur = self.b.current_block().expect("in a block");
         let blk = self.b.create_block();
-        self.b.switch_to_block(blk);
-        self.exit(EXIT_STOP, Pc::S(addr), ds);
-        self.b.switch_to_block(cur);
+        self.stops.push((blk, addr, ds));
         blk
     }
 
