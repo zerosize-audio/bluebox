@@ -362,7 +362,10 @@ pub struct Voice {
     out: OutputStage,
     pins: CvPins,
     four_pole: bool,
-    m_prev: f64,
+    /// Quadratic B-spline kernel: the parts of the next output and of the one after
+    /// it already contributed by past samples (see [`Voice::process`]).
+    kernel_next: f64,
+    kernel_after: f64,
     rng_dco: Rng,
     rng_vcf: Rng,
     sigma_pin15: f64,
@@ -434,7 +437,8 @@ impl Voice {
             t_ambient,
             t_chip,
             four_pole: false,
-            m_prev: 0.0,
+            kernel_next: 0.0,
+            kernel_after: 0.0,
             rng_dco: Rng::stream(params.seed, "noise.dco"),
             rng_vcf: Rng::stream(params.seed, "noise.vcf"),
             sigma_pin15: 0.0,
@@ -663,9 +667,21 @@ impl Voice {
             let kp = ga * mx.pulse_gain[0];
             let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
             let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-            // Triangular (linear B-spline) kernel centred on the sample boundary.
-            let mix = (self.m_prev + h.mul_add(b0, -b1)) / (h * h);
-            self.m_prev = b1;
+            let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
+            // Quadratic B-spline kernel over this sample and the two before it, centred
+            // on the middle of the previous sample. With u = (t − t₀)/h in this sample,
+            // its weight here is (1 − u)²/2, in the next output's (1 + 2u − 2u²)/2 and
+            // in the one after u²/2 (all over h), so each output sums three samples'
+            // moments. Against the triangular kernel (centred on this sample's start)
+            // the output is h/2 later: 1.3 µs at 384 kHz.
+            let hb1 = h * b1;
+            let hhb0 = h * h * b0;
+            let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
+            let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
+            let norm = 0.5 / (h * h * h);
+            let mix = (self.kernel_next + here) * norm;
+            self.kernel_next = self.kernel_after + next;
+            self.kernel_after = b2;
             let i_n15 = if pin15_noise {
                 self.sigma_pin15 * self.noise_vcf[i * vcf_per_sample]
             } else {

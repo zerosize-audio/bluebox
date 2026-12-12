@@ -204,6 +204,12 @@ fn reference_quiet_voice_run_is_bit_exact() {
 /// between the converter kernel and pin 15 (`voice::MIX_BANDWIDTH_HZ`), which keeps the
 /// waveform's 20–192 kHz content out of the filter cells' intermodulation (the folded
 /// products were −48 … −90 dBc at the filter output).
-const GOLDEN: u64 = 0x9023_b50f_b54d_d074;
+///
+/// Re-recorded after the converter kernel went from the triangular (linear B-spline)
+/// to the quadratic B-spline: three samples wide, from the per-sample moments up to
+/// ∫t²·w (the reset tables carry the matching `∫τ²·v` moments). The kernel's alias
+/// drops by ≈ 27 dB (saw at 997 Hz −98 → −125 dBc) and the converter's output is
+/// h/2 = 1.3 µs later.
+const GOLDEN: u64 = 0xb770_defc_67b1_76fa;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xbe73_8576_5af2_3713;
+const GOLDEN_QUIET: u64 = 0xcc6d_db6b_62f1_d2ae;

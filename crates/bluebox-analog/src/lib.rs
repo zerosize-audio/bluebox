@@ -67,9 +67,10 @@
 //!   smooth (analytic) continuation into forward bias instead of SPICE's kinked one.
 //!   Timer edges carry sub-sample time stamps; a reset delayed by 0.37 sample shifts
 //!   the ramp by 0.37 sample.
-//! * The converter output is integrated against a triangular (linear B-spline) kernel
-//!   from the per-sample moments of the exact waveform, so discontinuities are
-//!   band-limited without oversampling inside the converter. The path from the mixer
+//! * The converter output is integrated against a quadratic B-spline kernel (three
+//!   samples wide, sinc³ response) from the per-sample moments (∫w, ∫t·w, ∫t²·w) of the
+//!   exact waveform, so discontinuities are band-limited without oversampling inside
+//!   the converter; its alias sits below −98 dBc in the audio band. The path from the mixer
 //!   to pin 15 is band-limited at 60 kHz (fourth-order Butterworth,
 //!   [`voice::MIX_BANDWIDTH_HZ`]), so the waveform's ultrasonic content does not
 //!   intermodulate in the filter cells into products above the model's Nyquist

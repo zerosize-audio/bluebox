@@ -11,9 +11,10 @@
 //!   reset (the transistor absorbs part of a change until it lets go), for drifting
 //!   control voltages;
 //! * the collector voltage `v(τ)`, to place the pulse comparator's edges and the
-//!   shaper's corners, and the running moments `∫₀^τ v dτ'` and `∫₀^τ τ'·v dτ'`, from
-//!   which the shaped waveform's moments follow exactly on the shaper's linear pieces
-//!   (the rounded corners are integrated by Gauss–Legendre on `v(τ)`).
+//!   shaper's corners, and the running moments `∫₀^τ v dτ'`, `∫₀^τ τ'·v dτ'` and
+//!   `∫₀^τ τ'²·v dτ'`, from which the shaped waveform's moments follow exactly on the
+//!   shaper's linear pieces (the rounded corners are integrated by Gauss–Legendre on
+//!   `v(τ)`).
 //!
 //! Every quantity is a tensor Chebyshev interpolant over cells of the `(v₀, i₀)` plane
 //! (8 × 8 Chebyshev–Gauss nodes per cell), each node a Radau IIA integration of the
@@ -96,12 +97,12 @@ pub(crate) const T_KERNEL: f64 = 0.5e-6;
 const DI_REL: f64 = 1e-3;
 
 /// Layout of a node's components: scalars, the voltage at the segment boundaries, the
-/// current-step response, `∫ v dτ` and `∫ τ·v dτ` up to each segment, the voltage
-/// series.
+/// current-step response, `∫ v dτ`, `∫ τ·v dτ` and `∫ τ²·v dτ` up to each segment, the
+/// voltage series.
 const F_BOUNDS: usize = NSCAL;
 const F_K: usize = F_BOUNDS + NB;
 const F_P: usize = F_K + NK0 + NK1;
-const F_V: usize = F_P + 2 * NB;
+const F_V: usize = F_P + 3 * NB;
 const NFULL: usize = F_V + NSEG * NC;
 
 /// Collector voltage that marks the end of the fast discharge (fraction of `v₀`,
@@ -177,15 +178,31 @@ fn derivative(c: &[f64; NC]) -> [f64; NC - 1] {
     std::array::from_fn(|k| d[k])
 }
 
-/// Antiderivatives of a segment's series `p(x)` and of `x·p(x)`, zero at `x = −1`.
-fn antiderivatives(c: &[f64; NC]) -> ([f64; NC + 1], [f64; NC + 2]) {
+/// Antiderivatives of a segment's series `p(x)`, of `x·p(x)` and of `x²·p(x)`, zero at
+/// `x = −1`.
+fn antiderivatives(c: &[f64; NC]) -> Antiderivatives {
+    let xc: [f64; NC + 1] = times_x(c);
+    let x2c: [f64; NC + 2] = times_x(&xc);
+    (
+        integrate_series(c),
+        integrate_series(&xc),
+        integrate_series(&x2c),
+    )
+}
+
+/// The antiderivatives of `p`, `x·p` and `x²·p` (see [`antiderivatives`]).
+type Antiderivatives = ([f64; NC + 1], [f64; NC + 2], [f64; NC + 3]);
+
+/// Chebyshev coefficients of `x·Σ c_k T_k`, one term longer than `c`.
+fn times_x<const M: usize, const L: usize>(c: &[f64; M]) -> [f64; L] {
+    debug_assert_eq!(L, M + 1);
     // x·T_k = (T_{k+1} + T_{|k−1|}) / 2.
-    let mut xc = [0.0; NC + 1];
+    let mut xc = [0.0; L];
     for (k, &ck) in c.iter().enumerate() {
         xc[k + 1] += 0.5 * ck;
         xc[k.abs_diff(1)] += 0.5 * ck;
     }
-    (integrate_series(c), integrate_series(&xc))
+    xc
 }
 
 /// Chebyshev coefficients of `∫₋₁ˣ Σ c_k T_k`, one term longer than `c`.
@@ -207,12 +224,16 @@ fn integrate_series<const M: usize, const L: usize>(c: &[f64; M]) -> [f64; L] {
     out
 }
 
-/// `∫ v dτ` and `∫ τ·v dτ` over `[a, τ(x)]` of a segment `[a, b]` with the series'
-/// antiderivatives `(i0, i1)`.
-fn segment_moments(i0: &[f64; NC + 1], i1: &[f64; NC + 2], a: f64, b: f64, x: f64) -> (f64, f64) {
+/// `∫ v dτ`, `∫ τ·v dτ` and `∫ τ²·v dτ` over `[a, τ(x)]` of a segment `[a, b]` with the
+/// series' antiderivatives `ad` (τ = m + h·x).
+fn segment_moments(ad: &Antiderivatives, a: f64, b: f64, x: f64) -> (f64, f64, f64) {
     let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
-    let (j0, j1) = (clenshaw(i0, x), clenshaw(i1, x));
-    (h * j0, h * (m * j0).mul_add(1.0, h * j1))
+    let (j0, j1, j2) = (clenshaw(&ad.0, x), clenshaw(&ad.1, x), clenshaw(&ad.2, x));
+    (
+        h * j0,
+        h * (m * j0).mul_add(1.0, h * j1),
+        h * (m * m).mul_add(j0, h * (2.0 * m).mul_add(j1, h * j2)),
+    )
 }
 
 /// Component `q` of a cell's tensor coefficients contracted with the tensor
@@ -400,7 +421,7 @@ fn step_response(
 /// the within-segment moments a plan computes).
 fn fill_waveform(traj: &Trajectory, bp: &[f64; NB], out: &mut [f64]) {
     let mut vv = [0.0; NC];
-    let mut acc = (0.0, 0.0);
+    let mut acc = (0.0, 0.0, 0.0);
     for seg in 0..NSEG {
         let (a, b) = (bp[seg], bp[seg + 1]);
         for (k, v) in vv.iter_mut().enumerate() {
@@ -412,13 +433,14 @@ fn fill_waveform(traj: &Trajectory, bp: &[f64; NB], out: &mut [f64]) {
         cheb_coeffs(&vv, &mut out[o..o + NC]);
         out[F_P + seg] = acc.0;
         out[F_P + NB + seg] = acc.1;
+        out[F_P + 2 * NB + seg] = acc.2;
         let c: [f64; NC] = out[o..o + NC].try_into().expect("NC coefficients");
-        let (i0, i1) = antiderivatives(&c);
-        let m = segment_moments(&i0, &i1, a, b, 1.0);
-        acc = (acc.0 + m.0, acc.1 + m.1);
+        let m = segment_moments(&antiderivatives(&c), a, b, 1.0);
+        acc = (acc.0 + m.0, acc.1 + m.1, acc.2 + m.2);
     }
     out[F_P + NSEG] = acc.0;
     out[F_P + NB + NSEG] = acc.1;
+    out[F_P + 2 * NB + NSEG] = acc.2;
 }
 
 fn build_node(net: &ResetNetwork, v0: f64, i0: f64, w: f64) -> Option<Vec<f64>> {
@@ -639,9 +661,8 @@ const NCACHE: usize = 4;
 struct Segment {
     index: usize,
     v: [f64; NC],
-    i0: [f64; NC + 1],
-    i1: [f64; NC + 2],
-    prefix: (f64, f64),
+    ad: Antiderivatives,
+    prefix: (f64, f64, f64),
 }
 
 /// One reset evaluated from the tables.
@@ -662,10 +683,10 @@ pub(crate) struct Plan {
     /// The current-step response's coefficients, once needed.
     kernel: Option<[f64; NK0 + NK1]>,
     /// The last moments of `v` evaluated (time, value).
-    last_vm: (f64, (f64, f64)),
+    last_vm: (f64, (f64, f64, f64)),
     /// Crossings of the shaper's corner edges: time, region after it, and the running
     /// moments of `v` there.
-    cross: [(f64, usize, (f64, f64)); MAX_CROSS],
+    cross: [(f64, usize, (f64, f64, f64)); MAX_CROSS],
     n_cross: usize,
     /// Region at the rising edge.
     region0: usize,
@@ -691,8 +712,8 @@ impl Plan {
             cache: Default::default(),
             next_slot: 0,
             kernel: None,
-            last_vm: (f64::NAN, (0.0, 0.0)),
-            cross: [(0.0, 0, (0.0, 0.0)); MAX_CROSS],
+            last_vm: (f64::NAN, (0.0, 0.0, 0.0)),
+            cross: [(0.0, 0, (0.0, 0.0, 0.0)); MAX_CROSS],
             n_cross: 0,
             region0: usize::MAX,
         }
@@ -769,15 +790,18 @@ impl Plan {
             .position(|c| c.as_ref().is_some_and(|c| c.index == s));
         let slot = cached.unwrap_or_else(|| {
             let v: [f64; NC] = std::array::from_fn(|k| self.dot(F_V + s * NC + k));
-            let (i0, i1) = antiderivatives(&v);
-            let prefix = (self.dot(F_P + s), self.dot(F_P + NB + s));
+            let ad = antiderivatives(&v);
+            let prefix = (
+                self.dot(F_P + s),
+                self.dot(F_P + NB + s),
+                self.dot(F_P + 2 * NB + s),
+            );
             let k = self.next_slot;
             self.next_slot = (k + 1) % NCACHE;
             self.cache[k] = Some(Segment {
                 index: s,
                 v,
-                i0,
-                i1,
+                ad,
                 prefix,
             });
             k
@@ -797,24 +821,28 @@ impl Plan {
         clenshaw(&self.seg(s).v, x)
     }
 
-    /// `∫₀^τ v dτ'` and `∫₀^τ τ'·v dτ'`.
-    fn v_moments(&mut self, tau: f64) -> (f64, f64) {
+    /// `∫₀^τ v dτ'`, `∫₀^τ τ'·v dτ'` and `∫₀^τ τ'²·v dτ'`.
+    fn v_moments(&mut self, tau: f64) -> (f64, f64, f64) {
         if tau <= 0.0 {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         if tau.to_bits() == self.last_vm.0.to_bits() {
             return self.last_vm.1;
         }
         if tau >= self.t_handoff() {
             // The whole reset (the hand-off sample needs no waveform segment).
-            return (self.dot(F_P + NSEG), self.dot(F_P + NB + NSEG));
+            return (
+                self.dot(F_P + NSEG),
+                self.dot(F_P + NB + NSEG),
+                self.dot(F_P + 2 * NB + NSEG),
+            );
         }
         let s = self.segment(tau);
         let x = self.local(s, tau);
         let (a, b) = (self.bp[s], self.bp[s + 1]);
         let g = self.seg(s);
-        let m = segment_moments(&g.i0, &g.i1, a, b, x);
-        let m = (g.prefix.0 + m.0, g.prefix.1 + m.1);
+        let m = segment_moments(&g.ad, a, b, x);
+        let m = (g.prefix.0 + m.0, g.prefix.1 + m.1, g.prefix.2 + m.2);
         self.last_vm = (tau, m);
         m
     }
@@ -876,14 +904,16 @@ impl Plan {
         ]
     }
 
-    /// `(∫ p dτ, ∫ τ·p dτ)` over `[a, b]` of the pulse output `p = [v < level]`.
-    pub(crate) fn pulse(&mut self, level: f64, a: f64, b: f64) -> (f64, f64) {
-        let mut m = (0.0, 0.0);
+    /// `(∫ p dτ, ∫ τ·p dτ, ∫ τ²·p dτ)` over `[a, b]` of the pulse output
+    /// `p = [v < level]`.
+    pub(crate) fn pulse(&mut self, level: f64, a: f64, b: f64) -> (f64, f64, f64) {
+        let mut m = (0.0, 0.0, 0.0);
         let mut add = |lo: f64, hi: f64| {
             let (lo, hi) = (lo.max(a), hi.min(b));
             if hi > lo {
                 m.0 += hi - lo;
                 m.1 += 0.5 * (hi * hi - lo * lo);
+                m.2 += crate::dco::cube_span(lo, hi);
             }
         };
         for (sa, sb, va, vb) in self.stretches() {
@@ -932,21 +962,21 @@ impl Plan {
         self.n_cross = n;
     }
 
-    /// `(∫ s dτ, ∫ τ·s dτ)` over `[a, b]` of the shaped waveform `s(v)`: linear in `v`
-    /// between the corners (from the tabulated moments of `v`), integrated by
-    /// Gauss–Legendre on the interpolated voltage inside them.
-    pub(crate) fn slope(&mut self, sh: &Shaper, a: f64, b: f64) -> (f64, f64) {
+    /// `(∫ s dτ, ∫ τ·s dτ, ∫ τ²·s dτ)` over `[a, b]` of the shaped waveform `s(v)`:
+    /// linear in `v` between the corners (from the tabulated moments of `v`), integrated
+    /// by Gauss–Legendre on the interpolated voltage inside them.
+    pub(crate) fn slope(&mut self, sh: &Shaper, a: f64, b: f64) -> (f64, f64, f64) {
         if self.region0 == usize::MAX {
             self.find_corners(sh);
         }
-        let mut m = (0.0, 0.0);
+        let mut m = (0.0, 0.0, 0.0);
         let (mut t, mut region) = (a, self.region0);
         let mut mv = self.v_moments(a);
         for k in 0..=self.n_cross {
             let (tc, r_next, mv_c) = if k < self.n_cross {
                 self.cross[k]
             } else {
-                (f64::INFINITY, region, (0.0, 0.0))
+                (f64::INFINITY, region, (0.0, 0.0, 0.0))
             };
             if tc <= t {
                 region = r_next;
@@ -957,6 +987,7 @@ impl Plan {
             if let Some((ca, cb)) = sh.linear(region) {
                 m.0 += ca.mul_add(end - t, cb * (mv_end.0 - mv.0));
                 m.1 += (0.5 * ca).mul_add((end - t) * (end + t), cb * (mv_end.1 - mv.1));
+                m.2 += ca.mul_add(crate::dco::cube_span(t, end), cb * (mv_end.2 - mv.2));
             } else {
                 // Inside a corner: quadrature, piecewise over the table's segments.
                 let mut lo = t;
@@ -970,6 +1001,7 @@ impl Plan {
                         let y = sh.eval(self.v_at(tt));
                         m.0 += r * w * y;
                         m.1 += r * w * y * tt;
+                        m.2 += r * w * y * tt * tt;
                     }
                     lo = hi;
                 }
@@ -1049,9 +1081,10 @@ mod tests {
         net.handoff(x)
     }
 
-    /// `∫ s dτ` over `[0, τ]` from the direct trajectory (fine Gauss–Legendre).
-    fn direct_slope(tr: &Trajectory, sh: &Shaper, tau: f64) -> f64 {
-        let mut acc = 0.0;
+    /// `∫ s dτ`, `∫ τ·s dτ` and `∫ τ²·s dτ` over `[0, τ]` from the direct trajectory
+    /// (fine Gauss–Legendre).
+    fn direct_slope(tr: &Trajectory, sh: &Shaper, tau: f64) -> [f64; 3] {
+        let mut acc = [0.0; 3];
         for s in &tr.steps {
             let (a, b) = (s.t.0, s.t.1.min(tau));
             if b <= a {
@@ -1065,7 +1098,11 @@ mod tests {
                 );
                 let (c, r) = (0.5 * (lo + hi), 0.5 * (hi - lo));
                 for (x, w) in crate::dco::GAUSS5 {
-                    acc += r * w * sh.eval(s.v_at(r.mul_add(x, c)));
+                    let t = r.mul_add(x, c);
+                    let y = r * w * sh.eval(s.v_at(t));
+                    acc[0] += y;
+                    acc[1] += y * t;
+                    acc[2] += y * t * t;
                 }
             }
         }
@@ -1101,12 +1138,18 @@ mod tests {
                 let (mut em, mut ev) = (0.0f64, 0.0f64);
                 for j in 1..=40 {
                     let tau = plan.t_handoff() * f64::from(j) / 40.0;
-                    let (a, _) = plan.slope(&sh, 0.0, tau);
-                    em = em.max((a - direct_slope(&tr, &sh, tau)).abs());
+                    // The higher moments as the time-weighted errors they are (their
+                    // weights reach τ and τ²), so all three read in seconds.
+                    let (a0, a1, a2) = plan.slope(&sh, 0.0, tau);
+                    let d = direct_slope(&tr, &sh, tau);
+                    em = em
+                        .max((a0 - d[0]).abs())
+                        .max((a1 - d[1]).abs() / tau)
+                        .max((a2 - d[2]).abs() / (tau * tau));
                     ev = ev.max((plan.v_at(tau) - tr.at(tau).v).abs());
                 }
                 let level = 0.5 * v0;
-                let (p0, _) = plan.pulse(level, 0.0, plan.t_handoff());
+                let (p0, _, _) = plan.pulse(level, 0.0, plan.t_handoff());
                 let tc = tr.first_crossing(0.0, w, |x| x.v - level).unwrap();
                 let ep = (plan.t_handoff() - p0) - tc;
                 // Current-step response before and after the falling edge, against a
