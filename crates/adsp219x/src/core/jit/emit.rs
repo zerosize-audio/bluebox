@@ -157,6 +157,37 @@ struct Node {
     addr: u32,
     mstat: u16,
     ds: Ds,
+    /// Return addresses of the subroutine calls followed into this region.
+    ret: Ret,
+}
+
+/// Static prediction of the top of the PC stack (an RTS whose popped address matches
+/// continues in the region, any other leaves it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct Ret {
+    a: [u32; RET_DEPTH],
+    n: u8,
+}
+
+/// Nested calls followed within a region.
+const RET_DEPTH: usize = 3;
+
+impl Ret {
+    fn push(self, r: u32) -> Option<Self> {
+        let n = usize::from(self.n);
+        (n < RET_DEPTH).then(|| {
+            let mut a = self.a;
+            a[n] = r;
+            Self { a, n: self.n + 1 }
+        })
+    }
+
+    fn pop(self) -> Option<(u32, Self)> {
+        let n = usize::from(self.n.checked_sub(1)?);
+        let mut a = self.a;
+        let r = std::mem::take(&mut a[n]);
+        Some((r, Self { a, n: self.n - 1 }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +233,18 @@ const fn dbank(ms: u16) -> usize {
 
 fn trusted() -> MemFlagsData {
     MemFlagsData::trusted()
+}
+
+/// Accesses to the core, to internal memory (and its stale map), and to the run
+/// context: disjoint alias regions, so stores to one don't hide values of another.
+fn fc() -> MemFlagsData {
+    trusted().with_alias_region(Some(ir::AliasRegion::from_u32(0)))
+}
+fn fm() -> MemFlagsData {
+    trusted().with_alias_region(Some(ir::AliasRegion::from_u32(1)))
+}
+fn fx() -> MemFlagsData {
+    trusted().with_alias_region(Some(ir::AliasRegion::from_u32(2)))
 }
 
 /// Whether `instr` at `addr` can be compiled in context `ds`.
@@ -428,6 +471,7 @@ struct Sigs {
     set_ds: SigRef,
     sstat: SigRef,
     shift: SigRef,
+    step: SigRef,
 }
 
 // ---- the emitter ----
@@ -438,7 +482,9 @@ struct Em<'a, 'c> {
     key: Key,
     ptr: ir::Type,
     p_core: Value,
-    p_lim: Value,
+    p_ctx: Value,
+    /// The cycle limit (a bus sync inside a stepped instruction can lower it).
+    v_lim: Variable,
     mem: Value,
     stale: Value,
     poll: Value,
@@ -454,6 +500,10 @@ struct Em<'a, 'c> {
     /// Whether another region already starts at a key (the walk stops there).
     elsewhere: &'c dyn Fn(Key) -> bool,
     entries: Vec<(u32, u16)>,
+    entry_blocks: Vec<Block>,
+    entry_seen: std::collections::HashSet<(u32, u16)>,
+    /// The return prediction of the node being translated.
+    cur_ret: Ret,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -473,6 +523,13 @@ pub(super) fn build(
         return None;
     }
     let cc = func.signature.call_conv;
+    for (id, what) in [(0, "core"), (1, "memory"), (2, "context")] {
+        let r = func.dfg.alias_regions.insert(ir::AliasRegionData {
+            user_id: id,
+            description: what.into(),
+        });
+        debug_assert_eq!(r, ir::AliasRegion::from_u32(id));
+    }
     let mut b = FunctionBuilder::new(func, fctx);
     let sig = |params: &[ir::Type], ret: Option<ir::Type>| {
         let mut s = Signature::new(cc);
@@ -489,6 +546,7 @@ pub(super) fn build(
         set_ds: b.import_signature(sig(&[ptr, I32, I32, I32], None)),
         sstat: b.import_signature(sig(&[ptr], Some(I32))),
         shift: b.import_signature(sig(&[I32, I32, I32, I64, I32, I32, I32, ptr], None)),
+        step: b.import_signature(sig(&[ptr, ptr, I32, I32], Some(I32))),
     };
     let shout = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
@@ -502,21 +560,23 @@ pub(super) fn build(
     let p_ctx = b.block_params(entry)[1];
     let p_lim = b.block_params(entry)[2];
     let p_idx = b.block_params(entry)[3];
+    let v_lim = b.declare_var(I64);
+    b.def_var(v_lim, p_lim);
     let mem = b.ins().load(
         ptr,
-        trusted(),
+        fx(),
         p_ctx,
         i32::try_from(offset_of!(Ctx, mem)).expect("offset"),
     );
     let stale = b.ins().load(
         ptr,
-        trusted(),
+        fx(),
         p_ctx,
         i32::try_from(offset_of!(Ctx, stale)).expect("offset"),
     );
     let poll = b.ins().load(
         ptr,
-        trusted(),
+        fx(),
         p_ctx,
         i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
     );
@@ -528,11 +588,8 @@ pub(super) fn build(
         }
         let o = i32::try_from(off).expect("offset");
         let (var, val) = match ty {
-            SlotTy::U16 => (
-                b.declare_var(I32),
-                b.ins().uload16(I32, trusted(), p_core, o),
-            ),
-            SlotTy::I64 => (b.declare_var(I64), b.ins().load(I64, trusted(), p_core, o)),
+            SlotTy::U16 => (b.declare_var(I32), b.ins().uload16(I32, fc(), p_core, o)),
+            SlotTy::I64 => (b.declare_var(I64), b.ins().load(I64, fc(), p_core, o)),
         };
         b.def_var(var, val);
         vars.insert(off, (var, ty));
@@ -549,7 +606,8 @@ pub(super) fn build(
         key,
         ptr,
         p_core,
-        p_lim,
+        p_ctx,
+        v_lim,
         mem,
         stale,
         poll,
@@ -564,6 +622,9 @@ pub(super) fn build(
         exit_blk,
         elsewhere,
         entries: Vec::new(),
+        entry_blocks: Vec::new(),
+        entry_seen: std::collections::HashSet::new(),
+        cur_ret: Ret::default(),
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -576,24 +637,12 @@ pub(super) fn build(
     }
     // Every node outside delay slots is an entry point, selected by the index argument.
     em.b.switch_to_block(dispatch);
-    let calls: Vec<ir::BlockCall> = em
-        .entries
+    let blocks = std::mem::take(&mut em.entry_blocks);
+    let calls: Vec<ir::BlockCall> = blocks
         .iter()
-        .map(|&(addr, mstat)| {
-            let blk = em.nodes[&Node {
-                addr,
-                mstat,
-                ds: Ds::None,
-            }];
-            em.b.func.dfg.block_call(blk, &[])
-        })
+        .map(|&blk| em.b.func.dfg.block_call(blk, &[]))
         .collect();
-    let first = em.nodes[&Node {
-        addr: key.pc,
-        mstat: key.mstat,
-        ds: Ds::None,
-    }];
-    let default = em.b.func.dfg.block_call(first, &[]);
+    let default = em.b.func.dfg.block_call(blocks[0], &[]);
     let jt =
         em.b.create_jump_table(ir::JumpTableData::new(default, &calls));
     em.b.ins().br_table(p_idx, jt);
@@ -634,8 +683,8 @@ impl Em<'_, '_> {
         }
         let o = i32::try_from(off).expect("offset");
         match ty {
-            SlotTy::U16 => self.b.ins().uload16(I32, trusted(), self.p_core, o),
-            SlotTy::I64 => self.b.ins().load(I64, trusted(), self.p_core, o),
+            SlotTy::U16 => self.b.ins().uload16(I32, fc(), self.p_core, o),
+            SlotTy::I64 => self.b.ins().load(I64, fc(), self.p_core, o),
         }
     }
 
@@ -651,19 +700,19 @@ impl Em<'_, '_> {
         }
         let o = i32::try_from(off).expect("offset");
         match ty {
-            SlotTy::U16 => self.b.ins().istore16(trusted(), v, self.p_core, o),
-            SlotTy::I64 => self.b.ins().store(trusted(), v, self.p_core, o),
+            SlotTy::U16 => self.b.ins().istore16(fc(), v, self.p_core, o),
+            SlotTy::I64 => self.b.ins().store(fc(), v, self.p_core, o),
         };
     }
 
     fn ld16(&mut self, off: usize) -> Value {
         let o = i32::try_from(off).expect("offset");
-        self.b.ins().uload16(I32, trusted(), self.p_core, o)
+        self.b.ins().uload16(I32, fc(), self.p_core, o)
     }
 
     fn st16(&mut self, off: usize, v: Value) {
         let o = i32::try_from(off).expect("offset");
-        self.b.ins().istore16(trusted(), v, self.p_core, o);
+        self.b.ins().istore16(fc(), v, self.p_core, o);
     }
 
     /// Bitwise NOT within 16 bits.
@@ -1027,7 +1076,7 @@ impl Em<'_, '_> {
         let block = self.block(a);
         acc.push(Access { pm: false, block });
         let (p, o) = self.mem_ptr(a);
-        let w = self.b.ins().load(I32, trusted(), p, o);
+        let w = self.b.ins().load(I32, fm(), p, o);
         match a {
             Addr::S(s) if s < 0x8000 => self.b.ins().ushr_imm_s(w, 8),
             Addr::S(_) => w,
@@ -1044,7 +1093,7 @@ impl Em<'_, '_> {
         let block = self.block(a);
         acc.push(Access { pm: true, block });
         let (p, o) = self.mem_ptr(a);
-        let w = self.b.ins().load(I32, trusted(), p, o);
+        let w = self.b.ins().load(I32, fm(), p, o);
         let px24 = self.b.ins().band_imm_s(w, 0xFF);
         let v24 = self.b.ins().ushr_imm_s(w, 8);
         let v16 = self.mask16(w);
@@ -1115,41 +1164,38 @@ impl Em<'_, '_> {
     /// The part of `store_internal` for addresses in the 16-bit blocks.
     fn store16(&mut self, a: Addr, w: Value) {
         let (p, o) = self.mem_ptr(a);
-        let old = self.b.ins().load(I32, trusted(), p, o);
+        let old = self.b.ins().load(I32, fm(), p, o);
         let ne = self.b.ins().icmp(IntCC::NotEqual, old, w);
         let wr = self.b.create_block();
         let done = self.b.create_block();
         self.b.ins().brif(ne, wr, &[], done, &[]);
         self.b.switch_to_block(wr);
-        self.b.ins().store(trusted(), w, p, o);
+        self.b.ins().store(fm(), w, p, o);
         let mw = self.b.ins().load(
             I64,
-            trusted(),
+            fm(),
             self.p_core,
             i32::try_from(MEM_WRITES).expect("o"),
         );
         let mw = self.b.ins().iadd_imm_s(mw, 1);
-        self.b.ins().store(
-            trusted(),
-            mw,
-            self.p_core,
-            i32::try_from(MEM_WRITES).expect("o"),
-        );
+        self.b
+            .ins()
+            .store(fm(), mw, self.p_core, i32::try_from(MEM_WRITES).expect("o"));
         let one = self.b.ins().iconst(I8, 1);
         match a {
             Addr::S(s) => {
                 self.b
                     .ins()
-                    .istore8(trusted(), one, self.stale, i32::try_from(s).expect("o"));
+                    .istore8(fm(), one, self.stale, i32::try_from(s).expect("o"));
                 self.b
                     .ins()
-                    .istore8(trusted(), one, self.stale, i32::try_from(s - 1).expect("o"));
+                    .istore8(fm(), one, self.stale, i32::try_from(s - 1).expect("o"));
             }
             Addr::D(v) => {
                 let w = self.b.ins().uextend(self.ptr, v);
                 let p = self.b.ins().iadd(self.stale, w);
-                self.b.ins().istore8(trusted(), one, p, 0);
-                self.b.ins().istore8(trusted(), one, p, -1);
+                self.b.ins().istore8(fm(), one, p, 0);
+                self.b.ins().istore8(fm(), one, p, -1);
             }
         }
         self.b.ins().jump(done, &[]);
@@ -1608,7 +1654,12 @@ impl Em<'_, '_> {
     /// The node for `addr` in context `(mstat, ds)`: existing, newly queued, or `None`
     /// if it can't be compiled or the region is full.
     fn goto(&mut self, addr: u32, mstat: u16, ds: Ds) -> Option<Block> {
-        let node = Node { addr, mstat, ds };
+        let node = Node {
+            addr,
+            mstat,
+            ds,
+            ret: self.cur_ret,
+        };
         if let Some(&b) = self.nodes.get(&node) {
             return Some(b);
         }
@@ -1626,15 +1677,16 @@ impl Em<'_, '_> {
             return None;
         }
         let instr = self.core.instr_at(addr as usize);
-        if !compilable(self.core, &self.key, addr, &instr, ds) {
+        if !compilable(self.core, &self.key, addr, &instr, ds) && ds != Ds::None {
             return None;
         }
         let b = self.b.create_block();
         self.nodes.insert(node, b);
         self.queue.push_back((node, instr));
         self.covered.push(addr);
-        if ds == Ds::None {
+        if ds == Ds::None && self.entry_seen.insert((addr, mstat)) {
             self.entries.push((addr, mstat));
+            self.entry_blocks.push(b);
         }
         if instr.words() == 2 {
             self.covered.push(addr + 1);
@@ -1666,6 +1718,101 @@ impl Em<'_, '_> {
         self.b.ins().jump(self.exit_blk, &[pcv.into(), c.into()]);
     }
 
+    /// Leaves the region with a computed exit code and PC.
+    fn exit_dyn(&mut self, code: Value, pc: Value) {
+        self.b.ins().jump(self.exit_blk, &[pc.into(), code.into()]);
+    }
+
+    /// An instruction compiled code doesn't implement: the interpreter executes it
+    /// through `h_step` (with the bus), then the region continues if the dispatch
+    /// conditions still hold and it went on sequentially.
+    fn step_node(&mut self, node: Node, instr: Instr) {
+        let Node { addr, mstat, .. } = node;
+        let words = instr.words();
+        let now0 = self.get(CYCLE);
+        let lim = self.b.use_var(self.v_lim);
+        let stop = self.stop_block(addr, Ds::None);
+        let body = self.b.create_block();
+        let over = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, lim);
+        self.b.ins().brif(over, stop, &[], body, &[]);
+        self.b.switch_to_block(body);
+        // The interpreter sees the whole state.
+        for off in DEFERRED {
+            let (var, ty) = self.vars[&off];
+            let v = self.b.use_var(var);
+            let o = i32::try_from(off).expect("offset");
+            match ty {
+                SlotTy::U16 => self.b.ins().istore16(fc(), v, self.p_core, o),
+                SlotTy::I64 => self.b.ins().store(fc(), v, self.p_core, o),
+            };
+        }
+        let pcv = self.c32(i64::from(addr));
+        self.b
+            .ins()
+            .store(fc(), pcv, self.p_core, i32::try_from(PC).expect("offset"));
+        let seq = (addr + words) & 0xFF_FFFF;
+        let expect = if self.key.loop_end.wrapping_sub(addr) < words {
+            u32::MAX
+        } else {
+            seq
+        };
+        let f = self.b.ins().load(
+            self.ptr,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, step)).expect("offset"),
+        );
+        let core = self.p_core;
+        let ctx = self.p_ctx;
+        let e = self.c32(i64::from(expect));
+        let m = self.c32(i64::from(mstat));
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.sigs.step, f, &[core, ctx, e, m]);
+        let r = self.b.inst_results(call)[0];
+        for off in DEFERRED {
+            let (var, ty) = self.vars[&off];
+            let o = i32::try_from(off).expect("offset");
+            let v = match ty {
+                SlotTy::U16 => self.b.ins().uload16(I32, fc(), self.p_core, o),
+                SlotTy::I64 => self.b.ins().load(I64, fc(), self.p_core, o),
+            };
+            self.b.def_var(var, v);
+        }
+        let l = self.b.ins().load(
+            I64,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
+        );
+        self.b.def_var(self.v_lim, l);
+        let leave = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(r, leave, &[], cont, &[]);
+        self.b.switch_to_block(leave);
+        let pc = self
+            .b
+            .ins()
+            .load(I32, fc(), self.p_core, i32::try_from(PC).expect("offset"));
+        let r64 = self.b.ins().uextend(I64, r);
+        let shifted = self.b.ins().ishl_imm_s(r64, 32);
+        let one = self.b.ins().icmp_imm_s(IntCC::Equal, r, 1);
+        let z = self.c64(0);
+        let code = self.b.ins().select(one, z, shifted);
+        self.exit_dyn(code, pc);
+        self.b.switch_to_block(cont);
+        match self.goto(seq, mstat, Ds::None) {
+            Some(blk) if expect != u32::MAX => {
+                self.b.ins().jump(blk, &[]);
+            }
+            _ => self.exit(EXIT_STOP, Pc::S(seq), Ds::None),
+        }
+    }
+
     /// The shared exit: stores the deferred slots and the PC, returns the code.
     fn emit_exit(&mut self) {
         self.b.switch_to_block(self.exit_blk);
@@ -1676,16 +1823,13 @@ impl Em<'_, '_> {
             let v = self.b.use_var(var);
             let o = i32::try_from(off).expect("offset");
             match ty {
-                SlotTy::U16 => self.b.ins().istore16(trusted(), v, self.p_core, o),
-                SlotTy::I64 => self.b.ins().store(trusted(), v, self.p_core, o),
+                SlotTy::U16 => self.b.ins().istore16(fc(), v, self.p_core, o),
+                SlotTy::I64 => self.b.ins().store(fc(), v, self.p_core, o),
             };
         }
-        self.b.ins().store(
-            trusted(),
-            pcv,
-            self.p_core,
-            i32::try_from(PC).expect("offset"),
-        );
+        self.b
+            .ins()
+            .store(fc(), pcv, self.p_core, i32::try_from(PC).expect("offset"));
         self.b.ins().return_(&[c]);
     }
 
@@ -1751,15 +1895,22 @@ impl Em<'_, '_> {
             addr,
             mstat: ms,
             ds,
+            ret,
         } = node;
+        self.cur_ret = ret;
+        if !compilable(self.core, &self.key, addr, &instr, ds) {
+            self.step_node(node, instr);
+            return;
+        }
         let words = instr.words();
         let now0 = self.get(CYCLE);
+        let lim = self.b.use_var(self.v_lim);
         let stop = self.stop_block(addr, ds);
         let body = self.b.create_block();
         let over = self
             .b
             .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, self.p_lim);
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, lim);
         self.b.ins().brif(over, stop, &[], body, &[]);
         self.b.switch_to_block(body);
         if let Some(r) = self.interlock_ready(ms, &instr) {
@@ -1776,10 +1927,7 @@ impl Em<'_, '_> {
             let s = self.b.ins().iadd(s, d);
             self.set(INTERLOCK, s);
             self.set(CYCLE, r);
-            let over = self
-                .b
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, r, self.p_lim);
+            let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, r, lim);
             self.b.ins().brif(over, stop, &[], go, &[]);
             self.b.switch_to_block(go);
         }
@@ -1856,6 +2004,29 @@ impl Em<'_, '_> {
                 let t = self.b.ins().ireduce(I32, r);
                 let raised = self.b.ins().ushr_imm_s(r, 32);
                 let raised = self.b.ins().ireduce(I32, raised);
+                if !delayed && let Some((expect, popped)) = self.cur_ret.pop() {
+                    // The predicted return: continue in the region.
+                    let hit = self.b.ins().icmp_imm_s(IntCC::Equal, t, i64::from(expect));
+                    let ok = self.b.ins().icmp_imm_s(IntCC::Equal, raised, 0);
+                    let ok = self.b.ins().band(hit, ok);
+                    let cont = self.b.create_block();
+                    let other = self.b.create_block();
+                    self.b.ins().brif(ok, cont, &[], other, &[]);
+                    self.b.switch_to_block(cont);
+                    let saved = self.cur_ret;
+                    self.cur_ret = popped;
+                    self.sequence(
+                        node,
+                        now,
+                        words,
+                        Fl::Jump(Pc::S(expect), false),
+                        None,
+                        ms,
+                        None,
+                    );
+                    self.cur_ret = saved;
+                    self.b.switch_to_block(other);
+                }
                 self.sequence(
                     node,
                     now,
@@ -1901,9 +2072,22 @@ impl Em<'_, '_> {
             let raised = self
                 .call(self.sigs.push, h_push as *const () as usize, &[core, r])
                 .expect("result");
-            // Subroutines are regions of their own (not copied into every caller).
-            if delayed { raised } else { self.c32(1) }
+            raised
         });
+        // A subroutine is followed with its return address predicted (nested up to
+        // `RET_DEPTH`); deeper ones are regions of their own.
+        let saved = self.cur_ret;
+        let pushed = match call_ret {
+            Some(r) if !delayed => self.cur_ret.push(r),
+            _ => Some(self.cur_ret),
+        };
+        let force = match pushed {
+            Some(p) => {
+                self.cur_ret = p;
+                force
+            }
+            None => Some(self.c32(1)),
+        };
         self.sequence(
             node,
             now,
@@ -1913,6 +2097,7 @@ impl Em<'_, '_> {
             node.mstat,
             force,
         );
+        self.cur_ret = saved;
     }
 
     /// Memory-block and fetch conflicts (`Core::conflicts`): the extra cycles (I64).
@@ -2161,7 +2346,7 @@ impl Em<'_, '_> {
             let w = self.c32(i64::from(NO_WATCH));
             self.b
                 .ins()
-                .store(trusted(), w, self.p_core, i32::try_from(WATCH).expect("o"));
+                .store(fc(), w, self.p_core, i32::try_from(WATCH).expect("o"));
         }
         self.b.ins().jump(blk, &[]);
     }

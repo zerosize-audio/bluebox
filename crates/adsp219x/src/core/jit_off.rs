@@ -37,8 +37,12 @@ pub struct JitConfig {
 pub(super) struct Jit;
 
 impl Core {
-    pub(super) const fn jit_dispatch(&mut self, _lim: u64) -> Option<Option<u32>> {
-        None
+    pub(super) const fn jit_dispatch<B>(
+        &mut self,
+        _tap: &mut super::fast::Tap<'_, B>,
+        _lim: &mut u64,
+    ) -> super::fast::JitRun {
+        super::fast::JitRun::No
     }
 
     pub(super) const fn jit_invalidate(&mut self, _addr: usize) -> bool {
