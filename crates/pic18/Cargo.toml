@@ -1,0 +1,15 @@
+[package]
+name = "pic18"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cycle-accurate PIC18F452 emulator (core, timers, USART, MSSP/SPI, ports, EEPROM/flash) with a pin-level board interface"
+
+[dependencies]
+
+[dev-dependencies]
+bluebox-os = { path = "../bluebox-os" }
+
+[lints]
+workspace = true

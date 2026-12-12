@@ -1,0 +1,122 @@
+//! The core's window onto everything it does not own.
+//!
+//! The core owns the 64K words of internal SRAM (page 0, HWR Figure 5-1), the DAG base
+//! registers B0–B7 and the cache control register CACTL (system control registers
+//! `REG(0x00)`–`REG(0x07)` and `REG(0x0F)`, HWR Appendix A "def219x.h"). Everything else
+//! goes through [`Bus`]:
+//!
+//! - external memory, boot memory and the boot ROM — any 24-bit address whose page
+//!   (bits 23:16) is not 0 (HWR "ADSP-2191 DSP Memory Map", Figure 5-4). Whether an
+//!   external access selects an `MSx` bank or boot space (`BMS`) depends on the EMI
+//!   configuration (`E_STAT`), which only the bus knows (HWR "Boot Memory Space
+//!   Settings", p7-7);
+//! - I/O memory space, `IO(IOPG:addr10)` (ISR Type 34, HWR "I/O Memory Space");
+//! - the remaining system control registers, `REG(addr8)` (ISR Type 35);
+//! - peripheral interrupt requests (IRPTL bits 4–15, HWR Table 3-14) and the PF input
+//!   pins tested by `SWCOND` (ISR Table 1-3 / HWR Table A-7).
+
+/// Which bus and word width an external access uses (HWR Table 5-1, p5-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Instruction fetch over the PM bus: one 24-bit word.
+    Fetch,
+    /// PM-bus data access: one 24-bit word whose 8 LSBs come from / go to PX
+    /// (HWR "Internal Data Bus Exchange", p5-7).
+    Pm,
+    /// DM-bus data access: one 16-bit word.
+    Dm,
+}
+
+/// Result of an external read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExtRead {
+    /// The word read: 24 bits for [`Access::Fetch`] / [`Access::Pm`], 16 bits for
+    /// [`Access::Dm`].
+    pub value: u32,
+    /// Core stall cycles the access costs ("external accesses: reads stall the core",
+    /// HWR ch. 7; waitstates delay interrupt servicing, HWR p3-30).
+    pub waits: u32,
+}
+
+/// Interrupt request lines driven by the bus for one core cycle.
+///
+/// Only bits 4–15 (the user-assignable `DSPIRQ0`–`DSPIRQ11` levels, HWR Table 3-14) are
+/// honoured; bits 0–3 belong to the core and are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IrqLines {
+    /// Bits to latch into IRPTL this cycle.
+    pub raise: u16,
+    /// Bits to clear from IRPTL this cycle (a de-asserted level request).
+    pub clear: u16,
+}
+
+impl IrqLines {
+    /// No request.
+    pub const NONE: Self = Self { raise: 0, clear: 0 };
+}
+
+/// Everything outside the core. All methods have inert defaults, so a test bus only
+/// overrides what it needs.
+///
+/// The core calls [`Bus::tick`] exactly once per core clock cycle, after that cycle's
+/// work, so a peripheral model advances in lock-step with the core.
+pub trait Bus {
+    /// Reads external/boot memory at the 24-bit address `addr` (page ≠ 0).
+    fn ext_read(&mut self, addr: u32, access: Access) -> ExtRead {
+        let _ = (addr, access);
+        ExtRead::default()
+    }
+
+    /// Writes external/boot memory; returns the stall cycles the write costs (0 for a
+    /// posted write).
+    fn ext_write(&mut self, addr: u32, value: u32, access: Access) -> u32 {
+        let _ = (addr, value, access);
+        0
+    }
+
+    /// `Dreg = IO(addr10)` with the page from IOPG.
+    fn io_read(&mut self, page: u8, addr: u16) -> u16 {
+        let _ = (page, addr);
+        0
+    }
+
+    /// `IO(addr10) = Dreg` with the page from IOPG.
+    fn io_write(&mut self, page: u8, addr: u16, value: u16) {
+        let _ = (page, addr, value);
+    }
+
+    /// `Dreg = REG(addr8)` for every address the core does not own (not B0–B7, CACTL).
+    fn sysreg_read(&mut self, addr: u8) -> u16 {
+        let _ = addr;
+        0
+    }
+
+    /// `REG(addr8) = Dreg` for every address the core does not own.
+    fn sysreg_write(&mut self, addr: u8, value: u16) {
+        let _ = (addr, value);
+    }
+
+    /// Advances the outside world by one core cycle (`cycle` is the index of the cycle
+    /// that just completed) and returns the interrupt lines for it.
+    fn tick(&mut self, cycle: u64) -> IrqLines {
+        let _ = cycle;
+        IrqLines::NONE
+    }
+
+    /// Levels of the PF0–PF15 input pins (bit n = `PFn` high), for `SWCOND`.
+    fn pf_inputs(&mut self) -> u16 {
+        0
+    }
+
+    /// `SYSCR.RMODE`: `true` puts the interrupt vector table at `0x00_0000`, `false` at
+    /// `0x01_0000`. See open question 1 in [`crate::core`].
+    fn rmode(&mut self) -> bool {
+        true
+    }
+}
+
+/// A bus with nothing attached: external reads return 0, writes vanish, no interrupts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NullBus;
+
+impl Bus for NullBus {}

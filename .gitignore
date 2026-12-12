@@ -1,0 +1,11 @@
+target/
+
+# Vendor material (firmware, sound sets, service documents, schematics) is kept outside
+# this repository; see crates/bluebox-os/src/locate.rs. Never commit it.
+*.syx
+*.hex
+*.HEX
+*.pdf
+*.PDF
+/firmware/
+/private/
