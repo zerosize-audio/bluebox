@@ -13,6 +13,7 @@ use bluebox_analog::board::{AnalogBoard, BoardOutput, BoardParams};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
+use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 
 const H: f64 = 1.0 / FS;
@@ -40,7 +41,7 @@ fn comparator_edges_follow_the_oscillator() {
             wave_select: Signal::Const(4.0),
             pulse_width_a: Signal::Const(-1.0),
             balance: Signal::Const(5.0),
-            frequency: Signal::Const(5.0),
+            frequency: Signal::Const(-2.5),
             gain: Signal::Const(4.5),
             ..CvInputs::stock()
         },
@@ -116,7 +117,7 @@ fn pole_switch_click_is_bounded() {
     ];
     let inputs = VoiceInputs {
         cv: CvInputs {
-            frequency: Signal::Const(2.0),
+            frequency: Signal::Const(-1.4),
             gain: Signal::Const(4.5),
             ..CvInputs::stock()
         },
@@ -148,7 +149,7 @@ fn dac2_path_reaches_the_filter() {
     let x = sine(n, 1000.0, 1.0, 0.0, FS);
     let inputs = VoiceInputs {
         cv: CvInputs {
-            frequency: Signal::Const(5.0),
+            frequency: Signal::Const(-2.5),
             gain: Signal::Const(4.5),
             ..CvInputs::stock()
         },
@@ -185,7 +186,7 @@ fn chip_warms_up_and_the_filter_drifts() {
     let t0 = v.chip_temperature_c();
     let inputs = VoiceInputs {
         cv: CvInputs {
-            frequency: Signal::Const(3.0),
+            frequency: Signal::Const(-2.4),
             ..CvInputs::stock()
         },
         ..VoiceInputs::default()
@@ -198,7 +199,7 @@ fn chip_warms_up_and_the_filter_drifts() {
     }
     let t1 = v.chip_temperature_c();
     let f_warm = v.filter().cutoff_hz();
-    eprintln!("warm-up: {t0:.1} → {t1:.1} °C, VCF at 3 V {f_cold:.0} → {f_warm:.0} Hz");
+    eprintln!("warm-up: {t0:.1} → {t1:.1} °C, VCF at −2.4 V {f_cold:.0} → {f_warm:.0} Hz");
     assert!((t1 - t0 - 14.4).abs() < 0.5);
     assert!(f_warm < f_cold);
 }
@@ -213,7 +214,7 @@ fn board_is_deterministic_and_voices_differ() {
         let mut out = BoardOutput::default();
         let inputs = VoiceInputs {
             cv: CvInputs {
-                frequency: Signal::Const(4.0),
+                frequency: Signal::Const(-2.5),
                 gain: Signal::Const(4.5),
                 ..CvInputs::stock()
             },
@@ -227,4 +228,87 @@ fn board_is_deterministic_and_voices_differ() {
     let l: Vec<f64> = a.iter().map(|s| s[0]).collect();
     let r: Vec<f64> = a.iter().map(|s| s[1]).collect();
     assert!(ac_rms(&l) > 0.0 && l != r);
+}
+
+/// The board in the state of the instrument's factory filter calibration (and of a patch
+/// with both oscillator levels at 0): balance −2.93 V (converter B only, its pulse
+/// permanently on), wave select +1.8 V, pulse width and wave shape A at 0 V, filter FM
+/// "off" (−0.234 V), 4-pole, the voice under test at full VCA gain and FREQ `v_freq`,
+/// the other voice muted at −1.875 V. A nominal unit, warm. Returns the comparator's
+/// rising-edge times over the last 0.25 s of 0.5 s and the voice's filter-output rms.
+fn level_zero_state(v_freq: f64, v_res: f64) -> (Vec<f64>, f64) {
+    let mut b = AnalogBoard::new(BoardParams {
+        seed: 7,
+        noise: false,
+        tolerances: Tolerances::nominal(),
+        ..BoardParams::default()
+    });
+    let n = (0.5 * FS) as usize;
+    let poles = [LogicEdge::new(0.0, true)];
+    let side = |v_freq: f64, gain: f64| CvInputs {
+        wave_select: Signal::Const(1.8),
+        balance: Signal::Const(-2.93),
+        filter_mod: Signal::Const(-0.234),
+        frequency: Signal::Const(v_freq),
+        resonance: Signal::Const(v_res),
+        gain: Signal::Const(gain),
+        ..CvInputs::stock()
+    };
+    let test = VoiceInputs {
+        cv: side(v_freq, 5.0),
+        four_pole: &poles,
+        ..VoiceInputs::default()
+    };
+    let other = VoiceInputs {
+        cv: side(-1.875, 0.0),
+        four_pole: &poles,
+        ..VoiceInputs::default()
+    };
+    let mut out = BoardOutput::default();
+    let mut probes = [Probes::default(), Probes::default()];
+    b.process(n, [&test, &other], &mut out, Some(&mut probes));
+    let from = n - (0.25 * FS) as usize;
+    let rising = out
+        .comparator
+        .iter()
+        .filter(|e| e.high && e.time > from as f64 * H)
+        .map(|e| e.time)
+        .collect();
+    let pin15 = common::mean(&probes[0].pin15[from..]);
+    eprintln!("level-0 state: pin 15 at {pin15:.3} V DC");
+    (rising, ac_rms(&probes[0].vcf_out[from..]))
+}
+
+#[test]
+fn filter_self_oscillates_with_oscillators_off() {
+    for (v_freq, target) in [(0.830, 415.3), (0.118, 1046.5), (-0.591, 2637.0)] {
+        let (rising, rms) = level_zero_state(v_freq, 5.0);
+        let hz = (rising.len() - 1) as f64 / (rising[rising.len() - 1] - rising[0]);
+        eprintln!(
+            "FREQ {v_freq:+.3} V, RES 5 V: comparator {hz:.1} Hz (target {target}), \
+             filter output {rms:.3} V rms"
+        );
+        assert!(rms > 0.5, "{rms}");
+        assert!((hz / target - 1.0).abs() < 0.03, "{hz} Hz");
+    }
+}
+
+#[test]
+fn level_zero_oscillation_onset_near_four_volts() {
+    let osc = |v_res: f64| level_zero_state(0.83, v_res).1;
+    let quiet = osc(3.6);
+    eprintln!("RES 3.6 V: {quiet:.2e} V rms");
+    assert!(quiet < 1e-3, "{quiet}");
+    let (mut lo, mut hi) = (3.0, 5.0);
+    for _ in 0..6 {
+        let mid = 0.5 * (lo + hi);
+        if osc(mid) > 0.05 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let thr = 0.5 * (lo + hi);
+    eprintln!("level-0 onset {thr:.3} V");
+    assert!((3.5..4.5).contains(&thr), "{thr}");
 }

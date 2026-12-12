@@ -41,7 +41,8 @@ fn response(f: &mut Filter, freq: f64, amp: f64, v_freq: f64, v_res: f64, four: 
 }
 
 #[test]
-fn cutoff_tracks_half_volt_per_octave() {
+fn cutoff_falls_half_volt_per_octave() {
+    // A higher FREQ voltage lowers the cutoff (the factory calibration's sense).
     let mut f = filter();
     let mut fc = Vec::new();
     for v in [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0] {
@@ -49,22 +50,28 @@ fn cutoff_tracks_half_volt_per_octave() {
         fc.push(f.cutoff_hz());
     }
     for w in fc.windows(2) {
-        let oct = (w[1] / w[0]).log2();
+        let oct = (w[0] / w[1]).log2();
         assert!((oct - 1.0).abs() < 0.02, "{oct} octaves per 0.5 V");
     }
-    // Emitter bulk resistance compresses the top of the range.
-    f.step(0.0, 4.5, 0.0, 0.0, 0.0, true, [0.0; 4]);
-    let a = f.cutoff_hz();
-    f.step(0.0, 5.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
-    let top = (f.cutoff_hz() / a).log2();
-    assert!((0.5..0.97).contains(&top), "{top} octaves from 4.5 to 5 V");
-    // Sweep range: ≈ 13.5 octaves from −2 V to +5 V (bulk resistance compresses the top).
+    // Emitter bulk resistance compresses the top of the range a little (the data sheet
+    // allows up to 8 % scale error outside −1.5…+2.5 V).
     f.step(0.0, -2.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
-    let lo = f.cutoff_hz();
-    f.step(0.0, 5.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
+    let a = f.cutoff_hz();
+    f.step(0.0, -2.5, 0.0, 0.0, 0.0, true, [0.0; 4]);
+    let top = (f.cutoff_hz() / a).log2();
+    assert!(
+        (0.9..0.995).contains(&top),
+        "{top} octaves from −2 to −2.5 V"
+    );
+    // Sweep range over the data sheet's −2.5…+5 V: ≈ 15 octaves, 50 kHz down to ≈ 1.5 Hz.
     let hi = f.cutoff_hz();
-    eprintln!("tracking: {fc:?} Hz for −1..2 V; {lo:.1}..{hi:.0} Hz for −2..5 V; top {top:.3} oct");
-    assert!((hi / lo).log2() > 12.5, "{lo} .. {hi}");
+    f.step(0.0, 5.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
+    let lo = f.cutoff_hz();
+    eprintln!(
+        "tracking: {fc:?} Hz for −1..2 V; {hi:.0}..{lo:.2} Hz for −2.5..5 V; top {top:.3} oct"
+    );
+    assert!((hi / lo).log2() > 13.0, "{lo} .. {hi}");
+    assert!((20e3..80e3).contains(&hi), "{hi} Hz at −2.5 V");
 }
 
 #[test]
@@ -88,7 +95,7 @@ fn scale_tempco_is_kt_over_q() {
         f.step(0.0, 0.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
         let a = f.cutoff_hz();
         f.step(0.0, 2.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
-        (f.cutoff_hz() / a).log2() / 2.0
+        (a / f.cutoff_hz()).log2() / 2.0
     };
     let cold = oct_per_volt(T_REF_CURTIS);
     let hot = oct_per_volt(kelvin(50.0));
@@ -109,11 +116,12 @@ fn scale_tempco_is_kt_over_q() {
 #[test]
 fn four_pole_and_two_pole_slopes() {
     let slope = |four: bool| {
+        // fc ≈ 170 Hz.
         let mut f = filter();
-        f.step(0.0, -1.0, 0.0, 0.0, 0.0, four, [0.0; 4]);
+        f.step(0.0, 1.6, 0.0, 0.0, 0.0, four, [0.0; 4]);
         let fc = f.cutoff_hz();
-        let a = response(&mut f, 8.0 * fc, 0.02, -1.0, 0.0, four);
-        let b = response(&mut f, 16.0 * fc, 0.02, -1.0, 0.0, four);
+        let a = response(&mut f, 8.0 * fc, 0.02, 1.6, 0.0, four);
+        let b = response(&mut f, 16.0 * fc, 0.02, 1.6, 0.0, four);
         db(b / a)
     };
     let s4 = slope(true);
@@ -151,7 +159,8 @@ fn ring(v_res: f64, four: bool) -> f64 {
     let mut tail = Vec::new();
     for i in 0..n {
         let kick = if i < 40 { 0.05 } else { 0.0 };
-        let y = f.step(kick, 1.0, v_res, 0.0, 0.0, four, [0.0; 4]);
+        // fc ≈ 2.8 kHz.
+        let y = f.step(kick, -0.4, v_res, 0.0, 0.0, four, [0.0; 4]);
         if i > n - 4000 {
             tail.push(y);
         }
@@ -191,7 +200,7 @@ fn self_oscillation_threshold_near_four_volts() {
 fn distortion_rises_with_drive() {
     let thd = |amp: f64| {
         // A 200 Hz tone one octave below the cutoff, where the cells see the most drive.
-        let (freq, v_freq) = (200.0, -0.5);
+        let (freq, v_freq) = (200.0, 1.1);
         let mut f = filter();
         let mut out = Vec::new();
         let n = (0.05 * FS) as usize;
@@ -220,4 +229,77 @@ fn distortion_rises_with_drive() {
     assert!(small < 0.003, "THD at 20 mV: {small}");
     assert!(full > small && hot > full, "{small} {full} {hot}");
     assert!((0.003..0.15).contains(&full), "THD at full scale: {full}");
+}
+
+/// Self-oscillation frequency and output rms (last 0.2 s of 0.5 s) of a filter at RES
+/// `v_res`, 4-pole, with pin 15 at `v15` (DC) and the FM pin at the firmware's "off"
+/// level.
+fn oscillation(f: &mut Filter, v_freq: f64, v_res: f64, v15: f64) -> (f64, f64) {
+    let n = (0.5 * FS) as usize;
+    let keep = (0.2 * FS) as usize;
+    let mut tail = Vec::with_capacity(keep);
+    for i in 0..n {
+        let kick = if i < 40 { 0.05 } else { 0.0 };
+        let y = f.step(v15 + kick, v_freq, v_res, -0.234, 0.0, true, [0.0; 4]);
+        if i >= n - keep {
+            tail.push(y);
+        }
+    }
+    let m = common::mean(&tail);
+    let mut cross = Vec::new();
+    for (i, w) in tail.windows(2).enumerate() {
+        let (a, b) = (w[0] - m, w[1] - m);
+        if a < 0.0 && b >= 0.0 {
+            cross.push(i as f64 + a / (a - b));
+        }
+    }
+    let freq = match cross.as_slice() {
+        [first, .., last] => (cross.len() - 1) as f64 * FS / (last - first),
+        _ => 0.0,
+    };
+    (freq, common::ac_rms(&tail))
+}
+
+/// Factory calibration targets of the instrument (self-oscillation at RES +5 V,
+/// 4-pole, as the comparator sees it): FREQ pin voltage and frequency.
+const CAL_TARGETS: [(f64, f64); 3] = [(0.830, 415.3), (0.118, 1046.5), (-0.591, 2637.0)];
+
+/// Chip temperature of a warm instrument: 25 °C ambient plus the default self-heating.
+const T_WARM_C: f64 = 25.0 + 0.24 * 60.0;
+
+#[test]
+fn self_oscillation_hits_the_factory_calibration_targets() {
+    let mut f = filter_at(kelvin(T_WARM_C));
+    let mut meas = Vec::new();
+    for (v, target) in CAL_TARGETS {
+        let (hz, rms) = oscillation(&mut f, v, 5.0, 0.0);
+        eprintln!("{v:+.3} V: {hz:.1} Hz (target {target}), {rms:.3} V rms");
+        assert!((hz / target - 1.0).abs() < 0.02, "{hz} Hz at {v} V");
+        meas.push((v, hz));
+    }
+    let (v0, f0) = meas[0];
+    let (v2, f2) = meas[2];
+    let slope = (v0 - v2) / (f2 / f0).log2();
+    eprintln!("slope {slope:.4} V/oct (calibration 0.533)");
+    assert!((slope - 0.533).abs() < 0.01, "{slope} V/oct");
+}
+
+#[test]
+fn self_oscillation_ignores_pin15_dc() {
+    // The level-0 state: converter B's pulse is permanently on, a full-scale DC at pin
+    // 15 (≈ 0.35 V). It must neither stop nor detune the oscillation.
+    let mut f = filter_at(kelvin(T_WARM_C));
+    let dc = f.pin15(1.0, 0.0, 0.0);
+    let (hz0, rms0) = oscillation(&mut f, 0.83, 5.0, 0.0);
+    let mut f = filter_at(kelvin(T_WARM_C));
+    let (hz1, rms1) = oscillation(&mut f, 0.83, 5.0, dc);
+    eprintln!(
+        "pin 15 at {dc:.3} V: {hz1:.1} Hz {rms1:.3} V rms (none: {hz0:.1} Hz {rms0:.3} V rms)"
+    );
+    assert!(dc > 0.3);
+    assert!(
+        rms1 > 0.5 && (rms1 / rms0 - 1.0).abs() < 0.05,
+        "{rms1} vs {rms0}"
+    );
+    assert!((hz1 / hz0 - 1.0).abs() < 0.005, "{hz1} vs {hz0}");
 }

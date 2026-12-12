@@ -19,6 +19,65 @@
 //! The cell model is kept behind [`Cell`] so a ladder or a linearised OTA can be dropped
 //! in if better evidence turns up.
 //!
+//! # Frequency control: sense, scale and offset
+//!
+//! A *higher* voltage on the FREQ pin gives a *lower* cutoff. The instrument's factory
+//! calibration targets (self-oscillation at 415.3, 1046.5 and 2637 Hz for +0.830, +0.118
+//! and −0.591 V, 4-pole, RES +5 V) and its control range (clamped at −2.5 V for the top of
+//! the range) only make sense with this sense, and the data sheet's −2.5…+5 V CV range
+//! then spans ≈ 30 kHz down to a few hertz, the audio band its 12–14 octave sweep
+//! describes. The model reads it as the pin's attenuator driving the *reference* side of
+//! the expo pair: `I = I_ref·exp(−V_FREQ·a/V_T)`. ASSUMPTION: which base the attenuator
+//! reaches is not documented; only the sign is fixed by the evidence. The scale is still a
+//! bare kT/q law (+3300 ppm/°C), so the sign changes nothing in the tempco.
+//!
+//! The scale stays the data sheet's 0.50 V/oct at 20 °C. In the instrument the chip runs
+//! at ≈ 39 °C (25 °C ambient plus ≈ 14 K self-heating), where kT/q makes it
+//! 0.50 × 312.6/293.2 = 0.533 V/oct, the slope of the calibration targets (one unit's
+//! other side shows 0.546, within the drawn spread).
+//!
+//! The offset is fitted to the same targets with a nominal unit, warm. The oscillation
+//! sits ≈ 0.4 octave below the small-signal pole frequency at RES +5 V: the loop gain is
+//! then 1.26× the oscillation threshold, the feedback pair limits the amplitude, and the
+//! first cells (bare pairs, see above) are driven into slewing, which adds phase lag. The
+//! fit gives a pole frequency of 1.59 kHz at 0 V and 20 °C; the −3 dB point of four equal
+//! poles is 0.435× that, 692 Hz, which matches the data sheet's "700 Hz typ at 0 V" when
+//! that figure is read as the filter's −3 dB frequency.
+//!
+//! The filter-FM current is generated on the chip from converter A and summed on the
+//! signal side of the expo pair, so the external pin's inversion does not reach it: a
+//! rising slope still raises the cutoff. ASSUMPTION: the firmware constrains only the
+//! FM depth (none at the −0.23 V it writes for "off", linear in volts above), not its
+//! polarity, which only decides whether the cutoff peaks at the ramp's top or bottom.
+//!
+//! # Resonance feedback and input compensation
+//!
+//! The resonance VCA is a differential pair whose output current sums into the first
+//! cell's input. Its bases see the output (through the last cell's 1/70 divider) and the
+//! filter input (after the pin-15 divider). It therefore amplifies `y − x`, not `y`:
+//!
+//! `u = x − k·V_L·tanh((y − c·x)/V_L)`, linearised `u = (1 + c·k)·x − k·y`.
+//!
+//! This is the data sheet's constant pass-band level under resonance (the `(1 + k)`
+//! input compensation), with no separate input amplifier. It also makes the loop DC-free:
+//! every cell has unity DC gain (the last one ×70 behind its 1/70 divider), so at DC
+//! `y = x` and the pair sits at its balance point whatever DC the input carries.
+//!
+//! The DC matters in the instrument. With both oscillator levels at 0, the balance CV
+//! (−2.93 V) selects converter B, whose CT pin is grounded and whose pulse width pin is
+//! tied to +5 V, so its pulse is permanently on. That full-scale DC (≈ +0.35 V at pin 15,
+//! ≈ 37 mV at the cells, 1.4 V_T) is apparently deliberate: the balance then acts as a
+//! level control about a fixed DC reference rather than shifting the output's DC. Both
+//! the manual's "self-oscillates with the oscillators off" and the factory filter
+//! calibration (which runs in exactly this state and needs the comparator to toggle)
+//! require self-oscillation there. Feeding back `y` alone (the earlier model) puts that
+//! DC across the feedback pair, whose `tanh` slope then drops by sech²(37 mV/V_L): a 2V_T
+//! linear range loses ≈ 40 % of its incremental gain, the loop gain falls below the
+//! oscillation threshold at RES +5 V, and any pin-15 DC above ≈ 0.25 V killed the
+//! oscillation. No coupling capacitor is needed or implied: the DC leaves the filter
+//! output unchanged (the gain-set figure, +2.6 V with no input and 0 V with full-scale
+//! DC, holds at any resonance, to within the compensation mismatch).
+//!
 //! # Numerics
 //!
 //! Each node is advanced with the θ-method (trapezoidal, θ = ½, for cells whose pole is
@@ -65,11 +124,13 @@ pub struct FilterParams {
     pub k4: f64,
     /// Relative transconductance of each cell (mismatch).
     pub gm_ratio: [f64; 4],
-    /// Expo reference current at 20 °C, A (sets f at 0 V: 500/700/980 Hz with 33 nF).
+    /// Expo reference current at 20 °C, A (sets the pole frequency at 0 V on the FREQ
+    /// pin, [`F_POLE_0V`] nominal with 33 nF).
     pub i_ref: f64,
     /// Tempco of the reference current, 1/K.
     pub i_ref_tc: f64,
-    /// Attenuation from the frequency CV pin to the expo pair (0.5 V/oct at 20 °C).
+    /// Attenuation from the frequency CV pin to the expo pair (0.5 V/oct at 20 °C; a
+    /// higher pin voltage lowers the cutoff).
     pub cv_div: f64,
     /// Expo pair offset referred to its base, V.
     pub expo_vos: f64,
@@ -95,9 +156,10 @@ pub struct FilterParams {
     pub res_v0: f64,
     /// See `res_v0`.
     pub res_scale: f64,
-    /// Input compensation factor (1 = exact constant pass-band level).
+    /// Input compensation factor: scale of the filter input at the resonance pair's
+    /// reference base (1 = exact constant pass-band level).
     pub comp: f64,
-    /// Feedback pair linear range in units of 2V_T.
+    /// Resonance feedback pair linear range in units of 2V_T.
     pub fb_range: f64,
     /// Filter FM: full-depth modulation at the expo input, V, mod CV for full depth, and
     /// the residual depth at 0 V.
@@ -145,15 +207,22 @@ impl FilterParams {
             c_node: [3e-12; 4],
             k4: d.relative(70.0, 0.01, None),
             gm_ratio: std::array::from_fn(|_| d.relative(1.0, 0.01, None)),
-            // f(0 V) = I/(2 V_T · 2π · 33 nF): 700 Hz typ, 500–980 Hz range.
-            i_ref: d.lognormal(2.0 * vt0 * std::f64::consts::TAU * 700.0 * 33e-9, 0.15),
+            // Pole frequency at 0 V and 20 °C, I/(2 V_T · 2π · 33 nF) = 1.59 kHz: fitted to
+            // the factory calibration targets (self-oscillation at RES +5 V, chip warm),
+            // and the data sheet's 700 Hz typ (500–980) read as the −3 dB point of the
+            // four-pole response, 0.435 × the pole frequency (see the module docs).
+            i_ref: d.lognormal(2.0 * vt0 * std::f64::consts::TAU * F_POLE_0V * 33e-9, 0.15),
             // Data sheet: tempco of f(0 V) +500 ppm/°C = tc(I_ref) − 1/T.
             i_ref_tc: 500e-6 + 1.0 / T_REF_CURTIS + d.offset(150e-6, None),
-            // 0.50 V/oct (0.47–0.53) at 20 °C: V_T·ln2 / 0.5 V.
+            // 0.50 V/oct (0.47–0.53) at 20 °C: V_T·ln2 / 0.5 V. Warm (39.4 °C in the
+            // instrument) this is 0.533 V/oct, the factory calibration's slope.
             cv_div: d.relative(vt0 * std::f64::consts::LN_2 / 0.5, 0.02, Some(0.06)),
             expo_vos: d.offset(0.5e-3, None),
-            // ASSUMPTION: ≈3 Ω bulk resistance gives the data sheet's 14-octave sweep (one
-            // octave of compression at +5 V).
+            // ASSUMPTION: ≈3 Ω bulk resistance. The top of the range is −2.5 V (≈ 50 kHz,
+            // ≈ 0.5 mA), where it costs ≈ 4 % of scale over the last half volt, inside the
+            // data sheet's 8 % outside −1.5…+2.5 V. The sweep over −2.5…+5 V is then
+            // ≈ 15 octaves; the data sheet's 12–14 presumably loses the bottom octaves
+            // (nanoamp tail currents) to leakage, which is not modelled.
             r_bulk: d.relative(3.0, 0.2, None),
             v_a: 40.0,
             // ASSUMPTION: the last cell swings volts (×70); its output must be cascoded
@@ -241,6 +310,10 @@ pub struct Filter<C: Cell = BipolarPair> {
     v_prev: [f64; 4],
     u_prev: f64,
 }
+
+/// Nominal small-signal pole frequency of a 33 nF cell at 0 V on the FREQ pin and 20 °C,
+/// Hz (see the module docs).
+pub const F_POLE_0V: f64 = 1590.0;
 
 /// Softness of the output buffer's swing limits, V.
 const OUT_SOFT: f64 = 0.05;
@@ -506,7 +579,10 @@ impl<C: Cell> Filter<C> {
     pub(crate) fn control(&mut self, v_freq: f64, v_res: f64, v_mod: f64, fm: f64) -> Control {
         self.update_res(v_res);
         self.update_mod(v_mod);
-        let x_expo = v_freq.mul_add(self.p.cv_div, self.mod_depth * self.p.fm_full * fm);
+        // The FREQ pin's attenuator drives the reference side of the expo pair: a
+        // higher pin voltage gives a lower cutoff (see the module docs). The FM current
+        // is summed on the signal side.
+        let x_expo = (-v_freq).mul_add(self.p.cv_div, self.mod_depth * self.p.fm_full * fm);
         self.update_expo(x_expo);
         Control {
             i_f: self.i_f,
@@ -529,7 +605,11 @@ impl<C: Cell> Filter<C> {
         let k = c.k;
         let k4 = self.p.k4;
         let vt = self.vt;
-        let in_g = v15 * self.p.in_div * self.p.comp.mul_add(k, 1.0);
+        // The input divider's output drives the first cell directly and the reference
+        // base of the resonance pair (scaled by `comp`), so the pair amplifies the
+        // difference between the filter's output and its input (see the module docs).
+        let x_in = v15 * self.p.in_div;
+        let x_ref = x_in * self.p.comp;
         let i_tail: [f64; 4] = std::array::from_fn(|i| i_f * self.p.gm_ratio[i]);
         let g_o: [f64; 4] =
             std::array::from_fn(|i| i_tail[i] / if i == 3 { self.p.v_a4 } else { self.p.v_a });
@@ -617,9 +697,9 @@ impl<C: Cell> Filter<C> {
                 bb[i] = ht * g / den;
             }
             let y = v[3] / k4;
-            let tf = (y / vl).tanh();
+            let tf = ((y - x_ref) / vl).tanh();
             let dfb = tf.mul_add(-tf, 1.0);
-            let u0 = in_g - k * vl.mul_add(tf, -(dfb * y));
+            let u0 = x_in - k * vl.mul_add(tf, -(dfb * y));
             let kappa = k * dfb / k4;
             let (mut pp, mut qq) = (aa[0], bb[0]);
             for i in 1..4 {
@@ -691,31 +771,35 @@ mod tests {
     }
 
     #[test]
-    fn nominal_cutoff_at_zero_volts_is_700_hz() {
+    fn nominal_pole_at_zero_volts() {
         let mut f = filter();
         f.step(0.0, 0.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
-        assert!((f.cutoff_hz() - 700.0).abs() < 1.0, "{}", f.cutoff_hz());
+        assert!((f.cutoff_hz() - F_POLE_0V).abs() < 1.0, "{}", f.cutoff_hz());
     }
 
     #[test]
     fn dc_levels_match_gain_set_figures() {
-        // Full-scale DC (pulse at 100 %) at pin 15 → output ≈ 0 V; none → 2.6 V.
-        let mut f = filter();
-        let v15 = f.pin15(1.0, 0.0, 0.0);
-        let mut out = 0.0;
-        for _ in 0..40_000 {
-            out = f.step(v15, 2.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
+        // Full-scale DC (pulse at 100 %) at pin 15 → output ≈ 0 V; none → 2.6 V. The
+        // resonance pair sees output minus input, so resonance does not move it.
+        for v_res in [0.0, 3.0, 3.8] {
+            let mut f = filter();
+            let v15 = f.pin15(1.0, 0.0, 0.0);
+            let mut out = 0.0;
+            for _ in 0..40_000 {
+                out = f.step(v15, -2.0, v_res, 0.0, 0.0, true, [0.0; 4]);
+            }
+            assert!(out.abs() < 0.03, "{out} at {v_res} V");
         }
-        assert!(out.abs() < 0.03, "{out}");
     }
 
     #[test]
-    fn half_volt_per_octave() {
+    fn half_volt_per_octave_falling() {
+        // A higher FREQ voltage lowers the cutoff.
         let mut f = filter();
         f.step(0.0, 1.0, 0.0, 0.0, 0.0, true, [0.0; 4]);
         let a = f.cutoff_hz();
         f.step(0.0, 1.5, 0.0, 0.0, 0.0, true, [0.0; 4]);
         let b = f.cutoff_hz();
-        assert!((b / a - 2.0).abs() < 0.01, "{}", b / a);
+        assert!((a / b - 2.0).abs() < 0.01, "{}", a / b);
     }
 }
