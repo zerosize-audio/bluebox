@@ -464,6 +464,21 @@ impl Core {
         core
     }
 
+    /// The whole architectural and timing state as text, without caches that only
+    /// speed things up (predecoded instructions, compiled code) or per-instruction
+    /// scratch: equal for two cores that behaved identically. For differential tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn state_fingerprint(&self) -> String {
+        let mut c = self.clone();
+        c.decoded = Box::new([]);
+        c.stale = Box::new([]);
+        c.acc = [MemAcc::default(); 2];
+        c.acc_n = 0;
+        c.jit = jit::Jit::default();
+        format!("{c:?}")
+    }
+
     /// Replaces internal memory with `image` (masked to 24 bits in blocks 0–1 and 16 bits
     /// in blocks 2–3) and re-predecodes it.
     pub fn load_internal(&mut self, image: &[u32; INTERNAL_WORDS]) {

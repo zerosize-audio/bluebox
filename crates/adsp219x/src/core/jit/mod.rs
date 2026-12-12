@@ -158,6 +158,7 @@ unsafe extern "C" fn h_step<B: Bus>(
         None => {
             let ok = c.pc == expect_pc
                 && c.ds_left == 0
+                && c.bubbles == 0
                 && c.eff.is_empty()
                 && c.dmpg1 == 0
                 && c.dmpg2 == 0
@@ -638,8 +639,11 @@ impl Core {
             return JitRun::No;
         }
         let pc = self.pc;
+        // Refill cycles still owed (a short loop set up by a branch at its end) are
+        // charged by the next sequential instruction, which the interpreter runs.
         if pc as usize >= JIT_WORDS
             || self.ds_left != 0
+            || self.bubbles != 0
             || !self.eff.is_empty()
             || self.dmpg1 != 0
             || self.dmpg2 != 0
