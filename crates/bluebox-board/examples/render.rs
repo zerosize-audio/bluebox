@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use ad1836::dsp::{Decimator, Oversampling};
 use bluebox_board::{AudioFrame, BoardParams, Engine, Machine, Time, VoiceLinkParams, files};
 
 /// AD1836 ADC full scale: 2.18 V rms differential.
@@ -269,7 +270,14 @@ fn run(a: &Args) -> Result<(), String> {
     let wall_total = wall.elapsed().as_secs_f64();
     let emulated = b.now().as_secs();
     let phrase_s = emulated - t_setup.as_secs();
-    let main: [Vec<f64>; 2] = [0, 1].map(|c| frames.iter().step_by(8).map(|f| f.main[c]).collect());
+    // The DAC1 stream runs at 8 × 48 kHz: down to 48 kHz through the codec's own
+    // decimation filter (picking every 8th sample would fold the DAC's ultrasonic
+    // distortion products and noise into the audio band). The file starts the filter's
+    // group delay (≈ 1 ms) late.
+    let main: [Vec<f64>; 2] = [0, 1].map(|c| {
+        let mut dec = Decimator::new(Oversampling::X8);
+        frames.iter().filter_map(|f| dec.push(f.main[c])).collect()
+    });
     write_wav(&a.out, &main).map_err(|e| format!("{}: {e}", a.out.display()))?;
 
     println!(
