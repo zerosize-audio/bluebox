@@ -156,6 +156,15 @@ impl Spi {
             || Self::inputs(pins, ss) != self.last_in
     }
 
+    /// Whether ticks with unchanged inputs would still change something: a received
+    /// word, SPIF or the RXS → interrupt delay in flight.
+    #[must_use]
+    pub const fn settling(&self) -> bool {
+        self.rx_pending.is_some()
+            || self.spif_timer != 0
+            || self.rxs_seen != (self.st & st::RXS != 0)
+    }
+
     /// Whether a tick with the slave select high (`ss`) ignores SCK, MOSI and MISO
     /// apart from remembering SCK for the next tick (a disabled port or a slave).
     #[must_use]
@@ -429,6 +438,59 @@ impl Spi {
         self.deliver(mosi);
         self.rxs_seen = true;
         out
+    }
+
+    /// Word-level slave operation: the slave select changes to `ss` (high = deselected).
+    /// With clock phase 0 the falling select loads the shifter (as the bit-level
+    /// [`Self::tick`] does); a rising select abandons a word in progress.
+    pub fn slave_select(&mut self, ss: bool) {
+        let fell = self.prev_ss && !ss;
+        self.prev_ss = ss;
+        if !self.enabled() || self.master() {
+            return;
+        }
+        self.dirty = true;
+        if ss {
+            self.active = false;
+            self.bit = 0;
+        } else if fell && self.ctl & ctl::CPHA == 0 {
+            self.load();
+        }
+    }
+
+    /// Word-level slave operation: an external master clocks a whole word through while
+    /// the port is selected. `mosi` holds the bits as they arrive on MOSI, the first in
+    /// the most significant position of the word size. Returns the bits driven on MISO
+    /// in the same order, or `None` if the port does not take part (disabled, a master,
+    /// or deselected) or leaves MISO undriven.
+    ///
+    /// The receive side behaves as at the end of a bit-level word (RXS, RBSY, SPIF, the
+    /// interrupt without the RXS latency). `sck_rest` is the level SCK returns to after
+    /// the word: with clock phase 0, the select still low and that last edge a trailing
+    /// one (`sck_rest` = CPOL), the next word is loaded right away, as on the trailing
+    /// edge that follows a word (HWR p10-27).
+    pub fn slave_word(&mut self, mosi: u16, sck_rest: bool) -> Option<u16> {
+        if !self.enabled() || self.master() || self.prev_ss {
+            return None;
+        }
+        self.dirty = true;
+        if !self.active {
+            self.load();
+        }
+        let n = self.bits();
+        let mut out = 0u16;
+        for i in 0..n {
+            out = (out << 1) | u16::from(self.tx_bit(i));
+            self.shift_in((mosi >> (n - 1 - i)) & 1 != 0);
+        }
+        self.active = false;
+        let rx = self.rx;
+        self.deliver(rx);
+        self.rxs_seen = true;
+        if self.ctl & ctl::CPHA == 0 && sck_rest == (self.ctl & ctl::CPOL != 0) {
+            self.load();
+        }
+        (self.ctl & ctl::EMISO != 0).then_some(out)
     }
 
     /// DMA: takes a received word (receive DMA).

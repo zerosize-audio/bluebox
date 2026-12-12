@@ -105,6 +105,23 @@ pub trait Board {
         let _ = xfer;
     }
 
+    /// Whether the board takes SPI master transfers a byte at a time through
+    /// [`Self::spi_byte`]. The MSSP then does not report SCK and SDO edges through
+    /// [`Self::pin_event`] or sample SDI through [`Self::read_port`] during a transfer:
+    /// SCK and SDO move to their final levels when the byte ends.
+    fn spi_byte_mode(&self) -> bool {
+        false
+    }
+
+    /// Byte-level SPI master transfer, called when the byte ends (`xfer.t_end`) with
+    /// every edge time derivable from `xfer` (see the `mssp` module documentation);
+    /// `xfer.miso` is 0. Returns the byte sampled on SDI. Only called in
+    /// [`Self::spi_byte_mode`].
+    fn spi_byte(&mut self, xfer: &SpiTransfer) -> u8 {
+        let _ = xfer;
+        0xFF
+    }
+
     /// The USART started sending a frame at Fosc time `t` (start-bit edge). `data` holds 8
     /// or 9 bits.
     fn usart_tx(&mut self, t: u64, data: u16) {

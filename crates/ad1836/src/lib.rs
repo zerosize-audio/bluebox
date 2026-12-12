@@ -361,6 +361,12 @@ impl Ad1836 {
         self.regs.set(reg, value);
     }
 
+    /// Replaces the whole register file (for an instance that mirrors another one's
+    /// control port).
+    pub fn set_registers(&mut self, regs: &Registers) {
+        self.regs = *regs;
+    }
+
     /// The model's copy of a register (control registers as written, peak registers
     /// without clearing them).
     #[must_use]
@@ -455,6 +461,19 @@ impl Ad1836 {
             .process(words, &self.regs, &self.cfg.analog, rate, &mut self.out);
     }
 
+    /// The ADC peak detectors' magnitudes (fractions of full scale) since the last call,
+    /// clearing them: for an instance that converts frames on behalf of another one,
+    /// which folds them in with [`Self::merge_peaks`].
+    pub fn take_peaks(&mut self) -> [f64; 4] {
+        self.adc.take_peaks()
+    }
+
+    /// Folds peak magnitudes from [`Self::take_peaks`] of another instance into the
+    /// detectors (as if this instance had converted those samples).
+    pub fn merge_peaks(&mut self, peaks: [f64; 4]) {
+        self.adc.merge_peaks(peaks);
+    }
+
     /// Sample-level ADC entry: converts L queued input samples into one frame
     /// `[1L, 1R, 2L, 2R]` (as the serial port does at each frame start).
     pub fn adc_frame(&mut self) -> [i32; 4] {
@@ -508,6 +527,95 @@ impl Ad1836 {
             (true, true) => Some(2 * self.cfg.init_mclks as u64),
             (true, false) => Some(self.init_edges),
         }
+    }
+
+    /// Applies `n` [`Self::step`] calls that are known to leave the serial-port pins as
+    /// they are (`n` at most [`Self::quiet_steps`], `PD/RST` unchanged): only the reset
+    /// and initialisation state moves.
+    pub fn skip_steps(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        match (self.pins.pd_rst, self.in_reset) {
+            (false, true) => {}
+            (false, false) => {
+                self.hard_reset();
+            }
+            (true, true) => {
+                self.in_reset = false;
+                self.init_edges = 2 * u64::from(self.cfg.init_mclks) - n;
+            }
+            (true, false) => self.init_edges -= n,
+        }
+    }
+
+    /// Frame-level operation: whether the next [`Self::step`] starts a packed-AUX frame
+    /// (phase 0 of a running frame, see [`Self::packed_aux_phase`]).
+    #[must_use]
+    pub fn at_frame_start(&self) -> bool {
+        self.packed_aux_phase() == Some(0) && self.div == 0
+    }
+
+    /// Frame-level operation: the TDM words the codec sends on ASDATA1 in a frame whose
+    /// ADC words are `adc` (`[1L, 1R, 2L, 2R]`, 24-bit), truncated to the ADC word
+    /// width; the auxiliary slots carry the auxiliary ADC words received so far.
+    #[must_use]
+    pub fn tdm_out_words(&self, adc: [i32; 4]) -> [u32; 8] {
+        let w = self.regs.adc_width().bits();
+        let mask = (0x00FF_FFFF_u32 << (24 - w.min(24))) & 0x00FF_FFFF;
+        let adc = adc.map(|x| x.cast_unsigned() & 0x00FF_FFFF);
+        std::array::from_fn(|s| serial::aux_adc_slot(s as u32, &adc, &self.aux_adc) & mask)
+    }
+
+    /// Frame-level operation: the 24-bit word received in a TDM slot whose 32 bits
+    /// (MSB first, as sent on DSDATA1) are `bits`, at the DAC word width.
+    #[must_use]
+    pub fn tdm_in_word(&self, bits: u32) -> u32 {
+        let w = self.regs.dac_width().bits();
+        ((bits >> (32 - w)) << (24 - w)) & 0x00FF_FFFF
+    }
+
+    /// Frame-level operation: the TDM slot words received in the last complete frame
+    /// (passed to the DAC path at the next frame start).
+    #[must_use]
+    pub const fn tdm_words(&self) -> [u32; 8] {
+        self.tdm_words
+    }
+
+    /// Frame-level operation: one whole packed-AUX frame from phase 0, given the TDM
+    /// slot words received in the previous frame (as [`Self::tdm_in_word`]) and the
+    /// ADC words to send in this one. Updates the serial-port state as the 512 steps of
+    /// the frame would (the converters are not run: see [`Self::dac_frame`] and
+    /// [`Self::adc_frame`]), and returns the DAC frame `[1L, 1R, 2L, 2R, 3L, 3R]` the
+    /// frame start passes to the DAC path.
+    pub fn skip_frame(&mut self, prev_tdm: [u32; 8], adc: [i32; 4]) -> [i32; 6] {
+        let t = prev_tdm;
+        self.aux_dac = [t[3], t[7]];
+        self.aux_adc = self.aux_rx;
+        self.adc_words = adc.map(|x| x.cast_unsigned() & 0x00FF_FFFF);
+        self.tdm_words = t;
+        // The pins as after the frame's last step (phase 511: ABCLK low, frame sync
+        // high, last data bit).
+        self.pins.abclk = false;
+        self.pins.alrclk = true;
+        let words = [t[0], t[4], t[1], t[5], t[2], t[6]].map(serial::sext24);
+        self.dac_words = words;
+        words
+    }
+
+    /// Takes over the converter state (DAC path and output queue from `dac`, ADC path
+    /// and input queue from `adc`) from instances that ran the converters while this
+    /// one only followed the serial and control ports.
+    pub fn adopt_converters(&mut self, dac: &Self, adc: &Self) {
+        self.dac = dac.dac.clone();
+        self.out.clone_from(&dac.out);
+        self.dac_tap.clone_from(&dac.dac_tap);
+        // The peak detectors stay this instance's own (fed by `merge_peaks`), plus
+        // anything `adc` saw that was not handed over yet.
+        let peaks = self.adc.take_peaks();
+        self.adc = adc.adc.clone();
+        self.adc.merge_peaks(peaks);
+        self.inp.clone_from(&adc.inp);
     }
 
     /// Advances `n` MCLK periods (2·n edges).

@@ -305,7 +305,7 @@ fn drain(b: &mut Machine, h: &mut Hashes) {
     f.n += edges.len() as u64;
     h.s[4] = f;
     h.timer_seen = b.timer_edges().len();
-    if let Some(v) = b.voices_mut() {
+    if let Some(mut v) = b.voices_mut() {
         let cap = v.take_capture();
         let s = h.stream("adc1");
         for x in &cap {
@@ -352,7 +352,7 @@ fn run_case(c: &Case, params: BoardParams) -> Result<(Hashes, f64, f64), String>
         .ok_or("firmware not available")?;
     if c.voices {
         b.connect_voices(VoiceLinkParams::default());
-        if let Some(v) = b.voices_mut() {
+        if let Some(mut v) = b.voices_mut() {
             v.set_capture(true);
         }
     }
@@ -429,7 +429,11 @@ fn main() -> ExitCode {
     let mut mode = Mode::Print;
     let mut jobs = usize::MAX;
     let mut only: Vec<String> = Vec::new();
-    let mut params = BoardParams::default();
+    // The golden records are of the cycle-exact reference engine (the test oracle).
+    let mut params = BoardParams {
+        engine: bluebox_board::Engine::Exact,
+        ..BoardParams::default()
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {

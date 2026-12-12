@@ -467,6 +467,7 @@ fn program1_note_with_analog_voices() {
         v.comparator_edges,
         v.samples()
     );
+    drop(v);
     for (s, t) in &seen {
         eprintln!("TMR2 state {s:04X?} first seen at {:.1} ms", t.as_ms());
     }
@@ -674,13 +675,9 @@ fn analog_results_do_not_depend_on_the_scheduler_quantum() {
             .flat_map(|s| (0..8u8).map(move |ch| (s, ch)))
             .map(|(s, ch)| v.pin_voltage(s, ch))
             .collect();
-        Some((
-            audio,
-            v.comparator_edges,
-            v.samples(),
-            pins,
-            b.timer_edges().to_vec(),
-        ))
+        let (edges, samples) = (v.comparator_edges, v.samples());
+        drop(v);
+        Some((audio, edges, samples, pins, b.timer_edges().to_vec()))
     };
     let Some(a) = run(20.0, 64) else {
         eprintln!("firmware not available; skipped");

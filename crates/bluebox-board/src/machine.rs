@@ -16,6 +16,7 @@ use crate::panel::{Button, Panel};
 use crate::params::BoardParams;
 use crate::pic_side::{PicSide, SpiRecord};
 use crate::time::Time;
+use crate::voices::VoicesGuard;
 use crate::voices::{CHANNEL_PINS, VoiceLink, VoiceLinkParams};
 
 /// Private firmware file names (loaded through [`bluebox_os::locate`]).
@@ -144,6 +145,8 @@ impl Machine {
             p.gates.codec_cout,
             p.gates.comparator,
         );
+        let mut codec = codec;
+        codec.set_fast(p.engine == crate::params::Engine::Fast);
         let side = DspSide::new(flash, codec);
         let dsp = DspRunner::new(side, &p);
         let board = PicSide::new(dsp, p.power.pic_start(), &p);
@@ -325,18 +328,18 @@ impl Machine {
     pub fn disconnect_voices(&mut self) -> Option<Box<VoiceLink>> {
         let board = self.pic.board_mut();
         board.cv.set_tap(false);
-        board.dsp.side_mut().codec.voices.take()
+        board.dsp.side_mut().codec.take_voices()
     }
 
-    /// The analog voice board, if connected.
-    #[must_use]
-    pub fn voices(&self) -> Option<&VoiceLink> {
-        self.codec().voices.as_deref()
+    /// The analog voice board, if connected, with every sample up to now computed (in
+    /// the fast engine it runs on a worker thread and is locked while the guard lives).
+    pub fn voices(&mut self) -> Option<VoicesGuard<'_>> {
+        self.voices_mut()
     }
 
-    /// The analog voice board, mutably.
-    pub fn voices_mut(&mut self) -> Option<&mut VoiceLink> {
-        self.dsp_mut().side_mut().codec.voices.as_deref_mut()
+    /// The analog voice board, mutably (see [`Self::voices`]).
+    pub fn voices_mut(&mut self) -> Option<VoicesGuard<'_>> {
+        self.dsp_mut().side_mut().codec.voices_mut()
     }
 
     /// The voice-chip pin each S/H channel feeds (the same on both sides).

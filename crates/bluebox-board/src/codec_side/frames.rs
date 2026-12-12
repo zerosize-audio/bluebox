@@ -1,0 +1,323 @@
+//! Frame-level operation of the codec (fast engine).
+//!
+//! Once the codec runs packed-AUX frames, every MCLK edge of a frame is known in
+//! advance: the frame starts at phase 0, the DSP's SPORT0 channel `c` is driven from
+//! phase 32·c and its received word completes at phase 32·c + 31, the frame sync rises
+//! at phase 510. [`CodecSide`] then stops stepping edges and runs whole frames at their
+//! start (see [`ad1836::Ad1836::skip_frame`]): the control port and the register file
+//! stay on the calling thread, the DSP side exchanges whole channel words with the frame
+//! ([`CodecSide::tx_channel`], [`CodecSide::rx_channel`]), and the converters, the
+//! analog source and the voice board run on worker threads ([`crate::pipeline`]).
+//!
+//! Frame mode starts at the first frame start after the codec enters packed-AUX
+//! operation and ends when the codec is reset or leaves that mode; the workers' state
+//! then returns to the calling thread and the codec continues edge by edge.
+
+use ad1836::Registers;
+
+use super::CodecSide;
+use crate::analog::{AudioFrame, Silence};
+use crate::cv::{CvEvent, Side};
+use crate::pipeline::{FrameClock, Pipeline, VoiceEvent};
+use crate::time::Time;
+
+/// State while the codec runs whole frames.
+pub struct FrameMode {
+    pub(super) pipeline: Pipeline,
+    /// The next frame to start.
+    next: u64,
+    /// SPORT0 channel words driven in the running frame (`None` = DT three-stated).
+    tx: [Option<u16>; 16],
+    /// The TDM words the codec sends in the running frame.
+    out: [u32; 8],
+    /// The register file as last passed to the workers.
+    regs: Registers,
+}
+
+impl std::fmt::Debug for FrameMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameMode")
+            .field("next", &self.next)
+            .field("pipeline", &self.pipeline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CodecSide {
+    /// [`Self::advance_to`] for the fast engine: edge by edge until a packed-AUX frame
+    /// starts, then whole frames.
+    pub(super) fn advance_fast(&mut self, t: Time) {
+        loop {
+            if let Some(fm) = &self.frame_mode {
+                let tf = fm.pipeline.clock().frame_time(fm.next);
+                if self.next_ctl <= tf {
+                    if self.next_ctl > t {
+                        return;
+                    }
+                    self.apply_control(self.next_ctl);
+                    if !self.codec.pins.pd_rst || self.codec.packed_aux_phase().is_none() {
+                        self.leave_frames();
+                    }
+                } else {
+                    if tf > t {
+                        return;
+                    }
+                    self.run_frame();
+                }
+            } else if self.codec.at_frame_start() && self.next_edge < self.next_ctl {
+                self.enter_frames();
+            } else if self.next_ctl <= self.next_edge {
+                if self.next_ctl > t {
+                    return;
+                }
+                self.apply_control(self.next_ctl);
+            } else {
+                if self.next_edge > t {
+                    return;
+                }
+                self.edge(self.next_edge);
+                self.next_edge = self.mclk.advance();
+            }
+        }
+    }
+
+    /// Whether the codec runs whole frames.
+    #[must_use]
+    pub const fn in_frames(&self) -> bool {
+        self.frame_mode.is_some()
+    }
+
+    /// In frame mode: the frame grid and the index of the next frame to start (the
+    /// running frame is the one before it).
+    #[must_use]
+    pub fn frame_grid(&self) -> Option<(FrameClock, u64)> {
+        self.frame_mode
+            .as_ref()
+            .map(|fm| (*fm.pipeline.clock(), fm.next))
+    }
+
+    /// In frame mode: SPORT0 drives channel `c` (0–15) of the running frame with `w`.
+    pub fn tx_channel(&mut self, c: u16, w: u16) {
+        if let Some(fm) = &mut self.frame_mode
+            && let Some(slot) = fm.tx.get_mut(usize::from(c))
+        {
+            *slot = Some(w);
+        }
+    }
+
+    /// In frame mode: the 16 bits the codec sends in SPORT0 channel `c` of the running
+    /// frame.
+    #[must_use]
+    pub fn rx_channel(&self, c: u16) -> u16 {
+        let Some(fm) = &self.frame_mode else {
+            return 0;
+        };
+        let w = fm.out[usize::from(c / 2) & 7];
+        let bits = if c.is_multiple_of(2) {
+            w >> 8
+        } else {
+            (w & 0xFF) << 8
+        };
+        u16::try_from(bits & 0xFFFF).unwrap_or_default()
+    }
+
+    /// Queues a hold-capacitor segment for the voice board.
+    pub fn voice_cv(&mut self, e: CvEvent) {
+        self.voice_event(VoiceEvent::Cv(e));
+    }
+
+    /// Queues a DSP timer pin change for the voice board.
+    pub fn voice_timer(&mut self, timer: u8, t: Time, level: bool) {
+        self.voice_event(VoiceEvent::Timer(timer, t, level));
+    }
+
+    /// Queues a range-switch drive change for the voice board.
+    pub fn voice_range(&mut self, side: Side, t: Time, level: bool) {
+        self.voice_event(VoiceEvent::Range(side, t, level));
+    }
+
+    /// Queues a pole-switch drive change for the voice board.
+    pub fn voice_four_pole(&mut self, t: Time, level: bool) {
+        self.voice_event(VoiceEvent::FourPole(t, level));
+    }
+
+    fn voice_event(&mut self, event: VoiceEvent) {
+        match (&mut self.frame_mode, self.voices.as_deref_mut()) {
+            (Some(fm), _) => fm.pipeline.voice_event(event),
+            (None, Some(v)) => match event {
+                VoiceEvent::Cv(cv) => v.cv_event(cv),
+                VoiceEvent::Timer(timer, at, level) => v.timer_edge(timer, at, level),
+                VoiceEvent::Range(side, at, level) => v.range_edge(side, at, level),
+                VoiceEvent::FourPole(at, level) => v.four_pole_edge(at, level),
+            },
+            (None, None) => {}
+        }
+    }
+
+    /// Whether the voice board is connected.
+    #[must_use]
+    pub fn has_voices(&self) -> bool {
+        self.voices.is_some()
+            || self
+                .frame_mode
+                .as_ref()
+                .is_some_and(|fm| fm.pipeline.has_voices())
+    }
+
+    /// The voice board, after every frame started so far has gone through it.
+    pub fn voices_mut(&mut self) -> Option<crate::voices::VoicesGuard<'_>> {
+        match &mut self.frame_mode {
+            Some(fm) => fm.pipeline.voices().map(crate::voices::VoicesGuard::Shared),
+            None => self
+                .voices
+                .as_deref_mut()
+                .map(crate::voices::VoicesGuard::Owned),
+        }
+    }
+
+    /// Takes the voice board off (frame mode ends first).
+    pub fn take_voices(&mut self) -> Option<Box<crate::voices::VoiceLink>> {
+        if self.frame_mode.is_some() {
+            self.leave_frames();
+        }
+        self.voices.take()
+    }
+
+    /// In frame mode: drives `COMPOUT` with the comparator edges up to `t` (waiting for
+    /// the workers as needed). Returns the time up to which the comparator is known
+    /// without waiting for frames not started yet.
+    pub fn sync_comparator(&mut self, t: Time) -> Time {
+        let Some(fm) = &mut self.frame_mode else {
+            return Time::MAX;
+        };
+        let delay = if fm.pipeline.has_voices() {
+            Time::ZERO
+        } else {
+            self.comp_delay
+        };
+        let (edges, horizon) = fm.pipeline.comparator_until(t);
+        for (tc, level) in edges {
+            self.comp_out.drive(tc + delay, level);
+        }
+        horizon + delay
+    }
+
+    fn enter_frames(&mut self) {
+        let clock = FrameClock {
+            origin: self.mclk.origin(),
+            half: self.half,
+            e0: self.edges,
+        };
+        // Output still queued from edge-by-edge operation.
+        let pending: Vec<[f64; 6]> = self.codec.dac_out().collect();
+        self.queue_audio(self.next_edge, &pending);
+        let source = std::mem::replace(&mut self.source, Box::new(Silence));
+        let voices = self.voices.take();
+        let pipeline = Pipeline::start(clock, &self.codec, source, self.comparator, voices);
+        let prev = self.codec.tdm_words();
+        // The running frame (before frame 0) was received edge by edge.
+        let mut tx = [None; 16];
+        for (s, w) in prev.iter().enumerate() {
+            tx[2 * s] = u16::try_from((w >> 8) & 0xFFFF).ok();
+            tx[2 * s + 1] = u16::try_from((w & 0xFF) << 8).ok();
+        }
+        self.epochs += 1;
+        self.frame_mode = Some(FrameMode {
+            pipeline,
+            next: 0,
+            tx,
+            out: [0; 8],
+            regs: *self.codec.registers(),
+        });
+    }
+
+    fn run_frame(&mut self) {
+        let Some(fm) = &mut self.frame_mode else {
+            return;
+        };
+        let h = fm.next;
+        let (adc, peaks) = fm.pipeline.adc_words(h);
+        self.codec.merge_peaks(peaks);
+        let prev: [u32; 8] = std::array::from_fn(|s| {
+            let hi = fm.tx[2 * s].unwrap_or(0);
+            let lo = fm.tx[2 * s + 1].unwrap_or(0);
+            self.codec.tdm_in_word(u32::from(hi) << 16 | u32::from(lo))
+        });
+        let dac = self.codec.skip_frame(prev, adc);
+        fm.out = self.codec.tdm_out_words(adc);
+        fm.tx = [None; 16];
+        let regs = *self.codec.registers();
+        let changed = (regs != fm.regs).then_some(regs);
+        fm.regs = regs;
+        fm.pipeline.frame(h, dac, changed);
+        fm.next += 1;
+        // The frame's 512 edges, its frame sync.
+        let t = self.next_edge;
+        self.edges += crate::pipeline::FRAME_EDGES;
+        self.next_edge = self.mclk.advance_by(crate::pipeline::FRAME_EDGES);
+        self.frames += 1;
+        self.first_frame.get_or_insert(t);
+        self.prev_fs = true;
+        if h % crate::pipeline::BLOCK == 0 {
+            let clock = *fm.pipeline.clock();
+            let out = fm.pipeline.poll_output();
+            self.push_output(&clock, out);
+        }
+    }
+
+    /// Ends frame mode: the workers finish every frame started and hand their state
+    /// back.
+    pub(super) fn leave_frames(&mut self) {
+        let Some(fm) = self.frame_mode.take() else {
+            return;
+        };
+        let clock = *fm.pipeline.clock();
+        let (done, out) = fm.pipeline.finish();
+        self.push_output(&clock, out);
+        self.codec.adopt_converters(&done.dac, &done.adc);
+        self.source = done.source;
+        self.comparator = done.comparator;
+        self.voices = done.voices;
+    }
+
+    /// In frame mode: waits for the output of every frame started so far.
+    pub(super) fn collect_output(&mut self) {
+        if let Some(fm) = &mut self.frame_mode {
+            let clock = *fm.pipeline.clock();
+            let out = fm.pipeline.take_output();
+            self.push_output(&clock, out);
+        }
+    }
+
+    /// Queues DAC output samples of frames `(h, samples)` as audio frames, stamped as
+    /// the edge-by-edge path stamps them (at the first sample instant after the frame
+    /// start, earlier samples one sample period apart).
+    fn push_output(&mut self, clock: &FrameClock, out: Vec<(u64, Vec<[f64; 6]>)>) {
+        for (h, samples) in out {
+            let i = clock.frame_edge(h);
+            let first = (i + 1).next_multiple_of(crate::pipeline::INSTANT_EDGES) - 1;
+            let t = clock.edge_time(first);
+            self.queue_audio(t, &samples);
+        }
+    }
+
+    /// Appends output samples ending at `t` to the audio queue.
+    pub(super) fn queue_audio(&mut self, t: Time, samples: &[[f64; 6]]) {
+        let n = samples.len() as u64;
+        for (i, &f) in (0u64..).zip(samples) {
+            let ts = Time(t.0.saturating_sub((n - 1 - i) * self.sample_period.0));
+            self.main_energy[0] += f[0] * f[0];
+            self.main_energy[1] += f[1] * f[1];
+            self.dac_samples += 1;
+            if self.audio.len() >= self.audio_limit {
+                self.audio.pop_front();
+                self.audio_dropped += 1;
+            }
+            self.audio.push_back(AudioFrame {
+                t: ts,
+                main: [f[0], f[1]],
+                to_filter: [f[2], f[3]],
+            });
+        }
+    }
+}

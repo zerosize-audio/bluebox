@@ -78,7 +78,13 @@ impl<B: Board> Pic18<B> {
         self.mssp.step = 0;
         self.mssp.t_start = ts;
         self.mssp.half = self.spi_half_period();
-        self.schedule(Ev::Spi, ts);
+        if self.board.spi_byte_mode() {
+            // One event at the end of the byte.
+            self.mssp.step = 16;
+            self.schedule(Ev::Spi, ts + 16 * self.mssp.half);
+        } else {
+            self.schedule(Ev::Spi, ts);
+        }
     }
 
     pub(crate) fn write_sspcon1(&mut self, v: u8) {
@@ -105,6 +111,9 @@ impl<B: Board> Pic18<B> {
         let stat = self.ram[SSPSTAT as usize];
         let cke = stat & SSPSTAT_CKE != 0;
         let smp = stat & SSPSTAT_SMP != 0;
+        if self.board.spi_byte_mode() {
+            return self.spi_byte_end(t, cke, smp);
+        }
         let sample = if smp {
             s >= 2 && s.is_multiple_of(2)
         } else {
@@ -144,5 +153,32 @@ impl<B: Board> Pic18<B> {
             self.mssp.step = s + 1;
             self.schedule(Ev::Spi, t + self.mssp.half);
         }
+    }
+
+    /// The end of a byte-level transfer: the board exchanges the whole byte, SCK and
+    /// SDO take their levels after the 16 half periods.
+    fn spi_byte_end(&mut self, t: u64, cke: bool, smp: bool) {
+        let mut xfer = SpiTransfer {
+            t_start: self.mssp.t_start,
+            t_end: t,
+            mosi: self.mssp.tx,
+            miso: 0,
+            half_period: self.mssp.half,
+            ckp: self.ram[SSPCON1 as usize] & SSPCON1_CKP != 0,
+            cke,
+            smp,
+        };
+        let rx = self.board.spi_byte(&xfer);
+        xfer.miso = rx;
+        // SCK toggles 16 times; SDO ends on bit 0.
+        self.mssp.sdo = self.mssp.tx & 1 != 0;
+        self.update_port(Port::C);
+        self.mssp.busy = false;
+        self.mssp.rx = rx;
+        self.mssp.buf = rx;
+        self.ram[SSPSTAT as usize] |= SSPSTAT_BF;
+        self.set_flag(PIR1, PIR1_SSPIF);
+        self.board.spi_transfer(&xfer);
+        self.refresh_board_event();
     }
 }

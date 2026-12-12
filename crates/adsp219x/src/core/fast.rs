@@ -1,0 +1,449 @@
+//! Fast execution: the same instruction semantics as [`Core::step`], without the
+//! cycle-by-cycle pipeline model.
+//!
+//! [`Core::run_fast`] executes whole instructions back to back. Every instruction's
+//! effect on registers and memory is computed by the same code as in the exact model
+//! (effect latencies included, measured in the cycles charged below), but nothing outside
+//! the core is clocked per cycle: the bus sees only the accesses themselves (preceded by
+//! [`Bus::fast_at`] with the instruction's cycle) and reports interrupt requests and
+//! the next cycle it needs control back after each one ([`Bus::fast_sync`]).
+//!
+//! Each instruction is charged an approximate cost instead of the exact cycle count:
+//!
+//! | Event | Cycles |
+//! |---|---|
+//! | Instruction | 1 (2 for two-word instructions) |
+//! | Taken immediate branch, RTS, RTI | + 4 |
+//! | Taken delayed branch | + 2 after its slots |
+//! | Not-taken conditional RTI | + 1 |
+//! | Interrupt entry | + 5 (recognition and refill) |
+//! | Short loop, first loop-back | + 4 |
+//! | External-memory waits | as reported by the bus |
+//! | DAG/page register use interlock | until the register is ready |
+//! | Memory-block and instruction-fetch conflicts | as in the exact model |
+//!
+//! Interrupts are recognised at instruction boundaries
+//! outside delayed-branch slots and outside the first instruction of a service routine.
+//!
+//! Loops that only poll memory are skipped: when a short backward transfer reaches a
+//! loop head whose body has no side effects, and a whole pass left the core state and
+//! internal memory as they were, every further pass would repeat it until something
+//! outside the core acts; the run then ends at its limit.
+
+use super::effects::EffReg;
+use super::exec::Flow;
+use super::regs::{DagRegs, DataRegs};
+use super::{
+    Access, BRANCH_BUBBLES, Bus, Core, DB_BUBBLES, ExtRead, IDLE_WAKE_BUBBLES, INTERNAL_WORDS,
+    LoopEntry,
+};
+use crate::decode::Instr;
+
+/// Why [`Core::run_fast`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastExit {
+    /// The cycle counter reached the limit (or the bus lowered it).
+    Limit,
+    /// The core executed IDLE and waits for an interrupt.
+    Idle,
+    /// A polling loop was found that will spin until something outside the core acts;
+    /// the cycle counter was moved to the limit.
+    Polling,
+}
+
+/// Longest backward transfer considered a polling loop (instructions).
+const POLL_SPAN: u32 = 16;
+
+/// Per-address classification of polling-loop heads.
+const POLL_UNKNOWN: u8 = 0;
+const POLL_NO: u8 = 1;
+const POLL_YES: u8 = 2;
+
+/// Fast-execution state kept in the core (not part of the architectural state).
+#[derive(Debug, Clone)]
+pub(super) struct FastState {
+    /// Polling-loop classification of each loop head, keyed by address.
+    poll: Box<[u8]>,
+    /// The loop head of the pass being watched and the state at its start.
+    watch: Option<(u32, PollSnap)>,
+}
+
+impl Default for FastState {
+    fn default() -> Self {
+        Self {
+            poll: vec![POLL_UNKNOWN; INTERNAL_WORDS].into_boxed_slice(),
+            watch: None,
+        }
+    }
+}
+
+impl FastState {
+    /// Forgets the classification of the loop heads whose body covers `addr`.
+    pub(super) fn invalidate(&mut self, addr: usize) {
+        let lo = addr.saturating_sub(POLL_SPAN as usize);
+        for p in &mut self.poll[lo..=addr] {
+            *p = POLL_UNKNOWN;
+        }
+    }
+}
+
+/// Everything a polling pass could change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PollSnap {
+    d: [DataRegs; 2],
+    dag: [DagRegs; 2],
+    sys: [u16; 13],
+    eff: [u16; 7],
+    loops: (usize, Option<LoopEntry>),
+    stacks: (usize, usize),
+    writes: u64,
+}
+
+/// The bus as seen by fast execution: forwards everything, noting the accesses.
+struct Tap<'a, B> {
+    bus: &'a mut B,
+    cycle: u64,
+    touched: bool,
+}
+
+impl<B: Bus> Tap<'_, B> {
+    #[inline]
+    fn touch(&mut self) {
+        if !self.touched {
+            self.touched = true;
+            self.bus.fast_at(self.cycle);
+        }
+    }
+}
+
+impl<B: Bus> Bus for Tap<'_, B> {
+    fn ext_read(&mut self, addr: u32, access: Access) -> ExtRead {
+        self.touch();
+        self.bus.ext_read(addr, access)
+    }
+
+    fn ext_write(&mut self, addr: u32, value: u32, access: Access) -> u32 {
+        self.touch();
+        self.bus.ext_write(addr, value, access)
+    }
+
+    fn io_read(&mut self, page: u8, addr: u16) -> u16 {
+        self.touch();
+        self.bus.io_read(page, addr)
+    }
+
+    fn io_write(&mut self, page: u8, addr: u16, value: u16) {
+        self.touch();
+        self.bus.io_write(page, addr, value);
+    }
+
+    fn sysreg_read(&mut self, addr: u8) -> u16 {
+        self.touch();
+        self.bus.sysreg_read(addr)
+    }
+
+    fn sysreg_write(&mut self, addr: u8, value: u16) {
+        self.touch();
+        self.bus.sysreg_write(addr, value);
+    }
+
+    fn pf_inputs(&mut self) -> u16 {
+        self.touch();
+        self.bus.pf_inputs()
+    }
+
+    fn rmode(&mut self) -> bool {
+        self.bus.rmode()
+    }
+}
+
+/// Whether an instruction may sit in a polling loop: no stores, no I/O, no stack, loop
+/// or mode changes. (Register writes and DAG updates are allowed; the state comparison
+/// after a pass catches any that change something.)
+fn pollable(i: &Instr) -> bool {
+    match *i {
+        Instr::Nop
+        | Instr::DualRead { .. }
+        | Instr::ComputeMove { .. }
+        | Instr::AluStatus(_)
+        | Instr::CondCompute { .. }
+        | Instr::ShiftMove { .. }
+        | Instr::ShiftImm { .. }
+        | Instr::CondShift { .. }
+        | Instr::Modify { .. }
+        | Instr::ModifyImm { .. }
+        | Instr::Sat { .. }
+        | Instr::Divq { .. }
+        | Instr::Divs { .. } => true,
+        Instr::DirectDm { reg, write, .. } | Instr::RegMem { reg, write, .. } => {
+            !write && reg.group != 3
+        }
+        Instr::ComputeDm { write, .. }
+        | Instr::ShiftDm { write, .. }
+        | Instr::DmImmOffset { write, .. } => !write,
+        Instr::LoadImm { reg, .. } | Instr::Move { dst: reg, .. } => {
+            reg.group == 0 || (reg.group != 3 && reg.code < 12)
+        }
+        Instr::BranchRel { call, .. }
+        | Instr::BranchInd { call, .. }
+        | Instr::LongBranch { call, .. } => !call,
+        Instr::Return { rti, .. } => !rti,
+        _ => false,
+    }
+}
+
+impl Core {
+    /// Latches interrupt requests (IRPTL bits 4–15) from outside the core, as a
+    /// [`Bus::tick`] would.
+    pub fn raise_irq(&mut self, bits: u16) {
+        self.latch(super::IrqLines {
+            raise: bits,
+            clear: 0,
+        });
+    }
+
+    /// Moves the cycle counter forward to `cycle` without executing anything (time
+    /// spent in IDLE or in a skipped polling loop). Pending register effects due by
+    /// then take effect.
+    pub fn idle_until(&mut self, cycle: u64) {
+        if cycle > self.cycle {
+            self.stats.idle += cycle - self.cycle;
+            self.cycle = cycle;
+            self.eff.tick(cycle);
+        }
+    }
+
+    /// Whether an interrupt request is waiting that the core would service now.
+    #[must_use]
+    pub fn irq_ready(&self) -> bool {
+        self.irq_candidate().is_some()
+    }
+
+    fn poll_snap(&self) -> Option<PollSnap> {
+        if !self.eff.is_empty() || self.ds_left != 0 {
+            return None;
+        }
+        Some(PollSnap {
+            d: self.d,
+            dag: self.dag,
+            sys: [
+                self.px,
+                self.dmpg1,
+                self.dmpg2,
+                self.iopg,
+                self.ijpg,
+                self.astat,
+                self.mstat,
+                self.ccode,
+                self.cntr,
+                self.icntl,
+                self.imask,
+                self.irptl,
+                self.in_service,
+            ],
+            eff: self.eff.current(),
+            loops: (
+                self.loop_sp,
+                self.loop_sp.checked_sub(1).map(|k| self.loops[k]),
+            ),
+            stacks: (self.pc_sp, self.sts_sp),
+            writes: self.mem_writes,
+        })
+    }
+
+    /// Classifies the loop from `head` to `tail` (inclusive) as pollable or not.
+    fn classify_poll(&mut self, head: u32, tail: u32) -> bool {
+        let h = head as usize;
+        match self.fast.poll[h] {
+            POLL_YES => true,
+            POLL_NO => false,
+            _ => {
+                let ok = (head..=tail).all(|a| pollable(&self.instr_at(a as usize)));
+                self.fast.poll[h] = if ok { POLL_YES } else { POLL_NO };
+                ok
+            }
+        }
+    }
+
+    /// Executes instructions until the cycle counter reaches `limit` (or a lower limit
+    /// the bus sets through [`Bus::fast_sync`]), the core enters IDLE, or a polling loop
+    /// is skipped. See the module documentation for the timing model.
+    ///
+    /// Interrupt requests latched with [`Self::raise_irq`] or returned by the bus are
+    /// serviced at the next instruction boundary that allows it.
+    #[allow(clippy::too_many_lines)] // one loop: the per-instruction path stays together
+    pub fn run_fast<B: Bus>(&mut self, bus: &mut B, limit: u64) -> FastExit {
+        let mut tap = Tap {
+            bus,
+            cycle: self.cycle,
+            touched: false,
+        };
+        let mut lim = limit;
+        // Pending pipeline work of the exact model becomes plain cycles.
+        let pending = u64::from(self.stall) + u64::from(self.bubbles);
+        self.stall = 0;
+        self.bubbles = 0;
+        self.cycle += pending;
+        if self.idle {
+            let Some(n) = self.irq_candidate() else {
+                return FastExit::Idle;
+            };
+            // The wake-up: recognition, then the first instruction of the service
+            // routine is fetched and decoded.
+            self.idle = false;
+            let ret = self.pc;
+            tap.cycle = self.cycle;
+            self.enter_interrupt(n, ret, &mut tap);
+            self.bubbles = 0;
+            self.cycle += 1 + u64::from(IDLE_WAKE_BUBBLES);
+            self.irq_ok_at = self.cycle + 1;
+            self.fast.watch = None;
+        }
+        while self.cycle < lim {
+            let now = self.cycle;
+            self.eff.tick(now);
+            // Interrupts: not inside delayed-branch slots, nor before the first
+            // instruction of a service routine has executed.
+            if self.irptl != 0
+                && self.ds_left == 0
+                && now >= self.irq_ok_at
+                && let Some(n) = self.irq_candidate()
+            {
+                let ret = self.pc;
+                tap.cycle = now;
+                self.enter_interrupt(n, ret, &mut tap);
+                self.bubbles = 0;
+                self.cycle = now + 1 + u64::from(BRANCH_BUBBLES);
+                self.irq_ok_at = self.cycle + 1;
+                self.fast.watch = None;
+                continue;
+            }
+            let pc = self.pc;
+            let instr = if (pc as usize) < INTERNAL_WORDS {
+                self.instr_at(pc as usize)
+            } else {
+                // External fetch: one instruction through the exact path.
+                tap.cycle = now;
+                let mut irq = None;
+                let _ = self.exec_cycle(&mut tap, now, &mut irq);
+                self.cycle = now + 1 + u64::from(self.stall) + u64::from(self.bubbles);
+                self.stall = 0;
+                self.bubbles = 0;
+                if tap.touched {
+                    tap.touched = false;
+                    let (bits, l) = tap.bus.fast_sync();
+                    self.raise_irq(bits);
+                    lim = lim.min(l);
+                }
+                continue;
+            };
+            // DAG and page register load → use interlock, as in the exact model.
+            if self.ready_max > now {
+                let ready = self.interlock_ready(&instr);
+                if ready > now {
+                    self.stats.interlock_stalls += ready - now;
+                    self.cycle = ready;
+                    continue;
+                }
+            }
+            let in_slot = self.ds_left > 0;
+            let words = instr.words();
+            self.acc_n = 0;
+            self.stats.instructions += 1;
+            tap.cycle = now;
+            let flow = self.execute(instr, pc, &mut tap);
+            if words == 2 {
+                self.stats.two_cycle_stalls += 1;
+            }
+            if self.acc_n > 0 {
+                // Memory-block and fetch conflicts (they also fill the cache).
+                self.conflicts(pc);
+            }
+            let mut cost = u64::from(words) + u64::from(self.stall);
+            self.stall = 0;
+            match flow {
+                Flow::Jump {
+                    target,
+                    delayed: false,
+                } => {
+                    self.pc = target & 0xFF_FFFF;
+                    cost += u64::from(BRANCH_BUBBLES);
+                }
+                Flow::Jump {
+                    target,
+                    delayed: true,
+                } => {
+                    self.pc = (pc + words) & 0xFF_FFFF;
+                    self.ds_left = 2;
+                    self.ds_target = Some(target & 0xFF_FFFF);
+                }
+                Flow::Slots => {
+                    self.pc = (pc + words) & 0xFF_FFFF;
+                    self.ds_left = 2;
+                    self.ds_target = None;
+                }
+                Flow::Bubble => {
+                    self.pc = (pc + words) & 0xFF_FFFF;
+                    cost += 1;
+                }
+                Flow::Next | Flow::Idle => {
+                    self.pc = self.sequential_next(pc, words, now);
+                    cost += u64::from(std::mem::take(&mut self.bubbles));
+                }
+            }
+            if in_slot {
+                self.ds_left -= 1;
+                if self.ds_left == 0
+                    && let Some(t) = self.ds_target.take()
+                {
+                    self.pc = t;
+                    cost += u64::from(DB_BUBBLES);
+                }
+            }
+            self.cycle = now + cost;
+            if tap.touched {
+                tap.touched = false;
+                let (bits, l) = tap.bus.fast_sync();
+                self.raise_irq(bits);
+                lim = lim.min(l);
+                self.fast.watch = None;
+            }
+            if matches!(flow, Flow::Idle) {
+                self.idle = true;
+                return FastExit::Idle;
+            }
+            // Polling loops: a short backward transfer to a side-effect-free body,
+            // arriving at its head twice with nothing changed.
+            let next = self.pc;
+            if next <= pc
+                && pc - next < POLL_SPAN
+                && self.ds_left == 0
+                && (pc as usize) < INTERNAL_WORDS
+            {
+                let snap = if self.classify_poll(next, pc) {
+                    self.poll_snap()
+                } else {
+                    None
+                };
+                match (self.fast.watch.take(), snap) {
+                    (Some((head, old)), Some(new)) if head == next && old == new => {
+                        if lim != u64::MAX {
+                            self.idle_until(lim);
+                            return FastExit::Polling;
+                        }
+                    }
+                    (_, Some(new)) => self.fast.watch = Some((next, new)),
+                    (_, None) => {}
+                }
+            }
+        }
+        FastExit::Limit
+    }
+
+    /// The effective `MSTAT` bits that select register banks and modes (for callers that
+    /// specialise on them).
+    #[must_use]
+    pub fn mode_bits(&self) -> u16 {
+        self.eff.get(EffReg::Mstat)
+    }
+}

@@ -456,6 +456,17 @@ impl<B: Board> Chip<B> {
         self.io.cycle - start
     }
 
+    /// After the core ran on its own (fast execution, see
+    /// [`adsp219x::core::Core::run_fast`]): takes the chip's cycle count from the core
+    /// and the interrupt counters from its statistics. The clock tree and the
+    /// peripherals are the caller's concern.
+    pub fn sync_from_core(&mut self) {
+        let c = self.core.cycles();
+        self.io.cycle = c;
+        self.io.synced = c;
+        self.sync_irq_stats();
+    }
+
     /// Runs `cycles` core cycles.
     pub fn run(&mut self, cycles: u64) {
         for _ in 0..cycles {

@@ -12,6 +12,10 @@ use crate::net::Net;
 use crate::time::{ClockDomain, Ticker, Time};
 use crate::voices::{VoiceLink, VoiceLinkParams};
 
+mod frames;
+
+pub use frames::FrameMode;
+
 /// MCLK nominal frequency.
 pub const MCLK_HZ: u64 = 12_288_000;
 
@@ -62,6 +66,12 @@ pub struct CodecSide {
     pub frames: u64,
     prev_fs: bool,
     scratch: Vec<[f64; 6]>,
+    /// Fast engine: run whole frames (see [`frames`]) once the codec is running.
+    fast: bool,
+    /// Frame-level operation, while active.
+    frame_mode: Option<FrameMode>,
+    /// Frame-level epochs started (each entry into frame mode is a new frame grid).
+    pub epochs: u64,
 }
 
 impl std::fmt::Debug for CodecSide {
@@ -124,7 +134,15 @@ impl CodecSide {
             frames: 0,
             prev_fs: false,
             scratch: Vec::new(),
+            fast: false,
+            frame_mode: None,
+            epochs: 0,
         }
+    }
+
+    /// Selects frame-level operation (the fast engine).
+    pub const fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
     }
 
     /// A stand-in used while the board is moved between chip instances.
@@ -141,7 +159,10 @@ impl CodecSide {
 
     /// Replaces the analog source.
     pub fn set_source(&mut self, source: Box<dyn AnalogSource + Send>) {
-        self.source = source;
+        match &mut self.frame_mode {
+            Some(fm) => fm.pipeline.set_source(source),
+            None => self.source = source,
+        }
     }
 
     /// Connects the analog voice board on the codec's sample grid from the next analog
@@ -152,6 +173,8 @@ impl CodecSide {
         cv: impl Fn(Side, u8) -> (Segment, bool),
         hold_cap: f64,
     ) {
+        // Frame mode restarts at the next frame start with the voices in its pipeline.
+        self.leave_frames();
         let eps = self.edges_per_sample;
         // The k-th sample instant is the (k·eps)-th MCLK half period, which starts at
         // half-period index k·eps − 1 of the ticker.
@@ -174,6 +197,7 @@ impl CodecSide {
 
     /// Takes the audio frames produced so far.
     pub fn take_audio(&mut self) -> Vec<AudioFrame> {
+        self.collect_output();
         self.audio.drain(..).collect()
     }
 
@@ -252,6 +276,14 @@ impl CodecSide {
     /// Advances through every MCLK edge and control change up to and including `t`.
     #[inline]
     pub fn advance_to(&mut self, t: Time) {
+        if self.fast {
+            return self.advance_fast(t);
+        }
+        self.advance_edges(t);
+    }
+
+    /// The edge-by-edge path of [`Self::advance_to`].
+    fn advance_edges(&mut self, t: Time) {
         loop {
             if self.next_ctl <= self.next_edge {
                 if self.next_ctl > t {
@@ -326,29 +358,16 @@ impl CodecSide {
                     .drive(tc + self.comp_delay, self.comparator.out);
             }
         }
-        self.scratch.clear();
-        self.scratch.extend(self.codec.dac_out());
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        scratch.extend(self.codec.dac_out());
         if let Some(v) = self.voices.as_deref_mut() {
-            for f in &self.scratch {
+            for f in &scratch {
                 v.push_dac2([f[2], f[3]]);
             }
         }
-        let n = self.scratch.len() as u64;
-        for (i, &f) in (0u64..).zip(&self.scratch) {
-            let ts = Time(t.0.saturating_sub((n - 1 - i) * self.sample_period.0));
-            self.main_energy[0] += f[0] * f[0];
-            self.main_energy[1] += f[1] * f[1];
-            self.dac_samples += 1;
-            if self.audio.len() >= self.audio_limit {
-                self.audio.pop_front();
-                self.audio_dropped += 1;
-            }
-            self.audio.push_back(AudioFrame {
-                t: ts,
-                main: [f[0], f[1]],
-                to_filter: [f[2], f[3]],
-            });
-        }
+        self.queue_audio(t, &scratch);
+        self.scratch = scratch;
     }
 }
 

@@ -131,6 +131,20 @@ pub trait Bus {
     fn rmode(&mut self) -> bool {
         true
     }
+
+    /// Fast execution ([`crate::core::Core::run_fast`]): the core cycle of the
+    /// instruction about to reach the bus (an I/O, system-register or external-memory
+    /// access). Called before the access.
+    fn fast_at(&mut self, cycle: u64) {
+        let _ = cycle;
+    }
+
+    /// Fast execution: called after an instruction that reached the bus. Returns the
+    /// IRPTL bits (4–15) to latch now and the cycle before which the run must stop
+    /// (`u64::MAX` = no new limit).
+    fn fast_sync(&mut self) -> (u16, u64) {
+        (0, u64::MAX)
+    }
 }
 
 /// A bus with nothing attached: external reads return 0, writes vanish, no interrupts.
