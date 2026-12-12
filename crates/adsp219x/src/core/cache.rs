@@ -9,7 +9,7 @@
 //! The emulator executes from predecoded memory, so the cache is functionally
 //! transparent; only tags are kept, to decide hit or miss.
 
-const SETS: usize = 32;
+pub(super) const SETS: usize = 32;
 const INVALID: u32 = u32::MAX;
 
 /// Cache tags and LRU bits plus hit/miss counters.
@@ -31,6 +31,11 @@ impl Default for ICache {
 }
 
 impl ICache {
+    /// Tags and replacement state (for loop fast-forward).
+    pub(super) const fn state(&self) -> (&[[u32; 2]; SETS], &[u8; SETS]) {
+        (&self.tags, &self.lru)
+    }
+
     /// An empty cache: "after a DSP reset, the cache is cleared" (HWR p3-12).
     #[must_use]
     pub const fn new() -> Self {

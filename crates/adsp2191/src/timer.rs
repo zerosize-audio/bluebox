@@ -237,6 +237,46 @@ impl Timers {
         self.timil |= 1 << n;
     }
 
+    /// HCLK edges from now until the first whose [`Self::tick`] is more than a pure
+    /// count, assuming the input pins keep their levels (1 = the next edge;
+    /// `u64::MAX` = never).
+    #[must_use]
+    pub fn quiet_edges(&self) -> u64 {
+        if self.dirty {
+            return 1;
+        }
+        self.t
+            .iter()
+            .map(|t| match t.phase {
+                Phase::Off | Phase::CapArm | Phase::ExtArm | Phase::ExtRun => u64::MAX,
+                Phase::Starting(_) | Phase::Failing(_) => 1,
+                Phase::PwmActive | Phase::PwmIdle | Phase::CapRun => u64::from(u32::MAX - t.count),
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Whether timer `n` reacts to its input pin in its current state.
+    #[must_use]
+    pub fn watches_input(&self, n: usize) -> bool {
+        matches!(
+            self.t[n].phase,
+            Phase::CapArm | Phase::CapRun | Phase::ExtArm | Phase::ExtRun
+        )
+    }
+
+    /// Applies `edges` HCLK edges that are pure counts (fewer than
+    /// [`Self::quiet_edges`], with the input pins unchanged since the last tick).
+    pub fn advance(&mut self, edges: u64) {
+        debug_assert!(edges < self.quiet_edges());
+        let e = u32::try_from(edges).unwrap_or(u32::MAX);
+        for t in &mut self.t {
+            if matches!(t.phase, Phase::PwmActive | Phase::PwmIdle | Phase::CapRun) {
+                t.count += e;
+            }
+        }
+    }
+
     /// Advances one HCLK edge. `inputs` are the `TMRx` pin levels, `rxd` the UART input.
     /// Returns whether anything the interrupt sources depend on may have changed
     /// (a timer flagged, or a register was written since the last tick).

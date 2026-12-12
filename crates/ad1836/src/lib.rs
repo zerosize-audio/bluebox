@@ -483,6 +483,33 @@ impl Ad1836 {
 
     // ---- clocking -----------------------------------------------------------------------
 
+    /// The internal phase (0–511) the next [`Self::step`] processes, when every step is
+    /// one tick of a running packed-AUX frame (512 ticks, 256 bit clocks): the step at
+    /// an even phase raises `ABCLK`, at an odd phase lowers it; `ALRCLK` rises at phase
+    /// 510 and falls at phase 0. `None` in any other state.
+    #[must_use]
+    pub fn packed_aux_phase(&self) -> Option<u32> {
+        let running = self.pins.pd_rst && !self.in_reset && self.init_edges == 0;
+        (running
+            && self.regs.adc_mode() == SerialMode::PackedAux
+            && self.regs.clock_mode().edges_per_tick() == 1
+            && serial::adc_frame(SerialMode::PackedAux, self.regs.adc_96k()) == (512, 256))
+            .then_some(self.phase % 512)
+    }
+
+    /// How many upcoming [`Self::step`] calls are guaranteed to leave the serial-port
+    /// pins as they are (`PD/RST` held at its current level): `None` while the part is
+    /// held in reset, `Some(0)` when the next step may already change them.
+    #[must_use]
+    pub const fn quiet_steps(&self) -> Option<u64> {
+        match (self.pins.pd_rst, self.in_reset) {
+            (false, true) => None,
+            (false, false) => Some(0),
+            (true, true) => Some(2 * self.cfg.init_mclks as u64),
+            (true, false) => Some(self.init_edges),
+        }
+    }
+
     /// Advances `n` MCLK periods (2·n edges).
     pub fn tick_mclk(&mut self, n: u64) {
         for _ in 0..2 * n {

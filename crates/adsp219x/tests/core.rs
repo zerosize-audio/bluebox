@@ -1076,3 +1076,65 @@ fn boots_dsp_3_5_firmware() {
         "still executing from internal program memory"
     );
 }
+
+/// [`IrqBus`] that also lets [`Core::run_until`] skip repeating loop passes up to its
+/// next interrupt.
+struct QuietIrqBus {
+    irq: IrqBus,
+    now: u64,
+}
+
+impl Bus for QuietIrqBus {
+    fn tick(&mut self, cycle: u64) -> IrqLines {
+        self.now = cycle + 1;
+        self.irq.tick(cycle)
+    }
+
+    fn run_limit(&self) -> u64 {
+        self.irq
+            .at
+            .iter()
+            .map(|&(c, _)| c)
+            .filter(|&c| c >= self.now)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn skip_quiet(&mut self, cycles: u64) {
+        self.now += cycles;
+    }
+}
+
+#[test]
+fn polling_loop_fast_forward_matches_stepping() {
+    // Poll a flag in a loop; IRQ 6 at irregular times runs its routine and returns.
+    let main = [
+        imm(IMASK, 1 << 6),
+        mode(&[(7, true)]),
+        dm_direct(1, 0x0100, false),
+        NOP,
+        jump(-2, TRUE, false),
+    ];
+    let at: Vec<(u64, u16)> = [500, 1_733, 1_734, 9_001, 20_000, 20_013, 47_777]
+        .into_iter()
+        .map(|c| (c, 1 << 6))
+        .collect();
+    let end = 60_000;
+    let mut stepped = isr_program(&main);
+    let mut bus = IrqBus { at: at.clone() };
+    stepped.run(&mut bus, end);
+    let mut fast = isr_program(&main);
+    let mut qbus = QuietIrqBus {
+        irq: IrqBus { at },
+        now: 0,
+    };
+    fast.run_until(&mut qbus, end);
+    assert!(fast.passes_skipped() > 1_000, "{}", fast.passes_skipped());
+    assert_eq!(fast.cycles(), stepped.cycles());
+    assert_eq!(fast.pc(), stepped.pc());
+    assert_eq!(fast.stats(), stepped.stats());
+    assert_eq!(fast.interrupts_by_bit(), stepped.interrupts_by_bit());
+    assert_eq!(fast.regs_bank(false), stepped.regs_bank(false));
+    assert_eq!(fast.cache().hits, stepped.cache().hits);
+    assert_eq!(fast.cache().misses, stepped.cache().misses);
+}

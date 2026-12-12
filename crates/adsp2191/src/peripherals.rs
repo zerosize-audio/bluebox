@@ -262,6 +262,57 @@ impl Peripherals {
             .fold(0, |acc, (s, _)| acc | s.bit())
     }
 
+    /// HCLK edges from now until the first one at which [`Self::tick_hclk`] must run,
+    /// assuming the board keeps every input pin at its current level (1 = the next
+    /// edge, `u64::MAX` = never). Every edge before it is a pure count that
+    /// [`Self::skip_hclk`] applies in bulk.
+    #[must_use]
+    pub fn quiet_edges(&self) -> u64 {
+        let p = &self.pins;
+        let spi_mode = self.clock.spi_mode();
+        let busy = self.fresh
+            || self.dma.is_dirty()
+            || !self.dma.idle()
+            || self.flags.is_dirty()
+            || self.flags.needs_tick(p.pf_in)
+            || spi_mode != self.last_spi_mode
+            || self.sport[..2]
+                .iter()
+                .zip(&p.sport)
+                .any(|(s, sp)| s.needs_tick(sp))
+            || if spi_mode {
+                self.spi.iter().zip(&p.spi).any(|(s, sp)| {
+                    let ss = p.pf_in & (1 << s.ss_pf()) != 0;
+                    s.needs_tick(*sp, ss)
+                })
+            } else {
+                self.sport[2].needs_tick(&p.sport[2])
+            };
+        if busy {
+            1
+        } else {
+            self.timers.quiet_edges().min(self.uart.quiet_edges(p.rxd))
+        }
+    }
+
+    /// HCLK edges so far.
+    #[must_use]
+    pub const fn hclk_count(&self) -> u64 {
+        self.hclk
+    }
+
+    /// Applies `edges` HCLK edges, all before [`Self::quiet_edges`], without the
+    /// per-edge work they do not need.
+    pub fn skip_hclk(&mut self, edges: u64) {
+        if edges == 0 {
+            return;
+        }
+        self.hclk += edges;
+        self.pins.hclk = self.hclk;
+        self.timers.advance(edges);
+        self.uart.advance(self.pins.rxd, edges);
+    }
+
     /// Advances every peripheral by one HCLK edge at core cycle `cycle`; returns the
     /// IRPTL bits (4–15) to latch.
     ///

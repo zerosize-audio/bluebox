@@ -99,6 +99,28 @@ impl Effects {
         self.next = self.next.min(at);
     }
 
+    /// Whether no write is pending.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The current register values.
+    pub const fn current(&self) -> [u16; REGS] {
+        self.now
+    }
+
+    /// Moves every pending time after `now` on by `by` cycles.
+    pub fn shift(&mut self, now: u64, by: u64) {
+        for p in &mut self.q[..self.len] {
+            if p.at > now {
+                p.at += by;
+            }
+        }
+        if self.next > now && self.next != u64::MAX {
+            self.next += by;
+        }
+    }
+
     /// Applies every write that becomes effective at `cycle`.
     #[inline]
     pub fn tick(&mut self, cycle: u64) {

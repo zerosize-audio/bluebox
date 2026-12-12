@@ -108,6 +108,24 @@ pub trait Bus {
         0
     }
 
+    /// The cycle before which [`crate::core::Core::run_until`] may skip repeating
+    /// loop passes (see [`Self::skip_quiet`]); 0 = never.
+    fn run_limit(&self) -> u64 {
+        0
+    }
+
+    /// Accounts for `cycles` cycles before [`Self::run_limit`] whose ticks would each
+    /// have done nothing and returned no interrupt lines; only called when
+    /// [`Self::run_limit`] allows it.
+    fn skip_quiet(&mut self, cycles: u64) {
+        let _ = cycles;
+    }
+
+    /// Whether [`crate::core::Core::run_until`] may start another cycle.
+    fn keep_running(&self) -> bool {
+        true
+    }
+
     /// `SYSCR.RMODE`: `true` puts the interrupt vector table at `0x00_0000`, `false` at
     /// `0x01_0000`. See open question 1 in [`crate::core`].
     fn rmode(&mut self) -> bool {

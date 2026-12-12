@@ -40,17 +40,54 @@ pub struct ChipIo<B> {
     cycle: u64,
     pending: u16,
     cnt_latch: u64,
+    /// Cycles before this one have had their clock and peripheral work applied.
+    synced: u64,
+    /// While set, cycles before `horizon` skip their peripheral work (see
+    /// [`Chip::run_quiet`]).
+    quiet: bool,
+    horizon: u64,
 }
 
 impl<B: Board> ChipIo<B> {
+    /// Applies the clock and peripheral work of the quiet cycles run since the last
+    /// sync (pure counts, see [`Peripherals::quiet_edges`]).
+    fn catch_up(&mut self) {
+        let n = self.cycle - self.synced;
+        if n > 0 {
+            let first = self.synced + self.periph.clock.cycles_to_hclk(1) - 1;
+            let div = u64::from(self.periph.clock.hclk_div());
+            self.synced = self.cycle;
+            let edges = self.periph.clock.skip(n);
+            if edges > 0 {
+                let hclk = self.periph.hclk_count();
+                self.board
+                    .skipped_hclks(first, edges, div, hclk, &mut self.periph);
+            }
+            self.periph.skip_hclk(edges);
+        }
+    }
+
     /// Advances the clock tree one core cycle; returns the IRPTL bits raised.
     fn advance(&mut self) -> u16 {
+        self.catch_up();
         let now = self.cycle;
         self.cycle += 1;
+        self.synced = self.cycle;
         if self.periph.clock.tick() {
             self.periph.tick_hclk(&mut self.board, now)
         } else {
             0
+        }
+    }
+
+    /// Before an access by a quiet cycle: brings the peripherals up to the start of this
+    /// cycle and makes the cycle's own tick a full one (the access may need it), after
+    /// which the quiet run ends.
+    fn before_access(&mut self) {
+        if self.quiet {
+            self.catch_up();
+            self.horizon = self.horizon.min(self.cycle);
+            self.board.at_cycle(self.cycle);
         }
     }
 
@@ -63,11 +100,13 @@ impl<B: Board> ChipIo<B> {
 
 impl<B: Board> Bus for ChipIo<B> {
     fn ext_read(&mut self, addr: u32, access: Access) -> ExtRead {
+        self.before_access();
         let div = self.periph.clock.hclk_div();
         self.periph.emi.read(&mut self.board, addr, access, div)
     }
 
     fn ext_write(&mut self, addr: u32, value: u32, access: Access) -> u32 {
+        self.before_access();
         let div = self.periph.clock.hclk_div();
         let now = self.cycle;
         self.periph
@@ -76,6 +115,7 @@ impl<B: Board> Bus for ChipIo<B> {
     }
 
     fn io_read(&mut self, page: u8, addr: u16) -> u16 {
+        self.before_access();
         if page >= 8 {
             self.periph.emi.io_read(&mut self.board, page, addr)
         } else {
@@ -84,6 +124,7 @@ impl<B: Board> Bus for ChipIo<B> {
     }
 
     fn io_write(&mut self, page: u8, addr: u16, value: u16) {
+        self.before_access();
         if page >= 8 {
             self.periph.emi.io_write(&mut self.board, page, addr, value);
         } else {
@@ -107,8 +148,26 @@ impl<B: Board> Bus for ChipIo<B> {
     }
 
     fn tick(&mut self, _cycle: u64) -> IrqLines {
+        if self.quiet && self.cycle < self.horizon {
+            self.cycle += 1;
+            return IrqLines::NONE;
+        }
         let raise = self.advance() | std::mem::take(&mut self.pending);
         IrqLines { raise, clear: 0 }
+    }
+
+    fn run_limit(&self) -> u64 {
+        if self.quiet { self.horizon } else { 0 }
+    }
+
+    fn skip_quiet(&mut self, cycles: u64) {
+        debug_assert!(self.quiet && self.cycle + cycles < self.horizon);
+        self.cycle += cycles;
+    }
+
+    #[inline]
+    fn keep_running(&self) -> bool {
+        self.cycle < self.horizon
     }
 
     fn pf_inputs(&mut self) -> u16 {
@@ -197,6 +256,8 @@ pub struct Chip<B: Board> {
     dma_hclk: u64,
     /// Counters.
     pub stats: ChipStats,
+    /// The core's per-bit interrupt counts already added to `stats`.
+    irq_seen: [u64; 16],
 }
 
 impl<B: Board> Chip<B> {
@@ -217,10 +278,14 @@ impl<B: Board> Chip<B> {
                 cycle: 0,
                 pending: 0,
                 cnt_latch: 0,
+                synced: 0,
+                quiet: false,
+                horizon: u64::MAX,
             },
             steal: 0,
             dma_hclk: 0,
             stats: ChipStats::default(),
+            irq_seen: [0; 16],
         }
     }
 
@@ -309,13 +374,86 @@ impl<B: Board> Chip<B> {
             }
         }
         let info = self.core.step(&mut self.io);
-        if let Some(n) = info.interrupt {
-            self.stats.interrupts[usize::from(n & 15)] += 1;
+        if info.interrupt.is_some() {
+            self.sync_irq_stats();
         }
         if self.io.periph.clock.take_soft_reset() {
             self.soft_reset();
         }
         Some(info)
+    }
+
+    fn sync_irq_stats(&mut self) {
+        let taken = self.core.interrupts_by_bit();
+        for ((s, seen), &n) in self
+            .stats
+            .interrupts
+            .iter_mut()
+            .zip(&mut self.irq_seen)
+            .zip(taken)
+        {
+            // (A core swapped in from outside restarts its counts.)
+            *s += n.saturating_sub(*seen);
+            *seen = n;
+        }
+    }
+
+    /// Whether the next cycle can run quietly at all: no DMA activity, no stolen cycles
+    /// and no interrupt requests waiting for delivery.
+    #[must_use]
+    pub fn can_run_quiet(&self) -> bool {
+        self.steal == 0 && self.io.pending == 0 && self.io.periph.dma.idle()
+    }
+
+    /// The first cycle at or after the current one whose HCLK tick must run in full,
+    /// as far as the chip itself knows (inputs from the board are the caller's
+    /// concern); `u64::MAX` if none is foreseen.
+    #[must_use]
+    pub fn quiet_horizon(&self) -> u64 {
+        if !self.can_run_quiet() {
+            return self.io.cycle;
+        }
+        match self.io.periph.quiet_edges() {
+            u64::MAX => u64::MAX,
+            e => self.io.cycle + self.io.periph.clock.cycles_to_hclk(e) - 1,
+        }
+    }
+
+    /// The first HCLK cycle at or after core cycle `c` (≥ the current cycle).
+    #[must_use]
+    pub fn hclk_cycle_at_or_after(&self, c: u64) -> u64 {
+        let first = self.io.cycle + self.io.periph.clock.cycles_to_hclk(1) - 1;
+        let div = u64::from(self.io.periph.clock.hclk_div());
+        if c <= first {
+            first
+        } else {
+            first + (c - first).div_ceil(div) * div
+        }
+    }
+
+    /// Runs whole core cycles up to (not including) cycle `horizon` without the
+    /// per-cycle clock and peripheral work, which every such cycle must not need (see
+    /// [`Self::quiet_horizon`]; the board's inputs must not change before `horizon`
+    /// either). An access to anything outside the core ends the run after the
+    /// accessing cycle, whose tick then runs in full. Returns the cycles run.
+    ///
+    /// The result is identical to calling [`Self::step`] for each cycle.
+    pub fn run_quiet(&mut self, horizon: u64) -> u64 {
+        let start = self.io.cycle;
+        if horizon <= start || !self.can_run_quiet() {
+            return 0;
+        }
+        self.io.quiet = true;
+        self.io.horizon = horizon;
+        self.core.run_until(&mut self.io, u64::MAX);
+        self.io.quiet = false;
+        self.io.horizon = u64::MAX;
+        self.io.catch_up();
+        self.sync_irq_stats();
+        if self.io.periph.clock.take_soft_reset() {
+            self.soft_reset();
+        }
+        self.io.cycle - start
     }
 
     /// Runs `cycles` core cycles.

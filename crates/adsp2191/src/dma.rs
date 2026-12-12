@@ -334,6 +334,13 @@ impl Dma {
         self.live == 0
     }
 
+    /// Whether a register was written or a transfer made since the last
+    /// [`Self::take_dirty`].
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Whether a register was written or a transfer made since the last call.
     pub const fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.dirty, false)

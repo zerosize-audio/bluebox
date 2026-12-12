@@ -337,7 +337,6 @@ mod pic_board_helpers {
     use bluebox_board::codec_side::CodecSide;
     use bluebox_board::dsp_side::{DspRunner, DspSide};
     use bluebox_board::flash::{FLASH_SIZE, Flash};
-    use bluebox_board::net::Net;
     use bluebox_board::params::BoardParams;
     use bluebox_board::pic_side::PicSide;
     use bluebox_board::time::Time;
@@ -345,15 +344,10 @@ mod pic_board_helpers {
     /// A PIC-side board with an erased flash and no codec.
     pub fn board() -> PicSide {
         let p = BoardParams::default();
-        let side = DspSide {
-            flash: Flash::from_contents(vec![0xFF; FLASH_SIZE], p.flash),
-            codec: CodecSide::placeholder(),
-            now: Time::ZERO,
-            sck: Net::new(true),
-            mosi: Net::new(true),
-            ss: Net::new(true),
-            boot_reads: 0,
-        };
+        let side = DspSide::new(
+            Flash::from_contents(vec![0xFF; FLASH_SIZE], p.flash),
+            CodecSide::placeholder(),
+        );
         PicSide::new(DspRunner::new(side, &p), Time::ZERO, &p)
     }
 }
@@ -362,7 +356,6 @@ mod pic_board {
     use bluebox_board::codec_side::CodecSide;
     use bluebox_board::dsp_side::{DspRunner, DspSide};
     use bluebox_board::flash::{FLASH_SIZE, Flash};
-    use bluebox_board::net::Net;
     use bluebox_board::params::BoardParams;
     use bluebox_board::pic_side::PicSide;
     use bluebox_board::time::Time;
@@ -370,15 +363,10 @@ mod pic_board {
 
     fn board() -> (PicSide, BoardParams) {
         let p = BoardParams::default();
-        let side = DspSide {
-            flash: Flash::from_contents(vec![0xFF; FLASH_SIZE], p.flash),
-            codec: CodecSide::placeholder(),
-            now: Time::ZERO,
-            sck: Net::new(true),
-            mosi: Net::new(true),
-            ss: Net::new(true),
-            boot_reads: 0,
-        };
+        let side = DspSide::new(
+            Flash::from_contents(vec![0xFF; FLASH_SIZE], p.flash),
+            CodecSide::placeholder(),
+        );
         let dsp = DspRunner::new(side, &p);
         (PicSide::new(dsp, Time::ZERO, &p), p)
     }

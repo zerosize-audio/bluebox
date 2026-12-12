@@ -191,6 +191,58 @@ impl CodecSide {
         .unwrap_or(Time::MAX);
     }
 
+    /// The time of MCLK edge `index` (0 = the first edge; [`Self::edges`] = the next).
+    #[must_use]
+    pub fn edge_time(&self, index: u64) -> Time {
+        self.mclk.origin() + self.half.time_of(index)
+    }
+
+    /// The next control or reset net change still to be applied.
+    #[must_use]
+    pub fn next_control(&self) -> Option<Time> {
+        (self.next_ctl != Time::MAX).then_some(self.next_ctl)
+    }
+
+    /// The next control-net change that may change the codec's registers or reset it:
+    /// with `CLATCH` high the port ignores `CCLK` and `CDATA` until `CLATCH` falls.
+    #[must_use]
+    pub fn next_register_change(&self) -> Option<Time> {
+        let ctl = if self.codec.control_pins().clatch {
+            self.clatch.next_change()
+        } else {
+            self.next_control()
+        };
+        [ctl, self.reset_n.next_change()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The time of the next MCLK edge.
+    #[must_use]
+    pub const fn next_edge_time(&self) -> Time {
+        self.next_edge
+    }
+
+    /// The earliest time at which the codec's serial-port outputs may change: the next
+    /// control or reset change, or the first MCLK edge not known to leave them as they
+    /// are (the edges themselves are processed lazily, see [`Self::advance_to`]).
+    #[must_use]
+    pub fn next_pin_change(&self) -> Option<Time> {
+        let ctl = (self.next_ctl != Time::MAX).then_some(self.next_ctl);
+        let edge = self.codec.quiet_steps().map(|n| {
+            if n == 0 {
+                self.next_edge
+            } else {
+                self.mclk.origin() + self.half.time_of(self.mclk.cycle() + n)
+            }
+        });
+        match (ctl, edge) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// MCLK edges processed.
     #[must_use]
     pub const fn edges(&self) -> u64 {

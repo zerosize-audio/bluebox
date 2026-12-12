@@ -105,6 +105,31 @@ impl Uart {
         self.dirty || self.thr.is_some() || self.shifting.is_some() || !rx_idle
     }
 
+    /// HCLK edges from now until the first whose [`Self::tick`] is more than a count
+    /// of a low receive line (1 = the next edge, `u64::MAX` = never), with `rxd` held.
+    pub(crate) const fn quiet_edges(&self, rxd: bool) -> u64 {
+        if self.dirty || self.thr.is_some() || self.shifting.is_some() {
+            1
+        } else if self.mcr & 0x10 != 0 || (rxd && !self.break_seen && self.rx_timer == 0) {
+            u64::MAX
+        } else if rxd {
+            1
+        } else if self.break_seen {
+            u64::MAX
+        } else {
+            let left = self.char_time().saturating_sub(self.rx_timer) as u64;
+            if left > 1 { left } else { 1 }
+        }
+    }
+
+    /// Applies `edges` HCLK edges that are only counts (fewer than
+    /// [`Self::quiet_edges`]).
+    pub(crate) fn advance(&mut self, rxd: bool, edges: u64) {
+        if self.mcr & 0x10 == 0 && !rxd && !self.break_seen {
+            self.rx_timer += u32::try_from(edges).unwrap_or(u32::MAX);
+        }
+    }
+
     const fn dlab(&self) -> bool {
         self.lcr & 0x80 != 0
     }

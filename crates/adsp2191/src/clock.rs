@@ -219,6 +219,41 @@ impl Clock {
         std::mem::replace(&mut self.soft_reset, false)
     }
 
+    /// Advances `n` core cycles at once, exactly as `n` calls of [`Self::tick`]; returns
+    /// the number of HCLK edges among them.
+    pub fn skip(&mut self, n: u64) -> u64 {
+        self.lock_left = self
+            .lock_left
+            .saturating_sub(u32::try_from(n).unwrap_or(u32::MAX));
+        if self.pllctl & pllctl::IOSEL == 0 {
+            if n > 0 {
+                self.hclk_phase = false;
+            }
+            return n;
+        }
+        // The k-th tick produces an edge when the phase it leaves is high.
+        let edges = if self.hclk_phase {
+            n / 2
+        } else {
+            n.div_ceil(2)
+        };
+        self.hclk_phase ^= n % 2 == 1;
+        edges
+    }
+
+    /// Core cycles (ticks) from now up to and including the one producing the `k`-th next
+    /// HCLK edge (`k` ≥ 1).
+    #[must_use]
+    pub const fn cycles_to_hclk(&self, k: u64) -> u64 {
+        if self.pllctl & pllctl::IOSEL == 0 {
+            k
+        } else if self.hclk_phase {
+            2 * k
+        } else {
+            2 * k - 1
+        }
+    }
+
     /// Advances one core cycle; returns `true` when an HCLK rising edge occurs in it.
     pub const fn tick(&mut self) -> bool {
         // ASSUMPTION(HWR p14-31): LOCKCNT counts CLKIN cycles; while locking the chip
