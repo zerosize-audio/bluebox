@@ -20,27 +20,57 @@
 //!
 //! Every family starts from a pure sine.
 //!
-//! # Sampling
+//! # Two evaluations
 //!
-//! Values are the exact function at the given phase, without band-limiting, so
-//! discontinuous shapes alias at high pitches exactly as a naively sampled function does.
+//! [`value`] is the ideal waveform itself, infinite bandwidth: the reference. Sampled
+//! directly it aliases wherever the waveform has a corner or a jump.
+//!
+//! [`band_limited`] is what the oscillator plays. Each shape is its exact Fourier series
+//! (closed-form coefficients, see [`Spectrum`]); per sample, the series is summed at the
+//! given phase with every harmonic weighted by a smooth function of its frequency
+//! `k·|inc|` ([`BandLimit`]): full amplitude to 18 kHz, a C² fade to zero at 20 kHz, nothing
+//! above. Nothing ever reaches Nyquist, so nothing folds back; and because each harmonic's
+//! amplitude is a smooth function of the increment, audio-rate FM and pitch sweeps move
+//! harmonics in and out without steps. The evaluation is stateless and has no delay: the
+//! value depends only on `(shape, phase, inc)` of the same sample.
+//!
+//! Coefficients are computed once per shape position from the formulas (lazily, or all at
+//! once with [`prepare`]); they are the spectrum of a function, not stored waveforms.
+//!
+//! Band-limited shapes ring at their jumps (Gibbs), and shapes whose energy sits near the
+//! cutoff change form as it fades, so the band-limited value may exceed ±1 by up to
+//! [`OVERSHOOT`] (measured peak 1.62, hard sync near 1.2 kHz). [`band_limited`] returns it unscaled so that every
+//! harmonic keeps exactly the reference amplitude; [`band_limited_i16`] scales by
+//! [`I16_HEADROOM`] so the ringing never clips (clipping would put back the aliasing).
 //!
 //! # Examples
 //!
 //! ```
-//! use bluebox_mathosc::{Shape, value};
+//! use bluebox_mathosc::{Shape, band_limited, value};
 //!
 //! let sine = Shape::from_position(0.0);
 //! assert!((value(sine, 0.25) - 1.0).abs() < 1e-12);
 //! let square = Shape::from_position(3.0 * 31.0 / 4.0);
 //! assert_eq!(value(square, 0.1), 1.0);
+//!
+//! // Band-limited: a sine is a sine at any pitch, phase or sign of increment.
+//! let inc = 440.0 / 48_000.0;
+//! assert!((band_limited(0, 0.25, inc) - 1.0).abs() < 1e-12);
+//! assert!((band_limited(0, 0.25, -inc) - 1.0).abs() < 1e-12);
 //! ```
 
 // Every usize → f64 conversion here is of a count below 2^14.
 #![allow(clippy::cast_precision_loss)]
 
 use std::f64::consts::TAU;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+
+mod bandlimit;
+mod simd;
+mod spectrum;
+
+pub use bandlimit::BandLimit;
+pub use spectrum::{MAX_HARMONIC, Spectrum};
 
 /// Number of shape positions.
 pub const POSITIONS: usize = 128;
@@ -162,29 +192,64 @@ fn partial_sum(p: f64, n: f64) -> f64 {
     sum
 }
 
-/// Peak of [`partial_sum`] for each integer partial count, found by dense search. These
-/// are 33 normalisation constants, not waveform data.
+/// Peak of [`partial_sum`] for each integer partial count: the best point of a dense grid,
+/// polished by Newton's method on the derivative, so it is exact to rounding. These are 33
+/// normalisation constants, not waveform data.
 static HARMONIC_PEAK: LazyLock<[f64; MAX_PARTIAL + 1]> = LazyLock::new(|| {
     const GRID: usize = 1 << 14;
     std::array::from_fn(|n| {
         if n == 0 {
             return 1.0;
         }
-        (0..GRID)
-            .map(|i| partial_sum(i as f64 / GRID as f64, n as f64).abs())
-            .fold(0.0, f64::max)
+        let nf = n as f64;
+        let mut p = (0..GRID)
+            .map(|i| i as f64 / GRID as f64)
+            .max_by(|&a, &b| {
+                partial_sum(a, nf)
+                    .abs()
+                    .total_cmp(&partial_sum(b, nf).abs())
+            })
+            .unwrap_or(0.0);
+        for _ in 0..8 {
+            // d/dp and d²/dp² of Σ sin(2πkp)/k, divided by 2π.
+            let (mut d1, mut d2) = (0.0, 0.0);
+            for k in 1..=n {
+                let kf = k as f64;
+                let (s, c) = (TAU * kf * p).sin_cos();
+                d1 += c;
+                d2 -= TAU * kf * s;
+            }
+            if d2 != 0.0 {
+                p -= d1 / d2;
+            }
+        }
+        partial_sum(p, nf).abs()
     })
 });
 
-fn harmonic(p: f64, morph: f64) -> f64 {
+/// The harmonic family at `morph`: whole partials `1..=whole` at 1/k, partial `whole + 1`
+/// at `frac`/k, all divided by `peak` (the peak interpolated between the bracketing whole
+/// partial counts). A partial count within 1e-9 of a whole number is snapped to it, so
+/// the integer shape positions are exact whole-partial sums.
+pub(crate) fn harmonic_partials(morph: f64) -> (usize, f64, f64) {
     let n = morph.mul_add((MAX_PARTIAL - 1) as f64, 1.0);
+    let n = if (n - n.round()).abs() < 1e-9 {
+        n.round()
+    } else {
+        n
+    };
     // Truncation is the intent: the integer partial counts bracketing `n`.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let lo = n.floor() as usize;
     let hi = (lo + 1).min(MAX_PARTIAL);
     let peaks = &*HARMONIC_PEAK;
-    let peak = lerp(peaks[lo], peaks[hi], n - lo as f64);
-    (partial_sum(p, n) / peak).clamp(-1.0, 1.0)
+    let frac = n - lo as f64;
+    (lo, frac, lerp(peaks[lo], peaks[hi], frac))
+}
+
+fn harmonic(p: f64, morph: f64) -> f64 {
+    let (whole, frac, peak) = harmonic_partials(morph);
+    (partial_sum(p, whole as f64 + frac) / peak).clamp(-1.0, 1.0)
 }
 
 fn sync(p: f64, morph: f64) -> f64 {
@@ -218,9 +283,97 @@ pub fn value(shape: Shape, phase: f64) -> f64 {
 /// The oscillator value as a signed 16-bit sample, full scale ±32767.
 #[must_use]
 pub fn sample_i16(shape: Shape, phase: f64) -> i16 {
-    // In range by construction: the value is clamped to −1..=1 before scaling.
+    to_i16(value(shape, phase))
+}
+
+/// Bound on how far [`band_limited`] can exceed ±1 with the default band limit.
+///
+/// Band-limiting a waveform with jumps or with its energy near the cutoff makes it ring.
+/// Measured maxima of |value| over every position, phase and pitch: harmonic family 1.000
+/// (its normalisation holds), fold 1.29, classic 1.44 (narrow pulse: the ringing of its
+/// two edges adds up), sync 1.62 (ratio ≈ 15.5 at ≈ 1.2 kHz, where the fade cuts through
+/// the middle of the slave's spectrum). This constant adds a margin to the largest.
+pub const OVERSHOOT: f64 = 0.65;
+
+/// Scale applied by [`band_limited_i16`]: full scale is `1 + OVERSHOOT`, so the band-limited
+/// waveform never clips. Relative to [`sample_i16`] this lowers the level by
+/// `20·log10(1 + OVERSHOOT)` dB.
+pub const I16_HEADROOM: f64 = 1.0 / (1.0 + OVERSHOOT);
+
+static SPECTRA: [OnceLock<Spectrum>; POSITIONS] = [const { OnceLock::new() }; POSITIONS];
+
+/// The spectrum of shape position `position` (wrapped to `0..128`), computed on first use
+/// and kept for the life of the process.
+#[must_use]
+pub fn spectrum(position: u8) -> &'static Spectrum {
+    let n = position & 0x7F;
+    SPECTRA[usize::from(n)].get_or_init(|| Spectrum::new(Shape::from_index(n)))
+}
+
+/// Computes every position's spectrum now (in parallel), so that no first use of a shape
+/// does the work on the audio path. Takes a few milliseconds; later calls return at once.
+pub fn prepare() {
+    std::thread::scope(|scope| {
+        for chunk in 0..8u8 {
+            scope.spawn(move || {
+                for n in (chunk * 16)..(chunk * 16 + 16) {
+                    let _ = spectrum(n);
+                }
+            });
+        }
+    });
+}
+
+/// The band-limited oscillator value at integer shape `position` (the firmware's wave
+/// number, wrapped to `0..128`), `phase` in cycles and instantaneous phase increment `inc`
+/// in cycles/sample (any sign; 0 allowed). Default [`BandLimit`] (48 kHz).
+///
+/// The result lies within `±(1 + OVERSHOOT)`.
+#[must_use]
+#[inline]
+pub fn band_limited(position: u8, phase: f64, inc: f64) -> f64 {
+    spectrum(position).eval(phase, inc)
+}
+
+/// [`band_limited`] with an explicit band limit (for other sample rates, or to trade the
+/// top octave for speed).
+#[must_use]
+#[inline]
+pub fn band_limited_with(position: u8, phase: f64, inc: f64, limit: &BandLimit) -> f64 {
+    spectrum(position).eval_with(phase, inc, limit)
+}
+
+/// Band-limited value at a fractional `position` (`0..=127`, clamped): the crossfade of the
+/// two neighbouring integer positions. Continuous in `position`; equal to
+/// [`band_limited`] at integer positions. Inside the classic family's crossfade segments
+/// this is also the band-limited form of [`value`] at that morph; elsewhere it is the
+/// crossfade, not the in-between shape.
+#[must_use]
+pub fn band_limited_morph(position: f64, phase: f64, inc: f64) -> f64 {
+    let p = position.clamp(0.0, (POSITIONS - 1) as f64);
+    let lo = p.floor();
+    let t = p - lo;
+    // In range: 0 ≤ lo ≤ 127.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = lo as u8;
+    let a = band_limited(n, phase, inc);
+    if t == 0.0 {
+        return a;
+    }
+    lerp(a, band_limited(n + 1, phase, inc), t)
+}
+
+/// [`band_limited`] as a signed 16-bit sample: scaled by [`I16_HEADROOM`] so it never clips,
+/// full scale ±32767.
+#[must_use]
+pub fn band_limited_i16(position: u8, phase: f64, inc: f64) -> i16 {
+    to_i16(band_limited(position, phase, inc) * I16_HEADROOM)
+}
+
+fn to_i16(v: f64) -> i16 {
+    // In range by construction: clamped to −1..=1 before scaling.
     #[allow(clippy::cast_possible_truncation)]
-    let s = (value(shape, phase).clamp(-1.0, 1.0) * f64::from(i16::MAX)).round() as i16;
+    let s = (v.clamp(-1.0, 1.0) * f64::from(i16::MAX)).round() as i16;
     s
 }
 
@@ -321,6 +474,40 @@ mod tests {
         let s = Shape::from_index(40);
         assert!((value(s, 0.3) - value(s, 7.3)).abs() < 1e-9);
         assert!((value(s, 0.3) - value(s, -0.7)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn band_limited_i16_keeps_headroom() {
+        // A band-limited sine at full amplitude maps to 32767 · I16_HEADROOM.
+        let expect = (f64::from(i16::MAX) * I16_HEADROOM).round();
+        assert!((f64::from(band_limited_i16(0, 0.25, 0.01)) - expect).abs() < 0.5);
+        assert_eq!(band_limited_i16(0, 0.0, 0.01), 0);
+    }
+
+    #[test]
+    fn spectra_are_cached_per_position() {
+        prepare();
+        assert!(std::ptr::eq(spectrum(5), spectrum(5)));
+        assert!(
+            std::ptr::eq(spectrum(133), spectrum(5)),
+            "wrapped to 0..128"
+        );
+        assert_eq!(*spectrum(77), Spectrum::new(Shape::from_index(77)));
+    }
+
+    #[test]
+    fn other_sample_rates() {
+        // 44.1 kHz with the same 18 → 20 kHz fade: a 1 kHz saw keeps 18 harmonics.
+        let limit = BandLimit {
+            pass: 18_000.0 / 44_100.0,
+            stop: 20_000.0 / 44_100.0,
+            max_harmonic: MAX_HARMONIC,
+        };
+        let inc = 1000.0 / 44_100.0;
+        assert!((limit.gain(18, inc) - 1.0).abs() < 1e-12);
+        assert!(limit.gain(20, inc) < 1e-12);
+        let v = band_limited_with(16, 0.3, inc, &limit);
+        assert!(v.is_finite() && v.abs() < 1.0 + OVERSHOOT);
     }
 
     #[test]
