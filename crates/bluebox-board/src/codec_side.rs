@@ -242,6 +242,17 @@ impl CodecSide {
             .min()
     }
 
+    /// Whether `COUT` is known to stay three-stated through `t` without advancing the
+    /// codec: the port is deselected (`CLATCH` high, which keeps `COUT` off), no
+    /// `CLATCH` or reset change is pending up to `t`, and no drive is pending on the
+    /// net.
+    #[must_use]
+    pub fn cout_off_through(&self, t: Time) -> bool {
+        self.codec.control_pins().clatch
+            && self.cout.last().is_none()
+            && self.next_register_change().is_none_or(|tc| tc > t)
+    }
+
     /// The time of the next MCLK edge.
     #[must_use]
     pub const fn next_edge_time(&self) -> Time {

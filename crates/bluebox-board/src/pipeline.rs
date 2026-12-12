@@ -443,7 +443,8 @@ impl Pipeline {
     /// voices, it reaches as far ahead of `t` as the voice return's delay guarantees
     /// ([`VOICE_DELAY`] less a block and [`VOICE_LAG`] that the voice worker may not
     /// have been sent yet).
-    pub fn comparator_until(&mut self, t: Time) -> (Vec<(Time, bool)>, Time) {
+    /// The edges go to `edge` in order.
+    pub fn comparator_until(&mut self, t: Time, mut edge: impl FnMut(Time, bool)) -> Time {
         if let Some(vs) = &mut self.voice {
             let lead = self
                 .clock
@@ -454,7 +455,10 @@ impl Pipeline {
                 vs.recv_one();
             }
             let known = vs.covered(&self.clock).min(want);
-            (vs.comparator.drain(..).collect(), known)
+            for (tc, level) in vs.comparator.drain(..) {
+                edge(tc, level);
+            }
+            known
         } else {
             while self.source_covered < t && self.adc_committed > self.adc_base {
                 // The source is evaluated as the worker converts frames.
@@ -464,10 +468,10 @@ impl Pipeline {
                 }
                 self.recv_adc();
             }
-            (
-                self.source_comparator.drain(..).collect(),
-                self.source_covered.min(t),
-            )
+            for (tc, level) in self.source_comparator.drain(..) {
+                edge(tc, level);
+            }
+            self.source_covered.min(t)
         }
     }
 

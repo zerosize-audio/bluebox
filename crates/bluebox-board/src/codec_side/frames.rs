@@ -189,20 +189,24 @@ impl CodecSide {
     /// frames already started allow). Returns the time up to which `COMPOUT` is
     /// complete (`Time::MAX` outside frame mode, where the codec drives it edge by
     /// edge).
-    pub fn sync_comparator(&mut self, t: Time) -> Time {
+    ///
+    /// Also returns whether any edge was driven.
+    pub fn sync_comparator(&mut self, t: Time) -> (Time, bool) {
         let Some(fm) = &mut self.frame_mode else {
-            return Time::MAX;
+            return (Time::MAX, false);
         };
         let delay = if fm.pipeline.has_voices() {
             Time::ZERO
         } else {
             self.comp_delay
         };
-        let (edges, horizon) = fm.pipeline.comparator_until(t);
-        for (tc, level) in edges {
-            self.comp_out.drive(tc + delay, level);
-        }
-        horizon + delay
+        let comp_out = &mut self.comp_out;
+        let mut driven = false;
+        let horizon = fm.pipeline.comparator_until(t, |tc, level| {
+            comp_out.drive(tc + delay, level);
+            driven = true;
+        });
+        (horizon + delay, driven)
     }
 
     fn enter_frames(&mut self) {
