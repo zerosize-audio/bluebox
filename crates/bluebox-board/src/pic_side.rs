@@ -566,7 +566,12 @@ impl Board for PicSide {
             }
             Port::C => {
                 let ts = t.saturating_sub(self.p.gates.ahct08);
-                self.advance_dsp(ts);
+                // The fast engine never drives MISO as a pin (whole bytes go through
+                // `spi_word`), so the DSP need not be brought up to `ts` unless the
+                // codec may be driving the line by then.
+                if !(self.dsp.is_fast() && self.dsp.side().codec.cout_off_through(ts)) {
+                    self.advance_dsp(ts);
+                }
                 let dsp = self.dsp.miso.at(ts);
                 let codec = self.dsp.side_mut().codec.cout.at(ts);
                 let miso = match (dsp, codec) {

@@ -101,6 +101,11 @@ pub(super) struct FastDsp {
     rx_en_edge: u64,
     /// Interrupt source pulses not yet delivered.
     pulses: u16,
+    /// The interrupt source levels may have changed since they were last delivered.
+    src_dirty: bool,
+    /// Board time of the next SPORT0 moment or idle refill to apply (`Time::ZERO`:
+    /// unknown).
+    sport_due: Time,
     /// The next cycle at which the core must stop (cached), and whether it must be
     /// recomputed.
     stop: u64,
@@ -181,17 +186,25 @@ impl Bus for FastBus<'_> {
     fn io_read(&mut self, page: u8, addr: u16) -> u16 {
         match (page, addr) {
             (2, 0x200..=0x21A) => {
+                // Reading a buffer changes nothing the stop depends on; the moments
+                // applied on the way do (and mark it stale).
                 let t = self.now();
                 catch_up_sport(self.f, self.board, t);
-                self.f.stale = true;
                 self.f.sport.read(addr - 0x200)
             }
             (5, 0x200..=0x217) => {
                 timers_to(self.f, self.periph, self.board, self.cycle);
+                self.f.src_dirty = true;
                 self.periph.io_read(page, addr, self.cycle)
             }
-            (8.., _) => self.periph.emi.io_read(self.board, page, addr),
-            _ => self.periph.io_read(page, addr, self.cycle),
+            (8.., _) => {
+                self.f.src_dirty = true;
+                self.periph.emi.io_read(self.board, page, addr)
+            }
+            _ => {
+                self.f.src_dirty = true;
+                self.periph.io_read(page, addr, self.cycle)
+            }
         }
     }
 
@@ -227,21 +240,37 @@ impl Bus for FastBus<'_> {
                 timers_to(self.f, self.periph, self.board, cycle);
                 self.periph.io_write(page, addr, value, cycle);
                 self.f.stale = true;
+                self.f.src_dirty = true;
             }
             (6, 0x000..=0x00D) => {
                 self.periph.io_write(page, addr, value, cycle);
                 let t = self.now();
                 update_flags(self.periph, self.board, t);
+                self.f.src_dirty = true;
+            }
+            (1, _) => {
+                // The interrupt priorities decide which SPORT0 moments must stop the
+                // core.
+                self.periph.io_write(page, addr, value, cycle);
+                self.f.stale = true;
+                self.f.src_dirty = true;
             }
             (0, 0x200..=0x204) => {
                 self.periph.io_write(page, addr, value, cycle);
+                self.f.src_dirty = true;
                 let c = &self.periph.clock;
                 if (c.read(0x200), c.locking()) != self.f.pll {
                     self.pll_write = true;
                 }
             }
-            (8.., _) => self.periph.emi.io_write(self.board, page, addr, value),
-            _ => self.periph.io_write(page, addr, value, cycle),
+            (8.., _) => {
+                self.f.src_dirty = true;
+                self.periph.emi.io_write(self.board, page, addr, value);
+            }
+            _ => {
+                self.f.src_dirty = true;
+                self.periph.io_write(page, addr, value, cycle);
+            }
         }
     }
 
@@ -280,13 +309,18 @@ impl Bus for FastBus<'_> {
         if self.f.stale {
             refresh_stop(self.f, self.periph, self.board, self.cycle);
         }
-        (bits, self.f.stop)
+        (bits, self.f.stop.max(self.cycle))
     }
 }
 
 /// Interrupt requests from the current source levels and the pulses since the last
 /// call (IRPTL bits).
 fn deliver(f: &mut FastDsp, periph: &mut Peripherals) -> u16 {
+    if !f.src_dirty && f.pulses == 0 {
+        // The levels are those of the last call: no rising edge.
+        return 0;
+    }
+    f.src_dirty = false;
     let src = periph.sources();
     let pulses = std::mem::take(&mut f.pulses);
     if pulses == 0 {
@@ -300,6 +334,7 @@ fn deliver(f: &mut FastDsp, periph: &mut Peripherals) -> u16 {
 /// on the drive edge after the next one.
 fn plan_idle_refill(f: &mut FastDsp, t: Time) {
     f.idle_refill = None;
+    f.sport_due = Time::ZERO;
     let Some(g) = f.grid else { return };
     if f.sport.tx_busy() || !f.sport.tx_refill_waiting() {
         return;
@@ -314,7 +349,13 @@ fn plan_idle_refill(f: &mut FastDsp, t: Time) {
 #[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
 fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
     sync_grid(f, board);
-    let Some(g) = f.grid else { return };
+    if t < f.sport_due {
+        return;
+    }
+    let Some(g) = f.grid else {
+        f.sport_due = Time::MAX;
+        return;
+    };
     loop {
         let i = FastDsp::index(&g, f.frame, f.moment);
         if let Some(r) = f.idle_refill
@@ -322,8 +363,10 @@ fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
         {
             let tr = g.edge_time(r);
             if tr > t {
+                f.sport_due = tr;
                 return;
             }
+            f.stale = true;
             f.idle_refill = None;
             let prev = f.cycle_at(tr).saturating_sub(f.cycles_per_edge);
             let (pulse, _) = f.sport.tx_edge(TxEdge::Idle, prev);
@@ -334,8 +377,10 @@ fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
         }
         let te = g.edge_time(i);
         if te > t {
+            f.sport_due = te;
             return;
         }
+        f.stale = true;
         let m = MOMENTS[f.moment];
         match m {
             Moment::Start(c) => {
@@ -401,6 +446,7 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
         None => f.grid = None,
     }
     f.idle_refill = None;
+    f.sport_due = Time::ZERO;
     f.stale = true;
 }
 
@@ -436,6 +482,7 @@ fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cyc
         periph.timers.tick([false, false, comp], false, c);
         board.pending_timer_pins.push((t, periph.timers.pins()));
         f.stale = true;
+        f.src_dirty = true;
     }
     if !periph.timers.watches_input(2) {
         // Nothing samples the pin: let its past changes go.
@@ -447,7 +494,11 @@ fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cyc
 /// In frame mode: puts every comparator edge the voice board has delivered on
 /// `COMPOUT`, waiting for it as far as needed to know the edges up to `t`.
 fn sync_comparator(f: &mut FastDsp, board: &mut DspSide, t: Time) {
-    f.cmp_known = board.codec.sync_comparator(t);
+    let (known, driven) = board.codec.sync_comparator(t);
+    if driven || known != f.cmp_known {
+        f.stale = true;
+    }
+    f.cmp_known = known;
 }
 
 impl DspSide {
@@ -504,8 +555,10 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
     f.stale = false;
     let mut stop = u64::MAX;
     if let Some(g) = f.grid {
-        // The transmit shifter can take a word: the next drive edge that may move it.
-        if f.sport.tx_refill_waiting() {
+        // The transmit shifter can take a word: the next drive edge that may move it,
+        // if the request it raises reaches the core (the refill itself is applied
+        // whenever the core next touches the port).
+        if f.sport.tx_refill_waiting() && periph.sic.level(Source::Sport0Tx).is_some() {
             if let Some(r) = f.idle_refill {
                 stop = stop.min(f.cycle_at(g.edge_time(r)));
             }
@@ -599,6 +652,8 @@ impl DspRunner {
             tx_en_edge: 0,
             rx_en_edge: 0,
             pulses: 0,
+            src_dirty: true,
+            sport_due: Time::ZERO,
             stop: cycle,
             stale: true,
             lock_end,
@@ -654,6 +709,12 @@ impl DspRunner {
     /// Runs the program up to board time `until` in the fast engine.
     pub(super) fn run_fast(&mut self, until: Time) {
         let pc_every = u64::from(self.params.dsp.pc_sample_cycles.max(1));
+        if let Some(f) = self.fast_dsp.as_deref_mut() {
+            // The PIC may have driven the slave select, and the comparator stream may
+            // have grown, since the last run.
+            f.stale = true;
+            f.src_dirty = true;
+        }
         loop {
             let Some(f) = self.fast_dsp.as_deref_mut() else {
                 return;
@@ -661,6 +722,14 @@ impl DspRunner {
             let chip = &mut self.chip;
             let end = f.cycle_at(until);
             let now = chip.core.cycles();
+            if now >= end && f.lock_end.is_none_or(|l| l > now) && {
+                let c = &chip.io.periph.clock;
+                (c.read(0x200), c.locking()) == f.pll
+            } {
+                // Done: what is due by now is applied before the core next runs (the
+                // first pass of the next run), or by the catch-up below.
+                break;
+            }
             // Moments due by now (the core stopped for one of them, or touched nothing
             // since the last stop).
             let t_now = f.time_of(now);
@@ -673,10 +742,16 @@ impl DspRunner {
                 let left = u64::from(chip.io.periph.clock.read(0x201));
                 chip.io.periph.clock.skip(left.max(1));
                 f.lock_end = None;
+                f.stale = true;
+                f.src_dirty = true;
             }
             let bits = deliver(f, &mut chip.io.periph);
             chip.core.raise_irq(bits);
-            refresh_stop(f, &chip.io.periph, &chip.io.board, now);
+            if f.stale {
+                refresh_stop(f, &chip.io.periph, &chip.io.board, now);
+            } else {
+                f.stop = f.stop.max(now);
+            }
             self.flush_fast_pins();
             let Some(f) = self.fast_dsp.as_deref_mut() else {
                 return;
@@ -709,6 +784,10 @@ impl DspRunner {
             self.steps += ran;
             if chip.io.periph.clock.take_soft_reset() {
                 chip.soft_reset();
+                if let Some(f) = self.fast_dsp.as_deref_mut() {
+                    f.stale = true;
+                    f.src_dirty = true;
+                }
             }
             if let Some(f) = self.fast_dsp.as_deref_mut()
                 && chip.core.cycles() - f.sampled_at >= pc_every
@@ -733,9 +812,9 @@ impl DspRunner {
         let side = &mut self.chip.io.board;
         side.forward_voice_pins();
         side.voice_fwd = (0, 0);
-        let timers = std::mem::take(&mut side.pending_timer_pins);
-        let pf = std::mem::take(&mut side.pending_pf);
-        for (t, pins) in timers {
+        let mut timers = std::mem::take(&mut side.pending_timer_pins);
+        let mut pf = std::mem::take(&mut side.pending_pf);
+        for &(t, pins) in &timers {
             let tmr = [pins[0], pins[1]];
             if tmr != self.tmr_last {
                 for ((timer, &level), &last) in (0u8..).zip(&tmr).zip(&self.tmr_last) {
@@ -746,7 +825,7 @@ impl DspRunner {
                 self.tmr_last = tmr;
             }
         }
-        for (t, pf) in pf {
+        for &(t, pf) in &pf {
             if pf != self.pf_last {
                 let d = self.params.gates.ahct08;
                 for (bit, net) in [(0x40, LogicNet::OscRaLeft), (0x80, LogicNet::OscRaRight)] {
@@ -757,6 +836,12 @@ impl DspRunner {
                 self.pf_last = pf;
             }
         }
+        // Keep the buffers' capacity.
+        timers.clear();
+        pf.clear();
+        let side = &mut self.chip.io.board;
+        side.pending_timer_pins = timers;
+        side.pending_pf = pf;
     }
 
     /// SPI0 as a slave of the PIC: a whole byte has been clocked through. `mosi` holds
@@ -787,6 +872,7 @@ impl DspRunner {
         }
         let out = chip.io.periph.spi[0].slave_word(u16::from(mosi), sck_rest);
         if let Some(f) = self.fast_dsp.as_deref_mut() {
+            f.src_dirty = true;
             let bits = deliver(f, &mut chip.io.periph);
             chip.core.raise_irq(bits);
         }
@@ -803,5 +889,6 @@ fn apply_select(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, 
         periph.spi[0].slave_select(level);
         update_flags(periph, board, ts);
         f.stale = true;
+        f.src_dirty = true;
     }
 }
