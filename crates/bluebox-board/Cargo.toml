@@ -1,0 +1,21 @@
+[package]
+name = "bluebox-board"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Board-level integration of the desktop synthesizer emulator: PIC18F452, ADSP-2191 and AD1836 on one deterministic timebase, with the glue logic, boot flash, CV path, front panel and MIDI"
+
+[dependencies]
+pic18 = { path = "../pic18" }
+adsp2191 = { path = "../adsp2191" }
+adsp219x = { path = "../adsp219x" }
+ad1836 = { path = "../ad1836" }
+bluebox-os = { path = "../bluebox-os" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+pic18 = { path = "../pic18" }
+bluebox-os = { path = "../bluebox-os" }

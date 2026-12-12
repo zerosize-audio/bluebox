@@ -1,0 +1,170 @@
+//! Board parameters: crystal tolerances, logic delays, power-up timing, flash timing,
+//! the CV path and the analog interfaces. [`BoardParams::default`] is the nominal board.
+
+use crate::cv::CvParams;
+use crate::flash::FlashParams;
+use crate::time::Time;
+
+/// Crystal and oscillator offsets in parts per million (positive = fast).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Crystals {
+    /// PIC 10 MHz crystal (Fosc = 4 × through the HS-PLL).
+    pub pic_ppm: f64,
+    /// DSP 10 MHz CLKIN crystal.
+    pub dsp_ppm: f64,
+    /// Codec 12.288 MHz MCLK oscillator.
+    pub codec_ppm: f64,
+}
+
+/// Propagation delays of the glue logic.
+///
+/// Defaults are the typical values of the TI data sheets for each family at its supply
+/// on this board (25 °C): 74LVC04 at 3.3 V, 74AHCT08/74AHC138/74AHC244/74AHC273/74ACT05
+/// at 5 V, the 6N137-class MIDI opto, the LMV331 comparator at 100 mV overdrive, and the
+/// ADSP-2191 SPI slave output (data sheet maximum, the only figure given).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateDelays {
+    /// 74LVC04 inverter (5 V → 3.3 V shifter on SCK, MOSI, selects and reset): 2.5 ns.
+    pub lvc04: Time,
+    /// 74AHCT08 buffer (3.3 V → 5 V on MISO and the DSP flag outputs): 5.0 ns.
+    pub ahct08: Time,
+    /// 74AHC138 decoder, address or enable to output: 5.7 ns.
+    pub ahc138: Time,
+    /// 74AHC244 output enable: 4.7 ns.
+    pub ahc244_oe: Time,
+    /// 74AHC273 clock to Q: 5.8 ns.
+    pub ahc273: Time,
+    /// One 74ACT05 open-collector stage (MIDI out uses two): 4 ns.
+    pub act05: Time,
+    /// MIDI input optocoupler: 45 ns (both edges).
+    pub opto: Time,
+    /// ADSP-2191 SPI slave: SCK edge to MISO valid (data sheet max 10 ns).
+    pub dsp_spi_out: Time,
+    // ASSUMPTION: the AD1836 data sheet gives no COUT delay; 10 ns.
+    /// AD1836 COUT after the falling CCLK edge.
+    pub codec_cout: Time,
+    /// LMV331 comparator: 300 ns.
+    pub comparator: Time,
+}
+
+impl Default for GateDelays {
+    fn default() -> Self {
+        Self {
+            lvc04: Time::from_ns(2.5),
+            ahct08: Time::from_ns(5.0),
+            ahc138: Time::from_ns(5.7),
+            ahc244_oe: Time::from_ns(4.7),
+            ahc273: Time::from_ns(5.8),
+            act05: Time::from_ns(4.0),
+            opto: Time::from_ns(45.0),
+            dsp_spi_out: Time::from_ns(10.0),
+            codec_cout: Time::from_ns(10.0),
+            comparator: Time::from_ns(300.0),
+        }
+    }
+}
+
+/// Power-up sequencing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerParams {
+    // ASSUMPTION: rail rise times are not documented; the switcher and LDOs reach
+    // regulation 1 ms after the 15 V input is applied.
+    /// Time from power-on until +5VD / +3.3VD / +2.5VD are in regulation.
+    pub rails: Time,
+    // ASSUMPTION: the PIC configuration words are not in the HEX file. The power-up timer
+    // is taken as disabled (the CCS default), so the PIC starts after the oscillator
+    // start-up timer (1024 crystal periods) and the PLL lock time (2 ms max).
+    /// PIC power-up timer (PWRT, 72 ms typ) if enabled.
+    pub pic_pwrt: Option<Time>,
+    /// PIC oscillator start-up (1024 × 100 ns).
+    pub pic_ost: Time,
+    /// PIC HS-PLL lock time.
+    pub pic_pll_lock: Time,
+    // ASSUMPTION: a canned oscillator starts within 1 ms of its supply (not specified).
+    /// Codec MCLK oscillator start-up after the 3.3 V rail.
+    pub mclk_start: Time,
+}
+
+impl Default for PowerParams {
+    fn default() -> Self {
+        Self {
+            rails: Time::from_ms(1.0),
+            pic_pwrt: None,
+            pic_ost: Time::from_us(102.4),
+            pic_pll_lock: Time::from_ms(2.0),
+            mclk_start: Time::from_ms(1.0),
+        }
+    }
+}
+
+impl PowerParams {
+    /// When the PIC leaves reset and executes its first instruction.
+    #[must_use]
+    pub fn pic_start(&self) -> Time {
+        self.rails + self.pic_pwrt.unwrap_or(Time::ZERO) + self.pic_ost + self.pic_pll_lock
+    }
+}
+
+/// DSP reset and boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DspParams {
+    /// Account for the boot ROM's flash reads and the PLL lock time before the loaded
+    /// program starts (the boot kernel itself runs functionally, in zero time).
+    pub model_boot_time: bool,
+    // ASSUMPTION(HWR p14-31 "approximately 500 clock cycles"): LOCKCNT reset 512 CLKIN.
+    /// PLL lock time in CLKIN cycles after reset.
+    pub pll_lock_clkin: u32,
+    /// Core cycles between PC histogram samples.
+    pub pc_sample_cycles: u32,
+}
+
+impl Default for DspParams {
+    fn default() -> Self {
+        Self {
+            model_boot_time: true,
+            pll_lock_clkin: 512,
+            pc_sample_cycles: 4096,
+        }
+    }
+}
+
+/// Everything configurable about the board.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardParams {
+    /// Crystal offsets.
+    pub crystals: Crystals,
+    /// Logic delays.
+    pub gates: GateDelays,
+    /// Power-up timing.
+    pub power: PowerParams,
+    /// DSP reset/boot.
+    pub dsp: DspParams,
+    /// The DSP's boot flash.
+    pub flash: FlashParams,
+    /// The CV DAC and sample-and-holds.
+    pub cv: CvParams,
+    /// The codec model.
+    pub codec: ad1836::Config,
+    /// Scheduler quantum: how far the PIC runs ahead before the DSP side catches up.
+    /// Results do not depend on it (the DSP is advanced on demand whenever the PIC reads
+    /// a net the DSP drives); it only trades call overhead against latency.
+    pub quantum: Time,
+    /// Maximum number of entries kept in each event log (older entries are dropped).
+    pub log_limit: usize,
+}
+
+impl Default for BoardParams {
+    fn default() -> Self {
+        Self {
+            crystals: Crystals::default(),
+            gates: GateDelays::default(),
+            power: PowerParams::default(),
+            dsp: DspParams::default(),
+            flash: FlashParams::default(),
+            cv: CvParams::default(),
+            codec: ad1836::Config::default(),
+            quantum: Time::from_us(20.0),
+            log_limit: 1 << 20,
+        }
+    }
+}
