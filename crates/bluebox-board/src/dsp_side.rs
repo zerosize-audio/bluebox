@@ -58,6 +58,13 @@ pub struct DspSide {
     /// times, waiting to be recorded.
     pending_timer_pins: Vec<(Time, [bool; 3])>,
     pending_pf: Vec<(Time, u8)>,
+    /// Fast engine: how many of the pending pin changes have gone to the voice board
+    /// already, the timer and PF6/PF7 levels it has been given, and the 74AHCT08 delay
+    /// of the range-switch drives.
+    voice_fwd: (usize, usize),
+    voice_tmr: [bool; 2],
+    voice_pf: u8,
+    pf_delay: Time,
 }
 
 impl std::fmt::Debug for DspSide {
@@ -224,6 +231,10 @@ impl DspSide {
             cnt_latch: 0,
             pending_timer_pins: Vec::new(),
             pending_pf: Vec::new(),
+            voice_fwd: (0, 0),
+            voice_tmr: [false; 2],
+            voice_pf: 0,
+            pf_delay: Time::ZERO,
         }
     }
 
@@ -565,6 +576,9 @@ impl DspRunner {
     }
 
     fn assert_reset(&mut self, t: Time) {
+        if self.fast_dsp.is_some() {
+            self.flush_fast_pins();
+        }
         if self.fast_dsp.take().is_some() {
             self.chip.sync_from_core();
         }
@@ -595,6 +609,9 @@ impl DspRunner {
                 self.chip.io.board.codec.voice_range(side, t + d, false);
             }
         }
+        let side = &mut self.chip.io.board;
+        side.voice_tmr = [false; 2];
+        side.voice_pf = 0;
     }
 
     fn release(&mut self, t: Time) {

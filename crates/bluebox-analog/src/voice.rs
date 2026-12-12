@@ -626,7 +626,15 @@ impl Voice {
             let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
             let zv = if noise { zs[first_z + 4] } else { 0.0 };
             let vo = self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv);
-            let o = self.out.step(vo.left);
+            // ASSUMPTION (firmware factory calibration): pin 26 sinks the VCA's signal
+            // current (an NPN collector output, compliance −0.2 V … Vcc − 1.2 V), so the
+            // current into the I/V summing node is minus the VCA output and a rise at the
+            // filter-output pin raises the I/V output. The oscillator calibration looks
+            // for the first comparator toggle as a narrow pulse-A notch appears at the
+            // ramp top (PW_A = +5 V); the inverting filter buffer turns the notch into an
+            // upward spike at pin 23, and only an upward excursion of the I/V output can
+            // trip the comparator (bias 2.25 V, threshold 2.5 V on the average).
+            let o = self.out.step(-vo.left);
             out.adc1.push(o.adc_diff);
             out.iv_out.push(o.v_iv);
             if let Some(p) = probes.as_deref_mut() {
