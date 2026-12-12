@@ -69,7 +69,11 @@
 //!   the ramp by 0.37 sample.
 //! * The converter output is integrated against a triangular (linear B-spline) kernel
 //!   from the per-sample moments of the exact waveform, so discontinuities are
-//!   band-limited without oversampling inside the converter.
+//!   band-limited without oversampling inside the converter. The path from the mixer
+//!   to pin 15 is band-limited at 60 kHz (fourth-order Butterworth,
+//!   [`voice::MIX_BANDWIDTH_HZ`]), so the waveform's ultrasonic content does not
+//!   intermodulate in the filter cells into products above the model's Nyquist
+//!   frequency, which would fold into the audio band.
 //! * The filter is advanced with a stiffness-adaptive θ-method (trapezoidal where the
 //!   cell pole is below the sample rate, tending to backward Euler for the stiff
 //!   floating-capacitor cells of 2-pole mode) and Newton on the whole resonance loop,

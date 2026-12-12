@@ -142,6 +142,9 @@ pub struct MixerParams {
     pub bal_ft: f64,
     /// Pulse amplitude relative to the slope maximum, converters A and B.
     pub pulse_gain: [f64; 2],
+    /// Corner of the band limit of the path from the converters through the mixer to
+    /// pin 15 (fourth-order Butterworth), Hz; see [`MixBandLimit`].
+    pub bandwidth_hz: f64,
 }
 
 impl MixerParams {
@@ -161,7 +164,81 @@ impl MixerParams {
             bal_ft: d.signed_typ(0.03, 0.18),
             // ASSUMPTION: pulse and slope full-scale amplitudes equal (not specified).
             pulse_gain: [d.relative(1.0, 0.02, None), d.relative(1.0, 0.02, None)],
+            // Not drawn (no RNG draw, so every other component keeps its value).
+            bandwidth_hz: MIX_BANDWIDTH_HZ,
         }
+    }
+}
+
+/// Corner of the converter → mixer → pin 15 band limit, Hz (see [`MixBandLimit`]).
+///
+/// ASSUMPTION: no data sheet gives a bandwidth for this path. Between the timing
+/// capacitor and pin 15 the signal passes the waveshaper's folding stages, the
+/// four-level wave select, the current-mode balance VCA and the mix output buffer —
+/// lateral-PNP mirrors and feedback stages whose closed-loop bandwidths put such a
+/// path's −3 dB point in the 50–150 kHz range (the chips are specified for the audio
+/// band only). Passive parasitics alone do not reach it: pin 15's ≈ 10–20 pF (pad,
+/// ESD structure, trace, the 47 k's end) on the ≈ 730 Ω node is a pole above 10 MHz.
+/// The model lumps the stages into two second-order feedback sections with a maximally
+/// flat (Butterworth) fourth-order response at 60 kHz, the low end of that range
+/// (the lowest plausible corner keeps the most alias out): in the audio band it is
+/// flat to 4e-4 dB (20 kHz) with a group delay of 7 µs, and it keeps the 20–192 kHz
+/// content of the waveform's edges out of the filter cells' `tanh` pairs, whose
+/// intermodulation products above the 192 kHz Nyquist frequency of the model would
+/// otherwise fold into the audio band (−48 … −90 dBc at the filter output; −77 …
+/// −115 dBc with the band limit). A real chip has that content and its products, but
+/// they stay ultrasonic.
+pub const MIX_BANDWIDTH_HZ: f64 = 60e3;
+
+/// The band limit of the converter → mixer → pin 15 path: a fourth-order Butterworth
+/// low-pass at [`MixerParams::bandwidth_hz`], discretised by the bilinear transform
+/// prewarped at the corner (two transposed direct-form-II biquads; the transform's zero
+/// at the Nyquist frequency adds to the stop band).
+#[derive(Debug, Clone, Copy)]
+pub struct MixBandLimit {
+    /// Per section: b0, b1, b2, a1, a2.
+    c: [[f64; 5]; 2],
+    s: [[f64; 2]; 2],
+}
+
+impl MixBandLimit {
+    /// A band limit at corner `fc` for sample rate `fs`, at rest.
+    #[must_use]
+    pub fn new(fc: f64, fs: f64) -> Self {
+        // Pole-pair quality factors of the fourth-order Butterworth: 1/(2 cos(kπ/8)).
+        let q = [
+            0.5 / (std::f64::consts::PI / 8.0).cos(),
+            0.5 / (3.0 * std::f64::consts::PI / 8.0).cos(),
+        ];
+        let k = (std::f64::consts::PI * (fc / fs).min(0.49)).tan();
+        let c = q.map(|q| {
+            let n = 1.0 / (1.0 + k / q + k * k);
+            let b0 = k * k * n;
+            [
+                b0,
+                2.0 * b0,
+                b0,
+                2.0 * (k * k - 1.0) * n,
+                (1.0 - k / q + k * k) * n,
+            ]
+        });
+        Self {
+            c,
+            s: [[0.0; 2]; 2],
+        }
+    }
+
+    /// Filters one sample.
+    #[inline]
+    pub fn step(&mut self, x: f64) -> f64 {
+        let mut y = x;
+        for (c, s) in self.c.iter().zip(&mut self.s) {
+            let o = c[0].mul_add(y, s[0]);
+            s[0] = c[1].mul_add(y, (-c[3]).mul_add(o, s[1]));
+            s[1] = c[2].mul_add(y, -c[4] * o);
+            y = o;
+        }
+        y
     }
 }
 
@@ -218,7 +295,8 @@ pub struct VoiceOutput {
 pub struct Probes {
     /// Timing-capacitor voltage at the end of each sample, V.
     pub ct: Vec<f64>,
-    /// Normalised mixer output (band-limited), before the pin-15 network.
+    /// Normalised mixer output (the converter kernel's output), before the path's band
+    /// limit ([`MixBandLimit`]) and the pin-15 network.
     pub mix: Vec<f64>,
     /// Pin-15 voltage, V.
     pub pin15: Vec<f64>,
@@ -278,6 +356,7 @@ pub struct Voice {
     t_ambient: f64,
     t_chip: f64,
     conv_a: WaveConverter,
+    band_limit: MixBandLimit,
     filter: Filter,
     vca: Vca,
     out: OutputStage,
@@ -342,6 +421,7 @@ impl Voice {
         pins.set_temperature(t_chip);
         let mut v = Self {
             conv_a: WaveConverter::new(comp.converter_a, t_ambient),
+            band_limit: MixBandLimit::new(comp.mixer.bandwidth_hz, fs),
             filter: Filter::new(comp.filter, fs, t_chip, t_ambient, params.noise),
             vca: Vca::new(comp.vca, fs, t_chip, params.noise),
             out: OutputStage::new(comp.output, fs, t_ambient, noise_seed),
@@ -591,7 +671,9 @@ impl Voice {
             } else {
                 0.0
             };
-            let v15 = self.filter.pin15(mix, inputs.dac2.at(i), i_n15);
+            let v15 = self
+                .filter
+                .pin15(self.band_limit.step(mix), inputs.dac2.at(i), i_n15);
             let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
             let control = self.filter.control(
                 cv.frequency.at(i),
@@ -676,5 +758,43 @@ impl Voice {
             self.t_chip = new;
             self.apply_chip_temperature();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steady-state gain of the mixer path's band limit at `f`: the output's projection
+    /// on the input sine over the second half of a long run.
+    fn band_limit_gain(f: f64) -> f64 {
+        let fs = DEFAULT_SAMPLE_RATE;
+        let mut bl = MixBandLimit::new(MIX_BANDWIDTH_HZ, fs);
+        let n: u32 = 384_000;
+        let (mut c, mut s) = (0.0, 0.0);
+        for i in 0..n {
+            let ph = std::f64::consts::TAU * f * f64::from(i) / fs;
+            let y = bl.step(ph.sin());
+            if i >= n / 2 {
+                c += y * ph.cos();
+                s += y * ph.sin();
+            }
+        }
+        c.hypot(s) / (f64::from(n) / 4.0)
+    }
+
+    #[test]
+    fn mix_band_limit_is_flat_in_band_and_cuts_the_ultrasonic_range() {
+        let db = |g: f64| 20.0 * g.log10();
+        // Butterworth: −3 dB at the corner, flat in the audio band.
+        assert!(db(band_limit_gain(20e3)).abs() < 1e-3);
+        assert!((db(band_limit_gain(MIX_BANDWIDTH_HZ)) + 3.01).abs() < 0.05);
+        // The content whose intermodulation would fold: ≥ 35 dB down from 120 kHz on
+        // (the bilinear transform's zero at 192 kHz deepens the top of the range).
+        assert!(db(band_limit_gain(120e3)) < -35.0);
+        assert!(db(band_limit_gain(180e3)) < -100.0);
+        let mut bl = MixBandLimit::new(MIX_BANDWIDTH_HZ, DEFAULT_SAMPLE_RATE);
+        let dc = (0..10_000).map(|_| bl.step(1.0)).last().unwrap();
+        assert!((dc - 1.0).abs() < 1e-12, "DC gain {dc}");
     }
 }

@@ -199,6 +199,11 @@ fn reference_quiet_voice_run_is_bit_exact() {
 /// Re-recorded after the VCA output sign change: pin 26 sinks the signal current, so
 /// the I/V output (and ADC1) follow the filter-output pin instead of mirroring it (the
 /// polarity the oscillator calibration's comparator needs).
-const GOLDEN: u64 = 0x9f3b_7fdf_6ee2_7e78;
+///
+/// Re-recorded after the mixer path's band limit: a fourth-order Butterworth at 60 kHz
+/// between the converter kernel and pin 15 (`voice::MIX_BANDWIDTH_HZ`), which keeps the
+/// waveform's 20–192 kHz content out of the filter cells' intermodulation (the folded
+/// products were −48 … −90 dBc at the filter output).
+const GOLDEN: u64 = 0x9023_b50f_b54d_d074;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xac2c_206f_f92d_5a52;
+const GOLDEN_QUIET: u64 = 0xbe73_8576_5af2_3713;
