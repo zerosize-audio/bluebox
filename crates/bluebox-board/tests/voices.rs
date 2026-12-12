@@ -430,7 +430,35 @@ fn program1_note_with_analog_voices() {
     write_wav("program1_note60.wav", &wav);
 
     assert!(rms(&main[0][skip..]) > 0.01, "the note sounds on the left");
-    assert!(voice_f0[0].is_some(), "the left voice oscillates");
+    // Regression: DAC1 used to carry misaligned TDM slots (white noise at ~1.2 V rms)
+    // because the SPORT0 service routine never saw its frame boundary. The main output
+    // must be the voices, processed: periodic at one of the voices' fundamentals (the
+    // lower oscillator sets the fundamental of the mix) and smooth from sample to sample.
+    let main_f0 = yin(&main[0][skip..], fs, 20.0, 2000.0);
+    let Some(fm) = main_f0 else {
+        panic!("DAC1 left has no fundamental; voices {voice_f0:?}");
+    };
+    assert!(
+        voice_f0
+            .iter()
+            .flatten()
+            .any(|&fv| cents(fm, fv).abs() < 20.0),
+        "DAC1 left at {fm:.2} Hz, voices at {voice_f0:?}"
+    );
+    let x = &main[0][skip..];
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    let (num, den) = x.windows(2).fold((0.0, 0.0), |(n, d), w| {
+        (n + (w[0] - mean) * (w[1] - mean), d + (w[0] - mean).powi(2))
+    });
+    assert!(
+        num / den > 0.9,
+        "DAC1 is smooth, not noise (lag-1 {:.3})",
+        num / den
+    );
+    assert!(
+        voice_f0.iter().all(Option::is_some),
+        "both voices oscillate"
+    );
 }
 
 fn last_codes(b: &Machine) -> Vec<u16> {
@@ -447,6 +475,39 @@ fn last_codes(b: &Machine) -> Vec<u16> {
         .collect()
 }
 
+/// Program 1 with the key on. Its Key Off/Transpose (parameter 55) is 0, "key off": the
+/// PIC then sends zero key pitch and the oscillators ignore the note (it is a sequencer
+/// program). This sets it to 1 (key on, three octaves down, as most factory programs
+/// have it) and turns glide (64) and slop (69) off so the pitch settles at once.
+fn keyed_program1(prog: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut p = program_params(prog);
+    assert_eq!(p[55], 0, "program 1 is a key-off program");
+    p[55] = 1;
+    p[64] = 0;
+    p[69] = 0;
+    let mut dump = prog[..7].to_vec();
+    for chunk in p.chunks(7) {
+        let msbs = chunk
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (j, &x)| m | ((x >> 7) << j));
+        dump.push(msbs);
+        dump.extend(chunk.iter().map(|&x| x & 0x7F));
+    }
+    dump.push(0xF7);
+    (dump, p)
+}
+
+/// Oscillator `osc`'s frequency by the firmware's pitch law for a key-on program (DSP
+/// semitone index = freq + note + p55 − 37 with the master transpose at its centre; the
+/// index is a MIDI note number; fine tune adds `min(fine × 256 / 100, 255) − 128` in
+/// 1/256 semitone).
+fn firmware_hz(p: &[u8], osc: usize, note: u8) -> f64 {
+    let m = i32::from(p[4 * osc]) + i32::from(note) + i32::from(p[55]) - 37;
+    let fine = (i32::from(p[4 * osc + 1]) * 256 / 100).min(255) - 128;
+    midi_hz(f64::from(m), f64::from(fine) * 100.0 / 256.0)
+}
+
 #[test]
 #[ignore = "about 2 minutes of wall time: run with --release -- --ignored"]
 fn chromatic_run_c2_to_c6() {
@@ -457,7 +518,7 @@ fn chromatic_run_c2_to_c6() {
         eprintln!("firmware not available; skipped");
         return;
     };
-    let params = program_params(&prog);
+    let (prog, params) = keyed_program1(&prog);
     boot_program1(&mut b, &prog);
     let _ = b.take_audio();
     b.voices_mut().expect("connected").set_ct_capture(true);
@@ -476,8 +537,7 @@ fn chromatic_run_c2_to_c6() {
         let _ = b.voices_mut().expect("connected").take_ct();
         // Measure over the last 250 ms of the note.
         let keep = (0.25 * fs_a) as usize;
-        let m = f64::from(params[0]) + f64::from(note) - 60.0;
-        let want = midi_hz(m, f64::from(params[1]) - 50.0);
+        let want = firmware_hz(&params, 0, note);
         let fv = ct_period(&ct[ct.len().saturating_sub(keep)..], fs_a)
             .1
             .map(|p| 1.0 / p);
@@ -514,6 +574,13 @@ fn chromatic_run_c2_to_c6() {
     }
     eprintln!("worst voice error {worst:.2} cents");
     write_wav("program1_chromatic_c2_c6.wav", &wav);
+    for (note, want, ft, ..) in &report {
+        let ft = ft.unwrap_or_else(|| panic!("note {note}: timer 0 does not run"));
+        assert!(
+            cents(ft, *want).abs() < 1.0,
+            "note {note}: timer 0 at {ft:.3} Hz, the firmware's pitch law gives {want:.3} Hz"
+        );
+    }
     assert!(report.iter().filter(|r| r.3.is_some()).count() > 40);
 }
 

@@ -56,8 +56,11 @@ pub mod stat {
 /// Serial clocks from enable until frame syncs are honoured (HWR p9-8 "three SCK
 /// cycles").
 const WARMUP: u8 = 3;
-/// Core-mode buffer depth (data register + shift register, HWR p9-19).
+/// Core-mode RX buffer depth (data register + shift register, HWR p9-19).
 const CORE_DEPTH: usize = 2;
+/// Core-mode TX data register depth; the output shifter holds the second word (HWR
+/// p9-19 "a data register plus an output shift register").
+const TX_CORE_DEPTH: usize = 1;
 /// DMA FIFO depth (HWR "8-word DMA FIFOs").
 const DMA_DEPTH: usize = 8;
 
@@ -202,6 +205,12 @@ pub struct Sport {
     rovf: bool,
     tuvf: bool,
     tx_fifo: VecDeque<u16>,
+    /// Word loaded into the output shifter and waiting for its slot.
+    tx_next: Option<u16>,
+    /// The output shifter is sending a word.
+    tx_busy: bool,
+    /// The oldest TX buffer word was already there at the previous drive edge.
+    tx_ready: bool,
     rx_fifo: VecDeque<Option<u16>>,
     rx_last: u16,
     tx: Side,
@@ -242,6 +251,9 @@ impl Sport {
             rovf: false,
             tuvf: false,
             tx_fifo: VecDeque::new(),
+            tx_next: None,
+            tx_busy: false,
+            tx_ready: false,
             rx_fifo: VecDeque::new(),
             rx_last: 0,
             tx: Side::default(),
@@ -285,6 +297,10 @@ impl Sport {
         if dma { DMA_DEPTH } else { CORE_DEPTH }
     }
 
+    fn tx_depth(dma: bool) -> usize {
+        if dma { DMA_DEPTH } else { TX_CORE_DEPTH }
+    }
+
     /// STATR.
     #[must_use]
     pub fn statr(&self) -> u16 {
@@ -295,7 +311,7 @@ impl Sport {
         if self.rx_words() > 0 {
             v |= stat::RXS;
         }
-        if self.tx_fifo.len() >= Self::depth(self.dma_tx) {
+        if self.tx_fifo.len() >= Self::tx_depth(self.dma_tx) {
             v |= stat::TXS;
         }
         if self.tuvf {
@@ -372,6 +388,9 @@ impl Sport {
                 if was && !now {
                     self.tuvf = false;
                     self.tx_fifo.clear();
+                    self.tx_next = None;
+                    self.tx_busy = false;
+                    self.tx_ready = false;
                     self.tx.state = Xfer::Idle;
                     self.tx.in_frame = false;
                     self.dt_en = false;
@@ -446,7 +465,7 @@ impl Sport {
     fn push_tx(&mut self, v: u16) {
         let w = self.format_tx(v);
         // HWR p9-20: a write to a full TX buffer overwrites the newest word.
-        if self.tx_fifo.len() >= Self::depth(self.dma_tx) {
+        if self.tx_fifo.len() >= Self::tx_depth(self.dma_tx) {
             self.tx_fifo.pop_back();
         }
         self.tx_fifo.push_back(w);
@@ -711,12 +730,49 @@ impl Sport {
         self.dt = (self.tx.shift >> k) & 1 != 0;
     }
 
-    /// Loads the next word into the TX shifter; `None` when nothing is queued.
+    /// HWR p9-19: "when the TX buffer is loaded and a previous word has been
+    /// transmitted, the buffer contents are automatically loaded into the output
+    /// shifter", and the TX interrupt comes with that load. The shifter is free as soon
+    /// as its word is out, not only when the next word's slot starts: in multichannel
+    /// mode the word for the next active channel is loaded right after the previous
+    /// active channel, across inactive ones.
+    ///
+    // ASSUMPTION(HWR p9-19, p3-32): the load happens in the serial clock domain, on a
+    // TCLK drive edge, for a word that was already in the buffer at the previous drive
+    // edge. A word written into an empty buffer by the TX service routine is therefore
+    // loaded (and the next interrupt requested) after that routine has returned; the
+    // core cannot latch the interrupt while its routine runs.
+    fn tx_refill(&mut self) {
+        if !self.tx_busy
+            && self.tx_next.is_none()
+            && let Some(w) = self.tx_fifo.pop_front()
+        {
+            self.tx_next = Some(w);
+            self.tx_pulse = true;
+        }
+    }
+
+    /// The output shifter on a drive edge, before any word starts on it.
+    fn tx_shifter_edge(&mut self, drive: bool, n: u8) {
+        if !drive {
+            return;
+        }
+        // The last bit of the shifter's word has been driven for a whole clock.
+        if matches!(self.tx.state, Xfer::Run(b) if b + 1 >= n) {
+            self.tx_busy = false;
+        }
+        if self.tx_ready {
+            self.tx_refill();
+        }
+        self.tx_ready = !self.tx_fifo.is_empty();
+    }
+
+    /// Starts sending the word in the output shifter; `false` on underflow.
     fn tx_load(&mut self) -> bool {
-        if let Some(w) = self.tx_fifo.pop_front() {
+        self.tx_busy = true;
+        if let Some(w) = self.tx_next.take() {
             self.tx.shift = w;
             self.tx.last = w;
-            self.tx_pulse = true;
             true
         } else {
             // ASSUMPTION(HWR p9-15 "transmitting old data twice"): on underflow the shifter
@@ -738,7 +794,10 @@ impl Sport {
                 self.tx_drive_bit(0);
             } else {
                 if in_win && self.dma_tx && self.mcmc2 & (1 << 2) == 0 {
-                    self.tx_fifo.pop_front();
+                    // Unpacked DMA: this channel's buffer word is dropped.
+                    if self.tx_next.take().is_none() {
+                        self.tx_fifo.pop_front();
+                    }
                 }
                 self.dt_en = false;
                 self.tfs_valid = false;
@@ -754,6 +813,7 @@ impl Sport {
     #[allow(clippy::fn_params_excessive_bools)]
     fn tx_step(&mut self, drive: bool, sample: bool, tfs: bool, rfs: bool) {
         let n = Self::slen(self.tcr);
+        self.tx_shifter_edge(drive, n);
         if self.mcm() {
             // Multichannel: RFS is the frame reference, seen as soon as it rises
             // (late framing, HWR p9-35).

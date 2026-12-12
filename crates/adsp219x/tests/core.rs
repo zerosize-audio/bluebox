@@ -322,6 +322,29 @@ fn counted_loop(n: u16, len: u16) -> (u16, u64) {
     (c.reg(AR), end - start)
 }
 
+/// A lone CALL as the loop-end instruction: the loop test runs at the CALL and the RTS
+/// returns into the loop until it ends. The DSP OS builds tables this way.
+#[test]
+fn call_at_loop_end_keeps_looping() {
+    let mut c = load(&[
+        (
+            0,
+            &[
+                imm(AY0, 1),
+                imm(CNTR, 5),
+                do_until(1, CE),
+                call(7, false),
+                NOP,
+            ],
+        ),
+        (10, &[inc_ar(TRUE), ret(false, TRUE, false)]),
+    ]);
+    run_to(&mut c, &mut NullBus, 4, 1_000);
+    assert_eq!(c.reg(AR), 5, "five passes through the called routine");
+    assert!(c.loop_stack().is_empty(), "loop popped when it ends");
+    assert!(c.pc_stack().is_empty(), "every CALL returned");
+}
+
 #[test]
 fn do_until_ce_runs_cntr_passes_with_zero_overhead() {
     // Body ≥ 5 instructions: no short-loop penalty (HWR Table 3-9).

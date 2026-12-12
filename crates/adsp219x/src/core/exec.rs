@@ -141,10 +141,15 @@ impl Core {
 
     /// Sequential flow with the loop-end test (ISR p7-10, HWR p3-20).
     fn advance(&mut self, pc: u32, words: u32, now: u64) {
+        self.pc = self.sequential_next(pc, words, now);
+    }
+
+    /// The address sequential flow reaches after the instruction at `pc`, running the
+    /// loop-end test (count decrement, loop pop) when `pc` ends the innermost loop.
+    fn sequential_next(&mut self, pc: u32, words: u32, now: u64) -> u32 {
         let seq = (pc + words) & 0xFF_FFFF;
         if self.loop_end.wrapping_sub(pc) >= words {
-            self.pc = seq;
-            return;
+            return seq;
         }
         let k = self.loop_sp - 1;
         let top = self.loops[k];
@@ -164,7 +169,6 @@ impl Core {
             t => !self.cond_no_bus(Cond(t)),
         };
         if again {
-            self.pc = top.begin;
             if top.short_setup {
                 // ASSUMPTION(HWR Table 3-9 note 3): a loop shorter than the pipeline
                 // pays 4 refill cycles once, uninterruptible (open question 9).
@@ -172,9 +176,10 @@ impl Core {
                 self.bubbles += SHORT_LOOP_BUBBLES;
                 self.irq_ok_at = now + 2 + u64::from(SHORT_LOOP_BUBBLES);
             }
+            top.begin
         } else {
             self.loop_pop();
-            self.pc = seq;
+            seq
         }
     }
 
@@ -704,7 +709,8 @@ impl Core {
             Instr::LongBranch { addr, cond, call } => {
                 if self.cond(cond, bus) {
                     if call {
-                        self.pc_push((pc + 2) & 0xFF_FFFF);
+                        let ret = self.sequential_next(pc, 2, self.cycle);
+                        self.pc_push(ret);
                     }
                     return Flow::Jump {
                         target: addr,
@@ -738,7 +744,18 @@ impl Core {
             return if delayed { Flow::Slots } else { Flow::Next };
         }
         if call {
-            self.pc_push((pc + if delayed { 3 } else { 1 }) & 0xFF_FFFF);
+            // ASSUMPTION(open question 8): a non-delayed CALL in the loop-end slot runs
+            // the loop test and pushes its outcome (the loop begin while the loop repeats,
+            // n+1 once it ends), so the RTS continues the loop. The manuals forbid this
+            // placement, but the DSP OS relies on it: its table setup loops are a
+            // lone CALL, and a branch overriding the loop test leaves them one pass long
+            // with stale loop-stack entries.
+            let ret = if delayed {
+                (pc + 3) & 0xFF_FFFF
+            } else {
+                self.sequential_next(pc, 1, self.cycle)
+            };
+            self.pc_push(ret);
         }
         Flow::Jump { target, delayed }
     }
