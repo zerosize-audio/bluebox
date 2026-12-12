@@ -27,12 +27,11 @@
 //!   the tables' domain (off-grid pulse widths, range edges, large current steps before
 //!   the transistor lets go, a pulse-width threshold in the slow part of the waveform)
 //!   are integrated directly with the same Radau IIA solver at 1e-13 V per step.
-//! * The waveform leaves this block as exact per-sample moments (∫w dt and ∫t·w dt)
-//!   rather than point samples: split at every breakpoint, shaper corner and event,
-//!   linear pieces of the shaper integrated exactly, the rounded corners by
-//!   Gauss–Legendre. The voice turns the moments into a triangular-kernel (linear
-//!   B-spline) average, which band-limits the reset discontinuity with a sinc²
-//!   response.
+//! * The waveform leaves this block as exact per-sample moments (∫w dt, ∫t·w dt and
+//!   ∫t²·w dt) rather than point samples: split at every breakpoint, shaper corner and
+//!   event, linear pieces of the shaper integrated exactly, the rounded corners by
+//!   Gauss–Legendre. The voice turns the moments into a quadratic B-spline average over
+//!   three samples, which band-limits the reset discontinuity with a sinc³ response.
 
 use std::sync::Arc;
 
@@ -213,20 +212,35 @@ pub enum ConverterEvent {
 /// Per-sample moments of the converter outputs, relative to the sample start.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Moments {
-    /// ∫ s dt and ∫ (t − t₀) s dt of the normalised sloped waveform.
-    pub slope: [f64; 2],
+    /// ∫ s dt, ∫ (t − t₀) s dt and ∫ (t − t₀)² s dt of the normalised sloped waveform.
+    pub slope: [f64; 3],
     /// Same for the pulse (0/1).
-    pub pulse: [f64; 2],
+    pub pulse: [f64; 3],
 }
 
 impl Moments {
     fn add_const(&mut self, level_s: f64, level_p: f64, a: f64, b: f64) {
-        let (dt, dm) = (b - a, 0.5 * (b * b - a * a));
+        let (dt, dm, dq) = (b - a, 0.5 * (b * b - a * a), cube_span(a, b));
         self.slope[0] += level_s * dt;
         self.slope[1] += level_s * dm;
+        self.slope[2] += level_s * dq;
         self.pulse[0] += level_p * dt;
         self.pulse[1] += level_p * dm;
+        self.pulse[2] += level_p * dq;
     }
+
+    /// Adds a pulse that is high on `[a, b]`.
+    fn add_pulse(&mut self, a: f64, b: f64) {
+        self.pulse[0] += b - a;
+        self.pulse[1] += 0.5 * (b * b - a * a);
+        self.pulse[2] += cube_span(a, b);
+    }
+}
+
+/// `(b³ − a³)/3 = ∫ₐᵇ t² dt`.
+#[inline]
+pub(crate) fn cube_span(a: f64, b: f64) -> f64 {
+    (b - a) * b.mul_add(b, a.mul_add(a, a * b)) / 3.0
 }
 
 /// How the converter integrates a reset.
@@ -657,13 +671,17 @@ impl WaveConverter {
                     Next::Direct(a)
                 } else {
                     if end > a {
+                        // The plan's moments are about the rising edge; shift them to
+                        // the sample start (t = τ + t_rise).
                         let (ta, tb) = (a - t_rise, end - t_rise);
-                        let (s0, s1) = plan.slope(&self.shaper, ta, tb);
+                        let (s0, s1, s2) = plan.slope(&self.shaper, ta, tb);
                         m.slope[0] += s0;
                         m.slope[1] += t_rise.mul_add(s0, s1);
-                        let (p0, p1) = plan.pulse(v_pw, ta, tb);
+                        m.slope[2] += t_rise.mul_add(t_rise.mul_add(s0, 2.0 * s1), s2);
+                        let (p0, p1, p2) = plan.pulse(v_pw, ta, tb);
                         m.pulse[0] += p0;
                         m.pulse[1] += t_rise.mul_add(p0, p1);
+                        m.pulse[2] += t_rise.mul_add(t_rise.mul_add(p0, 2.0 * p1), p2);
                     }
                     if r.t_fall.is_some() && end >= th {
                         let vh = plan.v_handoff(th - T_HOLD - t_rise);
@@ -791,20 +809,23 @@ impl WaveConverter {
         let r = 0.5 * (b - a);
         let mut sb = 0.0;
         let mut sm = 0.0;
+        let mut sq = 0.0;
         // The middle node sits exactly on `c` (r·0 + c), whose voltage the pulse also
-        // needs.
+        // needs. Three nodes integrate s·t² exactly where s is linear or quadratic in t.
         let v_mid = v_at(c);
         for (x, w) in [(-X, 5.0 / 9.0), (0.0, 8.0 / 9.0), (X, 5.0 / 9.0)] {
             let t = r.mul_add(x, c);
             let s = self.shaper.eval(if x == 0.0 { v_mid } else { v_at(t) });
             sb += w * s;
             sm += w * s * t;
+            sq += w * s * t * t;
         }
         m.slope[0] += r * sb;
         m.slope[1] += r * sm;
-        let p = f64::from(u8::from(v_mid < v_pw));
-        m.pulse[0] += p * (b - a);
-        m.pulse[1] += p * 0.5 * (b * b - a * a);
+        m.slope[2] += r * sq;
+        if v_mid < v_pw {
+            m.add_pulse(a, b);
+        }
     }
 
     /// Sub-stepped trapezoidal free run (only near the current source's compliance,
@@ -871,16 +892,16 @@ fn trap_moments(sh: &Shaper, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &
     let dt = t1 - t0;
     m.slope[0] += 0.5 * dt * (s0 + s1);
     m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
+    m.slope[2] += 0.5 * dt * (s0 * t0 * t0 + s1 * t1 * t1);
     let (p0, p1) = (v0 < v_pw, v1 < v_pw);
     if p0 == p1 {
-        let p = f64::from(u8::from(p0));
-        m.pulse[0] += p * dt;
-        m.pulse[1] += p * 0.5 * (t1 * t1 - t0 * t0);
+        if p0 {
+            m.add_pulse(t0, t1);
+        }
     } else {
         let tc = t0 + dt * ((v_pw - v0) / (v1 - v0)).clamp(0.0, 1.0);
         let (ta, tb) = if p0 { (t0, tc) } else { (tc, t1) };
-        m.pulse[0] += tb - ta;
-        m.pulse[1] += 0.5 * (tb * tb - ta * ta);
+        m.add_pulse(ta, tb);
     }
 }
 
@@ -912,15 +933,17 @@ fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
     for &b in cuts.iter().chain(std::iter::once(&t1)) {
         if b > a {
             let (c, r) = (0.5 * (a + b), 0.5 * (b - a));
-            let (mut sb, mut sm) = (0.0, 0.0);
+            let (mut sb, mut sm, mut sq) = (0.0, 0.0, 0.0);
             for (x, w) in GAUSS5 {
                 let t = r.mul_add(x, c);
                 let y = sh.eval(s.v_at(t));
                 sb += w * y;
                 sm += w * y * t;
+                sq += w * y * t * t;
             }
             m.slope[0] += r * sb;
             m.slope[1] += r * sm;
+            m.slope[2] += r * sq;
         }
         a = b;
     }
@@ -930,16 +953,14 @@ fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
         if (vs[k + 1] < v_pw) != below {
             let tc = bisect_level(s, v_pw, ts[k], ts[k + 1]);
             if below {
-                m.pulse[0] += tc - a;
-                m.pulse[1] += 0.5 * (tc * tc - a * a);
+                m.add_pulse(a, tc);
             }
             a = tc;
             below = !below;
         }
     }
     if below {
-        m.pulse[0] += t1 - a;
-        m.pulse[1] += 0.5 * (t1 * t1 - a * a);
+        m.add_pulse(a, t1);
     }
 }
 

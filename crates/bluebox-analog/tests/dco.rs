@@ -260,7 +260,7 @@ fn reset_time_is_resolved_below_one_sample() {
 #[test]
 fn saw_aliasing_is_suppressed() {
     // 3.1 kHz saw in the high range: alias products in the audio band are far below the
-    // fundamental thanks to the moment-based (linear B-spline) output kernel.
+    // fundamental thanks to the moment-based (quadratic B-spline) output kernel.
     let f = 3_100.0;
     let mut v = quiet_voice(4, Tolerances::nominal());
     let c = v.components().converter_a;
