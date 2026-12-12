@@ -386,6 +386,7 @@ pub struct VoiceLink {
     capture: Option<Vec<[f64; 2]>>,
     probes: Option<Box<[Probes; 2]>>,
     ct: [Vec<f64>; 2],
+    stages: Option<Box<[Probes; 2]>>,
     /// Comparator edges produced so far.
     pub comparator_edges: u64,
 }
@@ -452,6 +453,7 @@ impl VoiceLink {
             capture: None,
             probes: None,
             ct: Default::default(),
+            stages: None,
             comparator_edges: 0,
         }
     }
@@ -534,6 +536,23 @@ impl VoiceLink {
     /// Takes the recorded timing-capacitor voltages `[left, right]`.
     pub fn take_ct(&mut self) -> [Vec<f64>; 2] {
         std::mem::take(&mut self.ct)
+    }
+
+    /// Starts or stops recording every internal signal of both voices (mixer, pin 15,
+    /// filter output, VCA, I/V, ADC1 and the control pins) at the analog rate.
+    pub fn set_stage_capture(&mut self, on: bool) {
+        if on && self.probes.is_none() {
+            self.probes = Some(Box::default());
+        }
+        self.stages = on.then(Box::default);
+    }
+
+    /// Takes the recorded internal signals `[left, right]`.
+    pub fn take_stages(&mut self) -> [Probes; 2] {
+        self.stages
+            .as_deref_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     // ---- inputs ------------------------------------------------------------------
@@ -669,6 +688,11 @@ impl VoiceLink {
         if let Some(p) = &self.probes {
             for (ct, p) in self.ct.iter_mut().zip(p.iter()) {
                 ct.extend_from_slice(&p.ct);
+            }
+            if let Some(st) = &mut self.stages {
+                for (s, p) in st.iter_mut().zip(p.iter()) {
+                    s.extend_from(p);
+                }
             }
         }
 

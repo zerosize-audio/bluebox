@@ -16,10 +16,14 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use bluebox_board::{AudioFrame, BoardParams, Machine, Time, VoiceLinkParams};
+
+/// AD1836 ADC full scale: 2.18 V rms differential, i.e. ±3.08 V.
+const ADC_FULL_SCALE_PEAK: f64 = 2.18 * std::f64::consts::SQRT_2;
 
 // ---- set-up ------------------------------------------------------------------------
 
@@ -286,6 +290,7 @@ fn program1_note_with_analog_voices() {
     let _ = b.take_audio();
     b.voices_mut().expect("connected").set_capture(true);
     b.voices_mut().expect("connected").set_ct_capture(true);
+    b.voices_mut().expect("connected").set_stage_capture(true);
     let cv_before: Vec<u16> = last_codes(&b);
     let idle_from = t_boot - Time::from_ms(300.0);
     let idle_codes: Vec<usize> = (0..2)
@@ -316,6 +321,8 @@ fn program1_note_with_analog_voices() {
     let held = b.take_audio();
     let capture = b.voices_mut().expect("connected").take_capture();
     let ct = b.voices_mut().expect("connected").take_ct();
+    let stages = b.voices_mut().expect("connected").take_stages();
+    b.voices_mut().expect("connected").set_stage_capture(false);
     run_watching_tmr2(&mut b, t_off + Time::from_ms(500.0), &mut seen);
     let release = b.take_audio();
     let emulated = b.now().as_secs();
@@ -357,6 +364,47 @@ fn program1_note_with_analog_voices() {
             rms(&x),
             x.iter().fold(0.0f64, |m, v| m.max(v.abs()))
         );
+    }
+    // Every stage of both voices (DC and AC separately).
+    let mut adc1_level = [(0.0, 0.0); 2];
+    for (c, name) in [(0, "left"), (1, "right")] {
+        let p = &stages[c];
+        eprintln!("{name} voice stages (held note, after 100 ms):");
+        let show = |label: &str, x: &[f64], scale: f64, unit: &str| {
+            let x = &x[skip_a.min(x.len())..];
+            let n = x.len().max(1) as f64;
+            let dc = x.iter().sum::<f64>() / n;
+            let ac = (x.iter().map(|v| (v - dc).powi(2)).sum::<f64>() / n).sqrt();
+            let (lo, hi) = x
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| {
+                    (a.min(v), b.max(v))
+                });
+            eprintln!(
+                "  {label:<22} DC {:+9.3} AC {:8.3} rms  range {:+9.3} .. {:+9.3} {unit}",
+                dc * scale,
+                ac * scale,
+                lo * scale,
+                hi * scale
+            );
+        };
+        show("mix (normalised)", &p.mix, 1.0, "");
+        show("DAC2 filter out", &p.dac2, 1.0, "V");
+        show("pin 15", &p.pin15, 1.0, "V");
+        show("filter out (pin 23)", &p.vcf_out, 1.0, "V");
+        show("gain-set input current", &p.vca_in, 1e6, "uA");
+        show("VCA output current", &p.vca_out, 1e6, "uA");
+        show("I/V output", &p.iv_out, 1.0, "V");
+        show("ADC1 (differential)", &p.adc1, 1.0, "V");
+        for (j, label) in ["balance CV", "frequency CV", "resonance CV", "gain CV"]
+            .iter()
+            .enumerate()
+        {
+            let x: Vec<f64> = p.cv.iter().map(|v| v[j]).collect();
+            show(label, &x, 1.0, "V");
+        }
+        let x = &p.adc1[skip_a.min(p.adc1.len())..];
+        adc1_level[c] = (rms(x), x.iter().fold(0.0f64, |m, v| m.max(v.abs())));
     }
     // DSP timer periods during the note.
     let from = t_on + Time::from_ms(100.0);
@@ -459,6 +507,36 @@ fn program1_note_with_analog_voices() {
         voice_f0.iter().all(Option::is_some),
         "both voices oscillate"
     );
+
+    // Regression: with unity current gain in the VCA the right voice drove ADC1 to
+    // ±5.4 V (3.2 V rms) against the codec's ±3.08 V. Both voices must stay inside the
+    // codec's range, as the real instrument's ADC1 clip LED says they do.
+    for (c, (r, pk)) in adc1_level.iter().enumerate() {
+        assert!(
+            *pk < ADC_FULL_SCALE_PEAK && *r < 2.18,
+            "voice {c} overloads ADC1: {r:.3} V rms, {pk:.3} V peak"
+        );
+    }
+    // The voices may differ only as much as the firmware's CVs make them differ. The
+    // gain CVs are equal, so the oscillator levels differ by the balance CVs alone
+    // (osc 1 level 39 → −0.99 V, osc 2 level 99 → +2.0 V): the chip's balance law
+    // (80 dB at ±2 V, exponential between) puts converter A ≈ 40 dB lower on the left.
+    // The left voice also carries the DSP's DAC2 signal, which does not depend on the
+    // balance, so the measured gap may be smaller but not larger than that, plus 3 dB
+    // for the filter (different cutoff CVs) and tolerances. With equal balance CVs the
+    // bound is the 10 dB of the specification.
+    let v = b.voices().expect("connected");
+    let share = |s| {
+        let x = v.pin_voltage(s, 3) * 10_000f64.ln() / 2.0;
+        1.0 / (1.0 + (-x).exp())
+    };
+    let cv_gap = (20.0 * (share(1) / share(0)).log10()).abs().max(10.0);
+    let gap = (20.0 * (adc1_level[1].0 / adc1_level[0].0).log10()).abs();
+    eprintln!("ADC1 level gap {gap:.1} dB; the balance CVs allow {cv_gap:.1} dB");
+    assert!(
+        gap < cv_gap + 3.0,
+        "ADC1 gap {gap:.1} dB, CVs allow {cv_gap:.1} dB"
+    );
 }
 
 fn last_codes(b: &Machine) -> Vec<u16> {
@@ -485,17 +563,7 @@ fn keyed_program1(prog: &[u8]) -> (Vec<u8>, Vec<u8>) {
     p[55] = 1;
     p[64] = 0;
     p[69] = 0;
-    let mut dump = prog[..7].to_vec();
-    for chunk in p.chunks(7) {
-        let msbs = chunk
-            .iter()
-            .enumerate()
-            .fold(0u8, |m, (j, &x)| m | ((x >> 7) << j));
-        dump.push(msbs);
-        dump.extend(chunk.iter().map(|&x| x & 0x7F));
-    }
-    dump.push(0xF7);
-    (dump, p)
+    (dump_with(prog, &p), p)
 }
 
 /// Oscillator `osc`'s frequency by the firmware's pitch law for a key-on program (DSP
@@ -628,4 +696,110 @@ fn analog_results_do_not_depend_on_the_scheduler_quantum() {
     );
     assert!(a.2 > 400_000, "the voices ran");
     assert!(a == b, "the quantum and block size changed the result");
+}
+
+/// The program dump `prog` with its parameters replaced by `p`.
+fn dump_with(prog: &[u8], p: &[u8]) -> Vec<u8> {
+    let mut dump = prog[..7].to_vec();
+    for chunk in p.chunks(7) {
+        let msbs = chunk
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (j, &x)| m | ((x >> 7) << j));
+        dump.push(msbs);
+        dump.extend(chunk.iter().map(|&x| x & 0x7F));
+    }
+    dump.push(0xF7);
+    dump
+}
+
+/// Factory program `k` (0-based, bank 1 first) as a program dump message.
+fn factory_program(k: usize) -> Option<Vec<u8>> {
+    let syx = bluebox_os::locate::read_private(bluebox_board::files::PROGRAMS_SYX)?;
+    syx.split_inclusive(|&x| x == 0xF7)
+        .nth(k)
+        .map(<[u8]>::to_vec)
+}
+
+/// Level survey: factory programs (bank 1 programs 1–8, or the 1-based list in
+/// `BLUEBOX_PROGRAMS`), note 60 held for 1 s, as stored or with the key on
+/// (`BLUEBOX_KEYED=1`: parameter 55 = 1, glide and slop off). Prints each voice's ADC1
+/// input level and peak and the main output level, and fails if a voice overloads the
+/// codec's ADC1.
+#[test]
+#[ignore = "about 4 minutes of wall time: run with --release -- --ignored"]
+fn factory_program_levels() {
+    let list: Vec<usize> = std::env::var("BLUEBOX_PROGRAMS").map_or_else(
+        |_| (0..8).collect(),
+        |s| {
+            s.split(',')
+                .map(|x| x.trim().parse::<usize>().expect("program number") - 1)
+                .collect()
+        },
+    );
+    let keyed = std::env::var("BLUEBOX_KEYED").is_ok_and(|v| v == "1");
+    let mut clipped = Vec::new();
+    for k in list {
+        let (Some(mut b), Some(stored)) = (
+            voiced(BoardParams::default(), VoiceLinkParams::default()),
+            factory_program(k),
+        ) else {
+            eprintln!("firmware not available; skipped");
+            return;
+        };
+        let mut p = program_params(&stored);
+        if keyed {
+            p[55] = 1;
+            p[64] = 0;
+            p[69] = 0;
+        }
+        let prog = dump_with(&stored, &p);
+        boot_program1(&mut b, &prog);
+        let _ = b.take_audio();
+        b.voices_mut().expect("connected").set_capture(true);
+        let t_on = b.midi_send(&[0x90, 60, 100]);
+        b.run_until(t_on + Time::from_secs(1.0));
+        let held = b.take_audio();
+        let capture = b.voices_mut().expect("connected").take_capture();
+        let skip = (0.1 * b.voices().expect("connected").sample_rate()) as usize;
+        let main = main_48k(&held);
+        let mut line = format!(
+            "program {:3}{}: osc levels {:3}/{:3}",
+            k + 1,
+            if keyed { " keyed" } else { "" },
+            p[3],
+            p[7]
+        );
+        for c in 0..2 {
+            let x: Vec<f64> = capture[skip..].iter().map(|s| s[c]).collect();
+            let pk = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let d = &main[c][4800.min(main[c].len())..];
+            let clip = pk >= ADC_FULL_SCALE_PEAK;
+            if clip {
+                clipped.push((k + 1, c));
+            }
+            let _ = write!(
+                line,
+                " | {} ADC1 {:.3} V rms, {:.3} V pk ({:+.1} dBFS){} DAC1 {:.3} V rms",
+                ["L", "R"][c],
+                rms(&x),
+                pk,
+                20.0 * (pk / ADC_FULL_SCALE_PEAK).log10(),
+                if clip { " CLIP" } else { "" },
+                rms(d),
+            );
+        }
+        let v = b.voices().expect("connected");
+        let pins = |s| {
+            (0..8u8)
+                .map(|ch| format!("{:+.2}", v.pin_voltage(s, ch)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        eprintln!("{line}\n    pins L [{}] R [{}]", pins(0), pins(1));
+    }
+    assert!(
+        clipped.is_empty(),
+        "ADC1 overload (program, voice): {clipped:?}"
+    );
 }

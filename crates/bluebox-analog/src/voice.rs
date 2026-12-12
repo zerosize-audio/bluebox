@@ -221,6 +221,16 @@ pub struct Probes {
     pub vcf_out: Vec<f64>,
     /// VCA output current (pin 26), A.
     pub vca_out: Vec<f64>,
+    /// DAC2 reconstruction-filter output driving the 47 k into pin 15, V.
+    pub dac2: Vec<f64>,
+    /// Signal current into the gain-set input (after the coupling capacitor), A.
+    pub vca_in: Vec<f64>,
+    /// I/V converter output, V.
+    pub iv_out: Vec<f64>,
+    /// Differential ADC1 input, V.
+    pub adc1: Vec<f64>,
+    /// Control pins (balance, frequency, resonance, gain) as the chip saw them, V.
+    pub cv: Vec<[f64; 4]>,
 }
 
 impl Probes {
@@ -230,6 +240,25 @@ impl Probes {
         self.pin15.clear();
         self.vcf_out.clear();
         self.vca_out.clear();
+        self.dac2.clear();
+        self.vca_in.clear();
+        self.iv_out.clear();
+        self.adc1.clear();
+        self.cv.clear();
+    }
+
+    /// Appends `other`'s samples to `self`.
+    pub fn extend_from(&mut self, other: &Self) {
+        self.ct.extend_from_slice(&other.ct);
+        self.mix.extend_from_slice(&other.mix);
+        self.pin15.extend_from_slice(&other.pin15);
+        self.vcf_out.extend_from_slice(&other.vcf_out);
+        self.vca_out.extend_from_slice(&other.vca_out);
+        self.dac2.extend_from_slice(&other.dac2);
+        self.vca_in.extend_from_slice(&other.vca_in);
+        self.iv_out.extend_from_slice(&other.iv_out);
+        self.adc1.extend_from_slice(&other.adc1);
+        self.cv.extend_from_slice(&other.cv);
     }
 }
 
@@ -551,6 +580,11 @@ impl Voice {
                 p.pin15.push(v15);
                 p.vcf_out.push(vcf);
                 p.vca_out.push(vo.left);
+                p.dac2.push(inputs.dac2.at(i));
+                p.vca_in.push(vo.input);
+                p.iv_out.push(o.v_iv);
+                p.adc1.push(o.adc_diff);
+                p.cv.push([v_bal, v_freq, v_res, v_gain]);
             }
         }
         // Edges past the block end belong to the next block.

@@ -1,0 +1,325 @@
+//! Renders a factory program playing a monophonic phrase to a WAV file (48 kHz, 24-bit
+//! stereo: the DAC1 main outputs), with the analog voice board connected.
+//!
+//! ```text
+//! cargo run --release -p bluebox-board --example render -- \
+//!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
+//! ```
+//!
+//! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
+//!   factory program file (1–512).
+//! * `<phrase>`: comma-separated `note:ms` steps (MIDI note number and step length in
+//!   milliseconds; the key is held for 90 % of the step), `-:ms` for a rest, e.g.
+//!   `48:400,55:400,-:200,60:800`.
+//! * `--tail`: seconds rendered after the last note-off (default 2).
+//! * `--no-voices`: leaves the analog voice board disconnected (for timing comparisons).
+//!
+//! The firmware and the factory programs come from the private directory
+//! (`BLUEBOX_OS_DIR`). The output file must lie outside the repository.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use bluebox_board::{AudioFrame, BoardParams, Machine, Time, VoiceLinkParams, files};
+
+/// AD1836 ADC full scale: 2.18 V rms differential.
+const ADC_FULL_SCALE_PEAK: f64 = 2.18 * std::f64::consts::SQRT_2;
+/// AD1836 DAC full scale: 2.0 V rms differential.
+const DAC_FULL_SCALE_PEAK: f64 = 2.0 * std::f64::consts::SQRT_2;
+
+struct Args {
+    program: usize,
+    phrase: Vec<(Option<u8>, f64)>,
+    out: PathBuf,
+    tail: f64,
+    voices: bool,
+    velocity: u8,
+}
+
+fn usage() -> String {
+    "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
+     [--velocity <1-127>]"
+        .to_owned()
+}
+
+fn parse_program(s: &str) -> Result<usize, String> {
+    let bad = || format!("bad program {s:?}");
+    if let Some((b, n)) = s.split_once('-') {
+        let b: usize = b.parse().map_err(|_| bad())?;
+        let n: usize = n.parse().map_err(|_| bad())?;
+        if !(1..=4).contains(&b) || !(1..=128).contains(&n) {
+            return Err(bad());
+        }
+        Ok((b - 1) * 128 + n - 1)
+    } else {
+        let k: usize = s.parse().map_err(|_| bad())?;
+        if !(1..=512).contains(&k) {
+            return Err(bad());
+        }
+        Ok(k - 1)
+    }
+}
+
+fn parse_phrase(s: &str) -> Result<Vec<(Option<u8>, f64)>, String> {
+    s.split(',')
+        .map(|step| {
+            let (n, ms) = step
+                .trim()
+                .split_once(':')
+                .ok_or_else(|| format!("bad step {step:?}"))?;
+            let ms: f64 = ms.parse().map_err(|_| format!("bad length in {step:?}"))?;
+            let note = if n == "-" {
+                None
+            } else {
+                Some(
+                    n.parse::<u8>()
+                        .ok()
+                        .filter(|&n| n < 128)
+                        .ok_or_else(|| format!("bad note in {step:?}"))?,
+                )
+            };
+            Ok((note, ms / 1e3))
+        })
+        .collect()
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut pos = Vec::new();
+    let mut tail = 2.0;
+    let mut voices = true;
+    let mut velocity = 100;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--tail" => {
+                tail = it.next().and_then(|v| v.parse().ok()).ok_or_else(usage)?;
+            }
+            "--velocity" => {
+                velocity = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| (1..128).contains(v))
+                    .ok_or_else(usage)?;
+            }
+            "--no-voices" => voices = false,
+            _ => pos.push(a),
+        }
+    }
+    let [program, phrase, out] = <[String; 3]>::try_from(pos).map_err(|_| usage())?;
+    Ok(Args {
+        program: parse_program(&program)?,
+        phrase: parse_phrase(&phrase)?,
+        out: PathBuf::from(out),
+        tail,
+        voices,
+        velocity,
+    })
+}
+
+/// Refuses output paths inside the repository (no audio derived from the firmware may
+/// end up in it).
+fn check_outside_repo(out: &Path) -> Result<(), String> {
+    let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    if dir.starts_with(&repo) {
+        return Err(format!(
+            "{} is inside the repository; write the WAV elsewhere",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_wav(path: &Path, ch: &[Vec<f64>; 2]) -> std::io::Result<()> {
+    let n = ch[0].len().min(ch[1].len());
+    let data_len = u32::try_from(n * 6).expect("fits a WAV");
+    let mut out = Vec::with_capacity(44 + n * 6);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&48_000u32.to_le_bytes());
+    out.extend_from_slice(&(48_000u32 * 6).to_le_bytes());
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..n {
+        for c in ch {
+            // Digital full scale of the DAC = full scale of the file.
+            #[allow(clippy::cast_possible_truncation)]
+            let s = (c[i] / DAC_FULL_SCALE_PEAK * 8_388_607.0)
+                .round()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32;
+            out.extend_from_slice(&s.to_le_bytes()[..3]);
+        }
+    }
+    std::fs::write(path, out)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn rms(x: &[f64]) -> f64 {
+    (x.iter().map(|v| v * v).sum::<f64>() / x.len().max(1) as f64).sqrt()
+}
+
+fn peak(x: &[f64]) -> f64 {
+    x.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+}
+
+fn db(x: f64, fs: f64) -> f64 {
+    20.0 * (x / fs).log10()
+}
+
+/// Factory program `k` (0-based) as a program dump message.
+fn factory_program(k: usize) -> Option<Vec<u8>> {
+    let syx = bluebox_os::locate::read_private(files::PROGRAMS_SYX)?;
+    syx.split_inclusive(|&x| x == 0xF7)
+        .nth(k)
+        .map(<[u8]>::to_vec)
+}
+
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn run(a: &Args) -> Result<(), String> {
+    check_outside_repo(&a.out)?;
+    let dump = factory_program(a.program).ok_or("factory programs not available")?;
+    let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
+    let mut b = Machine::from_private(BoardParams::default())
+        .map_err(|e| e.to_string())?
+        .ok_or("firmware not available")?;
+    if a.voices {
+        b.connect_voices(VoiceLinkParams::default());
+    }
+    let wall = Instant::now();
+    b.run_until(Time::from_ms(1500.0));
+    let end = b.midi_send(&dump);
+    b.run_until(end + Time::from_ms(400.0));
+    // The program's name, if the DSP has one stored for this slot.
+    let (bank, prog) = (dump[5], dump[6]);
+    let asked = b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x10, bank, prog, 0xF7]);
+    b.run_until(asked + Time::from_ms(100.0));
+    let out: Vec<u8> = b
+        .midi_out()
+        .iter()
+        .filter(|m| m.t >= asked)
+        .map(|m| m.data)
+        .collect();
+    let name = out
+        .windows(5)
+        .position(|w| w == [0xF0, 0x01, 0x20, 0x01, 0x11])
+        .and_then(|i| out.get(i + 7..i + 23))
+        // Erased flash reads back as 0x7F after the 7-bit reply: no name stored.
+        .filter(|s| s.iter().any(|&c| (0x20..0x7F).contains(&c)))
+        .map(|s| String::from_utf8_lossy(s).trim_end().to_owned());
+    let t_setup = b.now();
+    let wall_setup = wall.elapsed().as_secs_f64();
+    let _ = b.take_audio();
+    if let Some(v) = b.voices_mut() {
+        v.set_capture(true);
+    }
+
+    // The codec keeps only the last 2^20 frames (2.7 s at 384 kHz): drain as we go.
+    let mut frames: Vec<AudioFrame> = Vec::new();
+    let mut advance = |b: &mut Machine, until: Time| {
+        while b.now() < until {
+            let step = b.now() + Time::from_ms(250.0);
+            b.run_until(if step < until { step } else { until });
+            frames.extend(b.take_audio());
+        }
+    };
+    for &(note, len) in &a.phrase {
+        let t0 = b.now();
+        if let Some(n) = note {
+            b.midi_send(&[0x90, n, a.velocity]);
+            advance(&mut b, t0 + Time::from_secs(0.9 * len));
+            b.midi_send(&[0x80, n, 0]);
+        }
+        advance(&mut b, t0 + Time::from_secs(len));
+    }
+    let end = b.now() + Time::from_secs(a.tail);
+    advance(&mut b, end);
+    let wall_total = wall.elapsed().as_secs_f64();
+    let emulated = b.now().as_secs();
+    let phrase_s = emulated - t_setup.as_secs();
+    let main: [Vec<f64>; 2] = [0, 1].map(|c| frames.iter().step_by(8).map(|f| f.main[c]).collect());
+    write_wav(&a.out, &main).map_err(|e| format!("{}: {e}", a.out.display()))?;
+
+    println!(
+        "program {}-{} (file index {}){}",
+        bank + 1,
+        prog + 1,
+        a.program + 1,
+        name.map_or_else(String::new, |n| format!(", name {n:?}"))
+    );
+    println!(
+        "  osc 1–4 levels {:?}, shapes {:?}; filter {} env {} res {}; VCA attack/decay/sustain/release {:?}; key {}",
+        [params[3], params[7], params[11], params[15]],
+        [params[2], params[6], params[10], params[14]],
+        params[16],
+        params[17],
+        params[22],
+        &params[26..30],
+        params[55]
+    );
+    let mut clipped = false;
+    for (c, name) in ["L", "R"].iter().enumerate() {
+        let (r, p) = (rms(&main[c]), peak(&main[c]));
+        clipped |= p >= 0.999 * DAC_FULL_SCALE_PEAK;
+        println!(
+            "  DAC1 {name}: {r:.3} V rms ({:+.1} dBFS), peak {p:.3} V ({:+.1} dBFS)",
+            db(r * std::f64::consts::SQRT_2, DAC_FULL_SCALE_PEAK),
+            db(p, DAC_FULL_SCALE_PEAK)
+        );
+    }
+    if let Some(v) = b.voices_mut() {
+        let cap = v.take_capture();
+        for (c, name) in ["left", "right"].iter().enumerate() {
+            let x: Vec<f64> = cap.iter().map(|s| s[c]).collect();
+            let (r, p) = (rms(&x), peak(&x));
+            clipped |= p >= ADC_FULL_SCALE_PEAK;
+            println!(
+                "  ADC1 {name} voice: {r:.3} V rms, peak {p:.3} V ({:+.1} dBFS)",
+                db(p, ADC_FULL_SCALE_PEAK)
+            );
+        }
+    }
+    println!(
+        "  {}",
+        if clipped {
+            "CLIPS"
+        } else {
+            "no clipping (ADC1 and DAC1 below full scale)"
+        }
+    );
+    println!("  wrote {}", a.out.display());
+    println!(
+        "  speed ({}): {emulated:.2} s emulated in {wall_total:.2} s wall, real-time factor {:.3}; \
+         phrase only {phrase_s:.2} s in {:.2} s, factor {:.3}",
+        if a.voices {
+            "analog voices connected"
+        } else {
+            "no analog voices"
+        },
+        emulated / wall_total,
+        wall_total - wall_setup,
+        phrase_s / (wall_total - wall_setup)
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match parse_args().and_then(|a| run(&a)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
