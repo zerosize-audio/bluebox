@@ -48,6 +48,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bluebox-mathosc"
+version = "0.1.0"
+
+[[package]]
 name = "pic18"
 version = "0.1.0"
 dependencies = [

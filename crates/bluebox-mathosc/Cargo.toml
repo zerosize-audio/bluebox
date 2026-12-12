@@ -1,0 +1,12 @@
+[package]
+name = "bluebox-mathosc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Math function generators for the instrument's digital oscillators: morphing waveform families evaluated directly from phase, no wavetables"
+
+[dependencies]
+
+[lints]
+workspace = true
