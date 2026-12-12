@@ -34,8 +34,10 @@ pub struct JitConfig {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct Jit;
+pub(super) struct Jit(());
 
+// The same signatures as the real translator's, so callers don't change.
+#[allow(clippy::unused_self)]
 impl Core {
     pub(super) const fn jit_dispatch<B>(
         &mut self,

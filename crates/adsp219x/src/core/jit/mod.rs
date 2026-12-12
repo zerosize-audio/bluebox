@@ -4,39 +4,64 @@
 //!
 //! Compiled code is a drop-in replacement for the fast interpreter's loop body: after
 //! it returns, the architectural state, the cycle counter and every statistic are
-//! exactly what the interpreter would have produced executing the same instructions
-//! (see the differential tests in `tests/jit.rs`). It covers the instructions that need
-//! nothing outside the core and returns to the interpreter for everything else.
+//! exactly what the interpreter would have produced executing the same instructions,
+//! and the bus sees the same accesses at the same cycles (see the lock-step tests in
+//! `tests/jit.rs`). [`Core::set_jit`] turns it off; the interpreter is unchanged.
 //!
 //! # Regions
 //!
 //! A region is the code reachable from an entry address along fall-through and static
 //! branch targets (up to [`MAX_NODES`] instructions), compiled into one native function
-//! `fn(*mut Core, *const Ctx, limit) -> exit`. Each node is an instruction address plus
-//! the static context it is reached with: the effective `MSTAT` (register banks,
+//! `fn(*mut Core, *mut Ctx, limit, entry) -> exit`. Each node is an instruction address
+//! plus the static context it is reached with: the effective `MSTAT` (register banks,
 //! `BIT_REV`, saturation and multiplier modes are constants in the code; ENA/DIS
-//! changes it statically) and the delayed-branch slot state. Regions are keyed by the
-//! entry address, the effective `MSTAT` and the innermost loop's end and start
-//! addresses, so the loop-end test and the fetch-conflict address are static too.
+//! changes it statically), the delayed-branch slot state and a short predicted return
+//! stack: a CALL is followed into the subroutine, and its RTS continues statically
+//! when the popped address is the predicted one (otherwise the region exits).
+//! Regions are keyed by the entry address, the effective `MSTAT` and the innermost
+//! loop's end and start addresses, so the loop-end test and the fetch-conflict address
+//! are static too. Every node outside delay slots is also an entry point (the `entry`
+//! argument selects it), so one region serves all the addresses it covers.
 //!
-//! Registers live in Cranelift variables, loaded on entry (dead loads are removed) and
-//! the written ones stored on exit.
+//! The cycle counter, the instruction count and `ASTAT` live in Cranelift variables;
+//! everything else is read and written in the core directly. Core, internal memory and
+//! the run context are separate alias regions, so loads are forwarded across stores to
+//! the others.
+//!
+//! # Instructions the translator doesn't implement
+//!
+//! I/O and system-register accesses on the bus, stack, loop-setup and interrupt-control
+//! instructions, RTI, IDLE, `SWCOND`, writes to registers with latency and hooked
+//! addresses ([`Core::add_hook`]) are executed by the interpreter's own per-instruction
+//! path, called from compiled code (`h_step`): the same function the interpreter uses,
+//! with the same bus, so these instructions — including the bus timing of I/O and any
+//! wait states the bus charges — behave identically with no cost baked into compiled
+//! code. Compiled code then continues only if the instruction went on sequentially and
+//! the entry conditions below still hold; otherwise it returns.
 //!
 //! # When compiled code runs
 //!
 //! [`Core::jit_dispatch`] enters a region only at an instruction boundary where the
 //! interpreter would execute the next instruction with: no register effect pending, no
-//! delay slot in progress, no interrupt that could be serviced, `DMPG1 = DMPG2 = 0`
-//! (all data accesses internal) and the address below 0x8000. Inside a region none of
-//! these can change: the instructions that could (writes to latency registers, IRPTL,
-//! IMASK, ICNTL, the page registers, stack and loop instructions, RTI, I/O, system
-//! registers on the bus, `SWCOND`, IDLE) are not compiled; the region stops in front of
-//! them, or right after a CALL/RTS, and the interpreter takes over.
+//! delay slot in progress, no refill cycles owed, no interrupt that could be serviced,
+//! `DMPG1 = DMPG2 = 0` (all data accesses internal) and the address below 0x8000.
+//! Compiled instructions cannot change any of these.
 //!
-//! Each instruction checks the cycle limit first and charges exactly what the
-//! interpreter charges: words, interlock stalls (from the same ready times), memory
-//! block and fetch conflicts (the cache is consulted through a helper), branch and
-//! short-loop refills.
+//! Each instruction checks the cycle limit first (the bus can lower it from inside
+//! `h_step`) and charges exactly what the interpreter charges: words, interlock stalls
+//! (from the same ready times), memory block and fetch conflicts (the cache is
+//! consulted through a helper), branch and short-loop refills. Backward transfers
+//! leave the polling check to the interpreter unless the loop head is known not to
+//! poll.
+//!
+//! # Compilation
+//!
+//! An entry is compiled after [`HOT`] visits. The IR is built on the calling thread
+//! (it reads the code and the predecoded instructions); a worker thread compiles it
+//! while the interpreter keeps running, and the result is installed at a later
+//! dispatch unless the code under it changed meanwhile. [`JitConfig::sync`] compiles
+//! on the calling thread instead (deterministic region boundaries, for tests). Either
+//! way the state is the same; only the speed differs.
 //!
 //! # Self-modifying code
 //!
@@ -44,6 +69,7 @@
 //! through [`Core::jit_invalidate`]: regions are registered per 64-word page of the
 //! code (and following word) they were built from and are discarded when such a page
 //! is written; a region that discards code stops after the storing instruction.
+//! Registering or removing a hook discards the regions covering its address.
 
 mod emit;
 
@@ -235,7 +261,7 @@ struct Done {
     code: Option<(Vec<u8>, u64)>,
 }
 
-/// FNV-style hasher for region keys (the default SipHash shows up in profiles).
+/// FNV-style hasher for region keys (the default `SipHash` shows up in profiles).
 #[derive(Default, Clone, Copy)]
 struct KeyHasher(u64);
 
@@ -255,11 +281,12 @@ impl Hasher for KeyHasher {
         self.write_u64(u64::from(v));
     }
     fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
 
 type KeyMap<V> = HashMap<Key, V, BuildHasherDefault<KeyHasher>>;
+type KeySet = std::collections::HashSet<Key, BuildHasherDefault<KeyHasher>>;
 
 /// Compiles functions on a worker thread.
 struct Worker {
@@ -325,7 +352,7 @@ struct State {
     pages: Vec<Vec<u32>>,
     page_ver: Box<[u32]>,
     /// Keys being compiled, and the jobs by id.
-    queued: KeyMap<()>,
+    queued: KeySet,
     jobs: HashMap<u32, Pending>,
     next_job: u32,
     dead: usize,
@@ -366,7 +393,7 @@ impl State {
             nojit: vec![false; JIT_WORDS].into_boxed_slice(),
             pages: vec![Vec::new(); PAGES],
             page_ver: vec![0; PAGES].into_boxed_slice(),
-            queued: KeyMap::default(),
+            queued: KeySet::default(),
             jobs: HashMap::new(),
             next_job: 0,
             dead: 0,
@@ -497,14 +524,11 @@ impl State {
             let Some(job) = self.jobs.remove(&d.id) else {
                 continue;
             };
-            match d.code {
-                Some((bytes, align)) => {
-                    self.install(job, &bytes, align, stats);
-                }
-                None => {
-                    self.unqueue(&job);
-                    self.nojit[job.key.pc as usize] = true;
-                }
+            if let Some((bytes, align)) = d.code {
+                self.install(job, &bytes, align, stats);
+            } else {
+                self.unqueue(&job);
+                self.nojit[job.key.pc as usize] = true;
             }
         }
     }
@@ -728,7 +752,7 @@ impl Core {
                 });
                 return Some((f, e.idx));
             }
-            if st.nojit[pc] || st.queued.contains_key(&key) {
+            if st.nojit[pc] || st.queued.contains(&key) {
                 return None;
             }
             st.heat[pc] = st.heat[pc].saturating_add(1);
@@ -754,8 +778,7 @@ impl Core {
         );
         let cfg = st.module.target_config();
         let (map, queued) = (&st.map, &st.queued);
-        let elsewhere =
-            |k: Key| STOP_AT_COVERED && (map.contains_key(&k) || queued.contains_key(&k));
+        let elsewhere = |k: Key| STOP_AT_COVERED && (map.contains_key(&k) || queued.contains(&k));
         let Some(built) = emit::build(self, &mut func, &mut st.fctx, key, cfg, &elsewhere) else {
             st.nojit[key.pc as usize] = true;
             return;
@@ -770,7 +793,7 @@ impl Core {
             st.next_job = st.next_job.wrapping_add(1);
             if w.tx.send(Job { id, func }).is_ok() {
                 for k in State::job_keys(&job) {
-                    st.queued.insert(k, ());
+                    st.queued.insert(k);
                 }
                 st.jobs.insert(id, job);
             } else {

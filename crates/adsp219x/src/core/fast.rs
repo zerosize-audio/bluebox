@@ -62,6 +62,7 @@ const POLL_YES: u8 = 2;
 pub(super) const NO_WATCH: u32 = u32::MAX;
 
 /// What [`Core::jit_dispatch`] did.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub(super) enum JitRun {
     /// Nothing: interpret the next instruction.
     No,

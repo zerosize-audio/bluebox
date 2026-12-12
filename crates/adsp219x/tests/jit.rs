@@ -5,7 +5,10 @@
 #![cfg(feature = "jit")]
 // Random words and bus values are cut from a 64-bit generator.
 #![allow(clippy::cast_possible_truncation)]
+// Program images are boxed arrays of the core's memory size.
+#![allow(clippy::large_stack_arrays)]
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -52,7 +55,7 @@ mod asm {
     }
 }
 
-/// SplitMix64.
+/// `SplitMix64`.
 #[derive(Debug, Clone)]
 struct Rng(u64);
 
@@ -310,7 +313,7 @@ fn pc_hooks_act_identically_in_every_engine() {
     for _ in 0..40 {
         let lim = a.cycles() + 37;
         assert_eq!(a.run_fast(&mut bus_a, lim), b.run_fast(&mut bus_b, lim));
-        assert!(a.state_fingerprint() == b.state_fingerprint());
+        assert_eq!(a.state_fingerprint(), b.state_fingerprint());
     }
     exact.run(&mut NullBus, 1500);
 
@@ -335,7 +338,7 @@ fn pc_hooks_act_identically_in_every_engine() {
     for _ in 0..40 {
         let lim = a.cycles() + 37;
         assert_eq!(a.run_fast(&mut bus_a, lim), b.run_fast(&mut bus_b, lim));
-        assert!(a.state_fingerprint() == b.state_fingerprint());
+        assert_eq!(a.state_fingerprint(), b.state_fingerprint());
     }
     assert_eq!(b.reg(names::AX0), 0x55);
     assert_eq!(b.pc(), 8);
@@ -392,7 +395,7 @@ fn first_difference(a: &str, b: &str) -> String {
     for (k, (x, y)) in ta.iter().zip(&tb).enumerate() {
         if x != y {
             let ctx = ta[k.saturating_sub(2)..k].join(", ");
-            out += &format!("\n  [{ctx}] interpreter {x} / translated {y}");
+            let _ = write!(out, "\n  [{ctx}] interpreter {x} / translated {y}");
             if out.len() > 3000 {
                 break;
             }
