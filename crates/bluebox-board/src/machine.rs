@@ -17,6 +17,7 @@ use crate::panel::{Button, Panel};
 use crate::params::BoardParams;
 use crate::pic_side::{PicSide, SpiRecord};
 use crate::time::Time;
+use crate::voices::{CHANNEL_PINS, VoiceLink, VoiceLinkParams};
 
 /// Private firmware file names (loaded through [`bluebox_os::locate`]).
 pub mod files {
@@ -285,6 +286,72 @@ impl Machine {
     /// Replaces the analog source (voice return and external inputs).
     pub fn set_analog_source(&mut self, s: Box<dyn AnalogSource + Send>) {
         self.dsp_mut().side_mut().codec.set_source(s);
+    }
+
+    /// Connects the component-level analog voice board ([`crate::voices`]) from now on:
+    /// the voices take the CVs, timer and flag pins, the pole switch and codec DAC2,
+    /// and drive codec ADC1 and the comparator into TMR2 (the analog source then only
+    /// supplies the external inputs). The hold capacitors are loaded with the voice
+    /// chips' pin currents.
+    pub fn connect_voices(&mut self, p: VoiceLinkParams) {
+        let t = self.now;
+        let hold_cap = self.cv().params().hold_cap;
+        let board = self.pic.board_mut();
+        board.cv.set_tap(true);
+        let cv = &board.cv;
+        let codec = &mut board.dsp.side_mut().codec;
+        codec.attach_voices(
+            p,
+            |side, ch| (cv.segment(side, ch), cv.connected(side, ch)),
+            hold_cap,
+        );
+        let timers = board.dsp.timer_pins();
+        let range = board.dsp.range_pins();
+        let four_pole = board.four_pole();
+        let Some(link) = board.dsp.side_mut().codec.voices.as_deref_mut() else {
+            return;
+        };
+        for (k, (&tmr, &rng)) in (0u8..).zip(timers.iter().zip(&range)) {
+            if tmr {
+                link.timer_edge(k, t, true);
+            }
+            if rng {
+                link.range_edge(usize::from(k), t, true);
+            }
+        }
+        link.four_pole_edge(t, four_pole);
+        let loads: Vec<_> = (0..2)
+            .flat_map(|side| (0..8u8).map(move |ch| (side, ch)))
+            .map(|(side, ch)| (side, ch, link.load(side, ch)))
+            .collect();
+        for (side, ch, load) in loads {
+            self.set_cv_load(side, ch, load);
+        }
+    }
+
+    /// Disconnects the analog voice board (back to the analog source for every input)
+    /// and returns it. The hold capacitors keep their loads.
+    pub fn disconnect_voices(&mut self) -> Option<Box<VoiceLink>> {
+        let board = self.pic.board_mut();
+        board.cv.set_tap(false);
+        board.dsp.side_mut().codec.voices.take()
+    }
+
+    /// The analog voice board, if connected.
+    #[must_use]
+    pub fn voices(&self) -> Option<&VoiceLink> {
+        self.codec().voices.as_deref()
+    }
+
+    /// The analog voice board, mutably.
+    pub fn voices_mut(&mut self) -> Option<&mut VoiceLink> {
+        self.dsp_mut().side_mut().codec.voices.as_deref_mut()
+    }
+
+    /// The voice-chip pin each S/H channel feeds (the same on both sides).
+    #[must_use]
+    pub const fn cv_pin(ch: u8) -> bluebox_analog::cv::CvPin {
+        CHANNEL_PINS[ch as usize & 7].0
     }
 
     // ---- outputs -----------------------------------------------------------------

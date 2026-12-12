@@ -35,6 +35,7 @@ dependencies = [
  "ad1836",
  "adsp2191",
  "adsp219x",
+ "bluebox-analog",
  "bluebox-os",
  "pic18",
 ]

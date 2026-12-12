@@ -26,6 +26,13 @@
 //!   [`analog::AnalogSource`]; the default, [`analog::Silence`], is the "no analog
 //!   board" mode. CVs are piecewise closed-form functions of time; the codec's DAC
 //!   outputs are sample streams.
+//! * **Voice board** ([`voices`]): optionally ([`Machine::connect_voices`]) the two
+//!   analog voices of `bluebox-analog` replace the analog source. They run at the
+//!   codec's 8× rate (384 kHz), one sample per codec sample instant, computed just
+//!   before the codec needs it; CV-pin, timer, range-switch and pole-switch changes
+//!   reach the voices with their exact sub-sample times, and the comparator output goes
+//!   back to the DSP's timer 2 pin. Results do not depend on the scheduler quantum or
+//!   on how many samples the voices compute per call.
 //!
 //! Firmware is never part of this crate: [`Machine::from_private`] loads it through
 //! [`bluebox_os::locate`].
@@ -74,10 +81,21 @@
 //!     4 ms-long reset release with the boot straps still undriven (boot mode 5, which
 //!     the DSP model rejects); the real boot starts at the second release. Whether the
 //!     real latch powers up as 0 is unknown.
-//! 12. **Oscillator-reset timers.** With the default (empty) program memory and the
-//!     first factory program the DSP OS runs timers 0 and 1 as slow pulse generators
-//!     (tens of hertz) or disables them; their relation to the analog oscillator reset
-//!     is not established yet.
+//! 12. **Oscillator-reset timers.** Answered with the voice board connected: timers 0
+//!     and 1 are the hard-reset clocks of the left and right oscillators, one timer
+//!     period per oscillator cycle (factory program 1, note 60: timer 0 runs at
+//!     65.285 Hz and the left timing capacitor resets at exactly that rate).
+//! 13. **Comparator latency.** The voices are computed one 384 kHz sample at a time,
+//!     when the codec needs it, so a comparator edge can reach the DSP up to one sample
+//!     (2.6 µs) late; its time stamp inside the sample is exact.
+//! 14. **DAC2 timing.** The DAC2 samples of a codec frame are applied to the voices
+//!     from the instant they leave the codec (one frame of latency after the
+//!     interpolator); the codec's own group delay is not modelled.
+//! 15. **Voice-board parts.** The CV smoothing networks (47 k, 2200 pF) and the DAC2
+//!     reconstruction filter use nominal values; its op-amp is ideal. While a
+//!     smoothed channel is connected the 74HC4051's on-resistance is neglected next to
+//!     the 47 k. The bank's own voltage for a smoothed channel ignores the charge
+//!     shared with the network: [`VoiceLink::pin_voltage`] is the pin voltage.
 
 pub mod analog;
 pub mod codec_side;
@@ -92,6 +110,7 @@ pub mod panel;
 pub mod params;
 pub mod pic_side;
 pub mod time;
+pub mod voices;
 
 pub use analog::{AnalogInputs, AnalogSource, AudioFrame, Silence};
 pub use cv::{CvBank, CvEvent, CvLoad, CvParams, CvSample, Segment};
@@ -102,3 +121,4 @@ pub use panel::{Button, Digit, Panel};
 pub use params::{BoardParams, Crystals, DspParams, GateDelays, PowerParams};
 pub use pic_side::{PicSide, SpiDevice, SpiRecord};
 pub use time::{ClockDomain, TICK_HZ, Time};
+pub use voices::{AnalogParams, VoiceLink, VoiceLinkParams};
