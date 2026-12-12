@@ -1,0 +1,15 @@
+[package]
+name = "adsp219x"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ADSP-219x instruction decoder, disassembler and (later) cycle-accurate core"
+
+[dependencies]
+
+[dev-dependencies]
+bluebox-os = { path = "../bluebox-os" }
+
+[lints]
+workspace = true

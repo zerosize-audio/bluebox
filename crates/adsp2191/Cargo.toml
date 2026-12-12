@@ -1,0 +1,16 @@
+[package]
+name = "adsp2191"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ADSP-2191 on-chip peripherals (clock, SIC, timers, SPI, SPORT, flags, EMI, DMA, UART, host port, boot ROM) around the adsp219x core"
+
+[dependencies]
+adsp219x = { path = "../adsp219x" }
+
+[dev-dependencies]
+bluebox-os = { path = "../bluebox-os" }
+
+[lints]
+workspace = true

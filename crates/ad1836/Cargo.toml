@@ -1,0 +1,15 @@
+[package]
+name = "ad1836"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AD1836A multichannel audio codec: bit-level SPI control port and serial ports clocked from MCLK, plus the converters' audible behaviour (filters, volume ramp, de-emphasis, noise, full scale)"
+
+[dependencies]
+
+[dev-dependencies]
+adsp2191 = { path = "../adsp2191" }
+
+[lints]
+workspace = true

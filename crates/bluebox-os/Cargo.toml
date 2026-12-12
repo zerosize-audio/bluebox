@@ -1,0 +1,13 @@
+[package]
+name = "bluebox-os"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Decoders for the instrument's SysEx firmware and program dumps"
+
+[dependencies]
+thiserror = "2"
+
+[lints]
+workspace = true
