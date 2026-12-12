@@ -178,7 +178,25 @@ unsafe extern "C" fn h_step<B: Bus>(
     // SAFETY: see above.
     let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
     let now = c.cycle;
-    match c.fast_step(tap, now, &mut ctx.lim) {
+    let before = c.stats.instructions;
+    let mut step = c.fast_step(tap, now, &mut ctx.lim);
+    if step.is_none() && c.stats.instructions == before {
+        // Only an interlock stall was taken: the interpreter's loop would come back to
+        // the same instruction, which no region can start with, unless the run ends
+        // or an interrupt is taken first.
+        let now = c.cycle;
+        c.eff.tick(now);
+        if now < ctx.lim
+            && c.eff.is_empty()
+            && !(c.irptl != 0
+                && c.ds_left == 0
+                && now >= c.irq_ok_at
+                && c.irq_candidate().is_some())
+        {
+            step = c.fast_step(tap, now, &mut ctx.lim);
+        }
+    }
+    match step {
         Some(FastExit::Idle) => 2,
         Some(_) => 3,
         None => {
