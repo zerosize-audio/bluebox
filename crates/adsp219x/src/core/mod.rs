@@ -68,7 +68,9 @@
 //!    code is evaluated like an IF condition at the loop end and exits when true.
 //! 8. **Branches at the loop end.** A taken branch (or a delayed-branch target) leaving
 //!    the loop-end instruction overrides the loop test; a branch not taken falls through
-//!    to the test.
+//!    to the test. Exception: a non-delayed CALL/LCALL there runs the loop test and pushes
+//!    its outcome (loop begin, or the next address once the loop ends) as the return
+//!    address. The manuals forbid a CALL in that slot; the DSP OS uses it anyway.
 //! 9. **Short-loop threshold and penalty.** HWR p3-8 / p3-28 say loops of fewer than five
 //!    instructions; Table 3-9 note 3 says fewer than six; ISR p7-10 says three. We charge
 //!    the documented 4 bubbles once, at the first loop-back of a loop whose body is

@@ -133,6 +133,76 @@ fn tdm_frame_rx_tx_mfd0() {
     check(0);
 }
 
+/// Core-mode TX as the 3.5 firmware's SPORT0 interrupt handler does it: on each SP0TX
+/// interrupt it reads `STATR.CHNL` and writes one TX word. HWR p9-19: the TX buffer
+/// is loaded into the output shifter as soon as the previous word has been
+/// transmitted, and the interrupt comes with that load. So the word for channel 8 is
+/// loaded (and the next one requested) right after channel 3, in channel 4, and the
+/// word for channel 0 of the next frame right after channel 11, in channel 12. The
+/// firmware relies on this: it treats the second interrupt with CHNL >= 11 of a frame
+/// as the frame boundary.
+#[test]
+fn core_tx_shifter_loads_as_soon_as_the_previous_word_is_out() {
+    let frames = 8;
+    let mut codec = TdmCodec::new(0, 16, 16, 2);
+    codec.early_fs = true;
+    codec.drive_tfs = false;
+    codec.drive_rising = true;
+    for _ in 0..frames {
+        codec.tx_frames.push_back(vec![0; 16]);
+    }
+    let mut r = Rig::new(codec);
+    r.wr(2, MTCS0, 0x0F0F);
+    r.wr(2, MRCS0, 0x0F0F);
+    r.wr(2, MCMC1, 0x0023);
+    r.wr(2, MCMC2, 0x000C);
+    r.wr(2, RCR, 0x01E1);
+    r.wr(2, TCR, 0x09E1);
+    let mut next_tx = 0x1000u16;
+    let mut chnl = Vec::new();
+    // The handler runs a few HCLKs after the request (interrupt latency).
+    let mut isr_in = None;
+    for _ in 0..frames * 16 * 16 * 2 * 2 {
+        if r.tick() & irq_bit(Source::Sport0Tx) != 0 {
+            isr_in = Some(4);
+        }
+        isr_in = match isr_in {
+            Some(0) => {
+                chnl.push((r.rd(2, STATR) >> 4) & 0x7F);
+                r.wr(2, TX, next_tx);
+                next_tx += 1;
+                None
+            }
+            k => k.map(|k| k - 1),
+        };
+    }
+    assert_eq!(r.rd(2, STATR) & stat::TUVF, 0, "no underflow: {chnl:?}");
+    // Steady state: eight interrupts per frame at these channel numbers.
+    let start = chnl
+        .windows(8)
+        .position(|w| w == [1, 2, 3, 4, 9, 10, 11, 12])
+        .unwrap_or_else(|| panic!("CHNL at the TX interrupts: {chnl:?}"));
+    let steady = &chnl[start..chnl.len() - 8];
+    assert!(steady.len() >= 8 * (frames - 4), "{chnl:?}");
+    for (i, &c) in steady.iter().enumerate() {
+        assert_eq!(c, [1, 2, 3, 4, 9, 10, 11, 12][i % 8], "{chnl:?}");
+    }
+    // The words still go out in write order in the active slots.
+    let got = &r.b.rx_frames;
+    let first = got
+        .iter()
+        .flat_map(|f| ACTIVE.map(|s| f[s]))
+        .position(|w| w == 0x1000)
+        .expect("first word sent");
+    let sent: Vec<u32> = got
+        .iter()
+        .flat_map(|f| ACTIVE.map(|s| f[s]))
+        .skip(first)
+        .collect();
+    let want: Vec<u32> = (0x1000..).take(sent.len()).collect();
+    assert_eq!(sent, want);
+}
+
 #[test]
 fn tx_enable_raises_interrupt() {
     let mut r = Rig::new(adsp2191::NullBoard);
