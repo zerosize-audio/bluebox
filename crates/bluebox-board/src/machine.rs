@@ -1,0 +1,377 @@
+//! The whole digital board: PIC, DSP, codec and glue on one timebase.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use pic18::{ConfigWords, FirmwareImage, Pic18, Timing};
+
+use crate::analog::{AnalogSource, AudioFrame};
+use crate::codec_side::CodecSide;
+use crate::cv::{CvBank, CvEvent, CvLoad, Side};
+use crate::dsp_side::{DspRunner, DspSide, LogicEvent, TimerEdge};
+use crate::flash::Flash;
+use crate::midi::MidiByte;
+use crate::net::Net;
+use crate::panel::{Button, Panel};
+use crate::params::BoardParams;
+use crate::pic_side::{PicSide, SpiRecord};
+use crate::time::Time;
+
+/// Private firmware file names (loaded through [`bluebox_os::locate`]).
+pub mod files {
+    /// PIC main firmware.
+    pub const PIC_HEX: &str = "main.hex";
+    /// DSP operating system.
+    pub const DSP_SYX: &str = "dsp.syx";
+    /// The older DSP operating system.
+    pub const DSP_SYX_34: &str = "dsp-3.4.syx";
+    /// Factory programs.
+    pub const PROGRAMS_SYX: &str = "programs.syx";
+}
+
+/// Errors building a board.
+#[derive(Debug)]
+pub enum BoardError {
+    /// The PIC HEX file did not parse.
+    Hex(pic18::HexError),
+    /// The DSP OS file did not parse.
+    Syx(bluebox_os::SyxError),
+    /// Reading or writing non-volatile state failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for BoardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hex(e) => write!(f, "PIC HEX: {e:?}"),
+            Self::Syx(e) => write!(f, "DSP SysEx: {e:?}"),
+            Self::Io(e) => write!(f, "non-volatile state: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BoardError {}
+
+impl From<io::Error> for BoardError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// The instrument's digital board.
+pub struct Machine {
+    pic: Pic18<PicSide>,
+    p: BoardParams,
+    now: Time,
+    nvram: Option<PathBuf>,
+    pic_hist: HashMap<u32, u64>,
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("now", &self.now)
+            .field("pic_pc", &self.pic.pc())
+            .field("board", self.pic.board())
+            .finish_non_exhaustive()
+    }
+}
+
+const FLASH_FILE: &str = "dsp_flash.bin";
+const EEPROM_FILE: &str = "pic_eeprom.bin";
+
+impl Machine {
+    /// A board at power-on with the given PIC firmware and DSP boot image (written to
+    /// the flash from address 0).
+    #[must_use]
+    pub fn new(pic_fw: &FirmwareImage, dsp_image: &[u8], p: BoardParams) -> Self {
+        let flash = Flash::with_image(dsp_image, p.flash);
+        Self::with_flash(pic_fw, flash, None, p)
+    }
+
+    /// Like [`Self::new`], keeping the DSP flash and the PIC EEPROM in `dir` (loaded if
+    /// present; written by [`Self::save_nvram`]).
+    ///
+    /// # Errors
+    /// I/O errors reading the saved state.
+    pub fn with_nvram(
+        pic_fw: &FirmwareImage,
+        dsp_image: &[u8],
+        dir: &Path,
+        p: BoardParams,
+    ) -> io::Result<Self> {
+        let flash = Flash::load_or(&dir.join(FLASH_FILE), dsp_image, p.flash)?;
+        let mut board = Self::with_flash(pic_fw, flash, Some(dir.to_path_buf()), p);
+        match std::fs::read(dir.join(EEPROM_FILE)) {
+            Ok(e) if e.len() == board.pic.eeprom().len() => {
+                board.pic.eeprom_mut().copy_from_slice(&e);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(board)
+    }
+
+    /// Builds the board from the private firmware files, or `None` if they are absent.
+    ///
+    /// # Errors
+    /// The files exist but do not parse.
+    pub fn from_private(p: BoardParams) -> Result<Option<Self>, BoardError> {
+        let read = bluebox_os::locate::read_private;
+        let (Some(hex), Some(syx)) = (read(files::PIC_HEX), read(files::DSP_SYX)) else {
+            return Ok(None);
+        };
+        let fw =
+            FirmwareImage::from_hex(&String::from_utf8_lossy(&hex)).map_err(BoardError::Hex)?;
+        let os = bluebox_os::DspOs::parse(&syx).map_err(BoardError::Syx)?;
+        Ok(Some(Self::new(&fw, &os.image, p)))
+    }
+
+    fn with_flash(
+        pic_fw: &FirmwareImage,
+        mut flash: Flash,
+        nvram: Option<PathBuf>,
+        p: BoardParams,
+    ) -> Self {
+        flash.set_log_limit(p.log_limit);
+        let mclk_start = p.power.rails + p.power.mclk_start;
+        let codec = CodecSide::new(
+            p.codec,
+            mclk_start,
+            p.crystals.codec_ppm,
+            p.gates.codec_cout,
+            p.gates.comparator,
+        );
+        let side = DspSide {
+            flash,
+            codec,
+            now: Time::ZERO,
+            sck: Net::new(true),
+            mosi: Net::new(true),
+            ss: Net::new(true),
+            boot_reads: 0,
+        };
+        let dsp = DspRunner::new(side, &p);
+        let board = PicSide::new(dsp, p.power.pic_start(), &p);
+        // ASSUMPTION: the configuration words are not in the HEX file; HS-PLL, WDT off.
+        let mut pic =
+            Pic18::with_timing(board, ConfigWords::default(), Timing::typical(40_000_000));
+        pic.load_image(pic_fw);
+        let mut board = Self {
+            pic,
+            p,
+            now: Time::ZERO,
+            nvram,
+            pic_hist: HashMap::new(),
+        };
+        board.pic.board_mut().cv.set_log_limit(board.p.log_limit);
+        board
+    }
+
+    /// Board time.
+    #[must_use]
+    pub const fn now(&self) -> Time {
+        self.now
+    }
+
+    /// Parameters.
+    #[must_use]
+    pub const fn params(&self) -> &BoardParams {
+        &self.p
+    }
+
+    /// Runs until board time `t`.
+    pub fn run_until(&mut self, t: Time) {
+        while self.now < t {
+            let q = (self.now + self.p.quantum).min(t);
+            let f = self.pic.board().fosc_at_or_after(q);
+            self.pic.run_until(f);
+            self.pic.board_mut().sync(q);
+            self.now = q;
+            if self.pic.now() > 0 {
+                *self.pic_hist.entry(self.pic.pc()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Runs for `d`.
+    pub fn run_for(&mut self, d: Time) {
+        self.run_until(self.now + d);
+    }
+
+    /// The PIC.
+    #[must_use]
+    pub const fn pic(&self) -> &Pic18<PicSide> {
+        &self.pic
+    }
+
+    /// The PIC, mutably.
+    pub const fn pic_mut(&mut self) -> &mut Pic18<PicSide> {
+        &mut self.pic
+    }
+
+    /// The PIC's board.
+    #[must_use]
+    pub const fn board(&self) -> &PicSide {
+        self.pic.board()
+    }
+
+    fn board_mut(&mut self) -> &mut PicSide {
+        self.pic.board_mut()
+    }
+
+    /// The DSP and its board.
+    #[must_use]
+    pub const fn dsp(&self) -> &DspRunner {
+        &self.pic.board().dsp
+    }
+
+    /// The DSP and its board, mutably.
+    pub fn dsp_mut(&mut self) -> &mut DspRunner {
+        &mut self.board_mut().dsp
+    }
+
+    /// The DSP's boot flash.
+    #[must_use]
+    pub const fn flash(&self) -> &Flash {
+        &self.dsp().side().flash
+    }
+
+    /// The codec and its connections.
+    #[must_use]
+    pub const fn codec(&self) -> &CodecSide {
+        &self.dsp().side().codec
+    }
+
+    // ---- inputs ------------------------------------------------------------------
+
+    /// Presses or releases a button at the current time.
+    pub fn button(&mut self, b: Button, pressed: bool) {
+        let t = self.now;
+        self.button_at(t, b, pressed);
+    }
+
+    /// Presses or releases a button at `t` (not before now).
+    pub fn button_at(&mut self, t: Time, b: Button, pressed: bool) {
+        let t = t.max(self.now);
+        self.board_mut().inputs.button(t, b, pressed);
+        self.pic.refresh_board();
+    }
+
+    /// Turns encoder `n` (0–7) by `detents` from now, one quadrature step every `step`.
+    pub fn turn(&mut self, n: usize, detents: i32, step: Time) {
+        let t = self.now;
+        self.board_mut().inputs.turn(t, n, detents, step);
+        self.pic.refresh_board();
+    }
+
+    /// Sends MIDI bytes into the MIDI in jack from now (queued after earlier data).
+    /// Returns when the last stop bit ends.
+    pub fn midi_send(&mut self, bytes: &[u8]) -> Time {
+        let t = self.now;
+        let end = self.board_mut().midi_in.send(t, bytes);
+        self.pic.refresh_board();
+        end
+    }
+
+    /// Bytes decoded at the MIDI out jack.
+    #[must_use]
+    pub fn midi_out(&self) -> &[MidiByte] {
+        &self.board().midi_out.bytes
+    }
+
+    /// Replaces the analog source (voice return and external inputs).
+    pub fn set_analog_source(&mut self, s: Box<dyn AnalogSource + Send>) {
+        self.dsp_mut().side_mut().codec.set_source(s);
+    }
+
+    // ---- outputs -----------------------------------------------------------------
+
+    /// The CV path.
+    #[must_use]
+    pub const fn cv(&self) -> &CvBank {
+        &self.board().cv
+    }
+
+    /// Hold-capacitor voltage of `(side, ch)` at `t` (at or after its last event).
+    #[must_use]
+    pub fn cv_voltage(&self, side: Side, ch: u8, t: Time) -> f64 {
+        self.cv().voltage_at(side, ch, t)
+    }
+
+    /// Sets the load on a CV channel from now.
+    pub fn set_cv_load(&mut self, side: Side, ch: u8, load: CvLoad) {
+        let t = self.now;
+        self.board_mut().cv.set_load(t, side, ch, load);
+    }
+
+    /// Takes the CV segment changes since the last call.
+    pub fn take_cv_events(&mut self) -> Vec<CvEvent> {
+        self.board_mut().cv.take_events()
+    }
+
+    /// Takes the codec's output samples since the last call.
+    pub fn take_audio(&mut self) -> Vec<AudioFrame> {
+        self.dsp_mut().side_mut().codec.take_audio()
+    }
+
+    /// Oscillator-reset pulse edges (DSP timer pins).
+    #[must_use]
+    pub fn timer_edges(&self) -> &[TimerEdge] {
+        &self.dsp().timer_edges
+    }
+
+    /// Logic events from both sides, in time order.
+    #[must_use]
+    pub fn logic_events(&self) -> Vec<LogicEvent> {
+        let mut v: Vec<LogicEvent> = self
+            .dsp()
+            .logic
+            .iter()
+            .chain(&self.board().logic)
+            .copied()
+            .collect();
+        v.sort_by_key(|e| e.t);
+        v
+    }
+
+    /// The panel lights now.
+    #[must_use]
+    pub fn panel(&self) -> Panel {
+        self.board().panel()
+    }
+
+    /// Every SPI byte the PIC exchanged.
+    #[must_use]
+    pub fn spi_log(&self) -> &[SpiRecord] {
+        &self.board().spi_log
+    }
+
+    /// PIC PC samples (one per scheduler quantum).
+    #[must_use]
+    pub const fn pic_pc_histogram(&self) -> &HashMap<u32, u64> {
+        &self.pic_hist
+    }
+
+    /// DSP PC samples.
+    #[must_use]
+    pub const fn dsp_pc_histogram(&self) -> &HashMap<u32, u64> {
+        &self.dsp().pc_hist
+    }
+
+    /// Writes the DSP flash and the PIC EEPROM to the directory given to
+    /// [`Self::with_nvram`]; does nothing without one.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn save_nvram(&mut self) -> io::Result<()> {
+        let Some(dir) = self.nvram.clone() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(EEPROM_FILE), self.pic.eeprom())?;
+        self.dsp_mut().side_mut().flash.save(&dir.join(FLASH_FILE))
+    }
+}

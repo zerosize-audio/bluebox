@@ -1,0 +1,540 @@
+//! Everything on the PIC's pins: the chip-select decoder, the SPI bus fan-out (through
+//! the 3.3 V inverters to the DSP and the codec, directly to the CV DAC and the LED
+//! driver), the CV de-multiplexers, the panel, MIDI, and the DSP's reset and boot-mode
+//! inputs.
+//!
+//! The PIC leads the co-simulation: its callbacks arrive in non-decreasing time, and the
+//! DSP (with the codec) is advanced only as far as needed to answer a read of a net it
+//! drives.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use pic18::{Board, PinEvent, Port, SpiTransfer};
+
+use crate::cv::{CvBank, Mux, MuxAction};
+use crate::dac8531::Dac8531;
+use crate::dsp_side::{DspRunner, LogicEvent, LogicNet};
+use crate::midi::{MidiIn, MidiOutDecoder};
+use crate::panel::{Mm5450, Panel, PanelInputs};
+use crate::params::BoardParams;
+use crate::time::{ClockDomain, Time};
+
+/// Port A pins.
+mod ra {
+    /// Second Main LED (active low).
+    pub const MAIN2: u8 = 1 << 0;
+    /// Codec `CLATCH` (inverted).
+    pub const CLATCH_N: u8 = 1 << 1;
+    /// DSP `SPISS0` (inverted).
+    pub const DSP_SS_N: u8 = 1 << 2;
+    /// Left S/H mux enable (active low).
+    pub const SH_LEFT: u8 = 1 << 3;
+    /// Right S/H mux enable (active low, open drain with pull-up).
+    pub const SH_RIGHT: u8 = 1 << 4;
+    /// Decoder enable `G2A` (active low).
+    pub const DEC_EN: u8 = 1 << 5;
+}
+
+/// Port C pins.
+mod rc {
+    /// Decoder / mux address bits.
+    pub const ADDR: u8 = 0x07;
+    /// SPI clock.
+    pub const SCK: u8 = 1 << 3;
+    /// SPI data in (MISO).
+    pub const SDI: u8 = 1 << 4;
+    /// SPI data out.
+    pub const SDO: u8 = 1 << 5;
+    /// MIDI out.
+    pub const TX: u8 = 1 << 6;
+    /// MIDI in.
+    pub const RX: u8 = 1 << 7;
+}
+
+/// Decoder outputs.
+mod y {
+    /// Encoder buffer 1 output enable.
+    pub const BUF0: u8 = 1 << 0;
+    /// Encoder buffer 2 output enable.
+    pub const BUF1: u8 = 1 << 1;
+    /// Column-LED latch clock.
+    pub const LATCH: u8 = 1 << 2;
+    /// LED driver data enable.
+    pub const LED_DE: u8 = 1 << 3;
+    /// CV DAC `SYNC`.
+    pub const DAC_SYNC: u8 = 1 << 6;
+    /// DSP `OPMODE`.
+    pub const OPMODE: u8 = 1 << 7;
+}
+
+/// Which SPI device a transfer addressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpiDevice {
+    /// The DSP (SPI0 slave).
+    Dsp,
+    /// The codec's control port.
+    Codec,
+    /// The CV DAC.
+    Dac,
+    /// The LED driver.
+    Led,
+    /// Nothing selected.
+    None,
+}
+
+/// One byte the PIC's MSSP exchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpiRecord {
+    /// Start of the byte (first SDO bit).
+    pub t: Time,
+    /// Device selected at the start.
+    pub device: SpiDevice,
+    /// Byte the PIC sent (on its SDO pin).
+    pub mosi: u8,
+    /// Byte the PIC received (on its SDI pin).
+    pub miso: u8,
+    /// SCK half period in Fosc cycles.
+    pub half_period: u64,
+}
+
+impl SpiRecord {
+    /// The byte as the DSP or codec receives it (through the inverter).
+    #[must_use]
+    pub const fn mosi_at_slave(&self) -> u8 {
+        !self.mosi
+    }
+}
+
+/// A delayed glue-logic event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Glue {
+    /// Decoder outputs settle to this value.
+    Decoder(u8),
+    /// '244 output enables (bit k = buffer k driving).
+    Buffers(u8),
+    /// The column-LED latch loads this byte.
+    Latch(u8),
+    /// A mux switch action.
+    Mux(u8, MuxAction, u64),
+    /// The DAC's slew ramp of this generation reaches its knee.
+    DacKnee(u64),
+}
+
+/// The PIC's board.
+pub struct PicSide {
+    fosc: ClockDomain,
+    origin: Time,
+    p: BoardParams,
+    /// The DSP and everything on its side.
+    pub dsp: DspRunner,
+    heap: BinaryHeap<Reverse<(Time, u64, Glue)>>,
+    seq: u64,
+    /// Effective pin levels (driven or pulled), ports A–E.
+    pins: [u8; 5],
+    /// Decoder outputs as seen at their destinations.
+    decoder: u8,
+    buffers: u8,
+    /// Times PORTB's driver changes, until the PIC has sampled past them.
+    buffer_edges: std::collections::VecDeque<Time>,
+    /// The CV path.
+    pub cv: CvBank,
+    /// The CV DAC's interface.
+    pub dac: Dac8531,
+    mux: [Mux; 2],
+    /// The LED driver.
+    pub mm5450: Mm5450,
+    latch: u8,
+    /// Panel inputs.
+    pub inputs: PanelInputs,
+    /// MIDI in line.
+    pub midi_in: MidiIn,
+    /// MIDI out decoder.
+    pub midi_out: MidiOutDecoder,
+    /// Every SPI byte, oldest first (up to the log limit).
+    pub spi_log: Vec<SpiRecord>,
+    /// Panel state after every LED driver frame or latch load.
+    pub panel_log: Vec<(Time, Panel)>,
+    /// PIC-driven logic events (four-pole switch).
+    pub logic: Vec<LogicEvent>,
+    /// USART frames the PIC started: `(time, byte)`.
+    pub usart_log: Vec<(Time, u8)>,
+}
+
+impl std::fmt::Debug for PicSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PicSide")
+            .field("dsp", &self.dsp)
+            .field("pins", &self.pins)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PicSide {
+    /// The board around a PIC whose Fosc cycle 0 is at `origin`.
+    #[must_use]
+    pub fn new(dsp: DspRunner, origin: Time, p: &BoardParams) -> Self {
+        let fosc = ClockDomain::from_hz(40_000_000, p.crystals.pic_ppm);
+        let bit = ClockDomain::from_hz(crate::midi::BAUD, 0.0).time_of(1);
+        Self {
+            fosc,
+            origin,
+            p: p.clone(),
+            dsp,
+            heap: BinaryHeap::new(),
+            seq: 0,
+            pins: [0xFF; 5],
+            decoder: 0xFF,
+            buffers: 0,
+            buffer_edges: std::collections::VecDeque::new(),
+            cv: CvBank::new(p.cv),
+            dac: Dac8531::default(),
+            mux: [Mux::default(); 2],
+            mm5450: Mm5450::default(),
+            latch: 0xFF,
+            inputs: PanelInputs::default(),
+            midi_in: MidiIn::new(p.gates.opto, bit),
+            midi_out: MidiOutDecoder::new(bit),
+            spi_log: Vec::new(),
+            panel_log: Vec::new(),
+            logic: Vec::new(),
+            usart_log: Vec::new(),
+        }
+    }
+
+    /// Board time of Fosc cycle `n`.
+    #[must_use]
+    pub const fn time_of(&self, n: u64) -> Time {
+        Time(self.origin.0 + self.fosc.time_of(n).0)
+    }
+
+    /// The first Fosc cycle at or after board time `t`.
+    #[must_use]
+    pub const fn fosc_at_or_after(&self, t: Time) -> u64 {
+        self.fosc
+            .first_cycle_at_or_after(t.saturating_sub(self.origin))
+    }
+
+    /// When the PIC starts executing.
+    #[must_use]
+    pub const fn origin(&self) -> Time {
+        self.origin
+    }
+
+    /// The current panel lights.
+    #[must_use]
+    pub fn panel(&self) -> Panel {
+        Panel::from_hw(
+            self.mm5450.outputs,
+            self.latch,
+            self.pins[0] & ra::MAIN2 != 0,
+            self.pins[4] & 0x04 != 0,
+        )
+    }
+
+    /// Effective pin levels of a port.
+    #[must_use]
+    pub const fn pins(&self, port: Port) -> u8 {
+        self.pins[port.index()]
+    }
+
+    fn push(&mut self, t: Time, g: Glue) {
+        self.seq += 1;
+        self.heap.push(Reverse((t, self.seq, g)));
+    }
+
+    /// Processes every glue event at or before `t`.
+    pub fn drain(&mut self, t: Time) {
+        while let Some(&Reverse((tg, _, g))) = self.heap.peek() {
+            if tg > t {
+                break;
+            }
+            self.heap.pop();
+            self.glue(tg, g);
+        }
+    }
+
+    /// Brings everything (glue and the DSP side) up to `t`.
+    pub fn sync(&mut self, t: Time) {
+        self.drain(t);
+        self.dsp.advance_to(t);
+        self.inputs.advance(t);
+    }
+
+    fn log_panel(&mut self, t: Time) {
+        if self.panel_log.len() < self.p.log_limit {
+            let p = self.panel();
+            if self.panel_log.last().is_none_or(|&(_, last)| last != p) {
+                self.panel_log.push((t, p));
+            }
+        }
+    }
+
+    fn glue(&mut self, t: Time, g: Glue) {
+        match g {
+            Glue::Decoder(new) => {
+                let changed = new ^ self.decoder;
+                self.decoder = new;
+                if changed & (y::BUF0 | y::BUF1) != 0 {
+                    let en = !new & 3;
+                    let tb = t + self.p.gates.ahc244_oe;
+                    self.push(tb, Glue::Buffers(en));
+                    self.buffer_edges.push_back(tb);
+                }
+                if changed & y::LATCH != 0 && new & y::LATCH != 0 {
+                    let d = self.pins[1];
+                    self.push(t + self.p.gates.ahc273, Glue::Latch(d));
+                }
+                if changed & y::DAC_SYNC != 0 {
+                    self.dac.set_sync(new & y::DAC_SYNC != 0);
+                }
+                if changed & y::OPMODE != 0 {
+                    self.dsp.opmode.drive(t, new & y::OPMODE != 0);
+                }
+            }
+            Glue::Buffers(en) => self.buffers = en,
+            Glue::Latch(d) => {
+                self.latch = d;
+                self.log_panel(t);
+            }
+            Glue::Mux(side, action, generation) => {
+                let s = usize::from(side);
+                if self.mux[s].apply(action, generation) {
+                    match action {
+                        MuxAction::Open(c) => self.cv.disconnect(t, s, c),
+                        MuxAction::Close(c) => self.cv.connect(t, s, c),
+                    }
+                }
+            }
+            Glue::DacKnee(generation) => self.cv.dac_knee(t, generation),
+        }
+    }
+
+    fn decoder_inputs(&mut self, t: Time) {
+        let enabled = self.pins[0] & ra::DEC_EN == 0;
+        let addr = self.pins[2] & rc::ADDR;
+        let out = if enabled { !(1u8 << addr) } else { 0xFF };
+        self.push(t + self.p.gates.ahc138, Glue::Decoder(out));
+    }
+
+    fn mux_inputs(&mut self, t: Time) {
+        let addr = self.pins[2] & rc::ADDR;
+        for (side, bit) in [(0u8, ra::SH_LEFT), (1, ra::SH_RIGHT)] {
+            let en_n = self.pins[0] & bit != 0;
+            let actions = self.mux[usize::from(side)].inputs(t, en_n, addr, &self.p.cv);
+            for (ta, a, g) in actions {
+                self.push(ta, Glue::Mux(side, a, g));
+            }
+        }
+    }
+
+    fn port_a(&mut self, t: Time, old: u8, new: u8) {
+        let ch = old ^ new;
+        let inv = self.p.gates.lvc04;
+        if ch & ra::CLATCH_N != 0 {
+            let c = &mut self.dsp.side_mut().codec;
+            c.clatch.drive(t + inv, new & ra::CLATCH_N == 0);
+            c.refresh();
+        }
+        if ch & ra::DSP_SS_N != 0 {
+            self.dsp
+                .side_mut()
+                .ss
+                .drive(t + inv, new & ra::DSP_SS_N == 0);
+        }
+        if ch & (ra::SH_LEFT | ra::SH_RIGHT) != 0 {
+            self.mux_inputs(t);
+        }
+        if ch & ra::DEC_EN != 0 {
+            self.decoder_inputs(t);
+        }
+        if ch & ra::MAIN2 != 0 {
+            self.log_panel(t);
+        }
+    }
+
+    fn port_c(&mut self, t: Time, old: u8, new: u8) {
+        let ch = old ^ new;
+        let inv = self.p.gates.lvc04;
+        if ch & rc::ADDR != 0 {
+            self.decoder_inputs(t);
+            self.mux_inputs(t);
+        }
+        if ch & (rc::SCK | rc::SDO) != 0 {
+            let sck = new & rc::SCK != 0;
+            let sdo = new & rc::SDO != 0;
+            let side = self.dsp.side_mut();
+            side.sck.drive(t + inv, !sck);
+            side.mosi.drive(t + inv, !sdo);
+            side.codec.cclk.drive(t + inv, !sck);
+            side.codec.cdata.drive(t + inv, !sdo);
+            side.codec.refresh();
+            if ch & rc::SCK != 0 {
+                // A clock edge sees the data that was on the wire before it.
+                let din = old & rc::SDO != 0;
+                if let Some(frame) = self.dac.set_sclk(sck, din)
+                    && let Some((tk, g)) = self.cv.dac_write(t, frame)
+                {
+                    self.push(tk, Glue::DacKnee(g));
+                }
+                let de_n = self.decoder & y::LED_DE != 0;
+                if self.mm5450.clock(sck, din, de_n) {
+                    self.log_panel(t);
+                }
+            }
+        }
+        if ch & rc::TX != 0 {
+            self.midi_out.edge(
+                t + self.p.gates.act05 + self.p.gates.act05,
+                new & rc::TX != 0,
+            );
+        }
+    }
+
+    fn port_d(&mut self, t: Time, old: u8, new: u8) {
+        if (old ^ new) & 0x80 != 0 {
+            let reset_n = new & 0x80 == 0;
+            let tr = t + self.p.gates.lvc04;
+            self.dsp.reset_n.drive(tr, reset_n);
+            let c = &mut self.dsp.side_mut().codec;
+            c.reset_n.drive(tr, reset_n);
+            c.refresh();
+        }
+    }
+
+    fn port_e(&mut self, t: Time, old: u8, new: u8) {
+        let ch = old ^ new;
+        if ch & 0x02 != 0 && self.logic.len() < self.p.log_limit {
+            self.logic.push(LogicEvent {
+                t,
+                net: LogicNet::FourPole,
+                level: new & 0x02 != 0,
+            });
+        }
+        if ch & 0x04 != 0 {
+            self.log_panel(t);
+        }
+    }
+
+    fn device(&self) -> SpiDevice {
+        if self.decoder & y::DAC_SYNC == 0 {
+            SpiDevice::Dac
+        } else if self.decoder & y::LED_DE == 0 {
+            SpiDevice::Led
+        } else if self.pins[0] & ra::CLATCH_N != 0 {
+            SpiDevice::Codec
+        } else if self.pins[0] & ra::DSP_SS_N != 0 {
+            SpiDevice::Dsp
+        } else {
+            SpiDevice::None
+        }
+    }
+}
+
+impl Board for PicSide {
+    fn read_port(&mut self, port: Port, t: u64) -> u8 {
+        let t = self.time_of(t);
+        self.drain(t);
+        match port {
+            Port::B => {
+                self.inputs.advance(t);
+                match self.buffers {
+                    // ASSUMPTION: both buffers enabled at once (never selected by the
+                    // decoder) would fight; the result is their AND.
+                    0 => 0xFF,
+                    en => (0..2)
+                        .filter(|k| en >> k & 1 != 0)
+                        .fold(0xFF, |acc, k| acc & self.inputs.buffer_byte(k)),
+                }
+            }
+            Port::C => {
+                let ts = t.saturating_sub(self.p.gates.ahct08);
+                self.dsp.advance_to(ts);
+                let dsp = self.dsp.miso.at(ts);
+                let codec = self.dsp.side_mut().codec.cout.at(ts);
+                let miso = match (dsp, codec) {
+                    (None, None) => true,
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    // ASSUMPTION: a bus fight resolves to the AND of the drivers.
+                    (Some(a), Some(b)) => a && b,
+                };
+                let rx = self.midi_in.level_at(t);
+
+                !(rc::SDI | rc::RX) | u8::from(miso) << 4 | u8::from(rx) << 7
+            }
+            Port::D => {
+                self.inputs.advance(t);
+                let cols_low = !(self.pins[3] >> 4) & 0x07;
+                0xF0 | self.inputs.rows(cols_low)
+            }
+            Port::E => {
+                self.inputs.advance(t);
+                0xFE | u8::from(self.inputs.shift_pin())
+            }
+            Port::A => 0xFF,
+        }
+    }
+
+    fn next_input_change(&mut self, after: u64) -> Option<u64> {
+        // The PIC has sampled every input up to `after`; changes it may already have
+        // seen through other reads must still be reported if they are later.
+        let ta = self.time_of(after);
+        self.midi_in.prune(ta);
+        self.inputs.prune(ta);
+        while self.buffer_edges.front().is_some_and(|&t| t <= ta) {
+            self.buffer_edges.pop_front();
+        }
+        let buffers = self.buffer_edges.front().copied();
+        [
+            self.midi_in.next_change_after(ta),
+            self.inputs.next_change_after(ta),
+            buffers,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|t| self.fosc_at_or_after(t).max(after + 1))
+    }
+
+    fn pin_event(&mut self, ev: &PinEvent) {
+        let t = self.time_of(ev.t);
+        self.drain(t);
+        let i = ev.port.index();
+        // Undriven pins float high (pull-ups on RA4 and RD7; elsewhere ASSUMPTION).
+        let new = (ev.level & ev.output_enable) | !ev.output_enable;
+        let old = self.pins[i];
+        if new == old {
+            return;
+        }
+        self.pins[i] = new;
+        match ev.port {
+            Port::A => self.port_a(t, old, new),
+            Port::B => {}
+            Port::C => self.port_c(t, old, new),
+            Port::D => self.port_d(t, old, new),
+            Port::E => self.port_e(t, old, new),
+        }
+    }
+
+    fn spi_transfer(&mut self, x: &SpiTransfer) {
+        let t = self.time_of(x.t_start);
+        let device = self.device();
+        if self.spi_log.len() < self.p.log_limit {
+            self.spi_log.push(SpiRecord {
+                t,
+                device,
+                mosi: x.mosi,
+                miso: x.miso,
+                half_period: x.half_period,
+            });
+        }
+    }
+
+    fn usart_tx(&mut self, t: u64, data: u16) {
+        let t = self.time_of(t);
+        if self.usart_log.len() < self.p.log_limit {
+            self.usart_log.push((t, data.to_le_bytes()[0]));
+        }
+    }
+}

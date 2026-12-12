@@ -25,6 +25,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bluebox-analog"
+version = "0.1.0"
+
+[[package]]
+name = "bluebox-board"
+version = "0.1.0"
+dependencies = [
+ "ad1836",
+ "adsp2191",
+ "adsp219x",
+ "bluebox-os",
+ "pic18",
+]
+
+[[package]]
 name = "bluebox-os"
 version = "0.1.0"
 dependencies = [
