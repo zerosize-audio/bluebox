@@ -7,9 +7,9 @@
 //! loop-end test included — continues past it as after a NOP of the same length).
 //!
 //! Hooks fire identically in the cycle-exact engine ([`Core::step`]), the fast
-//! interpreter ([`Core::run_fast`]) and compiled code: a compiled block never contains
-//! a hooked address, so execution returns to the interpreter there. Registering or
-//! removing a hook discards the compiled code around its address. With no hook
+//! interpreter ([`Core::run_fast`]) and compiled code: compiled code runs a hooked
+//! address through the interpreter's own per-instruction path, which calls the hook.
+//! Registering or removing a hook discards the compiled code around its address. With no hook
 //! registered the check is a single flag test per instruction in the interpreters and
 //! nothing at all in compiled code.
 //!
@@ -50,7 +50,9 @@ impl std::fmt::Debug for Hooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut pcs: Vec<_> = self.map.keys().copied().collect();
         pcs.sort_unstable();
-        f.debug_struct("Hooks").field("pcs", &pcs).finish()
+        f.debug_struct("Hooks")
+            .field("pcs", &pcs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -81,8 +83,7 @@ impl Hooks {
 
 impl Core {
     /// Registers `hook` to run before every execution of the instruction at internal
-    /// address `pc` (replacing any hook already there). See the [`hooks`](self) module
-    /// documentation.
+    /// address `pc` (replacing any hook already there). See the `core::hooks` module documentation.
     ///
     /// # Panics
     /// If `pc` is not an internal memory address.

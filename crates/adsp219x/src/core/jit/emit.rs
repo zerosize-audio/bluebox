@@ -1,6 +1,16 @@
 //! Lowering of DSP instructions to Cranelift IR, mirroring [`Core::run_fast`] and
 //! [`Core::execute`] statement by statement.
 
+// Generated code mirrors the interpreter's register names (SE/SB, `core`/`code`),
+// keeps one match arm per instruction kind for side-by-side reading, and computes
+// IR immediates from cycle counts and offsets far below `i64::MAX`.
+#![allow(
+    clippy::similar_names,
+    clippy::match_same_arms,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem::{offset_of, size_of};
 
@@ -449,7 +459,7 @@ unsafe extern "C" fn h_shift(
         sb: sb as u16,
         astat: Astat(astat as u16),
     };
-    let imm = (imm != i32::MIN).then(|| imm as i8);
+    let imm = (imm != i32::MIN).then_some(imm as i8);
     let r = shift(sf as u8, x as u16, imm, st);
     // SAFETY: `out` points at a stack slot of the calling region.
     unsafe {
@@ -2074,10 +2084,8 @@ impl Em<'_, '_> {
         let force = call_ret.map(|ret| {
             let core = self.p_core;
             let r = self.c32(i64::from(ret));
-            let raised = self
-                .call(self.sigs.push, h_push as *const () as usize, &[core, r])
-                .expect("result");
-            raised
+            self.call(self.sigs.push, h_push as *const () as usize, &[core, r])
+                .expect("result")
         });
         // A subroutine is followed with its return address predicted (nested up to
         // `RET_DEPTH`); deeper ones are regions of their own.
