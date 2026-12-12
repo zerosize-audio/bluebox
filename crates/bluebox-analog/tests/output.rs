@@ -141,8 +141,9 @@ fn noise_floor() {
     closed.cv.gain = Signal::Const(0.0);
     v.process(1 << 17, &closed, &mut out, None);
     let n_off = ac_rms(&decimate(&out.adc1, 8));
-    // Full scale: a 0 → 1 waveform through the whole chain ≈ 5.7 V p-p at ADC1.
-    let fs_rms = 5.7 / 2.0 / std::f64::consts::SQRT_2;
+    // Full scale: a 0 → 1 waveform through the whole chain ≈ 2.85 V p-p at ADC1
+    // (2.6 V p-p at the filter output, 7.5 k, VCA current gain 0.5, 2 × 8.2 k).
+    let fs_rms = 2.85 / 2.0 / std::f64::consts::SQRT_2;
     eprintln!(
         "noise at ADC1 (to 24 kHz): VCA open {:.2} µV rms ({:.1} dB re FS), closed {:.2} µV rms ({:.1} dB); DC {:.2} mV",
         n_on * 1e6,

@@ -37,7 +37,8 @@
 //!   (see the module for the evidence: uncompensated kT/q scale tempco, ~30 mV cell
 //!   signal level, the 1/70 last capacitor read as a ×70 last stage).
 //! * [`vca`] — the coupling network into the current-mode gain-set input, the linear
-//!   VCA (90 dB cut-off, linear law to 4.5 V), control feedthrough, and the pan stage.
+//!   VCA (90 dB cut-off, linear law to 4.5 V, current gain 0.5 at full control),
+//!   control feedthrough, and the pan stage.
 //! * [`output`] — the I/V converter and inverter with single-pole, slew-limited,
 //!   rail-limited TLC2272 models and the ADC input RC network, solved exactly (matrix
 //!   exponential, first-order hold) while linear and with an implicit nonlinear
@@ -115,10 +116,27 @@
 //! # Open questions (ranked by audible impact)
 //!
 //! 1. **Mixer and VCA level plan.** The full-scale level of the internal mix at the
-//!    filter input (0.35 V for a 0→1 waveform) and the gain-set input's on-chip
-//!    resistance (≈2.8 k) are inferred from the AS3397 / CEM3396 figures. They set how
-//!    hard the filter cells are driven (distortion character) and the ADC headroom:
-//!    saw plus pulse with resonance can clip the I/V converter.
+//!    filter input (0.35 V at pin 15 for a 0→1 waveform, AS3397: ±150–200 mV), the
+//!    filter-output swing (2.6 V p-p, read from the CEM3396's gain-set DC levels) and the
+//!    gain-set input's on-chip resistance (≈2.8 k) are inferred from the AS3397 / CEM3396
+//!    figures; the VCA core's current gain at full control (0.5) is not given anywhere
+//!    and is set from the firmware's own operating points. What is known: the AS3397's
+//!    two figures (±150 µA at 4.7 k, ±400 µA at 0 Ω) fix the resistance and the product
+//!    swing × gain (1.13 V), not the two factors; the instrument's return path (8.2 k I/V,
+//!    unity inverter, differential) puts ±188 µA at the codec's full scale; and a
+//!    full-level pulse through the filter at mid resonance rings ≈ +5 dB above its
+//!    unresonated swing (a linear-filter property; the data sheets' "constant output vs
+//!    resonance" holds for the pass band, which the model keeps). With unity gain the
+//!    factory programs overloaded ADC1 by up to 5 dB (bank 1 program 1: ±5.4 V); with
+//!    0.5 the hottest of bank 1 programs 1–8 peaks at −0.4 dBFS. Open: whether the
+//!    swing, the resistance or the gain carries the factor (the same output level either
+//!    way, but a different VCA input current and so a different VCA distortion), the
+//!    gain's spread, and the DAC2 path's level (the AS3397's "±1 V through 47 k gives
+//!    ±80 µA at the output" is 14 dB above the model's pin-15 divider). The balance
+//!    input's law (here exponential, 80 dB at ±2 V) sets the analog oscillator level
+//!    knob: the firmware maps level 0–100 linearly to −2.93..+2.05 V, so level 39 is
+//!    ≈ −40 dB and levels above ≈ 70 are within 1 dB of full; a linear crossfade between
+//!    ±2 V would make level 39 −12 dB instead.
 //! 2. **Filter cell topology.** Plain bipolar pairs with a ×70 last stage reproduce the
 //!    data-sheet levels, tempco and gain-set DC; a linearised or ladder-like cell would
 //!    change the overdrive character. The [`filter::Cell`] trait makes the law

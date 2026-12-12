@@ -6,7 +6,8 @@
 //! resistance at the gain-set pin (AS3397: ±150 µA at 4.7 k, ±400 µA at 0 Ω, which
 //! implies ≈2.8 k on chip); the linear control gives 90 dB attenuation at 0–0.15 V and
 //! full gain at 4.5 V; control feedthrough 0.3 µA typ, 2 µA max; S/N −96 dB. The output
-//! is a current with compliance from −0.2 V to Vcc − 1.2 V.
+//! is a current with compliance from −0.2 V to Vcc − 1.2 V. The core's current gain at
+//! full control is not specified anywhere; see [`VcaParams::g_max`].
 //!
 //! The VCA core is modelled as a predistorted (diode-linearised) current multiplier:
 //! exactly linear while the input current stays inside the linearising diodes' bias,
@@ -30,6 +31,8 @@ pub struct VcaParams {
     pub v_pin: f64,
     /// Linear input range (linearising-diode bias), A.
     pub i_lin: f64,
+    /// Output current per input current at full gain (the current gain of the core).
+    pub g_max: f64,
     /// Emitter-area mismatch of the linearising pair (as an offset in atanh units).
     pub mismatch: f64,
     /// Control onset and full-gain voltages, V.
@@ -61,6 +64,17 @@ impl VcaParams {
             v_pin: d.relative(1.3, 0.05, None),
             // ASSUMPTION: linear range set by the 400 µA maximum output current.
             i_lin: d.relative(450e-6, 0.08, None),
+            // ASSUMPTION: the core's current gain at full control is 0.5. No data sheet
+            // gives it. The AS3397's two figures (±150 µA at 4.7 k, ±400 µA at 0 Ω) fix
+            // only the on-chip resistance (2.8 k) and the product of filter-output swing
+            // and gain (1.13 V); with the CEM3396's 2.6 V p-p full-scale swing and a
+            // resonant overshoot of ≈ +5 dB on a full-level pulse at mid resonance they
+            // give 0.49. Unity gain (the earlier assumption) made the factory programs
+            // overload the codec's ADC1 by up to 5 dB, which the real instrument, whose
+            // panel clip LED watches ADC1, does not do; with 0.5 the hottest of bank 1
+            // programs 1–8 (program 1's right voice) peaks at −0.4 dBFS.
+            // Not drawn (spread unknown), so every seed keeps its other components.
+            g_max: 0.5,
             mismatch: d.offset(0.01, None),
             v_onset: 0.30 + d.offset(0.04, Some(0.1)),
             v_full: d.relative(4.5, 0.03, Some(0.11)),
@@ -69,9 +83,10 @@ impl VcaParams {
             pan_center: 2.33 + d.offset(0.05, None),
             // 0.15 V → 99 % to VCA_L, 4.5 V → 99 % to VCA_R.
             pan_slope: 4.6 / (2.33 - 0.15) * vt0,
-            // −96 dB re a full-scale output (≈106 µA rms) in 20 kHz ⇒ 12 pA/√Hz ⇒ 2qI with
-            // I ≈ 450 µA.
-            i_noise: 450e-6,
+            // −96 dB re a full-scale output (a 2.6 V p-p square through 7.5 k at current
+            // gain 0.5: ≈ 87 µA, ≈ 53 µA rms for a sine of that peak) in 20 kHz ⇒
+            // 6 pA/√Hz ⇒ 2qI with I ≈ 112 µA.
+            i_noise: 112e-6,
         }
     }
 }
@@ -176,7 +191,7 @@ impl Vca {
         let x = i_in / p.i_lin;
         let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
         let core = ((xs * 0.999_999).atanh() + p.mismatch).tanh() - p.mismatch.tanh();
-        let mut i_out = (p.i_lin * core + p.feedthrough) * self.gain;
+        let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * self.gain;
         if self.sigma > 0.0 {
             i_out += z * self.sigma * (p.i_noise * self.gain + 5e-6).sqrt();
         }
