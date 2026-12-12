@@ -60,7 +60,8 @@ use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 
-use super::{Core, effects::EffReg};
+use super::fast::{JitRun, Tap};
+use super::{Bus, Core, FastExit, effects::EffReg};
 
 /// Addresses that can hold compiled code (the 24-bit internal blocks 0 and 1).
 pub(super) const JIT_WORDS: usize = 0x8000;
@@ -70,7 +71,10 @@ const PAGES: usize = JIT_WORDS >> PAGE_SHIFT;
 /// Entry visits before a region is compiled.
 const HOT: u8 = 3;
 /// Instructions per region.
-pub(super) const MAX_NODES: usize = 96;
+pub(super) const MAX_NODES: usize = 128;
+/// Whether a region ends where another one can be entered (less code, more
+/// transitions between regions).
+const STOP_AT_COVERED: bool = false;
 /// Discarded regions after which all code is dropped and memory reclaimed.
 const DEAD_LIMIT: usize = 4096;
 
@@ -117,9 +121,56 @@ pub(super) struct Ctx {
     pub mem: *mut u32,
     pub stale: *mut bool,
     pub poll: *const u8,
+    /// The run's bus (`Tap<B>`) and the interpreter step for it.
+    pub tap: *mut (),
+    pub step: StepFn,
+    /// The cycle limit, kept current by `step`.
+    pub lim: u64,
+    /// The innermost loop the region was compiled for.
+    pub loop_end: u32,
+    pub loop_begin: u32,
 }
 
-type RegionFn = unsafe extern "C" fn(*mut Core, *const Ctx, u64, u32) -> u64;
+/// `h_step::<B>`.
+pub(super) type StepFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u32, u32) -> u32;
+
+/// Executes the instruction at the current PC through the interpreter (from compiled
+/// code, for instructions it doesn't implement). 0: done, and compiled code may go on
+/// at `expect_pc` with effective MSTAT `expect_ms` (all dispatch conditions hold);
+/// 1: done, return to the interpreter; 2: the core went idle; 3: a polling loop was
+/// skipped (both end the run).
+unsafe extern "C" fn h_step<B: Bus>(
+    core: *mut Core,
+    ctx: *mut Ctx,
+    expect_pc: u32,
+    expect_ms: u32,
+) -> u32 {
+    // SAFETY: called by compiled code with the core it runs on and the context
+    // `jit_dispatch` built for this run, whose `tap` is a `Tap<B>`; no other reference
+    // to either is live while compiled code runs.
+    let (c, ctx) = unsafe { (&mut *core, &mut *ctx) };
+    // SAFETY: see above.
+    let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
+    let now = c.cycle;
+    match c.fast_step(tap, now, &mut ctx.lim) {
+        Some(FastExit::Idle) => 2,
+        Some(_) => 3,
+        None => {
+            let ok = c.pc == expect_pc
+                && c.ds_left == 0
+                && c.eff.is_empty()
+                && c.dmpg1 == 0
+                && c.dmpg2 == 0
+                && u32::from(c.eff.get(EffReg::Mstat)) == expect_ms
+                && c.loop_end == ctx.loop_end
+                && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
+                && (c.irptl == 0 || c.irq_candidate().is_none());
+            u32::from(!ok)
+        }
+    }
+}
+
+type RegionFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u64, u32) -> u64;
 
 /// How regions get compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +452,11 @@ impl State {
             .collect();
         for (i, k) in keys.iter().enumerate() {
             let idx = u32::try_from(i).expect("entry count");
-            if i == 0 || !self.map.contains_key(k) {
+            let better = self
+                .map
+                .get(k)
+                .is_none_or(|e| self.regions[e.rid as usize].keys.len() < keys.len());
+            if i == 0 || better {
                 self.map.insert(*k, Entry { rid: id, idx });
             }
         }
@@ -578,9 +633,9 @@ impl Core {
     /// interpret the next instruction. `Some(None)`: ran, nothing left to do.
     /// `Some(Some(pc))`: ran; the instruction at `pc` completed last and the polling
     /// check is due for it.
-    pub(super) fn jit_dispatch(&mut self, lim: u64) -> Option<Option<u32>> {
+    pub(super) fn jit_dispatch<B: Bus>(&mut self, tap: &mut Tap<'_, B>, lim: &mut u64) -> JitRun {
         if !self.jit.on {
-            return None;
+            return JitRun::No;
         }
         let pc = self.pc;
         if pc as usize >= JIT_WORDS
@@ -590,7 +645,7 @@ impl Core {
             || self.dmpg2 != 0
             || (self.irptl != 0 && self.irq_candidate().is_some())
         {
-            return None;
+            return JitRun::No;
         }
         let key = Key {
             pc,
@@ -601,20 +656,33 @@ impl Core {
                 .checked_sub(1)
                 .map_or(0, |k| self.loops[k].begin),
         };
-        let (f, idx) = self.jit_lookup(key)?;
-        let ctx = Ctx {
+        let Some((f, idx)) = self.jit_lookup(key) else {
+            return JitRun::No;
+        };
+        let mut ctx = Ctx {
             mem: self.mem.as_mut_ptr(),
             stale: self.stale.as_mut_ptr(),
             poll: self.fast.poll.as_ptr(),
+            tap: std::ptr::from_mut(tap).cast(),
+            step: h_step::<B>,
+            lim: *lim,
+            loop_end: key.loop_end,
+            loop_begin: key.loop_begin,
         };
         let before = self.stats.instructions;
         self.jit.stats.calls += 1;
         // SAFETY: `f` was compiled for this core layout; it accesses the core only through
         // the pointer and the helpers, and `ctx` points into buffers the core owns that
         // are neither moved nor resized while it runs.
-        let r = unsafe { f(std::ptr::from_mut(self), &raw const ctx, lim, idx) };
+        let r = unsafe { f(std::ptr::from_mut(self), &raw mut ctx, *lim, idx) };
+        *lim = ctx.lim;
         self.jit.stats.instructions += self.stats.instructions - before;
-        Some((r & EXIT_AFTER != 0).then_some(r as u32))
+        match r >> 32 {
+            0 => JitRun::Done,
+            1 => JitRun::After(r as u32),
+            2 => JitRun::Exit(FastExit::Idle),
+            _ => JitRun::Exit(FastExit::Polling),
+        }
     }
 
     fn jit_lookup(&mut self, key: Key) -> Option<(RegionFn, u32)> {
@@ -682,7 +750,8 @@ impl Core {
         );
         let cfg = st.module.target_config();
         let (map, queued) = (&st.map, &st.queued);
-        let elsewhere = |k: Key| map.contains_key(&k) || queued.contains_key(&k);
+        let elsewhere =
+            |k: Key| STOP_AT_COVERED && (map.contains_key(&k) || queued.contains_key(&k));
         let Some(built) = emit::build(self, &mut func, &mut st.fctx, key, cfg, &elsewhere) else {
             st.nojit[key.pc as usize] = true;
             return;

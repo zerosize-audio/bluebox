@@ -61,6 +61,19 @@ const POLL_YES: u8 = 2;
 /// [`FastState::watch_head`] when no pass is watched.
 pub(super) const NO_WATCH: u32 = u32::MAX;
 
+/// What [`Core::jit_dispatch`] did.
+pub(super) enum JitRun {
+    /// Nothing: interpret the next instruction.
+    No,
+    /// Ran compiled code; nothing left to do.
+    Done,
+    /// Ran compiled code; the instruction at this address completed last and its
+    /// polling check is due.
+    After(u32),
+    /// Ran compiled code, which ended the run.
+    Exit(FastExit),
+}
+
 /// Fast-execution state kept in the core (not part of the architectural state).
 #[derive(Debug, Clone)]
 pub(super) struct FastState {
@@ -106,7 +119,7 @@ pub(super) struct PollSnap {
 }
 
 /// The bus as seen by fast execution: forwards everything, noting the accesses.
-struct Tap<'a, B> {
+pub(super) struct Tap<'a, B> {
     bus: &'a mut B,
     cycle: u64,
     touched: bool,
@@ -324,116 +337,137 @@ impl Core {
                 self.fast.watch_head = NO_WATCH;
                 continue;
             }
-            let pc = self.pc;
             // Compiled code, where it applies (it stops wherever the interpreter has to
             // take over, with the same state the interpreter would have reached).
-            if let Some(after) = self.jit_dispatch(lim) {
-                if let Some(last) = after
-                    && self.poll_after(last, lim)
-                {
-                    return FastExit::Polling;
-                }
-                continue;
-            }
-            let instr = if (pc as usize) < INTERNAL_WORDS {
-                self.instr_at(pc as usize)
-            } else {
-                // External fetch: one instruction through the exact path.
-                tap.cycle = now;
-                let mut irq = None;
-                let _ = self.exec_cycle(&mut tap, now, &mut irq);
-                self.cycle = now + 1 + u64::from(self.stall) + u64::from(self.bubbles);
-                self.stall = 0;
-                self.bubbles = 0;
-                if tap.touched {
-                    tap.touched = false;
-                    let (bits, l) = tap.bus.fast_sync();
-                    self.raise_irq(bits);
-                    lim = lim.min(l);
-                }
-                continue;
-            };
-            // DAG and page register load → use interlock, as in the exact model.
-            if self.ready_max > now {
-                let ready = self.interlock_ready(&instr);
-                if ready > now {
-                    self.stats.interlock_stalls += ready - now;
-                    self.cycle = ready;
+            match self.jit_dispatch(&mut tap, &mut lim) {
+                JitRun::No => {}
+                JitRun::Done => continue,
+                JitRun::After(last) => {
+                    if self.poll_after(last, lim) {
+                        return FastExit::Polling;
+                    }
                     continue;
                 }
+                JitRun::Exit(e) => return e,
             }
-            let in_slot = self.ds_left > 0;
-            let words = instr.words();
-            self.acc_n = 0;
-            self.stats.instructions += 1;
+            if let Some(e) = self.fast_step(&mut tap, now, &mut lim) {
+                return e;
+            }
+        }
+        FastExit::Limit
+    }
+
+    /// One instruction of [`Self::run_fast`] at the current PC, starting at cycle `now`
+    /// (interrupts and compiled code already considered): an interlock stall, an
+    /// external fetch, or an internal instruction with its sequencing, bus sync and
+    /// polling check. `Some` ends the run.
+    #[allow(clippy::too_many_lines)] // the per-instruction path stays together
+    #[inline]
+    pub(super) fn fast_step<B: Bus>(
+        &mut self,
+        tap: &mut Tap<'_, B>,
+        now: u64,
+        lim: &mut u64,
+    ) -> Option<FastExit> {
+        let pc = self.pc;
+        let instr = if (pc as usize) < INTERNAL_WORDS {
+            self.instr_at(pc as usize)
+        } else {
+            // External fetch: one instruction through the exact path.
             tap.cycle = now;
-            let instr = self.hooked(pc, instr);
-            let flow = self.execute(instr, pc, &mut tap);
-            if words == 2 {
-                self.stats.two_cycle_stalls += 1;
-            }
-            if self.acc_n > 0 {
-                // Memory-block and fetch conflicts (they also fill the cache).
-                self.conflicts(pc);
-            }
-            let mut cost = u64::from(words) + u64::from(self.stall);
+            let mut irq = None;
+            let _ = self.exec_cycle(tap, now, &mut irq);
+            self.cycle = now + 1 + u64::from(self.stall) + u64::from(self.bubbles);
             self.stall = 0;
-            match flow {
-                Flow::Jump {
-                    target,
-                    delayed: false,
-                } => {
-                    self.pc = target & 0xFF_FFFF;
-                    cost += u64::from(BRANCH_BUBBLES);
-                }
-                Flow::Jump {
-                    target,
-                    delayed: true,
-                } => {
-                    self.pc = (pc + words) & 0xFF_FFFF;
-                    self.ds_left = 2;
-                    self.ds_target = Some(target & 0xFF_FFFF);
-                }
-                Flow::Slots => {
-                    self.pc = (pc + words) & 0xFF_FFFF;
-                    self.ds_left = 2;
-                    self.ds_target = None;
-                }
-                Flow::Bubble => {
-                    self.pc = (pc + words) & 0xFF_FFFF;
-                    cost += 1;
-                }
-                Flow::Next | Flow::Idle => {
-                    self.pc = self.sequential_next(pc, words, now);
-                    cost += u64::from(std::mem::take(&mut self.bubbles));
-                }
-            }
-            if in_slot {
-                self.ds_left -= 1;
-                if self.ds_left == 0
-                    && let Some(t) = self.ds_target.take()
-                {
-                    self.pc = t;
-                    cost += u64::from(DB_BUBBLES);
-                }
-            }
-            self.cycle = now + cost;
+            self.bubbles = 0;
             if tap.touched {
                 tap.touched = false;
                 let (bits, l) = tap.bus.fast_sync();
                 self.raise_irq(bits);
-                lim = lim.min(l);
-                self.fast.watch_head = NO_WATCH;
+                *lim = (*lim).min(l);
             }
-            if matches!(flow, Flow::Idle) {
-                self.idle = true;
-                return FastExit::Idle;
-            }
-            if self.poll_after(pc, lim) {
-                return FastExit::Polling;
+            return None;
+        };
+        // DAG and page register load → use interlock, as in the exact model.
+        if self.ready_max > now {
+            let ready = self.interlock_ready(&instr);
+            if ready > now {
+                self.stats.interlock_stalls += ready - now;
+                self.cycle = ready;
+                return None;
             }
         }
-        FastExit::Limit
+        let in_slot = self.ds_left > 0;
+        let words = instr.words();
+        self.acc_n = 0;
+        self.stats.instructions += 1;
+        tap.cycle = now;
+        let instr = self.hooked(pc, instr);
+        let flow = self.execute(instr, pc, tap);
+        if words == 2 {
+            self.stats.two_cycle_stalls += 1;
+        }
+        if self.acc_n > 0 {
+            // Memory-block and fetch conflicts (they also fill the cache).
+            self.conflicts(pc);
+        }
+        let mut cost = u64::from(words) + u64::from(self.stall);
+        self.stall = 0;
+        match flow {
+            Flow::Jump {
+                target,
+                delayed: false,
+            } => {
+                self.pc = target & 0xFF_FFFF;
+                cost += u64::from(BRANCH_BUBBLES);
+            }
+            Flow::Jump {
+                target,
+                delayed: true,
+            } => {
+                self.pc = (pc + words) & 0xFF_FFFF;
+                self.ds_left = 2;
+                self.ds_target = Some(target & 0xFF_FFFF);
+            }
+            Flow::Slots => {
+                self.pc = (pc + words) & 0xFF_FFFF;
+                self.ds_left = 2;
+                self.ds_target = None;
+            }
+            Flow::Bubble => {
+                self.pc = (pc + words) & 0xFF_FFFF;
+                cost += 1;
+            }
+            Flow::Next | Flow::Idle => {
+                self.pc = self.sequential_next(pc, words, now);
+                cost += u64::from(std::mem::take(&mut self.bubbles));
+            }
+        }
+        if in_slot {
+            self.ds_left -= 1;
+            if self.ds_left == 0
+                && let Some(t) = self.ds_target.take()
+            {
+                self.pc = t;
+                cost += u64::from(DB_BUBBLES);
+            }
+        }
+        self.cycle = now + cost;
+        if tap.touched {
+            tap.touched = false;
+            let (bits, l) = tap.bus.fast_sync();
+            self.raise_irq(bits);
+            *lim = (*lim).min(l);
+            self.fast.watch_head = NO_WATCH;
+        }
+        if matches!(flow, Flow::Idle) {
+            self.idle = true;
+            return Some(FastExit::Idle);
+        }
+        if self.poll_after(pc, *lim) {
+            return Some(FastExit::Polling);
+        }
+        None
     }
 
     /// Polling loops, after the instruction at `pc` completed: a short backward transfer
