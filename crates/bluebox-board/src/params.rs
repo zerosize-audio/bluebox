@@ -187,7 +187,10 @@ pub struct BoardParams {
     pub codec: ad1836::Config,
     /// Scheduler quantum: how far the PIC runs ahead before the DSP side catches up.
     /// Results do not depend on it (the DSP is advanced on demand whenever the PIC reads
-    /// a net the DSP drives); it only trades call overhead against latency.
+    /// a net the DSP drives); it only sets how often the DSP side is brought level
+    /// within one [`Machine::run_until`](crate::Machine::run_until), which always ends
+    /// with every chip at the requested time. Each catch-up costs a DSP run; at 500 µs
+    /// they are a few percent of the runs, the rest being the PIC's SPI reads.
     pub quantum: Time,
     /// Maximum number of entries kept in each event log (older entries are dropped).
     pub log_limit: usize,
@@ -207,7 +210,7 @@ impl Default for BoardParams {
             flash: FlashParams::default(),
             cv: CvParams::default(),
             codec: ad1836::Config::default(),
-            quantum: Time::from_us(20.0),
+            quantum: Time::from_us(500.0),
             log_limit: 1 << 20,
             engine: Engine::Fast,
             extensions: Extensions::default(),
