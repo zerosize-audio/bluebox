@@ -166,10 +166,17 @@ impl CvPins {
         let beta_t = 1.0 - 0.005 * (self.t_k - crate::physics::T_REF_CURTIS);
         let buffer = m.bias * (1.0 - v / BUFFER_VA) * beta_t + m.per_volt * v;
         let vt = thermal_voltage(self.t_k);
-        let up = CLAMP_IS * (((v - self.vcc) / vt).min(80.0).exp() - 1.0);
-        let down = -CLAMP_IS * (((self.vee - v) / vt).min(80.0).exp() - 1.0);
+        let up = CLAMP_IS * exp_minus_one(((v - self.vcc) / vt).min(80.0));
+        let down = -CLAMP_IS * exp_minus_one(((self.vee - v) / vt).min(80.0));
         buffer + up + down
     }
+}
+
+/// `eˣ − 1` as `x.exp() - 1.0` rounds it, without the exponential where that is
+/// exactly −1: below x = −40, `eˣ` < 2⁻⁵⁴ (half an ulp of 1), so the difference rounds
+/// to −1. (Reverse-biased clamp diodes, the normal case, sit far below that.)
+fn exp_minus_one(x: f64) -> f64 {
+    if x < -40.0 { -1.0 } else { x.exp() - 1.0 }
 }
 
 #[cfg(test)]
@@ -188,5 +195,24 @@ mod tests {
         assert!((f - 0.28e-9).abs() < 1e-12, "{f}");
         // Clamp diode conducts beyond the negative rail.
         assert!(p.current(CvPin::Frequency, -5.8) < -1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // bitwise identity is the point
+    fn exp_minus_one_matches_the_plain_expression() {
+        for k in -2000..400 {
+            let x = f64::from(k) * 0.0625;
+            assert_eq!(exp_minus_one(x).to_bits(), (x.exp() - 1.0).to_bits(), "{x}");
+        }
+        for x in [
+            -40.0,
+            -39.999_999,
+            -40.000_001,
+            -745.0,
+            -1e300,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(exp_minus_one(x).to_bits(), (x.exp() - 1.0).to_bits(), "{x}");
+        }
     }
 }
