@@ -1,6 +1,6 @@
 //! The zero-cross VCA gate (`bluebox_analog::vca_gate`) in a whole voice: a dark,
 //! nearly sinusoidal tone gated by an instant gain CV (attack and release 0), with the
-//! gate off and on.
+//! gate off, on, and on with the oscillator phase reset.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -13,10 +13,12 @@ mod common;
 use common::{FS, db, reset_train};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::vca_gate::{MAX_WAIT_S, VcaGate, ZeroCrossGate};
+use bluebox_analog::vca_gate::{GateCounts, VcaGate, ZeroCrossGate};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 
 const F: f64 = 110.0;
+/// Longest wait for a zero crossing of the tone: half a period, and a little.
+const WAIT_S: f64 = 0.5 / F + 0.000_5;
 
 /// Gain-CV edges (s): on, off, on, off, … at phases spread over the period.
 fn edges() -> Vec<f64> {
@@ -29,7 +31,7 @@ fn edges() -> Vec<f64> {
 }
 
 /// VCA output current of the voice over the gated phrase, and its gate's counts.
-fn run(seed: u64, gate: VcaGate) -> (Vec<f64>, Option<(u64, u64)>) {
+fn run(seed: u64, gate: VcaGate) -> (Vec<f64>, Option<GateCounts>) {
     let mut v = Voice::new(VoiceParams {
         seed,
         tolerances: Tolerances::typical(),
@@ -92,7 +94,7 @@ fn steps(x: &[f64]) -> Vec<f64> {
         .fold(0.0, f64::max);
     e.iter()
         .map(|&t| {
-            let m = (at(t - 0.001)..at(t + MAX_WAIT_S + 0.002))
+            let m = (at(t - 0.001)..at(t + WAIT_S + 0.002))
                 .map(d)
                 .fold(0.0, f64::max);
             db(m / steady)
@@ -112,7 +114,7 @@ fn gate_removes_attack_and_release_steps() {
         let (off, none) = run(seed, VcaGate::Off);
         let (on, counts) = run(seed, VcaGate::ZeroCross);
         assert!(none.is_none());
-        let (crossings, timeouts) = counts.expect("gate enabled");
+        let c = counts.expect("gate enabled");
         let s_off = steps(&off);
         let s_on = steps(&on);
         let fmt = |s: &[f64]| {
@@ -123,10 +125,13 @@ fn gate_removes_attack_and_release_steps() {
         };
         eprintln!("seed {seed}: gate off steps [{}] dB", fmt(&s_off));
         eprintln!(
-            "seed {seed}: gate on  steps [{}] dB ({crossings} crossings, {timeouts} timeouts)",
-            fmt(&s_on)
+            "seed {seed}: gate on  steps [{}] dB ({} crossings, {} silent)",
+            fmt(&s_on),
+            c.crossings,
+            c.silent
         );
-        assert_eq!((crossings, timeouts), (16, 0));
+        assert_eq!((c.crossings, c.silent), (16, 0));
+        assert!(c.longest_wait as f64 / FS <= WAIT_S);
         let worst_off = s_off.iter().copied().fold(f64::MIN, f64::max);
         let worst_on = s_on.iter().copied().fold(f64::MIN, f64::max);
         assert!(worst_off > 20.0, "gate off {worst_off:.1} dB");
@@ -162,4 +167,57 @@ fn note_is_shifted_not_shortened() {
         let want = (b - a) as f64;
         assert!((len - want).abs() <= half as f64, "{len} vs {want}");
     }
+}
+
+/// With the phase reset every note restarts the oscillator at its onset: every note
+/// then waits the same stretch for its first crossing (here ≈ 4.9 ms: the 1.5 ms
+/// settling time and then the restarted waveform's crossing) and starts with the same
+/// waveform. The notes here differ only in where the free-running oscillator was.
+#[test]
+fn phase_reset_starts_every_note_alike() {
+    let (on, counts) = run(3, VcaGate::ZeroCrossReset);
+    let c = counts.expect("gate enabled");
+    assert_eq!((c.crossings, c.silent), (16, 0));
+    let e = edges();
+    let len = (0.02 * FS) as usize;
+    let starts: Vec<(usize, &[f64])> = e
+        .chunks(2)
+        .map(|w| {
+            let a = (w[0] * FS) as usize;
+            let first = a + on[a..].iter().position(|&x| x != 0.0).unwrap();
+            // Compared from the onset (where the oscillator restarts), past the opening.
+            let from = a + (0.006 * FS) as usize;
+            (first - a, &on[from..from + len])
+        })
+        .collect();
+    let (lag0, w0) = starts[0];
+    let peak = w0.iter().fold(0.0f64, |m, &x| m.max(x.abs()));
+    for &(lag, w) in &starts[1..] {
+        // Within 20 µs: the coupling capacitor's charge differs a little from note to
+        // note and moves the crossing by its offset over the waveform's slope.
+        assert!(lag.abs_diff(lag0) <= 8, "lags {lag0} and {lag}");
+        // About their means: the coupling capacitor's charge at the onset depends on
+        // where the old waveform was, and its offset decays with its 75 ms time constant.
+        let mean = |x: &[f64]| x.iter().sum::<f64>() / x.len() as f64;
+        let (m, m0) = (mean(w), mean(w0));
+        let diff = w
+            .iter()
+            .zip(w0)
+            .fold(0.0f64, |acc, (a, b)| acc.max(((a - m) - (b - m0)).abs()));
+        assert!(
+            diff < 0.05 * peak,
+            "notes differ by {:.1} %",
+            100.0 * diff / peak
+        );
+    }
+    // Without the reset the starts differ (the onsets fall at spread phases).
+    let (free, _) = run(3, VcaGate::ZeroCross);
+    let free_lags: Vec<usize> = e
+        .chunks(2)
+        .map(|w| {
+            let a = (w[0] * FS) as usize;
+            free[a..].iter().position(|&x| x != 0.0).unwrap()
+        })
+        .collect();
+    assert!(free_lags.iter().max().unwrap() - free_lags.iter().min().unwrap() > 100);
 }

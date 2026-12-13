@@ -2,10 +2,12 @@
 //! mixer, VCF, VCA, pan) with the external parts the instrument hangs on it, and the I/V
 //! return path to the codec.
 
+use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
 use crate::filter::{Control, Filter, FilterParams};
 use crate::output::{OutputParams, OutputStage};
+use crate::phase_reset::PhaseReset;
 use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
 use crate::precision::Precision;
 use crate::rng::Rng;
@@ -113,7 +115,8 @@ pub struct VoiceParams {
     /// Output staging: the soft analog limit below the codec's full scale (default) or
     /// the stock staging, where the codec clips (see [`crate::vca`]).
     pub headroom: Headroom,
-    /// VCA gate: stock (default) or the zero-cross gate (see [`crate::vca_gate`]).
+    /// VCA gate: stock (default), the zero-cross gate, or the gate with oscillator phase
+    /// reset (see [`crate::vca_gate`]).
     pub vca_gate: VcaGate,
 }
 
@@ -402,6 +405,11 @@ pub struct Voice {
     shaper_a: Shaper,
     /// Zero-cross VCA gate add-on.
     gate: Option<Box<ZeroCrossGate>>,
+    /// Oscillator phase reset at onsets, with its scratch for the delayed reset edges
+    /// and sync instants of a block.
+    phase: Option<Box<PhaseReset>>,
+    phase_edges: Vec<LogicEdge>,
+    phase_sync: Vec<f64>,
 }
 
 /// Per-block state of the converter pass.
@@ -483,6 +491,26 @@ pub fn process_pair_split(
     let [mut pl, mut pr] = probes;
     let [vl, vr] = voices;
     let [ol, or] = outs;
+    let scratch = [
+        vl.retime(n, inputs[0], tz[0].map_or(&[][..], |t| t.sync)),
+        vr.retime(n, inputs[1], tz[1].map_or(&[][..], |t| t.sync)),
+    ];
+    let retimed: [Option<(VoiceInputs<'_>, Option<TzfmInputs<'_>>)>; 2] =
+        std::array::from_fn(|k| {
+            scratch[k].as_ref().map(|(e, s)| {
+                (
+                    VoiceInputs {
+                        reset: e,
+                        ..*inputs[k]
+                    },
+                    tz[k].map(|t| TzfmInputs { sync: s, ..*t }),
+                )
+            })
+        });
+    let inputs: [&VoiceInputs<'_>; 2] =
+        std::array::from_fn(|k| retimed[k].as_ref().map_or(inputs[k], |r| &r.0));
+    let tz: [Option<&TzfmInputs<'_>>; 2] =
+        std::array::from_fn(|k| retimed[k].as_ref().map_or(tz[k], |r| r.1.as_ref()));
     let mut cur = [
         vl.begin_block(n, inputs[0], ol, pl.as_deref_mut()),
         vr.begin_block(n, inputs[1], or, pr.as_deref_mut()),
@@ -507,6 +535,9 @@ pub fn process_pair_split(
     vr.last_mod = last[1];
     vl.finish_block(n, inputs[0], &cur[0], ol, pl);
     vr.finish_block(n, inputs[1], &cur[1], or, pr);
+    let [sl, sr] = scratch;
+    vl.restore_phase(sl);
+    vr.restore_phase(sr);
 }
 
 /// One sample's converter-side results.
@@ -583,7 +614,19 @@ impl Voice {
             tz: None,
             last_mod: 0.0,
             shaper_a: Shaper::new(&converter_a),
-            gate: (params.vca_gate == VcaGate::ZeroCross).then(|| Box::new(ZeroCrossGate::new(fs))),
+            gate: params.vca_gate.gates().then(|| {
+                Box::new(if params.vca_gate.resets_phase() {
+                    ZeroCrossGate::with_settle(fs)
+                } else {
+                    ZeroCrossGate::new(fs)
+                })
+            }),
+            phase: params
+                .vca_gate
+                .resets_phase()
+                .then(|| Box::new(PhaseReset::new())),
+            phase_edges: Vec::new(),
+            phase_sync: Vec::new(),
         };
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
@@ -718,11 +761,24 @@ impl Voice {
         out: &mut VoiceOutput,
         mut probes: Option<&mut Probes>,
     ) {
+        let scratch = self.retime(n, inputs, &[]);
+        let retimed;
+        let inputs = match &scratch {
+            Some((e, _)) => {
+                retimed = VoiceInputs {
+                    reset: e,
+                    ..*inputs
+                };
+                &retimed
+            }
+            None => inputs,
+        };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
         for i in 0..n {
             self.converter_sample(i, inputs, &mut cur, None);
         }
         self.finish_block(n, inputs, &cur, out, probes);
+        self.restore_phase(scratch);
     }
 
     /// Processes `n` samples with the thru-zero FM add-on (see [`crate::tzfm`]); the
@@ -746,11 +802,25 @@ impl Voice {
             panic!("cross-voice modulation needs process_pair");
         };
         assert!(tz_len_ok(tz, n), "TZFM streams shorter than the block");
+        let scratch = self.retime(n, inputs, tz.sync);
+        let (retimed, tz_retimed);
+        let (inputs, tz) = match &scratch {
+            Some((e, s)) => {
+                retimed = VoiceInputs {
+                    reset: e,
+                    ..*inputs
+                };
+                tz_retimed = TzfmInputs { sync: s, ..*tz };
+                (&retimed, &tz_retimed)
+            }
+            None => (inputs, tz),
+        };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
         for i in 0..n {
             self.converter_sample(i, inputs, &mut cur, Some((tz, ms.at(i))));
         }
         self.finish_block(n, inputs, &cur, out, probes);
+        self.restore_phase(scratch);
     }
 
     /// Enables (or with `None` removes) the thru-zero FM add-on on converter A.
@@ -762,6 +832,49 @@ impl Voice {
     #[must_use]
     pub fn vca_gate(&self) -> Option<&ZeroCrossGate> {
         self.gate.as_deref()
+    }
+
+    /// The oscillator phase reset, if enabled.
+    #[must_use]
+    pub fn phase_reset(&self) -> Option<&PhaseReset> {
+        self.phase.as_deref()
+    }
+
+    /// With the phase reset: the block's reset edges and sync instants, delayed (taken
+    /// from the voice's scratch; give them back with [`Voice::restore_phase`]).
+    fn retime(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        sync: &[f64],
+    ) -> Option<(Vec<LogicEdge>, Vec<f64>)> {
+        let p = self.phase.as_deref_mut()?;
+        let (mut e, mut s) = (
+            std::mem::take(&mut self.phase_edges),
+            std::mem::take(&mut self.phase_sync),
+        );
+        let t0 = self.sample as f64 * self.h;
+        let v_closed = self.vca.closed_below();
+        let gain = &inputs.cv.gain;
+        p.block(
+            t0,
+            self.h,
+            n,
+            inputs.reset,
+            sync,
+            |i| gain.at(i),
+            v_closed,
+            &mut e,
+            &mut s,
+        );
+        Some((e, s))
+    }
+
+    fn restore_phase(&mut self, scratch: Option<(Vec<LogicEdge>, Vec<f64>)>) {
+        if let Some((e, s)) = scratch {
+            self.phase_edges = e;
+            self.phase_sync = s;
+        }
     }
 
     /// The thru-zero FM add-on, if configured.

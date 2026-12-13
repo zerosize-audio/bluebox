@@ -7,7 +7,7 @@
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
 //!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
 //!     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] [--dac2-wav <dac2.wav>] [--no-noise]
-//!     [--zero-cross-gate]
+//!     [--zero-cross-gate] [--phase-reset]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -46,7 +46,9 @@
 //!   filters: osc 3/4, noise, external input and feedback) at 48 kHz, DAC full scale.
 //! * `--no-noise`: turns the analog voices' noise sources off (for measurements).
 //! * `--zero-cross-gate`: the zero-cross VCA gate add-on (see `bluebox_analog::vca_gate`):
-//!   each voice's VCA opens and closes only where its input crosses zero.
+//!   each voice's VCA opens and closes only where its input is at zero.
+//! * `--phase-reset`: the gate with each voice's oscillator restarted at note onset
+//!   (`bluebox_analog::phase_reset`).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
@@ -59,6 +61,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ad1836::dsp::{Decimator, Oversampling};
+use bluebox_analog::phase_reset::PhaseReset;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
@@ -101,7 +104,7 @@ fn usage() -> String {
      [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
      [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
      [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
-     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate]"
+     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--phase-reset]"
         .to_owned()
 }
 
@@ -219,6 +222,7 @@ fn parse_args() -> Result<Args, String> {
             "--voice-wav" => voice_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--no-noise" => noise = false,
             "--zero-cross-gate" => vca_gate = VcaGate::ZeroCross,
+            "--phase-reset" => vca_gate = VcaGate::ZeroCrossReset,
             "--dac2-wav" => dac2_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--voice-raw" => voice_raw = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--tz-core" => {
@@ -573,17 +577,22 @@ fn run(a: &Args) -> Result<(), String> {
         cv.len(),
         digest(&dac)
     );
-    if a.vca_gate == VcaGate::ZeroCross
+    if a.vca_gate.gates()
         && let Some(v) = b.voices()
     {
         for (side, name) in [(0, "left"), (1, "right")] {
             let c = v.with_voice(side, |vo| {
                 vo.vca_gate()
-                    .map(bluebox_analog::vca_gate::ZeroCrossGate::counts)
+                    .map(|g| (g.counts(), vo.phase_reset().map(PhaseReset::resets)))
             });
-            if let Some((crossings, timeouts)) = c {
+            if let Some((c, resets)) = c {
+                #[allow(clippy::cast_precision_loss)]
+                let ms = c.longest_wait as f64 / 384.0;
                 println!(
-                    "  zero-cross gate {name}: {crossings} edges on a crossing, {timeouts} by timeout fade"
+                    "  zero-cross gate {name}: {} edges at a crossing, {} on silence, longest wait {ms:.1} ms{}",
+                    c.crossings,
+                    c.silent,
+                    resets.map_or_else(String::new, |r| format!(", {r} phase resets"))
                 );
             }
         }

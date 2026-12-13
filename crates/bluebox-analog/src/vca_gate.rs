@@ -3,21 +3,30 @@
 //! A fast VCA envelope that opens while the signal at the VCA input is far from zero
 //! steps the output: the familiar attack click (and with release 0 the same at note-off).
 //! The gate sits between the firmware's gain CV and the VCA of one voice and makes every
-//! opening and closing of the VCA happen where the VCA's input crosses zero:
+//! opening and closing of the VCA happen where the VCA's input is at zero:
 //!
 //! * **Onset.** While the VCA is closed, a gain CV that rises above the closed threshold
 //!   ([`CLOSED_GAIN`], −90 dB) is not passed on: the gate buffers it and keeps the gain
-//!   at zero until the next zero crossing of the VCA input. From there on the VCA plays
-//!   the buffered CV, so the whole envelope keeps its shape, a constant lag behind the
-//!   firmware (at most [`MAX_WAIT_S`]).
+//!   at zero until the VCA input is at zero (see below). From there on the VCA plays the
+//!   buffered CV, so the whole envelope keeps its shape, a constant lag behind the
+//!   firmware.
 //! * **Closing.** When the (lagged) CV falls below the threshold, the gate holds the last
-//!   open CV until the next zero crossing and closes there. A release of 0 therefore ends
-//!   on a crossing too; a slow release has already faded to −90 dB and the hold is
-//!   inaudible. Once closed, the lag is dropped (the gain is zero, so nothing jumps); a
-//!   CV that opened again meanwhile waits for the next crossing.
-//! * **Timeout.** A signal that does not cross within [`MAX_WAIT_S`] (a very low note, DC,
-//!   a near-silent input) is opened or closed with a raised-cosine fade of [`FADE_S`]
-//!   instead.
+//!   open CV until the input is at zero and closes there. A release of 0 therefore ends
+//!   at zero too; a slow release has already faded to −90 dB and the hold is inaudible.
+//!   Once closed, the lag is dropped (the gain is zero, so nothing jumps); a CV that
+//!   opened again meanwhile waits for the next zero.
+//! * **No fallback.** The gate waits as long as it takes. The input is "at zero" at a
+//!   sign change or while its magnitude is below [`ZERO_CURRENT`] (−100 dB re a
+//!   full-scale signal), so a silent input (oscillators off, nothing at the filter) opens
+//!   at once, and an input left with a DC step gets there as the coupling capacitor
+//!   discharges. A periodic signal crosses at least twice a period, so the wait is at
+//!   most one period of its lowest component. With [`VcaGate::ZeroCrossReset`] the
+//!   voice's oscillator also restarts at the onset (see [`crate::phase_reset`]), and
+//!   the gate ignores zeros for [`SETTLE_S`] after the onset: the restart steps the
+//!   oscillator while the filter still carries the old waveform, and that transient can
+//!   swing the input through zero at a point that depends on where the old waveform
+//!   was. After it the input is the restarted waveform, so every note opens at the same
+//!   point of it.
 //! * **True zero.** While closed the VCA's gain is exactly zero: neither its residual
 //!   signal feedthrough (−100 dB) nor its control feedthrough reaches the output. Output
 //!   noise of the VCA's output stage remains (it does not depend on the gain).
@@ -25,7 +34,7 @@
 //! "Zero" is the VCA's input current: the filter output through the 10 µF coupling
 //! capacitor, which removes the DC (≈ 2 Hz high-pass), so the crossings are those of the
 //! audio signal itself, and the VCA's output is zero exactly where its input current is.
-//! Each voice (left and right channel) has its own gate and finds its own crossing.
+//! Each voice (left and right channel) has its own gate and finds its own zero.
 //!
 //! The envelope's other users (the firmware's filter envelope, mod-matrix routes from
 //! the VCA envelope) stay on firmware time, so they lead the audible VCA by the lag.
@@ -40,22 +49,40 @@ pub enum VcaGate {
     Off,
     /// The zero-cross gate (see the module docs).
     ZeroCross,
+    /// The zero-cross gate with the voice's oscillator restarted at each onset (see
+    /// [`crate::phase_reset`]).
+    ZeroCrossReset,
 }
 
-/// Longest wait for a zero crossing before the gate fades instead, s.
-pub const MAX_WAIT_S: f64 = 10e-3;
-/// Length of the fallback fade, s.
-pub const FADE_S: f64 = 1e-3;
+impl VcaGate {
+    /// Whether the gate is in the path.
+    #[must_use]
+    pub const fn gates(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether onsets restart the oscillator.
+    #[must_use]
+    pub const fn resets_phase(self) -> bool {
+        matches!(self, Self::ZeroCrossReset)
+    }
+}
+
 /// Current gain below which the VCA counts as closed (−90 dB, the CEM3396's specified
 /// off attenuation).
 pub const CLOSED_GAIN: f64 = 3.162_277_660_168_379_4e-5;
+/// With the phase reset: time after the onset during which the gate ignores zeros, s.
+pub const SETTLE_S: f64 = 1.5e-3;
+/// VCA input current below which the input counts as at zero, A: −100 dB re the
+/// ≈ 100 µA of a full-scale filter output.
+pub const ZERO_CURRENT: f64 = 1e-9;
 
 /// What the gate passes to the VCA for one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateOut {
     /// Gain CV, V.
     pub cv: f64,
-    /// Factor on the VCA's gain: 0 is true zero, 1 the CV's own gain, in between a fade.
+    /// Factor on the VCA's gain: 0 is true zero, 1 the CV's own gain.
     pub scale: f64,
 }
 
@@ -70,12 +97,23 @@ impl GateOut {
 enum State {
     /// VCA closed, CV below the threshold.
     Closed,
-    /// CV open, VCA closed until the next crossing.
+    /// CV open, VCA closed until the input is at zero.
     Waiting,
     /// VCA following the buffered CV.
     Running,
-    /// Lagged CV closed, VCA held at its last open CV until the next crossing.
+    /// Lagged CV closed, VCA held at its last open CV until the input is at zero.
     Holding,
+}
+
+/// Gate statistics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateCounts {
+    /// Openings and closings at a sign change of the input.
+    pub crossings: u64,
+    /// Openings and closings on an input below [`ZERO_CURRENT`].
+    pub silent: u64,
+    /// Longest wait for a zero, samples.
+    pub longest_wait: usize,
 }
 
 /// The zero-cross gate of one voice.
@@ -86,15 +124,12 @@ pub struct ZeroCrossGate {
     buf: VecDeque<f64>,
     /// Samples spent waiting (or holding).
     wait: usize,
-    max_wait: usize,
-    fade_len: usize,
-    /// Fade position: `Some(k)` while fading (in when running, out when holding).
-    fade: Option<usize>,
     /// Last open CV passed on.
     last_open: f64,
     prev_i: f64,
-    crossings: u64,
-    timeouts: u64,
+    /// Samples to ignore zeros for after an onset.
+    settle: usize,
+    counts: GateCounts,
 }
 
 impl ZeroCrossGate {
@@ -103,21 +138,33 @@ impl ZeroCrossGate {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "short positive durations in samples"
+        reason = "a short positive duration in samples"
     )]
     pub fn new(fs: f64) -> Self {
-        let max_wait = (MAX_WAIT_S * fs).round().max(1.0) as usize;
         Self {
             state: State::Closed,
-            buf: VecDeque::with_capacity(4 * max_wait),
+            // A 50 Hz period; it grows when a lower note needs more.
+            buf: VecDeque::with_capacity((0.02 * fs) as usize),
             wait: 0,
-            max_wait,
-            fade_len: (FADE_S * fs).round().max(1.0) as usize,
-            fade: None,
             last_open: 0.0,
             prev_i: 0.0,
-            crossings: 0,
-            timeouts: 0,
+            settle: 0,
+            counts: GateCounts::default(),
+        }
+    }
+
+    /// A closed gate at sample rate `fs` for a voice whose oscillator restarts at each
+    /// onset: it ignores zeros for [`SETTLE_S`] after an onset.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a short positive duration in samples"
+    )]
+    pub fn with_settle(fs: f64) -> Self {
+        Self {
+            settle: (SETTLE_S * fs).round() as usize,
+            ..Self::new(fs)
         }
     }
 
@@ -133,23 +180,27 @@ impl ZeroCrossGate {
         matches!(self.state, State::Closed | State::Waiting)
     }
 
-    /// Openings and closings on a zero crossing, and by the timeout fade.
+    /// Statistics so far.
     #[must_use]
-    pub const fn counts(&self) -> (u64, u64) {
-        (self.crossings, self.timeouts)
+    pub const fn counts(&self) -> GateCounts {
+        self.counts
     }
 
-    /// Raised-cosine fade-in factor at position `k`.
-    fn ramp(&self, k: usize) -> f64 {
-        #[allow(clippy::cast_precision_loss, reason = "small sample counts")]
-        let x = (k + 1) as f64 / self.fade_len as f64;
-        0.5f64.mul_add(-(std::f64::consts::PI * x.min(1.0)).cos(), 0.5)
+    /// Records an opening or closing at zero.
+    fn at_zero(&mut self, crossed: bool) {
+        if crossed {
+            self.counts.crossings += 1;
+        } else {
+            self.counts.silent += 1;
+        }
+        self.counts.longest_wait = self.counts.longest_wait.max(self.wait);
     }
 
     /// One sample: firmware gain CV `cv`, VCA input current `i_in` of this sample, and
     /// the CV `v_closed` below which the VCA counts as closed.
     pub fn step(&mut self, cv: f64, i_in: f64, v_closed: f64) -> GateOut {
-        let crossed = i_in == 0.0 || (i_in < 0.0) != (self.prev_i < 0.0);
+        let crossed = (i_in < 0.0) != (self.prev_i < 0.0);
+        let zero = crossed || i_in.abs() < ZERO_CURRENT;
         self.prev_i = i_in;
         if self.state == State::Closed {
             if cv < v_closed {
@@ -161,75 +212,47 @@ impl ZeroCrossGate {
         self.buf.push_back(cv);
         match self.state {
             State::Waiting => {
-                self.wait += 1;
-                if crossed {
-                    self.crossings += 1;
-                    self.fade = None;
-                } else if self.wait >= self.max_wait {
-                    self.timeouts += 1;
-                    self.fade = Some(0);
-                } else {
+                if !zero || self.wait < self.settle {
+                    self.wait += 1;
                     return GateOut::CLOSED;
                 }
+                self.at_zero(crossed);
                 self.state = State::Running;
-                self.run(v_closed, crossed)
+                self.run(v_closed, zero, crossed)
             }
-            State::Running => self.run(v_closed, crossed),
-            State::Holding => self.hold(v_closed, crossed),
+            State::Running => self.run(v_closed, zero, crossed),
+            State::Holding => self.hold(v_closed, zero, crossed),
             State::Closed => unreachable!("left above"),
         }
     }
 
     /// Running: the lagged CV, unless it has closed.
-    fn run(&mut self, v_closed: f64, crossed: bool) -> GateOut {
+    fn run(&mut self, v_closed: f64, zero: bool, crossed: bool) -> GateOut {
         let v = self.buf.pop_front().expect("buffer holds this sample");
         if v < v_closed {
             self.state = State::Holding;
             self.wait = 0;
-            self.fade = None;
-            return self.hold(v_closed, crossed);
+            return self.hold(v_closed, zero, crossed);
         }
         self.last_open = v;
-        let scale = match self.fade {
-            Some(k) => {
-                let s = self.ramp(k);
-                self.fade = (k + 1 < self.fade_len).then_some(k + 1);
-                s
-            }
-            None => 1.0,
-        };
-        GateOut { cv: v, scale }
+        GateOut { cv: v, scale: 1.0 }
     }
 
-    /// Holding the last open CV until a crossing (or the fade-out ends).
-    fn hold(&mut self, v_closed: f64, crossed: bool) -> GateOut {
-        if crossed {
-            self.crossings += 1;
+    /// Holding the last open CV until the input is at zero.
+    fn hold(&mut self, v_closed: f64, zero: bool, crossed: bool) -> GateOut {
+        if zero {
+            self.at_zero(crossed);
             return self.close(v_closed);
         }
         self.wait += 1;
-        let scale = match self.fade {
-            Some(k) if k + 1 >= self.fade_len => return self.close(v_closed),
-            Some(k) => {
-                self.fade = Some(k + 1);
-                1.0 - self.ramp(k)
-            }
-            None if self.wait >= self.max_wait => {
-                self.timeouts += 1;
-                self.fade = Some(0);
-                1.0
-            }
-            None => 1.0,
-        };
         GateOut {
             cv: self.last_open,
-            scale,
+            scale: 1.0,
         }
     }
 
     /// Closes the VCA and drops the lag; CV that opened meanwhile waits again.
     fn close(&mut self, v_closed: f64) -> GateOut {
-        self.fade = None;
         while self.buf.front().is_some_and(|&v| v < v_closed) {
             self.buf.pop_front();
         }
@@ -249,10 +272,17 @@ mod tests {
 
     const FS: f64 = 384_000.0;
     const THR: f64 = 0.2;
+    /// Input amplitude, A.
+    const AMP: f64 = 1e-4;
 
     #[allow(clippy::cast_precision_loss)]
     fn sine(f: f64, k: usize) -> f64 {
-        (std::f64::consts::TAU * f * k as f64 / FS + 0.7).sin()
+        AMP * (std::f64::consts::TAU * f * k as f64 / FS + 0.7).sin()
+    }
+
+    /// Largest sample-to-sample change of the sine.
+    fn step(f: f64) -> f64 {
+        AMP * std::f64::consts::TAU * f / FS
     }
 
     /// The gate over a CV step to 5 V at `on` and back at `off`, with a sine of
@@ -273,42 +303,35 @@ mod tests {
         let out = run(f, 1000, 40_000, 60_000);
         let first = out.iter().position(|o| o.scale > 0.0).unwrap();
         let last = out.iter().rposition(|o| o.scale > 0.0).unwrap();
-        let step = std::f64::consts::TAU * f / FS;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let half = (FS / f / 2.0) as usize;
         assert!(first > 1000 && first - 1000 <= half + 1, "onset at {first}");
-        assert!(
-            sine(f, first).abs() <= step,
-            "onset value {}",
-            sine(f, first)
-        );
-        assert!(
-            sine(f, last + 1).abs() <= step,
-            "close value {}",
-            sine(f, last + 1)
-        );
-        assert!((out[first].scale - 1.0).abs() < f64::EPSILON);
+        assert!(sine(f, first).abs() <= step(f), "onset value");
+        assert!(sine(f, last + 1).abs() <= step(f), "close value");
         // The whole note is shifted by the onset lag.
         assert!(last + 1 >= 40_000 + (first - 1000));
     }
 
     #[test]
-    fn times_out_with_a_fade() {
-        // No crossing at all (DC at the input).
+    fn waits_as_long_as_it_takes() {
+        // 20 Hz from phase 0.7: the first crossing is 19.4 ms on, past the old 10 ms
+        // fallback.
+        let f = 20.0;
         let mut g = ZeroCrossGate::new(FS);
-        let first = (0..20_000)
-            .map(|_| g.step(5.0, 1.0, THR))
-            .position(|o| o.scale > 0.0)
-            .unwrap();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let wait = (MAX_WAIT_S * FS) as usize;
-        assert_eq!(first + 1, wait);
-        assert_eq!(g.counts(), (0, 1));
+        let out: Vec<_> = (0..40_000).map(|k| g.step(5.0, sine(f, k), THR)).collect();
+        let first = out.iter().position(|o| o.scale > 0.0).unwrap();
+        assert!(first > 3840, "opened after {first} samples");
+        assert!(sine(f, first).abs() <= step(f));
+        assert!(out[..first].iter().all(|o| *o == GateOut::CLOSED));
+        assert_eq!(g.counts().crossings, 1);
+        assert_eq!(g.counts().longest_wait, first);
+    }
+
+    #[test]
+    fn silent_input_opens_at_once() {
         let mut g = ZeroCrossGate::new(FS);
-        let out: Vec<_> = (0..wait + 1000).map(|_| g.step(5.0, 1.0, THR)).collect();
-        assert!(out[first].scale < 1e-3);
-        assert!(out[first..].windows(2).all(|w| w[1].scale >= w[0].scale));
-        assert!((out[wait + 999].scale - 1.0).abs() < 1e-12);
+        assert!(g.step(5.0, 0.0, THR).scale > 0.0);
+        assert_eq!(g.counts().silent, 1);
     }
 
     #[test]
@@ -333,14 +356,11 @@ mod tests {
                 g.step(cv, sine(f, k), THR)
             })
             .collect();
-        let step = std::f64::consts::TAU * f / FS;
         for k in 1..out.len() {
-            let (a, b) = (out[k - 1].scale > 0.0, out[k].scale > 0.0);
-            if a != b {
-                assert!(sine(f, k).abs() <= step * 1.01, "edge at {k}");
+            if (out[k - 1].scale > 0.0) != (out[k].scale > 0.0) {
+                assert!(sine(f, k).abs() <= step(f) * 1.01, "edge at {k}");
             }
         }
         assert!(out[59_999].scale > 0.0);
-        assert!(g.lag() <= 4 * (MAX_WAIT_S * FS) as usize);
     }
 }
