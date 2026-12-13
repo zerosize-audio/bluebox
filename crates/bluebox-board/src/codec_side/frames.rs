@@ -149,6 +149,7 @@ impl CodecSide {
                 VoiceEvent::Timer(timer, at, level) => v.timer_edge(timer, at, level),
                 VoiceEvent::Range(side, at, level) => v.range_edge(side, at, level),
                 VoiceEvent::FourPole(at, level) => v.four_pole_edge(at, level),
+                VoiceEvent::Tz(rec) => v.queue_tz(rec),
             },
             (None, None) => {}
         }
@@ -256,6 +257,9 @@ impl CodecSide {
         let regs = *self.codec.registers();
         let changed = (regs != fm.regs).then_some(regs);
         fm.regs = regs;
+        if let Some(tap) = &self.tz_tap {
+            fm.pipeline.voice_event(VoiceEvent::Tz(tap.record()));
+        }
         fm.pipeline.frame(h, dac, changed);
         fm.next += 1;
         // The frame's 512 edges, its frame sync.

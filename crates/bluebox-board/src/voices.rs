@@ -71,10 +71,12 @@ use bluebox_analog::comparator::{Comparator, LogicEdge};
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::linalg::{Discretised, Matrix};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::voice::{Probes, Supplies, Voice, VoiceOutput};
+use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::voice::{Probes, Supplies, Voice, VoiceOutput, process_pair_split};
 
 use crate::cv::{CvCause, CvEvent, CvLoad, Segment, Side};
 use crate::time::{TICK_HZ, Time};
+use crate::tzfm::{TzFrame, TzSample, TzUpsampler};
 
 /// Analog board parameters (component draw, temperature, noise, self-heating).
 ///
@@ -89,6 +91,9 @@ pub struct VoiceLinkParams {
     pub analog: AnalogParams,
     /// Most samples handed to the analog model in one call.
     pub block: usize,
+    /// Oscillator core of the thru-zero FM add-on on converter A ([`crate::tzfm`]):
+    /// the component-level circuit (default) or the ideal phase core.
+    pub tz_core: TzCore,
 }
 
 impl Default for VoiceLinkParams {
@@ -96,6 +101,7 @@ impl Default for VoiceLinkParams {
         Self {
             analog: AnalogParams::default(),
             block: 64,
+            tz_core: TzCore::Circuit,
         }
     }
 }
@@ -489,6 +495,81 @@ struct Half {
     probes: Option<Box<Probes>>,
     /// Late timer and range edges of the last chunk.
     late: u64,
+    /// Thru-zero FM of the chunk.
+    tz: HalfTz,
+}
+
+/// One voice's thru-zero FM inputs for a chunk, and the timer period it tracks.
+#[derive(Default)]
+struct HalfTz {
+    /// The add-on runs this chunk.
+    active: bool,
+    /// The modulator includes the other voice (both voices then run together).
+    cross: bool,
+    /// Per sample: gate (1 while a depth is non-zero), the sample-stream term
+    /// (depth × osc 3/4), the other voice's weight (its depth), `f₀`.
+    gate: Vec<f64>,
+    samples: Vec<f64>,
+    other: Vec<f64>,
+    f0: Vec<f64>,
+    /// Last rising timer edge (analog s) and the period before it.
+    last_rise: f64,
+    period: f64,
+}
+
+impl HalfTz {
+    fn new() -> Self {
+        Self {
+            last_rise: f64::NAN,
+            period: f64::NAN,
+            ..Self::default()
+        }
+    }
+
+    /// Follows the rising timer edges of the chunk (the oscillator's period, from which
+    /// the add-on takes `f₀`); with the add-on active, also fills `f₀` per sample.
+    #[allow(clippy::cast_precision_loss)]
+    fn track(&mut self, reset: &[LogicEdge], w: &Window, h: f64) {
+        let mut rises = reset.iter().filter(|e| e.high).map(|e| e.time).peekable();
+        let (mut last, mut period) = (self.last_rise, self.period);
+        let mut rise = |t: f64, period: &mut f64| {
+            if last.is_finite() && t > last {
+                *period = t - last;
+            }
+            last = t;
+        };
+        if self.active {
+            self.f0.clear();
+            for i in 0..w.n {
+                let ts = (i as f64).mul_add(h, w.t_start);
+                while let Some(t) = rises.next_if(|&t| t <= ts) {
+                    rise(t, &mut period);
+                }
+                self.f0.push(1.0 / period);
+            }
+        }
+        for t in rises {
+            rise(t, &mut period);
+        }
+        self.last_rise = last;
+        self.period = period;
+    }
+
+    fn inputs(&self) -> Option<TzfmInputs<'_>> {
+        self.active.then(|| TzfmInputs {
+            depth: Signal::Samples(&self.gate),
+            modulator: if self.cross {
+                Modulator::Mix {
+                    samples: Signal::Samples(&self.samples),
+                    other: Signal::Samples(&self.other),
+                }
+            } else {
+                Modulator::Samples(Signal::Samples(&self.samples))
+            },
+            f0: Some(Signal::Samples(&self.f0)),
+            sync: &[],
+        })
+    }
 }
 
 impl Half {
@@ -510,6 +591,7 @@ impl Half {
             out: VoiceOutput::default(),
             probes: None,
             late: 0,
+            tz: HalfTz::new(),
         }
     }
 
@@ -524,6 +606,28 @@ impl Half {
 
     /// Computes the chunk set up in the inputs.
     fn run(&mut self) {
+        self.prepare();
+        let inputs = voice_inputs(
+            &self.cv_buf,
+            &self.dac2_buf,
+            self.window.v5a,
+            &self.reset_buf,
+            &self.range_buf,
+            &self.four_pole,
+        );
+        let n = self.window.n;
+        let probes = self.probes.as_deref_mut();
+        match self.tz.inputs() {
+            Some(tz) if !tz.modulator.uses_other_voice() => {
+                self.voice
+                    .process_tzfm(n, &inputs, &tz, &mut self.out, probes);
+            }
+            _ => self.voice.process(n, &inputs, &mut self.out, probes),
+        }
+    }
+
+    /// The chunk's pin voltages, DAC2 samples and logic edges.
+    fn prepare(&mut self) {
         let w = self.window;
         let voice = &self.voice;
         for b in &mut self.cv_buf {
@@ -541,17 +645,66 @@ impl Half {
         }
         self.late = take_edges(&mut self.reset, &mut self.reset_buf, w.t_start, w.t_end)
             + take_edges(&mut self.range, &mut self.range_buf, w.t_start, w.t_end);
-        let inputs = voice_inputs(
-            &self.cv_buf,
-            &self.dac2_buf,
-            w.v5a,
-            &self.reset_buf,
-            &self.range_buf,
-            &self.four_pole,
-        );
-        self.voice
-            .process(w.n, &inputs, &mut self.out, self.probes.as_deref_mut());
+        #[allow(clippy::cast_precision_loss)]
+        let h = (w.t_end - w.t_start) / w.n.max(1) as f64;
+        self.tz.track(&self.reset_buf, &w, h);
     }
+
+    /// Sets up the chunk's thru-zero FM from `tz` (one per sample) with this voice's
+    /// destinations (`own` with the sample stream `m`, `cross` with the other voice).
+    fn set_tz(&mut self, tz: &[TzSample], m: usize, own: usize, cross: usize) {
+        let t = &mut self.tz;
+        let engaged = self
+            .voice
+            .tzfm()
+            .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
+        t.active = engaged || tz.iter().any(|s| s.d[own] != 0.0 || s.d[cross] != 0.0);
+        t.cross = tz.iter().any(|s| s.d[cross] != 0.0);
+        t.gate.clear();
+        t.samples.clear();
+        t.other.clear();
+        if !t.active {
+            return;
+        }
+        for s in tz {
+            let (a, b) = (s.d[own], s.d[cross]);
+            t.gate.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 });
+            t.samples.push(a * s.m[m]);
+            t.other.push(b);
+        }
+    }
+}
+
+/// Runs both voices' chunks together (one takes the other's output as its modulator).
+fn run_pair(l: &mut Half, r: &mut Half) {
+    l.prepare();
+    r.prepare();
+    let n = l.window.n;
+    let il = voice_inputs(
+        &l.cv_buf,
+        &l.dac2_buf,
+        l.window.v5a,
+        &l.reset_buf,
+        &l.range_buf,
+        &l.four_pole,
+    );
+    let ir = voice_inputs(
+        &r.cv_buf,
+        &r.dac2_buf,
+        r.window.v5a,
+        &r.reset_buf,
+        &r.range_buf,
+        &r.four_pole,
+    );
+    let (tl, tr) = (l.tz.inputs(), r.tz.inputs());
+    process_pair_split(
+        [&mut l.voice, &mut r.voice],
+        n,
+        [&il, &ir],
+        [tl.as_ref(), tr.as_ref()],
+        [&mut l.out, &mut r.out],
+        [l.probes.as_deref_mut(), r.probes.as_deref_mut()],
+    );
 }
 
 /// Moves the edges of `q` before `until` into `buf` (cleared first), those before
@@ -740,6 +893,17 @@ pub struct VoiceLink {
     capture: Option<Vec<[f64; 2]>>,
     ct: [Vec<f64>; 2],
     stages: Option<Box<[Probes; 2]>>,
+    /// Thru-zero FM: frame records waiting, the upsampler, the present frame's samples
+    /// and the samples queued with the DAC2 values.
+    tz_records: VecDeque<TzFrame>,
+    tz_up: TzUpsampler,
+    tz_frame: Vec<TzSample>,
+    tz_pos: usize,
+    tz: VecDeque<TzSample>,
+    tz_last: TzSample,
+    tz_chunk: Vec<TzSample>,
+    /// Chunks computed with both voices on one thread for cross-voice FM.
+    pub tz_pair_chunks: u64,
     /// Comparator edges produced so far.
     pub comparator_edges: u64,
     /// Logic edges (timer, range, pole switch) that arrived after the sample holding
@@ -778,7 +942,14 @@ impl VoiceLink {
         };
         let (voices, comparator_model, supplies) = AnalogBoard::new(ap).into_parts();
         let h = 1.0 / fs;
-        let [left, right] = voices;
+        let [mut left, mut right] = voices;
+        for v in [&mut left, &mut right] {
+            let vp = *v.params();
+            v.set_tzfm(Some(TzfmConfig {
+                core: p.tz_core,
+                params: TzfmParams::draw(vp.seed, vp.tolerances),
+            }));
+        }
         let channels = |side: Side| {
             std::array::from_fn(|k| {
                 let (pin, rc) = CHANNEL_PINS[k];
@@ -808,6 +979,15 @@ impl VoiceLink {
             capture: None,
             ct: Default::default(),
             stages: None,
+            tz_records: VecDeque::new(),
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            tz_up: TzUpsampler::new((fs / 48_000.0).round() as usize),
+            tz_frame: Vec::new(),
+            tz_pos: 0,
+            tz: VecDeque::new(),
+            tz_last: TzSample::default(),
+            tz_chunk: Vec::new(),
+            tz_pair_chunks: 0,
             comparator_edges: 0,
             late_edges: 0,
         }
@@ -974,8 +1154,28 @@ impl VoiceLink {
     pub fn push_dac2(&mut self, v: [f64; 2]) {
         if self.dac2.len() >= self.pending.len() + DAC2_QUEUE {
             self.dac2.pop_front();
+            self.tz.pop_front();
         }
         self.dac2.push_back(v);
+        // The thru-zero FM inputs ride with the DAC2 samples of the same frame.
+        let k = self.tz_pos.min(self.tz_frame.len().saturating_sub(1));
+        let s = self.tz_frame.get(k).copied().unwrap_or_default();
+        self.tz_pos += 1;
+        self.tz.push_back(s);
+    }
+
+    /// Queues the thru-zero FM record of a frame started (see [`crate::tzfm`]).
+    pub fn queue_tz(&mut self, rec: TzFrame) {
+        self.tz_records.push_back(rec);
+    }
+
+    /// The next frame's DAC2 samples follow: their thru-zero FM inputs come from the
+    /// oldest queued record (nothing changes without one).
+    pub fn next_tz_frame(&mut self) {
+        if let Some(rec) = self.tz_records.pop_front() {
+            self.tz_up.frame(&rec, &mut self.tz_frame);
+            self.tz_pos = 0;
+        }
     }
 
     /// The sample ending at board time `t` is due.
@@ -1032,6 +1232,12 @@ impl VoiceLink {
             self.dac2_right.push(u[1]);
         }
         self.pending.drain(..n);
+        self.tz_chunk.clear();
+        for _ in 0..n {
+            let s = self.tz.pop_front().unwrap_or(self.tz_last);
+            self.tz_last = s;
+            self.tz_chunk.push(s);
+        }
 
         // Logic edges inside the chunk, with the voices' own sample arithmetic.
         let h = self.h;
@@ -1048,19 +1254,31 @@ impl VoiceLink {
             hold_cap: self.hold_cap,
         };
 
-        // The voices: the right one on the helper thread (unless the chunk is short),
-        // the left one here.
+        // The voices: the right one on the helper thread (unless the chunk is short, or
+        // one voice modulates the other), the left one here.
         let t0 = left.voice.time();
-        let parallel = n >= PARALLEL_MIN;
-        self.right.shared.half().take_inputs(left, &self.dac2_right);
-        if parallel {
-            self.right.post();
-        }
-        left.run();
-        if parallel {
-            self.right.wait();
+        // Osc 1: dest 69 (osc 3) and 73 (osc 2); osc 2: dest 70 (osc 4) and 74 (osc 1).
+        left.set_tz(&self.tz_chunk, 0, 0, 4);
+        let cross = {
+            let mut r = self.right.shared.half();
+            r.take_inputs(left, &self.dac2_right);
+            r.set_tz(&self.tz_chunk, 1, 1, 5);
+            r.tz.cross || left.tz.cross
+        };
+        if cross {
+            run_pair(left, &mut self.right.shared.half());
+            self.tz_pair_chunks += 1;
         } else {
-            self.right.shared.half().run();
+            let parallel = n >= PARALLEL_MIN;
+            if parallel {
+                self.right.post();
+            }
+            left.run();
+            if parallel {
+                self.right.wait();
+            } else {
+                self.right.shared.half().run();
+            }
         }
         let right = self.right.shared.half();
         let left = &self.left;
@@ -1266,6 +1484,7 @@ mod tests {
                     ..AnalogParams::default()
                 },
                 block,
+                ..VoiceLinkParams::default()
             },
             0.0,
             fs,

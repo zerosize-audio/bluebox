@@ -16,6 +16,7 @@ use crate::panel::{Button, Panel};
 use crate::params::BoardParams;
 use crate::pic_side::{PicSide, SpiRecord};
 use crate::time::Time;
+use crate::tzfm::TzTap;
 use crate::voices::VoicesGuard;
 use crate::voices::{CHANNEL_PINS, VoiceLink, VoiceLinkParams};
 
@@ -147,13 +148,28 @@ impl Machine {
         );
         let mut codec = codec;
         codec.set_fast(p.engine == crate::params::Engine::Fast);
+        let tz = p.extensions.tzfm.then(TzTap::new);
+        codec.tz_tap.clone_from(&tz);
         let side = DspSide::new(flash, codec);
-        let dsp = DspRunner::new(side, &p);
+        let mut dsp = DspRunner::new(side, &p);
+        if let Some(tap) = &tz {
+            let tap = std::sync::Arc::clone(tap);
+            let setup = move |core: &mut adsp219x::core::Core| crate::tzfm::install(core, &tap);
+            setup(&mut dsp.chip.core);
+            dsp.core_setup = Some(Box::new(setup));
+        }
         let board = PicSide::new(dsp, p.power.pic_start(), &p);
         // ASSUMPTION: the configuration words are not in the HEX file; HS-PLL, WDT off.
         let mut pic =
             Pic18::with_timing(board, ConfigWords::default(), Timing::typical(40_000_000));
-        pic.load_image(pic_fw);
+        if tz.is_some() {
+            // The emulator's own copy of the PIC image takes destinations up to 74.
+            let mut fw = pic_fw.clone();
+            crate::tzfm::patch_pic_limits(&mut fw.flash);
+            pic.load_image(&fw);
+        } else {
+            pic.load_image(pic_fw);
+        }
         let mut board = Self {
             pic,
             p,

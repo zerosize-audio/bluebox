@@ -415,6 +415,7 @@ fn tz_len_ok(tz: &TzfmInputs<'_>, n: usize) -> bool {
         && match &tz.modulator {
             Modulator::Samples(s) => ok(s),
             Modulator::OtherVoice => true,
+            Modulator::Mix { samples, other } => ok(samples) && ok(other),
         }
 }
 
@@ -437,17 +438,37 @@ pub fn process_pair(
     outs: &mut [VoiceOutput; 2],
     probes: Option<&mut [Probes; 2]>,
 ) {
+    let [vl, vr] = voices;
+    let [ol, or] = outs;
+    let [pl, pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+    process_pair_split([vl, vr], n, inputs, tz, [ol, or], [pl, pr]);
+}
+
+/// [`process_pair`] for two voices (and their outputs and probes) held apart, e.g. in
+/// different structures.
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+pub fn process_pair_split(
+    voices: [&mut Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: [&mut VoiceOutput; 2],
+    probes: [Option<&mut Probes>; 2],
+) {
     for t in tz.iter().flatten() {
         assert!(tz_len_ok(t, n), "TZFM streams shorter than the block");
     }
-    let cross = tz.map(|t| t.is_some_and(|t| t.modulator == Modulator::OtherVoice));
+    let cross = tz.map(|t| t.is_some_and(|t| t.modulator.uses_other_voice()));
     // Order: a voice that takes the other's output runs second.
     let order = if cross[0] && !cross[1] {
         [1, 0]
     } else {
         [0, 1]
     };
-    let [mut pl, mut pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+    let [mut pl, mut pr] = probes;
     let [vl, vr] = voices;
     let [ol, or] = outs;
     let mut cur = [
@@ -462,6 +483,7 @@ pub fn process_pair(
                 let m = match t.modulator {
                     Modulator::Samples(s) => s.at(i),
                     Modulator::OtherVoice => other,
+                    Modulator::Mix { samples, other: w } => w.at(i).mul_add(other, samples.at(i)),
                 };
                 (t, m)
             });
