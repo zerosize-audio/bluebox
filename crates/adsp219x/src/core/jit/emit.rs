@@ -76,15 +76,11 @@ fn ready_pg(n: usize) -> usize {
     offset_of!(Core, ready_pg) + 8 * n
 }
 
-/// Slots stored at the exits rather than on every write.
-const DEFERRED: [usize; 5] = [
-    CYCLE,
-    INSTRUCTIONS,
-    ASTAT,
-    offset_of!(Core, eff) + EFF_ASTAT_IN,
-    READY_MAX,
-];
-const EFF_ASTAT_IN: usize = Effects::now_offset(EffReg::Astat);
+/// Slots stored at the exits rather than on every write. `ASTAT` stands for its
+/// effective value too: compiled code runs only while the two are equal (see
+/// `Core::jit_ready`), and writes both.
+const DEFERRED: [usize; 4] = [CYCLE, INSTRUCTIONS, ASTAT, READY_MAX];
+const EFF_ASTAT: usize = offset_of!(Core, eff) + Effects::now_offset(EffReg::Astat);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotTy {
@@ -781,6 +777,7 @@ impl Em<'_, '_> {
     }
 
     fn get(&mut self, off: usize) -> Value {
+        let off = if off == EFF_ASTAT { ASTAT } else { off };
         let (var, ty) = self.vars[&off];
         if DEFERRED.contains(&off) {
             return self.b.use_var(var);
@@ -802,6 +799,7 @@ impl Em<'_, '_> {
     /// helpers need no write-back); the few written by nearly every instruction are
     /// stored at the exits only.
     fn set(&mut self, off: usize, v: Value) {
+        let off = if off == EFF_ASTAT { ASTAT } else { off };
         let (var, ty) = self.vars[&off];
         if DEFERRED.contains(&off) {
             self.b.def_var(var, v);
@@ -1099,7 +1097,6 @@ impl Em<'_, '_> {
 
     fn set_astat(&mut self, v: Value) {
         self.set(ASTAT, v);
-        self.set(eff_off(EffReg::Astat), v);
     }
 
     // ---- DAGs and memory ----
@@ -1849,8 +1846,22 @@ impl Em<'_, '_> {
     }
 
     /// Leaves the region with a computed exit code and PC.
-    fn exit_dyn(&mut self, code: Value, pc: Value) {
-        self.b.ins().jump(self.exit_blk, &[pc.into(), code.into()]);
+    /// Stores the slots kept in variables ([`DEFERRED`]) to the core (`ASTAT` to its
+    /// effective value too).
+    fn store_deferred(&mut self) {
+        for off in DEFERRED {
+            let (var, ty) = self.vars[&off];
+            let v = self.b.use_var(var);
+            let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
+            for o in &to[..if off == ASTAT { 2 } else { 1 }] {
+                let f = self.fco(*o);
+                let o = i32::try_from(*o).expect("offset");
+                match ty {
+                    SlotTy::U16 => self.b.ins().istore16(f, v, self.p_core, o),
+                    SlotTy::I64 => self.b.ins().store(f, v, self.p_core, o),
+                };
+            }
+        }
     }
 
     /// An instruction compiled code doesn't implement: the interpreter executes it
@@ -1870,21 +1881,7 @@ impl Em<'_, '_> {
         self.b.ins().brif(over, stop, &[], body, &[]);
         self.b.switch_to_block(body);
         // The interpreter sees the whole state.
-        for off in DEFERRED {
-            let (var, ty) = self.vars[&off];
-            let v = self.b.use_var(var);
-            let o = i32::try_from(off).expect("offset");
-            match ty {
-                SlotTy::U16 => {
-                    let f = self.fco(off);
-                    self.b.ins().istore16(f, v, self.p_core, o)
-                }
-                SlotTy::I64 => {
-                    let f = self.fco(off);
-                    self.b.ins().store(f, v, self.p_core, o)
-                }
-            };
-        }
+        self.store_deferred();
         let pcv = self.c32(i64::from(addr));
         let fl = self.fco(PC);
         self.b
@@ -1955,17 +1952,14 @@ impl Em<'_, '_> {
         let ms = self.ld16(eff_off(EffReg::Mstat));
         self.chain(EXIT_STOP, Pc::D(pc), Ms::D(ms), None);
         self.b.switch_to_block(leave);
-        let fl = self.fco(PC);
-        let pc = self
-            .b
-            .ins()
-            .load(I32, fl, self.p_core, i32::try_from(PC).expect("offset"));
+        // The core holds the whole state (with an `ASTAT` write pending, the two
+        // values of `ASTAT` differ: nothing may be stored over them).
         let r64 = self.b.ins().uextend(I64, r);
         let shifted = self.b.ins().ishl_imm_s(r64, 32);
         let one = self.b.ins().icmp_imm_s(IntCC::Equal, r, 1);
         let z = self.c64(0);
         let code = self.b.ins().select(one, z, shifted);
-        self.exit_dyn(code, pc);
+        self.b.ins().return_(&[code]);
         self.b.switch_to_block(cont);
         if expect == u32::MAX {
             self.exit(EXIT_STOP, Pc::S(seq), Ds::None);
@@ -2174,21 +2168,7 @@ impl Em<'_, '_> {
         self.b.switch_to_block(self.exit_blk);
         let pcv = self.b.block_params(self.exit_blk)[0];
         let c = self.b.block_params(self.exit_blk)[1];
-        for off in DEFERRED {
-            let (var, ty) = self.vars[&off];
-            let v = self.b.use_var(var);
-            let o = i32::try_from(off).expect("offset");
-            match ty {
-                SlotTy::U16 => {
-                    let f = self.fco(off);
-                    self.b.ins().istore16(f, v, self.p_core, o)
-                }
-                SlotTy::I64 => {
-                    let f = self.fco(off);
-                    self.b.ins().store(f, v, self.p_core, o)
-                }
-            };
-        }
+        self.store_deferred();
         let fl = self.fco(PC);
         self.b
             .ins()
@@ -3062,16 +3042,7 @@ impl Em<'_, '_> {
     /// after it" flag.
     fn bus_access(&mut self, now: Value) -> Value {
         // The interpreter's code reads the core: the deferred slots go to memory.
-        for off in DEFERRED {
-            let (var, ty) = self.vars[&off];
-            let v = self.b.use_var(var);
-            let o = i32::try_from(off).expect("offset");
-            let fl = self.fco(off);
-            match ty {
-                SlotTy::U16 => self.b.ins().istore16(fl, v, self.p_core, o),
-                SlotTy::I64 => self.b.ins().store(fl, v, self.p_core, o),
-            };
-        }
+        self.store_deferred();
         let f = self.b.ins().load(
             self.ptr,
             fx(),

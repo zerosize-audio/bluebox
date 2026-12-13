@@ -23,7 +23,8 @@
 //! are static too. Every node outside delay slots is also an entry point (the `entry`
 //! argument selects it), so one region serves all the addresses it covers.
 //!
-//! The cycle counter, the instruction count and `ASTAT` live in Cranelift variables;
+//! The cycle counter, the instruction count and `ASTAT` (one variable for both its
+//! architectural and effective values) live in Cranelift variables;
 //! everything else is read and written in the core directly. Core, internal memory and
 //! the run context are separate alias regions, so loads are forwarded across stores to
 //! the others.
@@ -44,8 +45,9 @@
 //! [`Core::jit_dispatch`] enters a region only at an instruction boundary where the
 //! interpreter would execute the next instruction with: no register effect pending, no
 //! delay slot in progress, no refill cycles owed, no interrupt that could be serviced,
-//! `DMPG1 = DMPG2 = 0` (all data accesses internal) and the address below 0x8000.
-//! Compiled instructions cannot change any of these.
+//! `DMPG1 = DMPG2 = 0` (all data accesses internal), `ASTAT` equal to its effective
+//! value and the address below 0x8000. Compiled instructions cannot change any of
+//! these.
 //!
 //! Each instruction checks the cycle limit first (the bus can lower it from inside
 //! `h_step`) and charges exactly what the interpreter charges: words, interlock stalls
@@ -321,6 +323,7 @@ unsafe extern "C" fn h_step<B: Bus>(
                 && c.eff.is_empty()
                 && c.dmpg1 == 0
                 && c.dmpg2 == 0
+                && c.astat == c.eff.get(EffReg::Astat)
                 && u32::from(c.eff.get(EffReg::Mstat)) == expect_ms
                 && c.loop_end == ctx.loop_end
                 && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
@@ -856,6 +859,8 @@ impl Core {
             && self.eff.is_empty()
             && self.dmpg1 == 0
             && self.dmpg2 == 0
+            // One value for both (compiled code keeps the flags once).
+            && self.astat == self.eff.get(EffReg::Astat)
     }
 
     fn jit_key(&self) -> Key {
