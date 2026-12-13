@@ -6,6 +6,7 @@
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
 //!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
+//!     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] [--dac2-wav <dac2.wav>] [--no-noise]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -35,6 +36,14 @@
 //! * `--stock-headroom`: the voices' stock output staging, where a hot voice clips the
 //!   codec's ADC1 (default: the soft analog limit below full scale, see
 //!   `bluebox_analog::vca`).
+//! * `--voice-wav`: also writes the analog voices as the codec's ADC1 sees them (left
+//!   and right voice), through the AD1836 decimation filter to 48 kHz, 24-bit, ADC1 full
+//!   scale = file full scale (before the firmware's processing).
+//! * `--voice-raw`: also writes the same voice signals at the voice rate (8 × 48 kHz),
+//!   interleaved little-endian `f64` volts, for analysis.
+//! * `--dac2-wav`: also writes the DAC2 outputs (the firmware's signal into the voice
+//!   filters: osc 3/4, noise, external input and feedback) at 48 kHz, DAC full scale.
+//! * `--no-noise`: turns the analog voices' noise sources off (for measurements).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
@@ -76,12 +85,18 @@ struct Args {
     math_osc: bool,
     tz_core: TzCore,
     headroom: Headroom,
+    voice_wav: Option<PathBuf>,
+    voice_raw: Option<PathBuf>,
+    dac2_wav: Option<PathBuf>,
+    noise: bool,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
      [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
-     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]"
+     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
+     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
+     [--dac2-wav <dac2.wav>] [--no-noise]"
         .to_owned()
 }
 
@@ -162,6 +177,10 @@ fn parse_args() -> Result<Args, String> {
     let mut math_osc = true;
     let mut tz_core = TzCore::Circuit;
     let mut headroom = Headroom::Analog;
+    let mut voice_wav = None;
+    let mut voice_raw = None;
+    let mut noise = true;
+    let mut dac2_wav = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -191,6 +210,10 @@ fn parse_args() -> Result<Args, String> {
             "--no-tz" => tzfm = false,
             "--no-math-osc" => math_osc = false,
             "--stock-headroom" => headroom = Headroom::Stock,
+            "--voice-wav" => voice_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
+            "--no-noise" => noise = false,
+            "--dac2-wav" => dac2_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
+            "--voice-raw" => voice_raw = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--tz-core" => {
                 tz_core = match it.next().as_deref() {
                     Some("circuit") => TzCore::Circuit,
@@ -218,6 +241,10 @@ fn parse_args() -> Result<Args, String> {
         math_osc,
         tz_core,
         headroom,
+        voice_wav,
+        voice_raw,
+        dac2_wav,
+        noise,
     })
 }
 
@@ -272,7 +299,7 @@ fn check_outside_repo(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_wav(path: &Path, ch: &[Vec<f64>; 2]) -> std::io::Result<()> {
+fn write_wav(path: &Path, ch: &[Vec<f64>; 2], full_scale: f64) -> std::io::Result<()> {
     let n = ch[0].len().min(ch[1].len());
     let data_len = u32::try_from(n * 6).expect("fits a WAV");
     let mut out = Vec::with_capacity(44 + n * 6);
@@ -290,9 +317,9 @@ fn write_wav(path: &Path, ch: &[Vec<f64>; 2]) -> std::io::Result<()> {
     out.extend_from_slice(&data_len.to_le_bytes());
     for i in 0..n {
         for c in ch {
-            // Digital full scale of the DAC = full scale of the file.
+            // Full scale of the converter = full scale of the file.
             #[allow(clippy::cast_possible_truncation)]
-            let s = (c[i] / DAC_FULL_SCALE_PEAK * 8_388_607.0)
+            let s = (c[i] / full_scale * 8_388_607.0)
                 .round()
                 .clamp(-8_388_608.0, 8_388_607.0) as i32;
             out.extend_from_slice(&s.to_le_bytes()[..3]);
@@ -325,6 +352,9 @@ fn factory_program(k: usize) -> Option<Vec<u8>> {
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 fn run(a: &Args) -> Result<(), String> {
     check_outside_repo(&a.out)?;
+    for p in a.voice_wav.iter().chain(&a.voice_raw).chain(&a.dac2_wav) {
+        check_outside_repo(p)?;
+    }
     let dump = factory_program(a.program).ok_or("factory programs not available")?;
     let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
     let mut board_params = BoardParams {
@@ -343,6 +373,7 @@ fn run(a: &Args) -> Result<(), String> {
             tz_core: a.tz_core,
             analog: AnalogParams {
                 headroom: a.headroom,
+                noise: a.noise,
                 ..link.analog
             },
             ..link
@@ -436,7 +467,26 @@ fn run(a: &Args) -> Result<(), String> {
         let mut dec = Decimator::new(Oversampling::X8);
         frames.iter().filter_map(|f| dec.push(f.main[c])).collect()
     });
-    write_wav(&a.out, &main).map_err(|e| format!("{}: {e}", a.out.display()))?;
+    write_wav(&a.out, &main, DAC_FULL_SCALE_PEAK)
+        .map_err(|e| format!("{}: {e}", a.out.display()))?;
+    if let Some(p) = &a.dac2_wav {
+        let ch: [Vec<f64>; 2] = [0, 1].map(|c| {
+            let mut dec = Decimator::new(Oversampling::X8);
+            frames
+                .iter()
+                .filter_map(|f| dec.push(f.to_filter[c]))
+                .collect()
+        });
+        for (c, name) in ["L", "R"].iter().enumerate() {
+            let pk = peak(&ch[c]);
+            println!(
+                "  DAC2 {name}: {:.3} V rms, peak {pk:.3} V ({:+.1} dBFS)",
+                rms(&ch[c]),
+                db(pk, DAC_FULL_SCALE_PEAK)
+            );
+        }
+        write_wav(p, &ch, DAC_FULL_SCALE_PEAK).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
 
     println!(
         "program {}-{} (file index {}){}",
@@ -467,6 +517,19 @@ fn run(a: &Args) -> Result<(), String> {
     }
     if let Some(mut v) = b.voices_mut() {
         let cap = v.take_capture();
+        if let Some(p) = &a.voice_wav {
+            let ch: [Vec<f64>; 2] = [0, 1].map(|c| {
+                let mut dec = Decimator::new(Oversampling::X8);
+                cap.iter().filter_map(|s| dec.push(s[c])).collect()
+            });
+            write_wav(p, &ch, ADC_FULL_SCALE_PEAK).map_err(|e| format!("{}: {e}", p.display()))?;
+            println!("  wrote {}", p.display());
+        }
+        if let Some(p) = &a.voice_raw {
+            let raw: Vec<u8> = cap.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(p, raw).map_err(|e| format!("{}: {e}", p.display()))?;
+            println!("  wrote {}", p.display());
+        }
         for (c, name) in ["left", "right"].iter().enumerate() {
             let x: Vec<f64> = cap.iter().map(|s| s[c]).collect();
             let (r, p) = (rms(&x), peak(&x));
