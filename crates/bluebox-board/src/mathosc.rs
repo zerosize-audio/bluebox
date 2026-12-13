@@ -44,9 +44,13 @@
 //! * level: `clamp(level + rm·m, 0, 32767)/32768` (the firmware's ring modulation, a
 //!   level modulation clamped at 0).
 //!
-//! Decimation: a 172-tap Kaiser-windowed (β 11.2) linear-phase FIR, pass 20 kHz,
-//! stop 28 kHz, ≥ 110 dB, on all four streams (osc 3, osc 4 and their level-scaled
-//! outputs). Latency 85.5 sub-steps = 21.4 samples (0.45 ms).
+//! Decimation: a 180-tap minimum-phase FIR on all four streams (osc 3, osc 4 and their
+//! level-scaled outputs): the minimum-phase equivalent (same magnitude, by the cepstral
+//! method) of a Kaiser-windowed (β 11.4) sinc at 24 kHz. Passband flat to 20 kHz within
+//! 0.0001 dB, ≥ 112 dB down from 28 kHz. Group delay 10.4 sub-steps (2.6 samples,
+//! 54 µs) at low frequencies, rising to 12.1 at 10 kHz and 24.9 at 20 kHz (the
+//! linear-phase design it replaces had 85.5 sub-steps, 21.4 samples, at every
+//! frequency).
 
 use std::sync::{Arc, Mutex};
 
@@ -85,10 +89,12 @@ pub mod addr {
 /// Sub-steps per sample.
 pub const OS: usize = 4;
 /// Decimator length.
-const TAPS: usize = 172;
-/// Decimator latency in 48 kHz samples.
-#[allow(clippy::cast_precision_loss)]
-pub const LATENCY: f64 = (TAPS - 1) as f64 / 2.0 / OS as f64;
+const TAPS: usize = 180;
+/// Kaiser β of the decimator's linear-phase prototype.
+const BETA: f64 = 11.4;
+/// Decimator group delay at low frequencies, 48 kHz samples (it rises towards 20 kHz:
+/// see the module documentation).
+pub const LATENCY: f64 = 10.37 / 4.0;
 /// Highest semitone the firmware's pitch split allows.
 const MAX_SEMI: f64 = 126.0;
 
@@ -126,14 +132,87 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-impl Decimator {
-    #[allow(clippy::cast_precision_loss)]
-    fn new() -> Self {
-        let beta = 11.2;
-        let fc = 24_000.0 / 192_000.0;
+/// In-place radix-2 FFT (`re.len()` a power of two); `inverse` without the 1/N.
+#[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
+fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2;
+    while len <= n {
+        let w = sign * std::f64::consts::TAU / len as f64;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (s, c) = (w * k as f64).sin_cos();
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// The minimum-phase equivalent of `h` (same magnitude response), `h.len()` taps, by
+/// the cepstral method on a 2¹⁶-point grid (zeros on the unit circle floored at
+/// −200 dB), normalised to unity at DC.
+#[allow(clippy::cast_precision_loss)]
+fn minimum_phase(h: &[f64]) -> Vec<f64> {
+    const N: usize = 1 << 16;
+    let (mut re, mut im) = (vec![0.0; N], vec![0.0; N]);
+    re[..h.len()].copy_from_slice(h);
+    fft(&mut re, &mut im, false);
+    for (r, i) in re.iter_mut().zip(&mut im) {
+        *r = r.hypot(*i).max(1e-10).ln();
+        *i = 0.0;
+    }
+    // The real cepstrum, folded onto positive quefrencies.
+    fft(&mut re, &mut im, true);
+    for (k, (r, i)) in re.iter_mut().zip(&mut im).enumerate() {
+        let w = match k {
+            0 => 1.0,
+            k if k < N / 2 => 2.0,
+            k if k == N / 2 => 1.0,
+            _ => 0.0,
+        };
+        *r *= w / N as f64;
+        *i = 0.0;
+    }
+    fft(&mut re, &mut im, false);
+    for (r, i) in re.iter_mut().zip(&mut im) {
+        let (s, c) = i.sin_cos();
+        let m = r.exp();
+        (*r, *i) = (m * c, m * s);
+    }
+    fft(&mut re, &mut im, true);
+    let mut out: Vec<f64> = re[..h.len()].iter().map(|v| v / N as f64).collect();
+    let s: f64 = out.iter().sum();
+    for c in &mut out {
+        *c /= s;
+    }
+    out
+}
+
+/// The decimator's coefficients (computed once).
+fn decimator_taps() -> &'static [f64] {
+    static H: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        #[allow(clippy::cast_precision_loss)]
         let m = (TAPS - 1) as f64 / 2.0;
-        let mut h: Vec<f64> = (0..TAPS)
+        let fc = 24_000.0 / 192_000.0;
+        let h: Vec<f64> = (0..TAPS)
             .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
                 let t = i as f64 - m;
                 let sinc = if t == 0.0 {
                     2.0 * fc
@@ -141,15 +220,17 @@ impl Decimator {
                     (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
                 };
                 let r = t / m;
-                sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
+                sinc * bessel_i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(BETA)
             })
             .collect();
-        let s: f64 = h.iter().sum();
-        for c in &mut h {
-            *c /= s;
-        }
+        minimum_phase(&h)
+    })
+}
+
+impl Decimator {
+    fn new() -> Self {
         Self {
-            h,
+            h: decimator_taps().to_vec(),
             hist: vec![[0.0; 4]; 2 * TAPS],
             pos: 0,
         }
@@ -472,20 +553,25 @@ mod tests {
         (0..WARM + n).map(|_| o.run(m)).skip(WARM).collect()
     }
 
-    /// The same oscillators with each 192 kHz sub-step's waveform evaluated at eight
-    /// points (1.536 MHz, identical control values and phase path), decimated by a long
-    /// filter: the continuous signal's audio band without the 192 kHz sampling's
-    /// aliases. Osc 3 output only; `o` as for [`MathOsc::run`].
+    /// The same oscillators with each 192 kHz sub-step's waveform evaluated at sixteen
+    /// points (3.072 MHz, identical control values and phase path), brought to the
+    /// 192 kHz grid by a long linear-phase low-pass flat far beyond the audio band
+    /// (Kaiser β 12, 120 kHz, 513 taps, a delay of exactly four 48 kHz samples), then
+    /// through the oscillators' own decimator: the continuous signal's audio band
+    /// without the 192 kHz sampling's aliases, aligned with [`MathOsc::run`]'s output.
+    /// Osc 3 output only; `o` as for [`MathOsc::run`].
     #[allow(clippy::cast_precision_loss)]
     fn reference(o: &mut MathOsc, m: &[u32], n: usize) -> Vec<f64> {
         const R: usize = 16;
-        let taps = (TAPS - 1) * R + 1;
+        const TAPS1: usize = 513;
+        // Stage-1 delay in 48 kHz samples.
+        const DELAY: usize = (TAPS1 - 1) / 2 / (R * OS);
         let (beta, fc, mid) = (
             12.0,
-            24_000.0 / (192_000.0 * R as f64),
-            (taps - 1) as f64 / 2.0,
+            120_000.0 / (192_000.0 * R as f64),
+            (TAPS1 - 1) as f64 / 2.0,
         );
-        let h: Vec<f64> = (0..taps)
+        let mut h: Vec<f64> = (0..TAPS1)
             .map(|i| {
                 let t = i as f64 - mid;
                 let sinc = if t == 0.0 {
@@ -498,7 +584,11 @@ mod tests {
             })
             .collect();
         let norm: f64 = h.iter().sum();
-        let mut hist = vec![0.0; taps];
+        for c in &mut h {
+            *c /= norm;
+        }
+        let mut dec = Decimator::new();
+        let mut hist = vec![0.0; TAPS1];
         let mut pos = 0;
         let mut out = Vec::new();
         let c = o.ctl;
@@ -510,7 +600,7 @@ mod tests {
         };
         // The phase path first: osc 4 unmodulated (run first, as in `run`), osc 3's
         // unwrapped phase at every 192 kHz sub-step.
-        let subs = (WARM + n) * OS;
+        let subs = (WARM + n + DELAY) * OS;
         let mut path = Vec::with_capacity(subs + 2);
         let mut incs = Vec::with_capacity(subs + 2);
         let mut unwrapped = o.phase[0];
@@ -546,20 +636,59 @@ mod tests {
                 let d = (incs[j] - incs[j - 1]).mul_add(t, incs[j - 1]);
                 let v = band_limited_with(wave[0], ph - ph.floor(), d / R as f64, &limit)
                     * I16_HEADROOM;
-                pos = if pos == 0 { taps - 1 } else { pos - 1 };
+                pos = if pos == 0 { TAPS1 - 1 } else { pos - 1 };
                 hist[pos] = v;
             }
-            if j % OS == 0 {
-                let y: f64 = (0..taps)
-                    .map(|i| h[i] * hist[(pos + i) % taps])
-                    .sum::<f64>()
-                    / norm;
-                if j / OS > WARM {
-                    out.push(y);
-                }
+            let y: f64 = (0..TAPS1).map(|i| h[i] * hist[(pos + i) % TAPS1]).sum();
+            dec.push([y, 0.0, 0.0, 0.0]);
+            if j % OS == 0 && j / OS > WARM + DELAY {
+                out.push(dec.output()[0]);
             }
         }
         out
+    }
+
+    /// The decimator: flat passband, deep stopband, minimum phase (its group delay at
+    /// low frequencies is [`LATENCY`]).
+    #[test]
+    fn decimator_response() {
+        let h = decimator_taps();
+        let resp = |f: f64| {
+            let w = std::f64::consts::TAU * f / 192_000.0;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (k, c) in h.iter().enumerate() {
+                let (s, co) = (w * k as f64).sin_cos();
+                re += c * co;
+                im -= c * s;
+            }
+            (re, im)
+        };
+        let db = |f: f64| {
+            let (re, im) = resp(f);
+            20.0 * re.hypot(im).log10()
+        };
+        let pass = (0..=2000)
+            .map(|i| db(f64::from(i) * 10.0).abs())
+            .fold(0.0, f64::max);
+        let stop = (0..=6800)
+            .map(|i| db(28_000.0 + f64::from(i) * 10.0))
+            .fold(f64::MIN, f64::max);
+        let gd = |f: f64| {
+            let (df, a, b) = (1.0, resp(f), resp(f + 1.0));
+            let ph = |(re, im): (f64, f64)| im.atan2(re);
+            let mut d = ph(b) - ph(a);
+            d -= std::f64::consts::TAU * (d / std::f64::consts::TAU).round();
+            -d / (std::f64::consts::TAU * df / 192_000.0)
+        };
+        let (g0, g10, g20) = (gd(100.0), gd(10_000.0), gd(19_999.0));
+        println!(
+            "decimator: passband within {pass:.5} dB, stopband {stop:.1} dB, \
+             group delay {g0:.2} / {g10:.2} / {g20:.2} sub-steps at 0.1 / 10 / 20 kHz"
+        );
+        assert!(pass < 0.01, "{pass} dB");
+        assert!(stop < -108.0, "{stop} dB");
+        assert!((g0 / OS as f64 - LATENCY).abs() < 0.01, "{g0}");
+        assert!(g20 < 30.0);
     }
 
     /// Error power of `x` against `r` relative to the power of `r`, dB, both first
@@ -638,6 +767,7 @@ mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
     fn unmodulated_families_do_not_alias() {
+        let mut worst = f64::MIN;
         for wave in [15u8, 23, 31, 63, 95, 127] {
             for semi in [36.0, 60.0, 84.0, 103.5] {
                 let ctl = Controls {
@@ -645,9 +775,11 @@ mod tests {
                     ..Controls::default()
                 };
                 let db = alias_db([wave, 0], ctl, 4096);
+                worst = worst.max(db);
                 assert!(db < -100.0, "wave {wave} semitone {semi}: {db:.1} dB");
             }
         }
+        println!("unmodulated: worst alias {worst:.1} dB");
     }
 
     /// The audit case: a saw near 997 Hz frequency-modulated by a sine near 1400 Hz at
