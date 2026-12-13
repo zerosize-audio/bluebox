@@ -6,7 +6,10 @@
 //! (effect latencies included, measured in the cycles charged below), but nothing outside
 //! the core is clocked per cycle: the bus sees only the accesses themselves (preceded by
 //! [`Bus::fast_at`] with the instruction's cycle) and reports interrupt requests and
-//! the next cycle it needs control back after each one ([`Bus::fast_sync`]).
+//! the next cycle it needs control back after each one ([`Bus::fast_sync`]). It also
+//! tells the bus which interrupt requests it could recognise ([`Bus::fast_mask`]), at
+//! the start of each run and whenever `IMASK` or `ICNTL.GIE` take a new value, so a bus
+//! need not stop the core for requests it would only latch.
 //!
 //! Each instruction is charged an approximate cost instead of the exact cycle count:
 //!
@@ -35,9 +38,9 @@ use super::exec::Flow;
 use super::regs::{DagRegs, DataRegs};
 use super::{
     Access, BRANCH_BUBBLES, Bus, Core, DB_BUBBLES, ExtRead, IDLE_WAKE_BUBBLES, INTERNAL_WORDS,
-    LoopEntry,
+    LoopEntry, icntl,
 };
-use crate::decode::Instr;
+use crate::decode::{Instr, Reg};
 
 /// Why [`Core::run_fast`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,8 @@ pub(super) struct FastState {
     pub(super) watch_head: u32,
     /// The state at the start of the watched pass (meaningful while `watch_head` is set).
     watch_snap: Option<PollSnap>,
+    /// The recognisable-interrupt mask last reported to the bus ([`Bus::fast_mask`]).
+    mask_seen: u16,
 }
 
 impl Default for FastState {
@@ -93,6 +98,7 @@ impl Default for FastState {
             poll: vec![POLL_UNKNOWN; INTERNAL_WORDS].into_boxed_slice(),
             watch_head: NO_WATCH,
             watch_snap: None,
+            mask_seen: u16::MAX,
         }
     }
 }
@@ -212,7 +218,47 @@ fn pollable(i: &Instr) -> bool {
     }
 }
 
+/// Whether `instr` reads or writes IRPTL.
+fn touches_irptl(instr: &Instr) -> bool {
+    let irptl = |r: Reg| r.group & 3 == 1 && r.code == 13;
+    match *instr {
+        Instr::IntCtl { .. } => true,
+        Instr::Move { dst, src } => irptl(dst) || irptl(src),
+        Instr::LoadImm { reg, .. }
+        | Instr::DirectDm { reg, .. }
+        | Instr::RegMem { reg, .. }
+        | Instr::DagStore { reg, .. } => irptl(reg),
+        _ => false,
+    }
+}
+
 impl Core {
+    /// The IRPTL bits that would be recognised if latched now, nesting aside (see
+    /// [`Self::irq_candidate`]): what [`Bus::fast_mask`] reports.
+    pub(super) fn irq_mask(&self) -> u16 {
+        let ok = self.eff.get(EffReg::Imask) | 0b11;
+        if self.eff.get(EffReg::Icntl) & icntl::GIE == 0 {
+            ok & 1
+        } else {
+            ok
+        }
+    }
+
+    /// Whether the mask changed since it was last reported.
+    pub(super) fn mask_changed(&self) -> bool {
+        self.irq_mask() != self.fast.mask_seen
+    }
+
+    /// Reports a changed mask to the bus at the boundary at cycle `now`.
+    pub(super) fn report_mask<B: Bus>(&mut self, tap: &mut Tap<'_, B>, now: u64, lim: &mut u64) {
+        let mask = self.irq_mask();
+        self.fast.mask_seen = mask;
+        let (bits, l) = tap.bus.fast_mask(now, mask);
+        self.raise_irq(bits);
+        *lim = (*lim).min(l);
+        self.fast.watch_head = NO_WATCH;
+    }
+
     /// Latches interrupt requests (IRPTL bits 4–15) from outside the core, as a
     /// [`Bus::tick`] would.
     pub fn raise_irq(&mut self, bits: u16) {
@@ -297,6 +343,11 @@ impl Core {
     /// ending the run.
     pub fn run_fast<B: Bus>(&mut self, bus: &mut B, limit: u64) -> FastExit {
         let mut lim = limit;
+        let mask = self.irq_mask();
+        self.fast.mask_seen = mask;
+        let (bits, l) = bus.fast_mask(self.cycle, mask);
+        self.raise_irq(bits);
+        lim = lim.min(l);
         loop {
             let exit = self.run_fast_pass(bus, lim);
             if exit == FastExit::Idle {
@@ -305,6 +356,15 @@ impl Core {
                     continue;
                 }
                 self.idle_until(lim);
+                if self.mask_changed() {
+                    // IDLE ended by the limit with a new mask: the bus catches up to
+                    // the limit with it first (a request it may now latch wakes the
+                    // core at the next pass).
+                    let mask = self.irq_mask();
+                    self.fast.mask_seen = mask;
+                    let (bits, _) = bus.fast_mask(self.cycle, mask);
+                    self.raise_irq(bits);
+                }
             }
             let now = self.cycle;
             match bus.fast_deadline(now) {
@@ -348,6 +408,13 @@ impl Core {
         while self.cycle < lim {
             let now = self.cycle;
             self.eff.tick(now);
+            if self.mask_changed() {
+                // A delayed IMASK/ICNTL write took effect.
+                self.report_mask(&mut tap, now, &mut lim);
+                if self.cycle >= lim {
+                    break;
+                }
+            }
             // Interrupts: not inside delayed-branch slots, nor before the first
             // instruction of a service routine has executed.
             if self.irptl != 0
@@ -402,6 +469,9 @@ impl Core {
             self.cycle = now + 1 + u64::from(self.stall) + u64::from(self.bubbles);
             self.stall = 0;
             self.bubbles = 0;
+            if self.mask_changed() {
+                self.report_mask(tap, now, lim);
+            }
             if tap.touched {
                 tap.touched = false;
                 let (bits, l) = tap.bus.fast_sync();
@@ -425,7 +495,18 @@ impl Core {
         self.stats.instructions += 1;
         tap.cycle = now;
         let instr = self.hooked(pc, instr);
+        if touches_irptl(&instr) {
+            // Everything requested so far must be in IRPTL before it is read or written.
+            self.fast.mask_seen = u16::MAX;
+            let (bits, l) = tap.bus.fast_mask(now, u16::MAX);
+            self.raise_irq(bits);
+            *lim = (*lim).min(l);
+        }
         let flow = self.execute(instr, pc, tap);
+        if self.mask_changed() {
+            // ENA/DIS INT takes effect at once.
+            self.report_mask(tap, now, lim);
+        }
         if words == 2 {
             self.stats.two_cycle_stalls += 1;
         }

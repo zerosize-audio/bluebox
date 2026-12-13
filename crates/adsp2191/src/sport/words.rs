@@ -157,6 +157,18 @@ impl WordPort {
         self.tx_busy
     }
 
+    /// Whether the output shifter holds the next word, waiting for its channel.
+    #[must_use]
+    pub const fn tx_loaded(&self) -> bool {
+        self.tx_next.is_some()
+    }
+
+    /// Whether the transmit buffer holds a word.
+    #[must_use]
+    pub const fn tx_buf_full(&self) -> bool {
+        self.tx_buf.is_some()
+    }
+
     /// Whether a driving edge at which the shifter is free would refill it, given the
     /// edge before it at core cycle `prev_edge`.
     #[must_use]

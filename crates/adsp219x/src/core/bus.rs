@@ -154,6 +154,23 @@ pub trait Bus {
         let _ = cycle;
         None
     }
+
+    /// Fast execution: the IRPTL bits the core could recognise if they were latched
+    /// (`IMASK` and `ICNTL.GIE`; bits 0 and 1 as in the core's priority logic) are now
+    /// `mask`, from the instruction boundary at `cycle` on. The core reports the mask at
+    /// the start of each run and whenever it changes, and reports `u16::MAX` just before
+    /// an instruction that reads or writes IRPTL itself.
+    ///
+    /// A bus may then leave out of its limits the moments at which only requests the
+    /// core cannot recognise are made, and latch those requests at any later call, as
+    /// long as every request made up to `cycle` has been returned once the mask widens
+    /// to cover it: a request the core cannot recognise is only observable through
+    /// IRPTL. Returns the IRPTL bits (4–15) to latch now and the cycle before which the
+    /// run must stop, as [`Self::fast_sync`].
+    fn fast_mask(&mut self, cycle: u64, mask: u16) -> (u16, u64) {
+        let _ = (cycle, mask);
+        (0, u64::MAX)
+    }
 }
 
 /// A bus with nothing attached: external reads return 0, writes vanish, no interrupts.

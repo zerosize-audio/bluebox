@@ -2,28 +2,38 @@
 //!
 //! The core executes whole instructions ([`adsp219x::core::Core::run_fast`]) and the
 //! peripherals are brought up to date only when the core touches them or when
-//! something must happen at a known time:
+//! something must happen at a known time. The core stops only where an interrupt
+//! request it can recognise may rise: it reports its interrupt mask (`IMASK`,
+//! `ICNTL.GIE`) whenever that changes ([`Bus::fast_mask`]), and requests it cannot
+//! recognise are latched at the next stop instead, before the mask widens to cover
+//! them or IRPTL is read or written. Every other moment is applied in order when the
+//! core next stops or touches the peripheral concerned:
 //!
 //! * **SPORT0** runs a word at a time ([`WordPort`]) on the codec's frame grid: each
 //!   frame drives channel `c` at MCLK phase 32·c, completes its received word at phase
 //!   32·c + 31 and raises the next frame sync at phase 511. Words go to and come from
 //!   the codec's frame-level model ([`crate::codec_side::CodecSide::tx_channel`]).
-//!   The core stops only where the port may request an interrupt (the transmit
-//!   shifter can take a word from the buffer, or a received word arrives while its
-//!   interrupt is unmasked); every other moment is applied in order when the core next
-//!   stops or touches the port.
+//!   The core stops where the transmit shifter may take the buffered word (with the
+//!   transmit interrupt), and at received words only while the receive interrupt can
+//!   be taken (the firmware masks it and services the port from the transmit
+//!   interrupt).
 //! * **SPI0** exchanges whole bytes with the PIC ([`DspRunner::spi_word`]); the slave
-//!   select is applied at its edges.
-//! * **Timers** count HCLK edges in bulk; the core stops at each edge where a timer does
-//!   more than count (pin changes, interrupts) and, while TMR2 captures, at each edge
-//!   that sees a comparator change (the voice worker's comparator stream, which runs
-//!   [`crate::pipeline::VOICE_DELAY`] frames late, is put on `COMPOUT` as it arrives).
-//!   Timer and flag pin changes reach the voice board before the codec starts the
-//!   frame that holds them.
+//!   select is applied before the core touches SPI or the flags, at every stop and at
+//!   the end of each run, and stops the core only where its edge may raise an
+//!   interrupt request the core hears.
+//! * **Timers** count HCLK edges in bulk; the core stops only at an edge where a timer
+//!   may request an interrupt the core hears. Pin changes are applied with their exact
+//!   times before the codec starts the frame that holds them (the voice board must
+//!   have them first) or when the core next stops or touches the timers. While TMR2
+//!   captures, the core also stops at each edge that sees a comparator change (the
+//!   voice worker's comparator stream, which runs [`crate::pipeline::VOICE_DELAY`]
+//!   frames late, is put on `COMPOUT` as it arrives).
 //! * **Flags** follow the slave select and register writes; PF6/PF7 drive the range
 //!   switches.
 //! * The **PLL**: a write that changes the core clock re-anchors the cycle ↔ time map
 //!   (at the bypass rate while the PLL locks).
+//! * **PC samples** (the DSP's PC histogram) are taken where runs return to the board,
+//!   at least [`crate::params::DspParams::pc_sample_cycles`] apart.
 //!
 //! Interrupt requests reach the core through the system interrupt controller at the
 //! instruction boundary after the event (see the core's fast execution model for the
@@ -72,6 +82,49 @@ const MOMENTS: [Moment; 33] = {
     m
 };
 
+/// What made the fast engine's DSP runs stop (counts since the engine started).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastStats {
+    /// Calls into the core ([`adsp219x::core::Core::run_fast`]): the run loop came back
+    /// to the board (end of a run, a clock change, the PLL lock).
+    pub runs: u64,
+    /// Limits the core reached and the board moved on in place, by the event they were
+    /// set for: a transmit word the SPORT0 interrupt may follow, a received word while
+    /// the receive interrupt can be taken, a timer edge that may request an interrupt,
+    /// a slave-select change, a comparator edge or the end of the known comparator
+    /// stream (timer 2 capturing), the PLL lock; `other` for a limit the core reached
+    /// before the planned stop (the end of a run).
+    pub sport_tx: u64,
+    /// See [`Self::sport_tx`].
+    pub sport_rx: u64,
+    /// See [`Self::sport_tx`].
+    pub timer: u64,
+    /// See [`Self::sport_tx`].
+    pub select: u64,
+    /// See [`Self::sport_tx`].
+    pub comparator: u64,
+    /// See [`Self::sport_tx`].
+    pub lock: u64,
+    /// See [`Self::sport_tx`].
+    pub other: u64,
+    /// Calls back from the core after an instruction that reached the bus.
+    pub syncs: u64,
+    /// Changes of the core's interrupt mask reported to the board.
+    pub masks: u64,
+}
+
+/// The event a stop was planned for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    SportTx,
+    SportRx,
+    Timer,
+    Select,
+    Comparator,
+    Lock,
+    None,
+}
+
 /// The fast engine's state beside the chip.
 #[derive(Debug, Clone)]
 pub(super) struct FastDsp {
@@ -118,6 +171,11 @@ pub(super) struct FastDsp {
     cycles_per_edge: u64,
     /// Cycle of the last PC sample.
     sampled_at: u64,
+    /// The IRPTL bits the core can recognise ([`Bus::fast_mask`]).
+    mask: u16,
+    /// What [`Self::stop`] was planned for.
+    cause: Cause,
+    pub(super) stats: FastStats,
 }
 
 impl FastDsp {
@@ -130,6 +188,12 @@ impl FastDsp {
             + self
                 .cclk
                 .first_cycle_at_or_after(t.saturating_sub(self.origin))
+    }
+
+    /// Whether the core could recognise a request from `src` now.
+    fn heard(&self, sic: &adsp2191::sic::Sic, src: Source) -> bool {
+        sic.level(src)
+            .is_some_and(|l| self.mask & (1 << (l + 4)) != 0)
     }
 
     fn hclk_at(&self, cycle: u64) -> u64 {
@@ -163,8 +227,6 @@ struct FastBus<'a> {
     pll_write: bool,
     /// The run ends at this cycle.
     end: u64,
-    /// PC samples are due every this many cycles (the run ends for them).
-    pc_every: u64,
 }
 
 impl FastBus<'_> {
@@ -193,7 +255,7 @@ impl Bus for FastBus<'_> {
                 // Reading a buffer changes nothing the stop depends on; the moments
                 // applied on the way do (and mark it stale).
                 let t = self.now();
-                catch_up_sport(self.f, self.board, t);
+                catch_up_sport(self.f, self.periph, self.board, t);
                 self.f.sport.read(addr - 0x200)
             }
             (5, 0x200..=0x217) => {
@@ -204,6 +266,13 @@ impl Bus for FastBus<'_> {
             (8.., _) => {
                 self.f.src_dirty = true;
                 self.periph.emi.io_read(self.board, page, addr)
+            }
+            (4 | 6, _) => {
+                // SPI and flags see the slave select, applied lazily.
+                let t = self.now();
+                apply_select(self.f, self.periph, self.board, t);
+                self.f.src_dirty = true;
+                self.periph.io_read(page, addr, self.cycle)
             }
             _ => {
                 self.f.src_dirty = true;
@@ -217,7 +286,7 @@ impl Bus for FastBus<'_> {
         match (page, addr) {
             (2, 0x200..=0x21A) => {
                 let t = self.now();
-                catch_up_sport(self.f, self.board, t);
+                catch_up_sport(self.f, self.periph, self.board, t);
                 let f = &mut *self.f;
                 let (was_tx, was_rx) = (f.sport.tx_enabled(), f.sport.rx_enabled());
                 f.sport.write(addr - 0x200, value, cycle);
@@ -247,10 +316,20 @@ impl Bus for FastBus<'_> {
                 self.f.src_dirty = true;
             }
             (6, 0x000..=0x00D) => {
-                self.periph.io_write(page, addr, value, cycle);
                 let t = self.now();
+                apply_select(self.f, self.periph, self.board, t);
+                self.periph.io_write(page, addr, value, cycle);
                 update_flags(self.periph, self.board, t);
                 self.f.src_dirty = true;
+                self.f.stale = true;
+            }
+            (4 | 6, _) => {
+                // Whether a select edge must stop the core depends on the SPI state.
+                let t = self.now();
+                apply_select(self.f, self.periph, self.board, t);
+                self.periph.io_write(page, addr, value, cycle);
+                self.f.src_dirty = true;
+                self.f.stale = true;
             }
             (1, _) => {
                 // The interrupt priorities decide which SPORT0 moments must stop the
@@ -306,6 +385,7 @@ impl Bus for FastBus<'_> {
     }
 
     fn fast_sync(&mut self) -> (u16, u64) {
+        self.f.stats.syncs += 1;
         let bits = deliver(self.f, self.periph);
         if self.pll_write {
             return (bits, self.cycle + 1);
@@ -319,6 +399,32 @@ impl Bus for FastBus<'_> {
     /// What [`DspRunner::run_fast`]'s loop does at a stop, in place, while nothing needs
     /// the runner itself (the end of the run, a clock change or soft reset, the PLL
     /// lock, a PC sample).
+    fn fast_mask(&mut self, cycle: u64, mask: u16) -> (u16, u64) {
+        let f = &mut *self.f;
+        let wider = mask & !f.mask != 0;
+        if mask == f.mask {
+            return (0, u64::MAX);
+        }
+        f.mask = mask;
+        f.stale = true;
+        f.stats.masks += 1;
+        if !wider {
+            // Fewer moments to stop at: the next refresh drops them.
+            return (0, u64::MAX);
+        }
+        // Requests held back while the core could not recognise them are made now, and
+        // the moments it now hears become stops.
+        self.cycle = cycle;
+        let t = f.time_of(cycle);
+        self.board.now = t;
+        timers_to(f, self.periph, self.board, cycle);
+        catch_up_sport(f, self.periph, self.board, t);
+        apply_select(f, self.periph, self.board, t);
+        let bits = deliver(f, self.periph);
+        refresh_stop(f, self.periph, self.board, cycle);
+        (bits, f.stop.max(cycle))
+    }
+
     fn fast_deadline(&mut self, cycle: u64) -> Option<(u16, u64)> {
         let f = &mut *self.f;
         let clock = &self.periph.clock;
@@ -327,15 +433,28 @@ impl Bus for FastBus<'_> {
             || clock.soft_reset_pending()
             || (clock.read(0x200), clock.locking()) != f.pll
             || f.lock_end.is_some_and(|l| l <= cycle)
-            || cycle - f.sampled_at >= self.pc_every
         {
             return None;
+        }
+        let s = &mut f.stats;
+        if cycle < f.stop {
+            s.other += 1;
+        } else {
+            *match f.cause {
+                Cause::SportTx => &mut s.sport_tx,
+                Cause::SportRx => &mut s.sport_rx,
+                Cause::Timer => &mut s.timer,
+                Cause::Select => &mut s.select,
+                Cause::Comparator => &mut s.comparator,
+                Cause::Lock => &mut s.lock,
+                Cause::None => &mut s.other,
+            } += 1;
         }
         self.cycle = cycle;
         let t = f.time_of(cycle);
         self.board.now = t;
         timers_to(f, self.periph, self.board, cycle);
-        catch_up_sport(f, self.board, t);
+        catch_up_sport(f, self.periph, self.board, t);
         apply_select(f, self.periph, self.board, t);
         let bits = deliver(f, self.periph);
         if f.stale {
@@ -381,7 +500,7 @@ fn plan_idle_refill(f: &mut FastDsp, t: Time) {
 
 /// Applies every SPORT0 moment up to board time `t` (frames of the codec included).
 #[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
-fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
+fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
     sync_grid(f, board);
     if t < f.sport_due {
         return;
@@ -420,7 +539,9 @@ fn catch_up_sport(f: &mut FastDsp, board: &mut DspSide, t: Time) {
             Moment::Start(c) => {
                 if c == 0 {
                     // The codec starts this frame (and with it the received words);
-                    // the voice board must have every pin change before it.
+                    // the voice board must have every pin change before it (the timers
+                    // run lazily between their interrupts).
+                    timers_to(f, periph, board, f.cycle_at(te));
                     board.forward_voice_pins();
                     board.codec.advance_to(te);
                     if board.codec.epochs != f.epoch {
@@ -492,7 +613,10 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
 /// full as well, as the cycle-exact engine does.
 fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cycle: u64) {
     let target = f.hclk_at(cycle);
-    sync_comparator(f, board, f.time_of(cycle));
+    if periph.timers.watches_input(2) {
+        // (Otherwise the comparator stream is not waited for: nothing samples it.)
+        sync_comparator(f, board, f.time_of(cycle));
+    }
     while f.th < target {
         let q = periph.timers.quiet_edges();
         let mut next = f.th.saturating_add(q);
@@ -588,50 +712,114 @@ fn update_flags(periph: &mut Peripherals, board: &mut DspSide, t: Time) {
 fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64) {
     f.stale = false;
     let mut stop = u64::MAX;
+    let mut cause = Cause::None;
+    let mut at = |c: u64, why: Cause| {
+        if c < stop {
+            stop = c;
+            cause = why;
+        }
+    };
     if let Some(g) = f.grid {
         // The transmit shifter can take a word: the next drive edge that may move it,
         // if the request it raises reaches the core (the refill itself is applied
         // whenever the core next touches the port).
-        if f.sport.tx_refill_waiting() && periph.sic.level(Source::Sport0Tx).is_some() {
+        if f.sport.tx_buf_full() && f.heard(&periph.sic, Source::Sport0Tx) {
             if let Some(r) = f.idle_refill {
-                stop = stop.min(f.cycle_at(g.edge_time(r)));
+                at(f.cycle_at(g.edge_time(r)), Cause::SportTx);
             }
-            if let Some(i) = next_moment(f, &g, |m| matches!(m, Moment::Start(_))) {
-                stop = stop.min(f.cycle_at(g.edge_time(i)));
+            if let Some(i) = next_tx_refill(f, &g) {
+                at(f.cycle_at(g.edge_time(i)), Cause::SportTx);
             }
         }
-        // A received word while the receive interrupt is unmasked.
+        // A received word while the core can take the receive interrupt.
         if f.sport.rx_enabled()
-            && periph.sic.level(Source::Sport0Rx).is_some()
+            && f.heard(&periph.sic, Source::Sport0Rx)
             && let Some(i) = next_moment(f, &g, |m| match m {
                 Moment::Rx(c) => f.sport.rx_channel(c),
                 _ => false,
             })
         {
-            stop = stop.min(f.cycle_at(g.edge_time(i)));
+            at(f.cycle_at(g.edge_time(i)), Cause::SportRx);
         }
     }
-    let q = periph.timers.quiet_edges();
+    // The timers' next possible interrupt request (their pin changes before it are
+    // applied when the codec starts the frame that holds them, or earlier).
+    let want = [Source::Timer0, Source::Timer1, Source::Timer2].map(|s| f.heard(&periph.sic, s));
+    // (A timer whose request is already up cannot raise another.)
+    let want = [0, 1, 2].map(|n| want[n] && periph.timers.irq_enabled(n) && !periph.timers.irq(n));
+    let q = periph.timers.quiet_edges_of(want);
     if q != u64::MAX {
-        stop = stop.min(f.hclk_cycle(f.th + q));
+        at(f.hclk_cycle(f.th + q), Cause::Timer);
     }
-    if let Some(ts) = board.ss.next_change() {
-        stop = stop.min(f.cycle_at(ts));
+    // A slave-select edge that may raise a request the core hears: any edge if the flag
+    // interrupts can be taken, else the next falling one if it would make SPI0 request
+    // its interrupt (the select is applied lazily otherwise: before the core touches
+    // SPI or the flags, and wherever the core stops).
+    if f.heard(&periph.sic, Source::FlagA) || f.heard(&periph.sic, Source::FlagB) {
+        if let Some(ts) = board.ss.next_change() {
+            at(f.cycle_at(ts), Cause::Select);
+        }
+    } else if periph.clock.spi_mode()
+        && f.heard(&periph.sic, Source::Sport2RxSpi0)
+        && periph.spi[0].select_may_raise()
+        && let Some((ts, _)) = board.ss.pending().find(|&(_, level)| !level)
+    {
+        at(f.cycle_at(ts), Cause::Select);
     }
     if periph.timers.watches_input(2) {
         // The next comparator change, and the end of the edges known so far (the
         // stream must be synced again before the core runs past it).
         if let Some(tc) = board.codec.comp_out.next_change() {
-            stop = stop.min(f.hclk_cycle(f.hclk_seeing(tc).max(f.th + 1)));
+            at(
+                f.hclk_cycle(f.hclk_seeing(tc).max(f.th + 1)),
+                Cause::Comparator,
+            );
         }
         if f.cmp_known < Time::MAX {
-            stop = stop.min(f.cycle_at(f.cmp_known));
+            at(f.cycle_at(f.cmp_known), Cause::Comparator);
         }
     }
     if let Some(l) = f.lock_end {
-        stop = stop.min(l);
+        at(l, Cause::Lock);
     }
+    f.cause = cause;
     f.stop = stop.max(now);
+}
+
+/// With a word in the transmit buffer: the half-period index of the first channel
+/// start (from the current moment, within two frames) at which the shifter may take it,
+/// if no other moment intervenes: after the word it holds, if any, has gone out on its
+/// channel. Never later than the refill (a frame sync is assumed to start the transmit
+/// frame, and the buffer's write to be old enough); a stop that turns out early only
+/// costs a refresh.
+fn next_tx_refill(f: &FastDsp, grid: &FrameClock) -> Option<u64> {
+    let port = &f.sport;
+    if !port.tx_enabled() {
+        return None;
+    }
+    let mut loaded = port.tx_loaded();
+    let mut in_frame = port.tx_in_frame();
+    let (mut frame, mut moment) = (f.frame, f.moment);
+    for _ in 0..2 * MOMENTS.len() {
+        match MOMENTS[moment] {
+            Moment::Start(c) => {
+                if !loaded {
+                    return Some(FastDsp::index(grid, frame, moment));
+                }
+                if in_frame && port.tx_channel(c) {
+                    loaded = false;
+                }
+            }
+            Moment::Rx(_) => {}
+            Moment::Sync => in_frame = true,
+        }
+        moment += 1;
+        if moment == MOMENTS.len() {
+            moment = 0;
+            frame += 1;
+        }
+    }
+    None
 }
 
 /// The half-period index of the next moment (from the current one, within two frames)
@@ -694,6 +882,9 @@ impl DspRunner {
             pll: (clock.read(0x200), clock.locking()),
             cycles_per_edge: cycles_per_edge.max(1),
             sampled_at: cycle,
+            mask: u16::MAX,
+            cause: Cause::None,
+            stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;
         side.voice_fwd = (0, 0);
@@ -770,7 +961,7 @@ impl DspRunner {
             // Timers first: their pin changes up to now reach the voice board before
             // the codec starts the frames up to now.
             timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
-            catch_up_sport(f, &mut chip.io.board, t_now);
+            catch_up_sport(f, &mut chip.io.periph, &mut chip.io.board, t_now);
             apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
             if f.lock_end.is_some_and(|l| l <= now) {
                 let left = u64::from(chip.io.periph.clock.read(0x201));
@@ -810,8 +1001,8 @@ impl DspRunner {
                 cycle: now,
                 pll_write: false,
                 end,
-                pc_every,
             };
+            bus.f.stats.runs += 1;
             let exit = chip.core.run_fast(&mut bus, limit);
             if matches!(exit, FastExit::Idle) && !chip.core.irq_ready() {
                 chip.core.idle_until(limit);
@@ -835,11 +1026,13 @@ impl DspRunner {
             }
         }
         self.chip.sync_from_core();
-        let side = &mut self.chip.io.board;
+        let io = &mut self.chip.io;
         if let Some(f) = self.fast_dsp.as_deref_mut() {
-            catch_up_sport(f, side, until);
+            catch_up_sport(f, &mut io.periph, &mut io.board, until);
+            // The PIC clocks SPI0 next, with the select as it is by now.
+            apply_select(f, &mut io.periph, &mut io.board, until);
         }
-        side.codec.advance_to(until);
+        io.board.codec.advance_to(until);
         self.t = until;
     }
 

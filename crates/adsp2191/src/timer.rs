@@ -121,6 +121,12 @@ impl Timers {
         self.timil & (1 << n) != 0 && self.t[n].cfg & cfg::IRQ_ENA != 0
     }
 
+    /// Whether timer `n` requests an interrupt when it flags (`IRQ_ENA`).
+    #[must_use]
+    pub const fn irq_enabled(&self, n: usize) -> bool {
+        self.t[n].cfg & cfg::IRQ_ENA != 0
+    }
+
     /// Output pin levels.
     #[must_use]
     pub fn pins(&self) -> [bool; 3] {
@@ -251,6 +257,28 @@ impl Timers {
                 Phase::Off | Phase::CapArm | Phase::ExtArm | Phase::ExtRun => u64::MAX,
                 Phase::Starting(_) | Phase::Failing(_) => 1,
                 Phase::PwmActive | Phase::PwmIdle | Phase::CapRun => u64::from(u32::MAX - t.count),
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// As [`Self::quiet_edges`], but of the timers that are counting only those in
+    /// `want` are considered (a timer starting or failing still counts as the next
+    /// edge), and a register write is not waited for: the edges before the result only
+    /// count or change the timer pins. With `want` the timers whose interrupt could be
+    /// recognised, this is the next edge at which an interrupt request may rise from
+    /// the timers' own progress (a write changes [`Self::irq`] at once).
+    #[must_use]
+    pub fn quiet_edges_of(&self, want: [bool; 3]) -> u64 {
+        self.t
+            .iter()
+            .zip(want)
+            .map(|(t, w)| match t.phase {
+                Phase::Starting(_) | Phase::Failing(_) => 1,
+                Phase::PwmActive | Phase::PwmIdle | Phase::CapRun if w => {
+                    u64::from(u32::MAX - t.count)
+                }
+                _ => u64::MAX,
             })
             .min()
             .unwrap_or(u64::MAX)
