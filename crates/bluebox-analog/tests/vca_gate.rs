@@ -227,3 +227,81 @@ fn phase_reset_starts_every_note_alike() {
         .collect();
     assert!(free_lags.iter().max().unwrap() - free_lags.iter().min().unwrap() > 100);
 }
+
+/// The mode is a global setting flipped at run time: off → x-gate between notes gates
+/// the following notes (all of them open at a crossing), x-gate → off removes it.
+#[test]
+fn mode_flips_at_run_time() {
+    let mut v = Voice::new(VoiceParams {
+        seed: 1,
+        tolerances: Tolerances::typical(),
+        noise: false,
+        thermal: Thermal::off(),
+        ..VoiceParams::default()
+    });
+    let p = v.components().converter_a;
+    let v_ws = 5.0 * p.rt * (p.ct + p.c_stray) * F;
+    let n = (1.3 * FS) as usize;
+    let resets = reset_train(0.001, 1.0 / F, 2e-6, n as f64 / FS);
+    let e = edges();
+    let gain: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = i as f64 / FS;
+            if e.iter().filter(|&&te| te <= t).count() % 2 == 1 {
+                5.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let onsets: Vec<f64> = e.iter().step_by(2).copied().collect();
+    let mut out = VoiceOutput::default();
+    // In blocks; the mode flips in the gaps: on at 0.52 s (after the third note), off at
+    // 1.12 s (after the last).
+    let block = 4096;
+    let mut k = 0;
+    let mut counts_at_flip_back = None;
+    while k < n {
+        let m = block.min(n - k);
+        let t = k as f64 / FS;
+        if v.vca_gate().is_none() && (0.52..1.12).contains(&t) {
+            v.set_vca_gate(VcaGate::XGate);
+        }
+        if t >= 1.12 && counts_at_flip_back.is_none() {
+            counts_at_flip_back = v.vca_gate().map(ZeroCrossGate::counts);
+            v.set_vca_gate(VcaGate::Off);
+        }
+        let (t0, t1) = (t, (k + m) as f64 / FS);
+        let rs: Vec<_> = resets
+            .iter()
+            .copied()
+            .filter(|r| r.time >= t0 && r.time < t1)
+            .collect();
+        let os: Vec<f64> = onsets
+            .iter()
+            .copied()
+            .filter(|&o| o >= t0 && o < t1)
+            .collect();
+        let inputs = VoiceInputs {
+            cv: CvInputs {
+                wave_shape_a: Signal::Const(v_ws),
+                wave_select: Signal::Const(1.8),
+                pulse_width_a: Signal::Const(2.5),
+                balance: Signal::Const(2.0),
+                frequency: Signal::Const(0.6),
+                resonance: Signal::Const(0.0),
+                gain: Signal::Samples(&gain[k..k + m]),
+                ..CvInputs::stock()
+            },
+            reset: &rs,
+            onset: &os,
+            ..VoiceInputs::default()
+        };
+        v.process(m, &inputs, &mut out, None);
+        k += m;
+    }
+    // The last five notes open and close under the gate, each at a crossing.
+    let c = counts_at_flip_back.expect("gate on until 1.12 s");
+    assert_eq!((c.crossings, c.silent), (10, 0));
+    assert!(v.vca_gate().is_none() && v.phase_reset().is_none());
+}
