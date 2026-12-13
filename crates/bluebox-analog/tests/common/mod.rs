@@ -62,3 +62,4 @@ pub fn sine(n: usize, freq: f64, amp: f64, offset: f64, fs: f64) -> Vec<f64> {
         .map(|i| amp.mul_add((std::f64::consts::TAU * freq * i as f64 / fs).sin(), offset))
         .collect()
 }
+pub mod lattice;

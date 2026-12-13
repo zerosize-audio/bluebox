@@ -206,5 +206,6 @@ pub mod reset_table;
 pub mod rng;
 pub mod signal;
 pub mod tolerance;
+pub mod tzfm;
 pub mod vca;
 pub mod voice;
