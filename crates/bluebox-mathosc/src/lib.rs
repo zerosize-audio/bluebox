@@ -343,6 +343,22 @@ pub fn band_limited_with(position: u8, phase: f64, inc: f64, limit: &BandLimit) 
     spectrum(position).eval_with(phase, inc, limit)
 }
 
+/// [`band_limited_with`] for two band limits at once: `(band_limited_with(…, a),
+/// band_limited_with(…, b))` from a single harmonic series, at about the cost of the wider
+/// limit alone (see [`Spectrum::eval_pair`]). For an oscillator that needs both a wide
+/// output and a narrow copy to modulate another one.
+#[must_use]
+#[inline]
+pub fn band_limited_pair(
+    position: u8,
+    phase: f64,
+    inc: f64,
+    a: &BandLimit,
+    b: &BandLimit,
+) -> (f64, f64) {
+    spectrum(position).eval_pair(phase, inc, a, b)
+}
+
 /// Band-limited value at a fractional `position` (`0..=127`, clamped): the crossfade of the
 /// two neighbouring integer positions. Continuous in `position`; equal to
 /// [`band_limited`] at integer positions. Inside the classic family's crossfade segments

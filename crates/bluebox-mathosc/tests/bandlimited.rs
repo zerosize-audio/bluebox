@@ -10,7 +10,8 @@ use std::f64::consts::{PI, TAU};
 
 use bluebox_mathosc::{
     BandLimit, Family, MAX_FOLD_DRIVE, MAX_HARMONIC, MAX_SYNC_RATIO, MIN_PULSE_WIDTH, OVERSHOOT,
-    Shape, Spectrum, band_limited, band_limited_morph, prepare, spectrum, value,
+    Shape, Spectrum, band_limited, band_limited_morph, band_limited_pair, band_limited_with,
+    prepare, spectrum, value,
 };
 
 const FS: f64 = 48_000.0;
@@ -39,6 +40,66 @@ fn direct(sp: &Spectrum, phase: f64, inc: f64, limit: &BandLimit) -> f64 {
         s += g * a.mul_add(co, b * si);
     }
     s
+}
+
+/// The joint evaluation gives each limit's own value: bit-identical for the limit that
+/// keeps more harmonics, within rounding for the other, for every position, the hard
+/// phases, increments of either sign from 0 to above the band, and limit pairs either way
+/// round (including the emulator's 20/80 kHz pair at 192 kHz, whose wide limit has a
+/// harmonic cap).
+#[test]
+fn pair_matches_separate_evaluations() {
+    prepare();
+    let at192 = |pass: f64, stop: f64, max_harmonic: usize| BandLimit {
+        pass: pass / 192_000.0,
+        stop: stop / 192_000.0,
+        max_harmonic,
+    };
+    let narrow = at192(18_000.0, 20_000.0, MAX_HARMONIC);
+    let wide = at192(70_000.0, 80_000.0, 512);
+    let low_cap = BandLimit {
+        max_harmonic: 64,
+        ..BandLimit::DEFAULT
+    };
+    let pairs = [
+        (narrow, wide),
+        (wide, narrow),
+        (BandLimit::DEFAULT, narrow),
+        (low_cap, BandLimit::DEFAULT),
+        (BandLimit::DEFAULT, BandLimit::DEFAULT),
+    ];
+    let mut incs = vec![0.0, 1e-9, 0.25, 0.49, 0.6];
+    for semi in (0..=132).step_by(3) {
+        // Pitches from 8 Hz up, at 48 and 192 kHz.
+        let hz = 8.175_8 * 2f64.powf(f64::from(semi) / 12.0);
+        incs.extend([hz / 48_000.0, hz / 192_000.0]);
+    }
+    let incs: Vec<f64> = incs.iter().flat_map(|&i| [i, -i]).collect();
+    let phases = hard_phases();
+    let mut worst = 0.0_f64;
+    for pos in 0..128u8 {
+        for (a, b) in &pairs {
+            for &i in &incs {
+                for &p in phases.iter().step_by(3) {
+                    let (ja, jb) = band_limited_pair(pos, p, i, a, b);
+                    let (sa, sb) = (
+                        band_limited_with(pos, p, i, a),
+                        band_limited_with(pos, p, i, b),
+                    );
+                    assert!(
+                        ja.to_bits() == sa.to_bits() || jb.to_bits() == sb.to_bits(),
+                        "position {pos}, inc {i}, phase {p}: neither value is exact"
+                    );
+                    for (j, s) in [(ja, sa), (jb, sb)] {
+                        let e = (j - s).abs() / s.abs().max(1.0);
+                        worst = worst.max(e);
+                        assert!(e <= 1e-12, "position {pos}, inc {i}, phase {p}: {j} vs {s}");
+                    }
+                }
+            }
+        }
+    }
+    println!("joint vs separate: worst relative difference {worst:.2e}");
 }
 
 /// Ordinary phases plus the ones where the per-block angle is near 0 or π (multiples of
