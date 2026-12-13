@@ -452,6 +452,8 @@ pub struct Vca {
     precision: Precision,
     /// The output limit, when the staging is [`Headroom::Analog`].
     limit: Option<Box<OversampledLimit>>,
+    /// Control voltage below which the gain is under [`crate::vca_gate::CLOSED_GAIN`].
+    v_closed: f64,
 }
 
 impl Vca {
@@ -481,9 +483,41 @@ impl Vca {
                 p.limit_ceiling * p.limit_onset,
                 p.limit_ceiling,
             ))),
+            v_closed: 0.0,
         };
         v.norm = 1.0 / v.raw_gain(5.0);
+        v.v_closed = v.solve_closed();
         v
+    }
+
+    /// The control voltage at which the gain falls to the closed threshold (the gain law
+    /// is monotonic; bisection to 1 µV).
+    fn solve_closed(&self) -> f64 {
+        let (mut lo, mut hi) = (-1.0, self.p.v_full);
+        while hi - lo > 1e-6 {
+            let mid = 0.5 * (lo + hi);
+            if self.raw_gain(mid) < crate::vca_gate::CLOSED_GAIN {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    }
+
+    /// Control voltage below which the VCA counts as closed (gain under
+    /// [`crate::vca_gate::CLOSED_GAIN`]).
+    #[must_use]
+    pub const fn closed_below(&self) -> f64 {
+        self.v_closed
+    }
+
+    /// The input current the next [`Vca::step`] with filter-output voltage `v_in` will
+    /// see, A.
+    #[must_use]
+    pub fn input_current(&self, v_in: f64) -> f64 {
+        let p = &self.p;
+        (v_in - p.v_pin - self.v_c) / (p.r_couple + p.r_pin)
     }
 
     /// Sets the chip temperature.
@@ -491,6 +525,7 @@ impl Vca {
         self.vt = thermal_voltage(t_k);
         self.norm = 1.0;
         self.norm = 1.0 / self.raw_gain(5.0);
+        self.v_closed = self.solve_closed();
         self.gain_key = u64::MAX;
         self.pan_key = u64::MAX;
     }
@@ -542,6 +577,19 @@ impl Vca {
     /// Advances one sample with filter-output pin voltage `v_in`, gain CV `v_gain`, pan
     /// CV `v_pan` and a unit noise sample `z`.
     pub fn step(&mut self, v_in: f64, v_gain: f64, v_pan: f64, z: f64) -> VcaOut {
+        self.step_scaled(v_in, v_gain, 1.0, v_pan, z)
+    }
+
+    /// As [`Vca::step`], with the gain multiplied by `scale` (0 gives exactly zero gain:
+    /// no residual signal or control feedthrough; see [`crate::vca_gate`]).
+    pub fn step_scaled(
+        &mut self,
+        v_in: f64,
+        v_gain: f64,
+        scale: f64,
+        v_pan: f64,
+        z: f64,
+    ) -> VcaOut {
         if v_gain.to_bits() != self.gain_key {
             self.gain_key = v_gain.to_bits();
             self.gain = self.gain(v_gain);
@@ -576,9 +624,10 @@ impl Vca {
                 (a.atanh() + p.mismatch).tanh() - self.core_zero
             }
         };
-        let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * self.gain;
+        let gain = self.gain * scale;
+        let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * gain;
         if self.sigma > 0.0 {
-            i_out += z * self.sigma * (p.i_noise * self.gain + 5e-6).sqrt();
+            i_out += z * self.sigma * (p.i_noise * gain + 5e-6).sqrt();
         }
         if let Some(l) = &mut self.limit {
             i_out = l.process(i_out);

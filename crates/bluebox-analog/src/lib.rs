@@ -212,4 +212,5 @@ pub mod signal;
 pub mod tolerance;
 pub mod tzfm;
 pub mod vca;
+pub mod vca_gate;
 pub mod voice;

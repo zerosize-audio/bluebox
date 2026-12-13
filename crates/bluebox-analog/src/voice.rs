@@ -13,6 +13,7 @@ use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
 use crate::tzfm::{Drive as TzDrive, Modulator, Tzfm, TzfmConfig, TzfmInputs};
 use crate::vca::{Headroom, Vca, VcaParams};
+use crate::vca_gate::{VcaGate, ZeroCrossGate};
 
 /// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
 pub const DEFAULT_SAMPLE_RATE: f64 = 384_000.0;
@@ -112,6 +113,8 @@ pub struct VoiceParams {
     /// Output staging: the soft analog limit below the codec's full scale (default) or
     /// the stock staging, where the codec clips (see [`crate::vca`]).
     pub headroom: Headroom,
+    /// VCA gate: stock (default) or the zero-cross gate (see [`crate::vca_gate`]).
+    pub vca_gate: VcaGate,
 }
 
 impl Default for VoiceParams {
@@ -125,6 +128,7 @@ impl Default for VoiceParams {
             thermal: Thermal::default(),
             precision: Precision::Reference,
             headroom: Headroom::Analog,
+            vca_gate: VcaGate::Off,
         }
     }
 }
@@ -396,6 +400,8 @@ pub struct Voice {
     last_mod: f64,
     /// Converter A's waveshaper (for the add-on).
     shaper_a: Shaper,
+    /// Zero-cross VCA gate add-on.
+    gate: Option<Box<ZeroCrossGate>>,
 }
 
 /// Per-block state of the converter pass.
@@ -577,6 +583,7 @@ impl Voice {
             tz: None,
             last_mod: 0.0,
             shaper_a: Shaper::new(&converter_a),
+            gate: (params.vca_gate == VcaGate::ZeroCross).then(|| Box::new(ZeroCrossGate::new(fs))),
         };
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
@@ -749,6 +756,12 @@ impl Voice {
     /// Enables (or with `None` removes) the thru-zero FM add-on on converter A.
     pub fn set_tzfm(&mut self, cfg: Option<TzfmConfig>) {
         self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
+    }
+
+    /// The zero-cross VCA gate, if enabled.
+    #[must_use]
+    pub fn vca_gate(&self) -> Option<&ZeroCrossGate> {
+        self.gate.as_deref()
     }
 
     /// The thru-zero FM add-on, if configured.
@@ -1015,7 +1028,14 @@ impl Voice {
         for (i, st) in self.stage.iter().enumerate() {
             let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
             let zv = if noise { zs[first_z + 4] } else { 0.0 };
-            let vo = self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv);
+            let vo = if let Some(g) = &mut self.gate {
+                let i_in = self.vca.input_current(st.vcf);
+                let o = g.step(cv.gain.at(i), i_in, self.vca.closed_below());
+                self.vca
+                    .step_scaled(st.vcf, o.cv, o.scale, cv.pan.at(i), zv)
+            } else {
+                self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv)
+            };
             // ASSUMPTION (firmware factory calibration): pin 26 sinks the VCA's signal
             // current (an NPN collector output, compliance −0.2 V … Vcc − 1.2 V), so the
             // current into the I/V summing node is minus the VCA output and a rise at the
