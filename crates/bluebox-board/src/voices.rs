@@ -491,6 +491,9 @@ struct Half {
     dac2_buf: Vec<f64>,
     reset_buf: Vec<LogicEdge>,
     range_buf: Vec<LogicEdge>,
+    /// x-gate VCA onsets not yet taken (analog s), and those of the chunk.
+    onset: VecDeque<f64>,
+    onset_buf: Vec<f64>,
     out: VoiceOutput,
     probes: Option<Box<Probes>>,
     /// Late timer and range edges of the last chunk.
@@ -564,6 +567,8 @@ impl Half {
             dac2_buf: Vec::new(),
             reset_buf: Vec::new(),
             range_buf: Vec::new(),
+            onset: VecDeque::new(),
+            onset_buf: Vec::new(),
             out: VoiceOutput::default(),
             probes: None,
             late: 0,
@@ -590,6 +595,7 @@ impl Half {
             &self.reset_buf,
             &self.range_buf,
             &self.four_pole,
+            &self.onset_buf,
         );
         let n = self.window.n;
         let probes = self.probes.as_deref_mut();
@@ -622,6 +628,11 @@ impl Half {
         self.late = take_edges(&mut self.reset, &mut self.reset_buf, w.t_start, w.t_end)
             + take_edges(&mut self.range, &mut self.range_buf, w.t_start, w.t_end);
         self.tz.take_sync(w.t_start, w.t_end);
+        self.onset_buf.clear();
+        while let Some(t) = self.onset.front().copied().filter(|&t| t < w.t_end) {
+            self.onset.pop_front();
+            self.onset_buf.push(t.max(w.t_start));
+        }
     }
 
     /// Sets up the chunk's thru-zero FM from `tz` (one per sample) with this voice's
@@ -664,6 +675,7 @@ fn run_pair(l: &mut Half, r: &mut Half) {
         &l.reset_buf,
         &l.range_buf,
         &l.four_pole,
+        &l.onset_buf,
     );
     let ir = voice_inputs(
         &r.cv_buf,
@@ -672,6 +684,7 @@ fn run_pair(l: &mut Half, r: &mut Half) {
         &r.reset_buf,
         &r.range_buf,
         &r.four_pole,
+        &r.onset_buf,
     );
     let (tl, tr) = (l.tz.inputs(), r.tz.inputs());
     process_pair_split(
@@ -1123,6 +1136,13 @@ impl VoiceLink {
         }
     }
 
+    /// An x-gate VCA onset at `t` (both voices: the VCA word is shared).
+    pub fn onset(&mut self, t: Time) {
+        let ta = self.analog_time(t);
+        self.left.onset.push_back(ta);
+        self.right.shared.half().onset.push_back(ta);
+    }
+
     /// Range-switch drive of `side` changes at `t` (buffer delay included).
     pub fn range_edge(&mut self, side: Side, t: Time, level: bool) {
         let e = LogicEdge::new(self.analog_time(t), level);
@@ -1350,6 +1370,7 @@ fn voice_inputs<'a>(
     reset: &'a [LogicEdge],
     range: &'a [LogicEdge],
     four_pole: &'a [LogicEdge],
+    onset: &'a [f64],
 ) -> VoiceInputs<'a> {
     VoiceInputs {
         cv: CvInputs {
@@ -1368,6 +1389,7 @@ fn voice_inputs<'a>(
         range,
         four_pole,
         dac2: Signal::Samples(dac2),
+        onset,
     }
 }
 

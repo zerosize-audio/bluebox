@@ -131,6 +131,8 @@ pub enum VoiceEvent {
     FourPole(Time, bool),
     /// The thru-zero FM record of the next frame started.
     Tz(crate::tzfm::TzFrame),
+    /// An x-gate VCA onset ([`crate::xgate`]).
+    Onset(Time),
 }
 
 impl VoiceEvent {
@@ -141,6 +143,7 @@ impl VoiceEvent {
             Self::Range(s, t, l) => v.range_edge(s, t, l),
             Self::FourPole(t, l) => v.four_pole_edge(t, l),
             Self::Tz(rec) => v.queue_tz(rec),
+            Self::Onset(t) => v.onset(t),
         }
     }
 }

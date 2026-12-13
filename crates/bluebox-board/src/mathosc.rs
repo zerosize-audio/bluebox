@@ -305,6 +305,9 @@ pub struct MathOsc {
     pub busy_ns: u64,
     /// Measure the synthesis hook's wall time.
     pub timing: bool,
+    /// x-gate VCA onsets: both oscillators restart at phase 0 where the VCA word opens
+    /// ([`crate::xgate`]).
+    pub xgate: Option<Arc<crate::xgate::XGateTap>>,
 }
 
 impl MathOsc {
@@ -325,6 +328,7 @@ impl MathOsc {
             samples: 0,
             busy_ns: 0,
             timing: false,
+            xgate: None,
         }
     }
 
@@ -424,6 +428,9 @@ impl MathOsc {
 
     fn synthesize(&mut self, core: &mut Core) {
         let t0 = self.timing.then(std::time::Instant::now);
+        if self.xgate.as_ref().is_some_and(|t| t.observe(core.mem())) {
+            self.phase = [0.0; 2];
+        }
         let r = self.run(core.mem());
         for (k, v) in r[..2].iter().enumerate() {
             // In range: |r| ≤ 1 + filter ripple, clamped.

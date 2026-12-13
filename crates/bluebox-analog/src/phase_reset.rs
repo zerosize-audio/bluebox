@@ -1,20 +1,23 @@
-//! Oscillator phase reset at note onset (part of the zero-cross gate add-on,
-//! [`crate::vca_gate::VcaGate::ZeroCrossReset`]; not part of the stock instrument).
+//! Oscillator phase reset at note onset (part of the x-gate VCA add-on,
+//! [`crate::vca_gate::VcaGate::XGate`]; not part of the stock instrument).
 //!
 //! The analog oscillator of a voice is a ramp that the DSP's timer discharges through
 //! the reset transistor once a period; the firmware runs the timer freely, so a note
 //! starts wherever the ramp happens to be. With the phase reset, the voice restarts the
-//! ramp itself when the gain CV rises above the VCA's closed threshold (the onset), and
-//! from then on delays every reset pulse from the DSP by a constant, chosen so that the
-//! next pulse comes one full period after the onset. The oscillator therefore keeps the
-//! firmware's period (pitch, glide, modulation and the pulse width all come through
-//! unchanged, only later) and starts every note at the same point of its cycle. The DSP
-//! and its timers are not touched.
+//! ramp itself at each note onset it is given, and from then on delays every reset pulse
+//! from the DSP by a constant, chosen so that the next pulse comes one full period after
+//! the onset. The oscillator therefore keeps the firmware's period (pitch, glide,
+//! modulation and the pulse width all come through unchanged, only later) and starts
+//! every note at the same point of its cycle. The DSP and its timers are not touched.
+//!
+//! The onsets come from the instrument: it watches the firmware's VCA word, restarts the
+//! digital oscillators there and passes the onset on, timed to when the restarted
+//! digital oscillators reach the voice, so that all four oscillators start together.
 //!
 //! The delay is at most one period of the oscillator before the onset. Thru-zero FM
 //! sync instants of the voice are delayed alike. Hard sync between the two voices'
-//! oscillators is not kept exact: each voice is reset and delayed on its own, so the
-//! slave's restarts move against the master by the difference of the two delays.
+//! oscillators is not kept exact: each voice is delayed on its own, so the slave's
+//! restarts move against the master by the difference of the two delays.
 
 use std::collections::VecDeque;
 
@@ -36,8 +39,6 @@ pub struct PhaseReset {
     pending: VecDeque<LogicEdge>,
     /// Delayed thru-zero FM sync instants not yet due.
     pending_sync: VecDeque<f64>,
-    /// Whether the gain CV was below the threshold at the last sample.
-    was_closed: bool,
     resets: u64,
 }
 
@@ -48,7 +49,7 @@ impl Default for PhaseReset {
 }
 
 impl PhaseReset {
-    /// At rest: no delay, gain closed.
+    /// At rest: no delay.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -57,7 +58,6 @@ impl PhaseReset {
             width: DEFAULT_WIDTH,
             pending: VecDeque::new(),
             pending_sync: VecDeque::new(),
-            was_closed: true,
             resets: 0,
         }
     }
@@ -86,50 +86,30 @@ impl PhaseReset {
         self.resets += 1;
     }
 
-    /// One block of `n` samples of period `h` from time `t_start`: the DSP's reset edges
-    /// `edges` and sync instants `sync` of the block, the gain CV at each sample (`gain`)
-    /// and the closed threshold `v_closed`. Writes the edges and instants due in the block
-    /// (before `t_start + n·h`) to `out` and `out_sync`.
-    #[allow(clippy::too_many_arguments)]
+    /// One block ending at `t_end`: the DSP's reset edges `edges`, sync instants `sync`
+    /// and the note onsets `onsets` of the block (each sorted). Writes the edges and
+    /// instants due in the block (before `t_end`) to `out` and `out_sync`.
     pub fn block(
         &mut self,
-        t_start: f64,
-        h: f64,
-        n: usize,
+        t_end: f64,
         edges: &[LogicEdge],
         sync: &[f64],
-        gain: impl Fn(usize) -> f64,
-        v_closed: f64,
+        onsets: &[f64],
         out: &mut Vec<LogicEdge>,
         out_sync: &mut Vec<f64>,
     ) {
         let (mut ei, mut si) = (0, 0);
-        for i in 0..n {
-            #[allow(clippy::cast_precision_loss)]
-            let t = (i as f64).mul_add(h, t_start);
-            let t_next = t + h;
-            let closed = gain(i) < v_closed;
-            if self.was_closed && !closed {
-                // Edges and instants before the onset first, at the old delay.
-                while let Some(e) = edges.get(ei).filter(|e| e.time < t) {
-                    self.edge(*e);
-                    ei += 1;
-                }
-                while let Some(&s) = sync.get(si).filter(|&&s| s < t) {
-                    self.pending_sync.push_back(s + self.delay);
-                    si += 1;
-                }
-                self.onset(t);
-            }
-            self.was_closed = closed;
-            while let Some(e) = edges.get(ei).filter(|e| e.time < t_next) {
+        for &t0 in onsets {
+            // Edges and instants before the onset first, at the old delay.
+            while let Some(e) = edges.get(ei).filter(|e| e.time < t0) {
                 self.edge(*e);
                 ei += 1;
             }
-            while let Some(&s) = sync.get(si).filter(|&&s| s < t_next) {
+            while let Some(&s) = sync.get(si).filter(|&&s| s < t0) {
                 self.pending_sync.push_back(s + self.delay);
                 si += 1;
             }
+            self.onset(t0);
         }
         for e in &edges[ei..] {
             self.edge(*e);
@@ -137,16 +117,14 @@ impl PhaseReset {
         for &s in &sync[si..] {
             self.pending_sync.push_back(s + self.delay);
         }
-        #[allow(clippy::cast_precision_loss)]
-        let end = (n as f64).mul_add(h, t_start);
         out.clear();
-        while let Some(e) = self.pending.front().filter(|e| e.time < end) {
+        while let Some(e) = self.pending.front().filter(|e| e.time < t_end) {
             out.push(*e);
             self.pending.pop_front();
         }
         out.sort_by(|a, b| a.time.total_cmp(&b.time));
         out_sync.clear();
-        while let Some(&s) = self.pending_sync.front().filter(|&&s| s < end) {
+        while let Some(&s) = self.pending_sync.front().filter(|&&s| s < t_end) {
             out_sync.push(s);
             self.pending_sync.pop_front();
         }
@@ -195,7 +173,7 @@ mod tests {
         let p = 1.0 / 110.0;
         let edges = train(0.000_37, p, 0.2);
         let n = (0.2 / H) as usize;
-        let on = 30_011;
+        let on: usize = 30_011;
         let mut r = PhaseReset::new();
         let (mut out, mut os) = (Vec::new(), Vec::new());
         let mut all = Vec::new();
@@ -207,17 +185,9 @@ mod tests {
                 .copied()
                 .filter(|e| e.time >= t0 && e.time < t1)
                 .collect();
-            r.block(
-                t0,
-                H,
-                1000,
-                &blk,
-                &[],
-                |i| if b + i >= on { 5.0 } else { 0.0 },
-                0.2,
-                &mut out,
-                &mut os,
-            );
+            let t_on = on as f64 * H;
+            let onsets: Vec<f64> = [t_on].into_iter().filter(|&t| t >= t0 && t < t1).collect();
+            r.block(t1, &blk, &[], &onsets, &mut out, &mut os);
             all.extend_from_slice(&out);
         }
         let rises: Vec<f64> = all.iter().filter(|e| e.high).map(|e| e.time).collect();

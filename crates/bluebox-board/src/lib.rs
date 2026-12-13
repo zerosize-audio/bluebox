@@ -114,6 +114,7 @@ pub mod pipeline;
 pub mod time;
 pub mod tzfm;
 pub mod voices;
+pub mod xgate;
 
 pub use analog::{AnalogInputs, AnalogSource, AudioFrame, Silence};
 pub use cv::{CvBank, CvEvent, CvLoad, CvParams, CvSample, Segment};

@@ -150,6 +150,7 @@ impl CodecSide {
                 VoiceEvent::Range(side, at, level) => v.range_edge(side, at, level),
                 VoiceEvent::FourPole(at, level) => v.four_pole_edge(at, level),
                 VoiceEvent::Tz(rec) => v.queue_tz(rec),
+                VoiceEvent::Onset(at) => v.onset(at),
             },
             (None, None) => {}
         }
@@ -261,6 +262,14 @@ impl CodecSide {
             fm.pipeline.voice_event(VoiceEvent::Tz(tap.record()));
         }
         fm.pipeline.frame(h, dac, changed);
+        if let Some(at) = self.xgate_onset(self.next_edge)
+            && let Some(fm) = &mut self.frame_mode
+        {
+            fm.pipeline.voice_event(VoiceEvent::Onset(at));
+        }
+        let Some(fm) = &mut self.frame_mode else {
+            return;
+        };
         fm.next += 1;
         // The frame's 512 edges, its frame sync.
         let t = self.next_edge;

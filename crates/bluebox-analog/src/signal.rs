@@ -124,6 +124,10 @@ pub struct VoiceInputs<'a> {
     pub four_pole: &'a [LogicEdge],
     /// DAC2 reconstruction-filter output feeding the 47 k into the filter input, V.
     pub dac2: Signal<'a>,
+    /// Note onsets (absolute times, s, sorted, inside the block) for the x-gate VCA's
+    /// oscillator restart ([`crate::vca_gate::VcaGate::XGate`]); the instrument detects
+    /// them from the firmware's VCA word. Ignored in the other modes.
+    pub onset: &'a [f64],
 }
 
 impl VoiceInputs<'_> {
