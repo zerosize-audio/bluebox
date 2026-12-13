@@ -265,6 +265,24 @@ pub enum Modulator<'a> {
     /// The other voice's converter output (`2·slope − 1`, the normalised sloped
     /// waveform), sample by sample; needs [`crate::voice::process_pair`].
     OtherVoice,
+    /// A sum of both: `m = samples[i] + other[i] · (other voice's output)`, for a voice
+    /// modulated by a sample stream and by the other voice at once (each term already
+    /// scaled by its own depth; pass the depth as a gate). Needs
+    /// [`crate::voice::process_pair`].
+    Mix {
+        /// The sample-stream term.
+        samples: Signal<'a>,
+        /// The weight of the other voice's output.
+        other: Signal<'a>,
+    },
+}
+
+impl Modulator<'_> {
+    /// Whether the modulator takes the other voice's output.
+    #[must_use]
+    pub const fn uses_other_voice(&self) -> bool {
+        matches!(self, Self::OtherVoice | Self::Mix { .. })
+    }
 }
 
 impl Default for Modulator<'_> {

@@ -72,6 +72,9 @@ pub struct CodecSide {
     frame_mode: Option<FrameMode>,
     /// Frame-level epochs started (each entry into frame mode is a new frame grid).
     pub epochs: u64,
+    /// Thru-zero FM state from the DSP hooks: a record goes to the voice board at every
+    /// frame start.
+    pub tz_tap: Option<std::sync::Arc<crate::tzfm::TzTap>>,
 }
 
 impl std::fmt::Debug for CodecSide {
@@ -137,6 +140,7 @@ impl CodecSide {
             fast: false,
             frame_mode: None,
             epochs: 0,
+            tz_tap: None,
         }
     }
 
@@ -334,6 +338,10 @@ impl CodecSide {
         if fs && !self.prev_fs {
             self.frames += 1;
             self.first_frame.get_or_insert(t);
+            if let (Some(tap), Some(v)) = (&self.tz_tap, self.voices.as_deref_mut()) {
+                v.queue_tz(tap.record());
+                v.next_tz_frame();
+            }
         }
         self.prev_fs = fs;
         if self.edges.is_multiple_of(self.edges_per_sample) {

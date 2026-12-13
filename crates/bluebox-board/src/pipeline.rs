@@ -129,6 +129,8 @@ pub enum VoiceEvent {
     Range(usize, Time, bool),
     /// Pole-switch drive.
     FourPole(Time, bool),
+    /// The thru-zero FM record of the next frame started.
+    Tz(crate::tzfm::TzFrame),
 }
 
 impl VoiceEvent {
@@ -138,6 +140,7 @@ impl VoiceEvent {
             Self::Timer(k, t, l) => v.timer_edge(k, t, l),
             Self::Range(s, t, l) => v.range_edge(s, t, l),
             Self::FourPole(t, l) => v.four_pole_edge(t, l),
+            Self::Tz(rec) => v.queue_tz(rec),
         }
     }
 }
@@ -612,6 +615,7 @@ impl VoiceSide {
                         if let Some(t) = it.next() {
                             v.instant(t);
                         }
+                        v.next_tz_frame();
                         for d in pending.pop_front().unwrap_or_default() {
                             v.push_dac2(d);
                         }

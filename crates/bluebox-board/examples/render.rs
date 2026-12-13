@@ -4,7 +4,8 @@
 //! ```text
 //! cargo run --release -p bluebox-board --example render -- \
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
-//!     [--exact]
+//!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
+//!     [--no-tz] [--tz-core circuit|ideal]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -19,6 +20,17 @@
 //! * `--no-jit`: the fast engine interprets the DSP program instead of translating it to
 //!   native code (identical results; for comparisons).
 //!
+//! * `--set n=v`: after the program has loaded, sets program parameter `n` to `v` with a
+//!   `SysEx` parameter message (repeatable; e.g. `--set 87=69 --set 86=180` routes mod
+//!   slot 1 to the thru-zero FM destination 69).
+//! * `--sweep n=from:to`: moves parameter `n` linearly from `from` to `to` across the
+//!   phrase (a parameter message whenever the value changes, checked every 20 ms).
+//! * `--sine-wave w`: writes a synthetic sine as wave `w` into the emulator's copy of
+//!   the DSP flash (whose wave area is empty), for osc 3/4 to play.
+//! * `--no-tz`: turns the thru-zero FM extension off (stock behaviour; destinations
+//!   69–74 then cannot be set).
+//! * `--tz-core`: the TZFM add-on's oscillator core (default `circuit`).
+//!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
 //!
@@ -30,7 +42,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ad1836::dsp::{Decimator, Oversampling};
-use bluebox_board::{AudioFrame, BoardParams, Engine, Machine, Time, VoiceLinkParams, files};
+use bluebox_analog::tzfm::TzCore;
+use bluebox_board::{
+    AudioFrame, BoardParams, Engine, Machine, Extensions, Time, VoiceLinkParams, files,
+};
 
 /// AD1836 ADC full scale: 2.18 V rms differential.
 const ADC_FULL_SCALE_PEAK: f64 = 2.18 * std::f64::consts::SQRT_2;
@@ -46,11 +61,17 @@ struct Args {
     velocity: u8,
     engine: Engine,
     jit: bool,
+    set: Vec<(u8, u8)>,
+    sweep: Option<(u8, u8, u8)>,
+    sine_wave: Option<usize>,
+    tzfm: bool,
+    tz_core: TzCore,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
-     [--velocity <1-127>] [--exact] [--no-jit]"
+     [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
+     [--sine-wave <w>] [--no-tz] [--tz-core circuit|ideal]"
         .to_owned()
 }
 
@@ -95,6 +116,28 @@ fn parse_phrase(s: &str) -> Result<Vec<(Option<u8>, f64)>, String> {
         .collect()
 }
 
+fn parse_byte(s: &str) -> Result<u8, String> {
+    s.parse().map_err(|_| format!("bad value {s:?}"))
+}
+
+fn parse_set(s: &str) -> Result<(u8, u8), String> {
+    let (n, v) = s
+        .split_once('=')
+        .ok_or_else(|| format!("bad --set {s:?}"))?;
+    Ok((parse_byte(n)?, parse_byte(v)?))
+}
+
+#[allow(clippy::many_single_char_names)]
+fn parse_sweep(s: &str) -> Result<(u8, u8, u8), String> {
+    let (n, r) = s
+        .split_once('=')
+        .ok_or_else(|| format!("bad --sweep {s:?}"))?;
+    let (a, b) = r
+        .split_once(':')
+        .ok_or_else(|| format!("bad --sweep {s:?}"))?;
+    Ok((parse_byte(n)?, parse_byte(a)?, parse_byte(b)?))
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut tail = 2.0;
@@ -102,6 +145,11 @@ fn parse_args() -> Result<Args, String> {
     let mut velocity = 100;
     let mut engine = Engine::Fast;
     let mut jit = true;
+    let mut set = Vec::new();
+    let mut sweep = None;
+    let mut sine_wave = None;
+    let mut tzfm = true;
+    let mut tz_core = TzCore::Circuit;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -118,6 +166,24 @@ fn parse_args() -> Result<Args, String> {
             "--no-voices" => voices = false,
             "--exact" => engine = Engine::Exact,
             "--no-jit" => jit = false,
+            "--set" => set.push(parse_set(&it.next().ok_or_else(usage)?)?),
+            "--sweep" => sweep = Some(parse_sweep(&it.next().ok_or_else(usage)?)?),
+            "--sine-wave" => {
+                sine_wave = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&w| w < 128)
+                        .ok_or_else(usage)?,
+                );
+            }
+            "--no-tz" => tzfm = false,
+            "--tz-core" => {
+                tz_core = match it.next().as_deref() {
+                    Some("circuit") => TzCore::Circuit,
+                    Some("ideal") => TzCore::Ideal,
+                    _ => return Err(usage()),
+                };
+            }
             _ => pos.push(a),
         }
     }
@@ -131,7 +197,44 @@ fn parse_args() -> Result<Args, String> {
         velocity,
         engine,
         jit,
+        set,
+        sweep,
+        sine_wave,
+        tzfm,
+        tz_core,
     })
+}
+
+/// A parameter-change `SysEx` message (value as two nibbles, low first).
+fn param_message(n: u8, v: u8) -> [u8; 9] {
+    [0xF0, 0x01, 0x20, 0x01, 0x01, n, v & 0x0F, v >> 4, 0xF7]
+}
+
+/// The board from the private firmware, with a synthetic sine as wave `wave` in the
+/// DSP flash if asked.
+fn build_board(p: BoardParams, wave: Option<usize>) -> Result<Machine, String> {
+    let Some(w) = wave else {
+        return Machine::from_private(p)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "firmware not available".to_owned());
+    };
+    let read = bluebox_os::locate::read_private;
+    let (Some(hex), Some(syx)) = (read(files::PIC_HEX), read(files::DSP_SYX)) else {
+        return Err("firmware not available".to_owned());
+    };
+    let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
+        .map_err(|e| format!("{e:?}"))?;
+    let mut image = bluebox_os::DspOs::parse(&syx)
+        .map_err(|e| format!("{e:?}"))?
+        .image;
+    image.resize(image.len().max(0x18000), 0xFF);
+    for i in 0..128u32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let v = (30000.0 * (std::f64::consts::TAU * f64::from(i) / 128.0).sin()) as i16;
+        let a = 0x10000 + w * 0x100 + 2 * i as usize;
+        image[a..a + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(Machine::new(&fw, &image, p))
 }
 
 /// Refuses output paths inside the repository (no audio derived from the firmware may
@@ -210,19 +313,32 @@ fn run(a: &Args) -> Result<(), String> {
     let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
     let mut board_params = BoardParams {
         engine: a.engine,
+        extensions: Extensions { tzfm: a.tzfm },
         ..BoardParams::default()
     };
     board_params.dsp.jit = a.jit;
-    let mut b = Machine::from_private(board_params)
-        .map_err(|e| e.to_string())?
-        .ok_or("firmware not available")?;
+    let mut b = build_board(board_params, a.sine_wave)?;
     if a.voices {
-        b.connect_voices(VoiceLinkParams::default());
+        b.connect_voices(VoiceLinkParams {
+            tz_core: a.tz_core,
+            ..VoiceLinkParams::default()
+        });
     }
     let wall = Instant::now();
     b.run_until(Time::from_ms(1500.0));
     let end = b.midi_send(&dump);
     b.run_until(end + Time::from_ms(400.0));
+    let mut params = params;
+    for (n, v) in a.set.iter().copied().chain(a.sweep.map(|(n, v, _)| (n, v))) {
+        let t = b.midi_send(&param_message(n, v));
+        b.run_until(t + Time::from_ms(5.0));
+        if let Some(p) = params.get_mut(usize::from(n)) {
+            *p = v;
+        }
+    }
+    if !a.set.is_empty() || a.sweep.is_some() {
+        b.run_until(b.now() + Time::from_ms(100.0));
+    }
     // The program's name, if the DSP has one stored for this slot.
     let (bank, prog) = (dump[5], dump[6]);
     let asked = b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x10, bank, prog, 0xF7]);
@@ -249,11 +365,26 @@ fn run(a: &Args) -> Result<(), String> {
 
     // The codec keeps only the last 2^20 frames (2.7 s at 384 kHz): drain as we go.
     let mut frames: Vec<AudioFrame> = Vec::new();
+    let phrase_len: f64 = a.phrase.iter().map(|s| s.1).sum();
+    let t_phrase = b.now();
+    let mut swept = a.sweep.map(|s| s.1);
     let mut advance = |b: &mut Machine, until: Time| {
         while b.now() < until {
-            let step = b.now() + Time::from_ms(250.0);
+            let quantum = if a.sweep.is_some() { 20.0 } else { 250.0 };
+            let step = b.now() + Time::from_ms(quantum);
             b.run_until(if step < until { step } else { until });
             frames.extend(b.take_audio());
+            if let Some((n, from, to)) = a.sweep {
+                let x = ((b.now() - t_phrase).as_secs() / phrase_len).clamp(0.0, 1.0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let v = (f64::from(to) - f64::from(from))
+                    .mul_add(x, f64::from(from))
+                    .round() as u8;
+                if swept != Some(v) {
+                    b.midi_send(&param_message(n, v));
+                    swept = Some(v);
+                }
+            }
         }
     };
     for &(note, len) in &a.phrase {

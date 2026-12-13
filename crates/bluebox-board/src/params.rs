@@ -147,6 +147,20 @@ pub enum Engine {
     Exact,
 }
 
+/// Emulator extensions beyond the hardware (all applied at run time to the emulator's
+/// own copies of the firmware; the firmware files are never changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extensions {
+    /// Thru-zero FM destinations 69–74 in the mod matrix ([`crate::tzfm`]).
+    pub tzfm: bool,
+}
+
+impl Default for Extensions {
+    fn default() -> Self {
+        Self { tzfm: true }
+    }
+}
+
 /// Everything configurable about the board.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardParams {
@@ -172,6 +186,8 @@ pub struct BoardParams {
     pub log_limit: usize,
     /// Emulation engine.
     pub engine: Engine,
+    /// Emulator extensions.
+    pub extensions: Extensions,
 }
 
 impl Default for BoardParams {
@@ -187,6 +203,7 @@ impl Default for BoardParams {
             quantum: Time::from_us(20.0),
             log_limit: 1 << 20,
             engine: Engine::Fast,
+            extensions: Extensions::default(),
         }
     }
 }

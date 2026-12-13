@@ -401,6 +401,9 @@ pub enum LogicNet {
     Comparator,
 }
 
+/// Set-up applied to each new DSP core.
+pub type CoreSetup = Box<dyn Fn(&mut adsp219x::core::Core) + Send>;
+
 /// The DSP chip with its reset logic and clock.
 pub struct DspRunner {
     /// The chip.
@@ -448,6 +451,9 @@ pub struct DspRunner {
     pub boots: Vec<BootRecord>,
     /// The fast engine's state while the program runs in it.
     fast_dsp: Option<Box<fast::FastDsp>>,
+    /// Applied to every new core (the chip is rebuilt at each reset release), e.g. to
+    /// register PC hooks.
+    pub core_setup: Option<CoreSetup>,
 }
 
 impl std::fmt::Debug for DspRunner {
@@ -497,6 +503,7 @@ impl DspRunner {
             first_irq: [None; 16],
             boots: Vec::new(),
             fast_dsp: None,
+            core_setup: None,
         }
     }
 
@@ -640,6 +647,9 @@ impl DspRunner {
         board.now = t;
         self.chip = Chip::new(board, Self::config(self.clkin, straps));
         self.chip.core.set_jit(self.params.dsp.jit);
+        if let Some(f) = &self.core_setup {
+            f(&mut self.chip.core);
+        }
         // Pin edges are taken from the pins themselves; do not keep the chip's own log.
         self.chip.io.periph.timers.record = false;
         let result = self.chip.boot();
