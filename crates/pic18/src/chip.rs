@@ -4,6 +4,7 @@
 use crate::board::{Board, PinEvent, Port};
 use crate::config::{ConfigWords, Timing};
 use crate::hex::{EEPROM_SIZE, FLASH_SIZE, FirmwareImage};
+use crate::loops::Loop;
 use crate::mssp::Mssp;
 use crate::nvm::Nvm;
 use crate::ports::Ports;
@@ -204,6 +205,16 @@ pub struct Pic18<B: Board> {
 
     pub(crate) stats: Stats,
     pub(crate) trace: Option<Vec<PinEvent>>,
+
+    // --- busy-loop fast-forwarding (see `loops`) ---
+    /// Decoded loop shape per flash word (loop heads only).
+    pub(crate) loops: Box<[Loop]>,
+    /// The last instruction was a backward `BRA`.
+    pub(crate) back_branch: bool,
+    /// End of the current [`Self::run_until`] (0 outside it: no fast-forwarding).
+    pub(crate) ff_end: u64,
+    /// Fast-forwarding is allowed ([`Self::set_fast_forward`]).
+    pub(crate) ff_enabled: bool,
 }
 
 impl<B: Board> Pic18<B> {
@@ -266,6 +277,10 @@ impl<B: Board> Pic18<B> {
             int_sync_mask: [0; 2],
             stats: Stats::default(),
             trace: None,
+            loops: vec![Loop::Unknown; FLASH_SIZE / 2].into_boxed_slice(),
+            back_branch: false,
+            ff_end: 0,
+            ff_enabled: true,
         };
         pic.reset(ResetKind::PowerOn);
         pic
@@ -284,6 +299,7 @@ impl<B: Board> Pic18<B> {
         if let Some(ee) = &img.eeprom {
             self.eeprom.copy_from_slice(ee);
         }
+        self.forget_loops();
         self.reset(ResetKind::PowerOn);
     }
 
@@ -294,6 +310,7 @@ impl<B: Board> Pic18<B> {
     /// If the range exceeds the 32 KB flash.
     pub fn load_program(&mut self, addr: usize, bytes: &[u8]) {
         self.flash[addr..addr + bytes.len()].copy_from_slice(bytes);
+        self.forget_loops();
     }
 
     /// Writes instruction words (little-endian) into flash at byte address `addr`.
@@ -305,6 +322,7 @@ impl<B: Board> Pic18<B> {
         for (i, w) in words.iter().enumerate() {
             self.flash[addr + 2 * i..addr + 2 * i + 2].copy_from_slice(&w.to_le_bytes());
         }
+        self.forget_loops();
     }
 
     // ------------------------------------------------------------------ accessors
@@ -443,6 +461,14 @@ impl<B: Board> Pic18<B> {
     /// Data EEPROM, mutably.
     pub const fn eeprom_mut(&mut self) -> &mut [u8; EEPROM_SIZE] {
         &mut self.eeprom
+    }
+
+    /// Whether [`Self::run_until`] may skip iterations of busy loops (on by default).
+    /// The result is the same either way: the iterations skipped are those that the
+    /// interpreter would have executed, with the same state, time and instruction count
+    /// (see the `loops` module); turning it off only makes runs slower.
+    pub const fn set_fast_forward(&mut self, on: bool) {
+        self.ff_enabled = on;
     }
 
     /// Starts recording every [`PinEvent`] (in addition to passing it to the board).
@@ -904,11 +930,15 @@ impl<B: Board> Pic18<B> {
     /// Runs until the Fosc time reaches `t_end` (the last instruction may end later).
     pub fn run_until(&mut self, t_end: u64) {
         self.refresh_board_event();
+        if self.ff_enabled {
+            self.ff_end = t_end;
+        }
         while self.now < t_end {
             if !self.tick(t_end) {
                 break;
             }
         }
+        self.ff_end = 0;
         self.settle();
     }
 
@@ -974,7 +1004,9 @@ impl<B: Board> Pic18<B> {
     }
 
     /// One scheduling quantum. Returns `false` if nothing can ever happen again.
-    #[inline]
+    // Kept in the run loops: out of line it costs a call per instruction.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn tick(&mut self, t_end: u64) -> bool {
         if self.next_event <= self.now {
             self.service(self.now);
@@ -987,6 +1019,10 @@ impl<B: Board> Pic18<B> {
                     self.irq_hold = false;
                     self.ctx_t = self.now;
                     self.execute();
+                    if self.back_branch {
+                        self.back_branch = false;
+                        self.fast_forward();
+                    }
                 }
                 true
             }

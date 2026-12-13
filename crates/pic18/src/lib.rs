@@ -19,6 +19,9 @@
 //!   CPU stall), INT0–2 and RB-change interrupts. The A/D converter and CCP modules are
 //!   register-level only.
 //! * **Firmware**: [`FirmwareImage`] parses Intel HEX (INHX32) or flat binaries.
+//! * **Busy loops**: [`Pic18::run_until`] skips the iterations of a few polling and
+//!   counting loop shapes that end before the next scheduled event, with the same
+//!   result as interpreting them ([`Pic18::set_fast_forward`]).
 //!
 //! # Example
 //!
@@ -115,6 +118,7 @@ mod chip;
 mod config;
 mod exec;
 mod hex;
+mod loops;
 mod mssp;
 mod nvm;
 mod ports;

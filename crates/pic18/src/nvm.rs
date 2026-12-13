@@ -110,6 +110,7 @@ impl<B: Board> Pic18<B> {
             let base = (ptr & !0x3F) as usize;
             if base < FLASH_SIZE {
                 self.flash[base..base + 64].fill(0xFF);
+                self.forget_loops();
             }
         } else {
             let base = (ptr & !7) as usize;
@@ -119,6 +120,7 @@ impl<B: Board> Pic18<B> {
                 for (dst, &src) in self.flash[base..base + 8].iter_mut().zip(&self.nvm.holding) {
                     *dst &= src;
                 }
+                self.forget_loops();
             } else if (0x20_0000..0x20_0008).contains(&ptr) {
                 for (dst, &src) in self.id.iter_mut().zip(&self.nvm.holding) {
                     *dst &= src;
