@@ -45,7 +45,9 @@
 //!   of the upper harmonics land where the ideal ones would. Scaled by
 //!   [`bluebox_mathosc::I16_HEADROOM`] (never clips).
 //! * level: `clamp(level + rm·m, 0, 32767)/32768` (the firmware's ring modulation, a
-//!   level modulation clamped at 0).
+//!   level modulation clamped at 0). The clamp's kinks have no band limit: at 192 kHz
+//!   what they make above 164 kHz folds into the audio band, −75 dBc for full ring
+//!   modulation alone (−137 dBc while the clamp does not act; see the tests).
 //!
 //! Decimation: a 180-tap minimum-phase FIR on all four streams (osc 3, osc 4 and their
 //! level-scaled outputs): the minimum-phase equivalent (same magnitude, by the cepstral
@@ -663,6 +665,115 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The ring-modulated output of osc 3 (the level-scaled DAC2 term, stream 2) with
+    /// both oscillators unmodulated in pitch, computed at `R` points per 192 kHz
+    /// sub-step: the carrier, the modulator and the firmware's gain law (its clamp
+    /// included) all at the fine rate, then [`reference`]'s path to 48 kHz. `o` as for
+    /// [`MathOsc::run`].
+    #[allow(clippy::cast_precision_loss)]
+    fn reference_rm<const R: usize>(o: &MathOsc, m: &[u32], n: usize) -> Vec<f64> {
+        // As long in time at every R: a delay of four 48 kHz samples.
+        let taps1 = 32 * R + 1;
+        let delay = 4;
+        let (beta, fc, mid) = (
+            12.0,
+            120_000.0 / (192_000.0 * R as f64),
+            (taps1 - 1) as f64 / 2.0,
+        );
+        let mut h: Vec<f64> = (0..taps1)
+            .map(|i| {
+                let t = i as f64 - mid;
+                let sinc = if t == 0.0 {
+                    2.0 * fc
+                } else {
+                    (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+                };
+                let r = t / mid;
+                sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
+            })
+            .collect();
+        let norm: f64 = h.iter().sum();
+        for c in &mut h {
+            *c /= norm;
+        }
+        let fine = |l: &BandLimit| BandLimit {
+            pass: l.pass / R as f64,
+            stop: l.stop / R as f64,
+            max_harmonic: l.max_harmonic,
+        };
+        let (wide, narrow) = (fine(&WIDE), fine(&NARROW));
+        let c = o.ctl;
+        let wave = addr::WAVE.map(|a| (m[a] & 0x7F) as u8);
+        let inc = [0, 1].map(|k| MathOsc::increment(m, c.pitch[k]));
+        let mut dec = Decimator::new();
+        let mut hist = vec![0.0; taps1];
+        let mut pos = 0;
+        let mut out = Vec::new();
+        let subs = (WARM + n + delay) * OS;
+        for j in 1..=subs {
+            for i in 1..=R {
+                let t = (j - 1) as f64 + i as f64 / R as f64;
+                let ph = [0, 1].map(|k| inc[k].mul_add(t, o.phase[k]));
+                let v3 =
+                    band_limited_with(wave[0], ph[0] - ph[0].floor(), inc[0] / R as f64, &wide)
+                        * I16_HEADROOM;
+                let m4 =
+                    band_limited_with(wave[1], ph[1] - ph[1].floor(), inc[1] / R as f64, &narrow)
+                        * I16_HEADROOM;
+                pos = if pos == 0 { taps1 - 1 } else { pos - 1 };
+                hist[pos] = v3 * 32767.0 * gain(c.level[0], c.rm[0], m4);
+            }
+            let y: f64 = (0..taps1).map(|i| h[i] * hist[(pos + i) % taps1]).sum();
+            dec.push([0.0, 0.0, y, 0.0]);
+            if j % OS == 0 && j / OS > WARM + delay {
+                out.push(dec.output()[2]);
+            }
+        }
+        out
+    }
+
+    /// Ring modulation of osc 3 by osc 4 (the firmware's law, a level modulation
+    /// clamped at 0, kept as the firmware has it): the alias of the 192 kHz processing
+    /// against the same law evaluated at 3.07 MHz (and, to show that reference has
+    /// converged, against 6.14 MHz). Measured (saw near 997 Hz, sine near 1400 Hz):
+    /// −137 dBc while the clamp does not act, so the 4× chain itself (band limits,
+    /// decimator) adds nothing measurable; −75 dBc for ring modulation alone and
+    /// −80 dBc for level ¼ + full ring modulation, where the clamp acts. Its kinks make
+    /// harmonics without end, and at 192 kHz those above 164 kHz fold into the audio
+    /// band: that is the whole of the deviation from the ideal.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+    fn ring_mod_alias_at_4x() {
+        let m = mem([15, 0]);
+        let mut worst = [f64::MIN; 2];
+        for (name, level, rm) in [
+            ("level 1/2 + rm 1/2 (no clamp)", 16384.0, 16384.0),
+            ("rm 1 alone (clamped half the time)", 0.0, 32767.0),
+            ("level 1/4 + rm 1 (clamped)", 8192.0, 32767.0),
+        ] {
+            let ctl = Controls {
+                pitch: [pitch(83.0 + 0.1), pitch(89.0 - 0.01)],
+                rm: [rm, 0.0],
+                level: [level, 0.0],
+                ..Controls::default()
+            };
+            let mut a = MathOsc::new(None);
+            a.ctl = ctl;
+            let x: Vec<f64> = render(&mut a, &m, 4096).iter().map(|r| r[2]).collect();
+            let mut b = MathOsc::new(None);
+            b.ctl = ctl;
+            let r16 = reference_rm::<16>(&b, &m, 4096);
+            let r32 = reference_rm::<32>(&b, &m, 4096);
+            let (db, conv) = (error_db(&x, &r16), error_db(&r16, &r32));
+            let clamped = level < rm;
+            worst[usize::from(clamped)] = worst[usize::from(clamped)].max(db);
+            println!("ring mod, {name}: alias {db:.1} dBc (reference converged to {conv:.1} dB)");
+            assert!(conv < db - 10.0, "the reference is the finer one");
+        }
+        assert!(worst[0] < -120.0, "without the clamp: {:.1} dBc", worst[0]);
+        assert!(worst[1] < -70.0, "with the clamp: {:.1} dBc", worst[1]);
     }
 
     /// The decimator: flat passband, deep stopband, minimum phase (its group delay at
