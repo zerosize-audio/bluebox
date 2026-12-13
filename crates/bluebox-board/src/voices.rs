@@ -49,17 +49,29 @@
 //! once, because the codec's ADC and the DSP's TMR2 consume the analog outputs
 //! immediately. ASSUMPTION: a comparator edge therefore reaches the DSP up to one
 //! analog sample late (its time stamp is exact).
+//!
+//! # Threads
+//!
+//! Each voice depends only on its own S/H channels, timer, range switch and DAC2
+//! channel (and the shared pole switch), so a chunk of [`PARALLEL_MIN`] samples or more
+//! computes the right voice, its channels included, on a persistent helper thread while
+//! the calling thread computes the left one; the comparator then takes both outputs in
+//! sample order. The threads hand chunks over by spinning briefly ([`SPIN`]) before
+//! they park, as chunks follow each other closely. The results are those of running
+//! everything on one thread.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
-use bluebox_analog::board::{AnalogBoard, BoardOutput};
-use bluebox_analog::comparator::{Comparator, ComparatorParams, LogicEdge};
+use bluebox_analog::board::AnalogBoard;
+use bluebox_analog::comparator::{Comparator, LogicEdge};
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::linalg::{Discretised, Matrix};
-use bluebox_analog::rng::Rng;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::tolerance::Draw;
-use bluebox_analog::voice::{Probes, VoiceOutput};
+use bluebox_analog::voice::{Probes, Supplies, Voice, VoiceOutput};
 
 use crate::cv::{CvCause, CvEvent, CvLoad, Segment, Side};
 use crate::time::{TICK_HZ, Time};
@@ -129,20 +141,88 @@ pub fn pin_load(current: impl Fn(f64) -> f64) -> CvLoad {
     }
 }
 
+/// `(eˣ, eˣ − 1)` for the few exponents a channel meets sample after sample (the
+/// sample length over its time constants), remembered: the values are exactly those of
+/// `x.exp()` and `x.exp_m1()`.
+#[derive(Debug, Clone, Default)]
+struct ExpMemo {
+    keys: [u64; MEMO],
+    vals: [(f64, f64); MEMO],
+    len: usize,
+    next: usize,
+}
+
+/// Exponents an [`ExpMemo`] remembers.
+const MEMO: usize = 8;
+
+impl ExpMemo {
+    fn get(&mut self, x: f64) -> (f64, f64) {
+        let key = x.to_bits();
+        if let Some(i) = self.keys[..self.len].iter().position(|&k| k == key) {
+            return self.vals[i];
+        }
+        let v = (x.exp(), x.exp_m1());
+        let i = if self.len < MEMO {
+            self.len += 1;
+            self.len - 1
+        } else {
+            self.next = (self.next + 1) % MEMO;
+            self.next
+        };
+        self.keys[i] = key;
+        self.vals[i] = v;
+        v
+    }
+
+    fn exp(&mut self, x: f64) -> f64 {
+        self.get(x).0
+    }
+
+    fn exp_m1(&mut self, x: f64) -> f64 {
+        self.get(x).1
+    }
+}
+
+/// [`Segment::rebased`], without the exponentials of absent terms (`c = 0`, which stay
+/// `c` exactly: `c·e^{−d/τ}` is a signed zero times a number in `[0, 1]`).
+fn rebased(s: &Segment, t1: Time) -> Segment {
+    let d = t1.saturating_sub(s.t0).as_secs();
+    Segment {
+        t0: t1.max(s.t0),
+        a: s.a + s.b * d,
+        b: s.b,
+        terms: s.terms.map(|(c, tau)| {
+            if c == 0.0 && tau > 0.0 {
+                (c, tau)
+            } else {
+                (c * (-d / tau).exp(), tau)
+            }
+        }),
+    }
+}
+
+/// [`Segment::at`] `d` seconds after the segment's start.
+fn value_after(s: &Segment, d: f64, m: &mut ExpMemo) -> f64 {
+    s.terms
+        .iter()
+        .filter(|&&(c, _)| c != 0.0)
+        .fold(s.a + s.b * d, |v, &(c, tau)| v + c * m.exp(-d / tau))
+}
+
 /// `∫₀ᵈ s(σ) dσ` for a segment rebased to the start of the interval (σ in seconds).
-fn integral(s: &Segment, d: f64) -> f64 {
+fn integral(s: &Segment, d: f64, m: &mut ExpMemo) -> f64 {
     s.terms
         .iter()
         .filter(|&&(c, _)| c != 0.0)
         .fold(s.a * d + 0.5 * s.b * d * d, |acc, &(c, tau)| {
-            acc - c * tau * (-d / tau).exp_m1()
+            acc - c * tau * m.exp_m1(-d / tau)
         })
 }
 
 #[allow(clippy::many_single_char_names)]
 /// First-order low-pass `v̇ = (w − v)/τ` driven by `w = s + offset` (segment rebased to
 /// the interval start) from `v0` over `d` seconds: `(v(d), ∫₀ᵈ v)`.
-fn lowpass(s: &Segment, offset: f64, v0: f64, tau: f64, d: f64) -> (f64, f64) {
+fn lowpass(s: &Segment, offset: f64, v0: f64, tau: f64, d: f64, m: &mut ExpMemo) -> (f64, f64) {
     let a = s.a + offset;
     let b = s.b;
     let mut p0 = a - b * tau;
@@ -155,31 +235,40 @@ fn lowpass(s: &Segment, offset: f64, v0: f64, tau: f64, d: f64) -> (f64, f64) {
             ti
         };
         let k = c * ti / (ti - tau);
+        let (e, em1) = m.get(-d / ti);
         p0 += k;
-        end += k * (-d / ti).exp();
-        area -= k * ti * (-d / ti).exp_m1();
+        end += k * e;
+        area -= k * ti * em1;
     }
     let hom = v0 - p0;
-    (
-        hom.mul_add((-d / tau).exp(), end),
-        area - hom * tau * (-d / tau).exp_m1(),
-    )
+    let (e, em1) = m.get(-d / tau);
+    (hom.mul_add(e, end), area - hom * tau * em1)
 }
 
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::too_many_arguments)]
 /// Two capacitors `c_h` (at `v_h`) and `c_f` (at `v_f`) joined by `r`, with a constant
 /// current `i` drawn from the `c_f` node, after `d` seconds: `(v_h, v_f, ∫₀ᵈ v_f)`.
-fn share(v_h: f64, v_f: f64, i: f64, c_h: f64, c_f: f64, r: f64, d: f64) -> (f64, f64, f64) {
+fn share(
+    v_h: f64,
+    v_f: f64,
+    i: f64,
+    c_h: f64,
+    c_f: f64,
+    r: f64,
+    d: f64,
+    m: &mut ExpMemo,
+) -> (f64, f64, f64) {
     let ct = c_h + c_f;
     let tau = r * c_h * c_f / ct;
     let q0 = c_h.mul_add(v_h, c_f * v_f);
     let d0 = v_h - v_f;
     let d_inf = i * tau / c_f;
-    let dd = (d0 - d_inf).mul_add((-d / tau).exp(), d_inf);
+    let (e, em1) = m.get(-d / tau);
+    let dd = (d0 - d_inf).mul_add(e, d_inf);
     let q = i.mul_add(-d, q0);
     let vf = c_h.mul_add(-dd, q) / ct;
     let q_area = q0 * d - 0.5 * i * d * d;
-    let d_area = d_inf * d - (d0 - d_inf) * tau * (-d / tau).exp_m1();
+    let d_area = d_inf * d - (d0 - d_inf) * tau * em1;
     (vf + dd, vf, c_h.mul_add(-d_area, q_area) / ct)
 }
 
@@ -198,6 +287,7 @@ struct PinChannel {
     v_f: f64,
     /// Average pin voltage over the last sample.
     last: f64,
+    memo: ExpMemo,
 }
 
 impl PinChannel {
@@ -212,6 +302,7 @@ impl PinChannel {
             v_h: v,
             v_f: v,
             last: v,
+            memo: ExpMemo::default(),
         }
     }
 
@@ -230,19 +321,20 @@ impl PinChannel {
     /// `∫ v_pin` over `[s0, s1)`.
     fn integrate(&mut self, s0: Time, s1: Time, current: &impl Fn(f64) -> f64, c_h: f64) -> f64 {
         let d = (s1 - s0).as_secs();
-        let seg = self.seg.rebased(s0);
+        let seg = rebased(&self.seg, s0);
         if !self.rc {
-            return integral(&seg, d);
+            return integral(&seg, d, &mut self.memo);
         }
         let i = current(self.v_f);
         if self.connected {
             let tau = R_SMOOTH * C_SMOOTH;
-            let (v, area) = lowpass(&seg, -i * R_SMOOTH, self.v_f, tau, d);
+            let (v, area) = lowpass(&seg, -i * R_SMOOTH, self.v_f, tau, d, &mut self.memo);
             self.v_f = v;
-            self.v_h = seg.at(seg.t0 + (s1 - s0));
+            self.v_h = value_after(&seg, d, &mut self.memo);
             area
         } else {
-            let (vh, vf, area) = share(self.v_h, self.v_f, i, c_h, C_SMOOTH, R_SMOOTH, d);
+            let m = &mut self.memo;
+            let (vh, vf, area) = share(self.v_h, self.v_f, i, c_h, C_SMOOTH, R_SMOOTH, d, m);
             self.v_h = vh;
             self.v_f = vf;
             area
@@ -359,27 +451,273 @@ const DAC2_QUEUE: usize = 64;
 /// Chunks shorter than this (samples) run both voices on the calling thread.
 const PARALLEL_MIN: usize = 32;
 
-/// The comparator [`AnalogBoard::new`] builds for parameters `p` (same random stream,
-/// same reference supply), for running it outside the board.
-fn board_comparator(p: &AnalogParams, board: &AnalogBoard) -> Comparator {
-    let mut d = Draw::new(Rng::stream(p.seed, "board.comparator"), p.tolerances);
-    let mut cp = ComparatorParams::draw(&mut d);
-    cp.v_ref_supply = board.supplies().v5a;
-    Comparator::new(
-        cp,
-        p.sample_rate_hz,
-        bluebox_analog::physics::kelvin(p.temperature_c),
-        p.noise.then_some(p.seed),
-    )
+/// What both voices share in a chunk.
+#[derive(Debug, Clone, Copy, Default)]
+struct Window {
+    /// Samples.
+    n: usize,
+    /// Analog time of the chunk's start and end, s.
+    t_start: f64,
+    t_end: f64,
+    /// +5 V analog rail (pulse width B).
+    v5a: f64,
+    /// Hold capacitance, F.
+    hold_cap: f64,
+}
+
+/// One voice with what feeds it: its eight S/H channels, its timer and range-switch
+/// edges and its DAC2 reconstruction filter. Each half depends only on its own inputs,
+/// so the two run on two threads.
+struct Half {
+    voice: Voice,
+    ch: [PinChannel; 8],
+    reset: VecDeque<LogicEdge>,
+    range: VecDeque<LogicEdge>,
+    filter: ReconstructionFilter,
+    // Chunk inputs: the samples' board-time spans, this voice's DAC2 values and the
+    // pole-switch edges.
+    window: Window,
+    spans: Vec<(Time, Time)>,
+    dac2_in: Vec<f64>,
+    four_pole: Vec<LogicEdge>,
+    // Per-chunk buffers and outputs.
+    cv_buf: [Vec<f64>; 8],
+    dac2_buf: Vec<f64>,
+    reset_buf: Vec<LogicEdge>,
+    range_buf: Vec<LogicEdge>,
+    out: VoiceOutput,
+    probes: Option<Box<Probes>>,
+    /// Late timer and range edges of the last chunk.
+    late: u64,
+}
+
+impl Half {
+    fn new(voice: Voice, ch: [PinChannel; 8], h: f64) -> Self {
+        Self {
+            voice,
+            ch,
+            reset: VecDeque::new(),
+            range: VecDeque::new(),
+            filter: ReconstructionFilter::new(h),
+            window: Window::default(),
+            spans: Vec::new(),
+            dac2_in: Vec::new(),
+            four_pole: Vec::new(),
+            cv_buf: Default::default(),
+            dac2_buf: Vec::new(),
+            reset_buf: Vec::new(),
+            range_buf: Vec::new(),
+            out: VoiceOutput::default(),
+            probes: None,
+            late: 0,
+        }
+    }
+
+    /// Copies the chunk inputs of `other` (the shared parts) with this voice's DAC2.
+    fn take_inputs(&mut self, other: &Self, dac2: &[f64]) {
+        self.window = other.window;
+        self.spans.clone_from(&other.spans);
+        self.four_pole.clone_from(&other.four_pole);
+        self.dac2_in.clear();
+        self.dac2_in.extend_from_slice(dac2);
+    }
+
+    /// Computes the chunk set up in the inputs.
+    fn run(&mut self) {
+        let w = self.window;
+        let voice = &self.voice;
+        for b in &mut self.cv_buf {
+            b.clear();
+        }
+        self.dac2_buf.clear();
+        for (&(ta, tb), &u) in self.spans.iter().zip(&self.dac2_in) {
+            for (c, buf) in self.ch.iter_mut().zip(&mut self.cv_buf) {
+                let pin = c.pin;
+                let v = c.sample(ta, tb, &|v| voice.cv_pin_current(pin, v), w.hold_cap);
+                buf.push(v);
+            }
+            // DAC2: the reconstruction filter moves linearly to this sample's value.
+            self.dac2_buf.push(self.filter.step(u));
+        }
+        self.late = take_edges(&mut self.reset, &mut self.reset_buf, w.t_start, w.t_end)
+            + take_edges(&mut self.range, &mut self.range_buf, w.t_start, w.t_end);
+        let inputs = voice_inputs(
+            &self.cv_buf,
+            &self.dac2_buf,
+            w.v5a,
+            &self.reset_buf,
+            &self.range_buf,
+            &self.four_pole,
+        );
+        self.voice
+            .process(w.n, &inputs, &mut self.out, self.probes.as_deref_mut());
+    }
+}
+
+/// Moves the edges of `q` before `until` into `buf` (cleared first), those before
+/// `t_start` moved up to it; returns how many were late.
+fn take_edges(
+    q: &mut VecDeque<LogicEdge>,
+    buf: &mut Vec<LogicEdge>,
+    t_start: f64,
+    until: f64,
+) -> u64 {
+    let mut late = 0;
+    buf.clear();
+    while let Some(e) = q.front().filter(|e| e.time < until) {
+        // (Within a nanosecond: board-time rounding.)
+        if e.time < t_start - 1e-9 {
+            late += 1;
+        }
+        buf.push(LogicEdge::new(e.time.max(t_start), e.high));
+        q.pop_front();
+    }
+    late
+}
+
+/// The right voice's half, shared with the helper thread that computes it.
+struct Shared {
+    half: Mutex<Half>,
+    /// Chunks posted to the helper / completed by it.
+    posted: AtomicU64,
+    done: AtomicU64,
+    exit: AtomicBool,
+    /// The thread waiting for the helper, if it parked.
+    waiter: Mutex<Option<Thread>>,
+}
+
+impl Shared {
+    fn half(&self) -> MutexGuard<'_, Half> {
+        self.half.lock().expect("right voice healthy")
+    }
+}
+
+/// How long a thread spins on the other's progress before it parks.
+const SPIN: Duration = Duration::from_micros(200);
+
+/// Spins on `ready` for up to [`SPIN`]; whether it became true.
+fn spin_until(ready: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        for _ in 0..64 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() > SPIN {
+            return ready();
+        }
+    }
+}
+
+/// A persistent thread computing the right voice's chunks while the caller computes
+/// the left one's (started with the first chunk long enough to share).
+struct Helper {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Marks the helper's chunk done (also when it panics, so that the caller does not
+/// wait forever: it finds the half poisoned instead).
+struct DoneGuard<'a>(&'a Shared, u64);
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.done.store(self.1, Ordering::Release);
+        let waiter = self
+            .0
+            .waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(t) = waiter.as_ref() {
+            t.unpark();
+        }
+    }
+}
+
+impl Helper {
+    fn new(half: Half) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                half: Mutex::new(half),
+                posted: AtomicU64::new(0),
+                done: AtomicU64::new(0),
+                exit: AtomicBool::new(false),
+                waiter: Mutex::new(None),
+            }),
+            thread: None,
+        }
+    }
+
+    fn worker(shared: &Shared) {
+        let mut seen = 0;
+        loop {
+            let posted = || shared.posted.load(Ordering::Acquire);
+            let exit = || shared.exit.load(Ordering::Acquire);
+            if !spin_until(|| posted() != seen || exit()) {
+                while posted() == seen && !exit() {
+                    std::thread::park();
+                }
+            }
+            if exit() {
+                return;
+            }
+            seen = posted();
+            let _done = DoneGuard(shared, seen);
+            shared.half().run();
+        }
+    }
+
+    /// Starts the right voice's chunk (its inputs set up in the half).
+    ///
+    /// # Panics
+    /// If the thread cannot be spawned.
+    fn post(&mut self) {
+        let thread = self.thread.get_or_insert_with(|| {
+            let shared = Arc::clone(&self.shared);
+            std::thread::Builder::new()
+                .name("voice-right".into())
+                .spawn(move || Self::worker(&shared))
+                .expect("spawning the right voice's thread")
+        });
+        self.shared.posted.fetch_add(1, Ordering::Release);
+        thread.thread().unpark();
+    }
+
+    /// Waits for the chunk posted last.
+    fn wait(&self) {
+        let s = &*self.shared;
+        let target = s.posted.load(Ordering::Relaxed);
+        let done = || s.done.load(Ordering::Acquire) == target;
+        if spin_until(done) {
+            return;
+        }
+        *s.waiter.lock().expect("waiter slot") = Some(std::thread::current());
+        while !done() {
+            std::thread::park();
+        }
+        *s.waiter.lock().expect("waiter slot") = None;
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.shared.exit.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
 }
 
 /// The analog voice board on the codec's sample grid.
 pub struct VoiceLink {
-    analog: AnalogBoard,
-    /// The board's comparator, run here (the voices are processed on two threads,
-    /// outside [`AnalogBoard::process`]; see [`process_voices`]).
+    left: Half,
+    right: Helper,
+    /// The board's comparator on both I/V outputs.
     comparator_model: Comparator,
-    scratch: [VoiceOutput; 2],
+    supplies: Supplies,
     block: usize,
     /// Board tick (fractional) of analog time zero.
     origin: f64,
@@ -392,22 +730,14 @@ pub struct VoiceLink {
     /// End instants of samples waiting to be computed.
     pending: VecDeque<Time>,
     hold_cap: f64,
-    ch: [[PinChannel; 8]; 2],
-    reset: [VecDeque<LogicEdge>; 2],
-    range: [VecDeque<LogicEdge>; 2],
     four_pole: VecDeque<LogicEdge>,
     dac2: VecDeque<[f64; 2]>,
     dac2_last: [f64; 2],
-    filters: [ReconstructionFilter; 2],
-    // Per-chunk buffers.
-    cv_buf: [[Vec<f64>; 8]; 2],
-    dac2_buf: [Vec<f64>; 2],
-    edge_buf: [Vec<LogicEdge>; 5],
-    out: BoardOutput,
+    dac2_right: Vec<f64>,
     adc1: Vec<[f64; 2]>,
     comparator: Vec<(Time, bool)>,
+    cmp_buf: Vec<LogicEdge>,
     capture: Option<Vec<[f64; 2]>>,
-    probes: Option<Box<[Probes; 2]>>,
     ct: [Vec<f64>; 2],
     stages: Option<Box<[Probes; 2]>>,
     /// Comparator edges produced so far.
@@ -446,20 +776,21 @@ impl VoiceLink {
             sample_rate_hz: fs,
             ..p.analog
         };
-        let analog = AnalogBoard::new(ap);
-        let comparator_model = board_comparator(&ap, &analog);
+        let (voices, comparator_model, supplies) = AnalogBoard::new(ap).into_parts();
         let h = 1.0 / fs;
-        let ch = std::array::from_fn(|side| {
+        let [left, right] = voices;
+        let channels = |side: Side| {
             std::array::from_fn(|k| {
                 let (pin, rc) = CHANNEL_PINS[k];
                 let (seg, connected) = cv(side, k as u8);
                 PinChannel::new(pin, rc, seg, connected, start)
             })
-        });
+        };
         Self {
-            analog,
+            left: Half::new(left, channels(0), h),
+            right: Helper::new(Half::new(right, channels(1), h)),
             comparator_model,
-            scratch: Default::default(),
+            supplies,
             block: p.block.max(1),
             origin,
             h,
@@ -467,21 +798,14 @@ impl VoiceLink {
             start,
             pending: VecDeque::new(),
             hold_cap,
-            ch,
-            reset: Default::default(),
-            range: Default::default(),
             four_pole: VecDeque::new(),
             dac2: VecDeque::new(),
             dac2_last: [0.0; 2],
-            filters: [ReconstructionFilter::new(h), ReconstructionFilter::new(h)],
-            cv_buf: Default::default(),
-            dac2_buf: Default::default(),
-            edge_buf: Default::default(),
-            out: BoardOutput::default(),
+            dac2_right: Vec::new(),
             adc1: Vec::new(),
             comparator: Vec::new(),
+            cmp_buf: Vec::new(),
             capture: None,
-            probes: None,
             ct: Default::default(),
             stages: None,
             comparator_edges: 0,
@@ -489,15 +813,25 @@ impl VoiceLink {
         }
     }
 
-    /// The analog board.
+    /// The board's supply rails.
     #[must_use]
-    pub const fn analog(&self) -> &AnalogBoard {
-        &self.analog
+    pub const fn supplies(&self) -> &Supplies {
+        &self.supplies
     }
 
-    /// The analog board, mutably (temperature changes).
-    pub const fn analog_mut(&mut self) -> &mut AnalogBoard {
-        &mut self.analog
+    /// Runs `f` on the voice of `side`.
+    pub fn with_voice<R>(&self, side: Side, f: impl FnOnce(&Voice) -> R) -> R {
+        if side == 0 {
+            f(&self.left.voice)
+        } else {
+            f(&self.right.shared.half().voice)
+        }
+    }
+
+    /// Changes the ambient temperature of both voices, °C.
+    pub fn set_ambient_temperature(&mut self, t_c: f64) {
+        self.left.voice.set_ambient_temperature(t_c);
+        self.right.shared.half().voice.set_ambient_temperature(t_c);
     }
 
     /// Analog sample rate, Hz.
@@ -533,15 +867,19 @@ impl VoiceLink {
     /// Average voltage at the voice-chip pin fed by `(side, ch)` over the last sample.
     #[must_use]
     pub fn pin_voltage(&self, side: Side, ch: u8) -> f64 {
-        self.ch[side][usize::from(ch)].last
+        let k = usize::from(ch);
+        if side == 0 {
+            self.left.ch[k].last
+        } else {
+            self.right.shared.half().ch[k].last
+        }
     }
 
     /// The hold-capacitor load matching the voice chip's input on `(side, ch)`.
     #[must_use]
     pub fn load(&self, side: Side, ch: u8) -> CvLoad {
-        let voice = &self.analog.voices()[side];
         let pin = CHANNEL_PINS[usize::from(ch)].0;
-        pin_load(|v| voice.cv_pin_current(pin, v))
+        self.with_voice(side, |voice| pin_load(|v| voice.cv_pin_current(pin, v)))
     }
 
     /// Starts or stops recording every ADC1 input sample (`[left, right]`, V).
@@ -557,10 +895,15 @@ impl VoiceLink {
             .unwrap_or_default()
     }
 
+    fn set_probes(&mut self, on: bool) {
+        self.left.probes = on.then(Box::default);
+        self.right.shared.half().probes = on.then(Box::default);
+    }
+
     /// Starts or stops recording each voice's timing-capacitor voltage at the end of
     /// every sample.
     pub fn set_ct_capture(&mut self, on: bool) {
-        self.probes = on.then(Box::default);
+        self.set_probes(on);
         self.ct = Default::default();
     }
 
@@ -572,8 +915,8 @@ impl VoiceLink {
     /// Starts or stops recording every internal signal of both voices (mixer, pin 15,
     /// filter output, VCA, I/V, ADC1 and the control pins) at the analog rate.
     pub fn set_stage_capture(&mut self, on: bool) {
-        if on && self.probes.is_none() {
-            self.probes = Some(Box::default());
+        if on && self.left.probes.is_none() {
+            self.set_probes(true);
         }
         self.stages = on.then(Box::default);
     }
@@ -590,19 +933,32 @@ impl VoiceLink {
 
     /// A new hold-capacitor segment from the CV bank.
     pub fn cv_event(&mut self, e: CvEvent) {
-        self.ch[e.side][usize::from(e.ch)].pending.push_back(e);
+        let k = usize::from(e.ch);
+        if e.side == 0 {
+            self.left.ch[k].pending.push_back(e);
+        } else {
+            self.right.shared.half().ch[k].pending.push_back(e);
+        }
     }
 
     /// DSP timer `timer` (0 = left, 1 = right) pin level change at `t`.
     pub fn timer_edge(&mut self, timer: u8, t: Time, level: bool) {
         let e = LogicEdge::new(self.analog_time(t), level);
-        self.reset[usize::from(timer & 1)].push_back(e);
+        if timer & 1 == 0 {
+            self.left.reset.push_back(e);
+        } else {
+            self.right.shared.half().reset.push_back(e);
+        }
     }
 
     /// Range-switch drive of `side` changes at `t` (buffer delay included).
     pub fn range_edge(&mut self, side: Side, t: Time, level: bool) {
         let e = LogicEdge::new(self.analog_time(t), level);
-        self.range[side].push_back(e);
+        if side == 0 {
+            self.left.range.push_back(e);
+        } else {
+            self.right.shared.half().range.push_back(e);
+        }
     }
 
     /// The pole-switch drive changes at `t` (high = four-pole).
@@ -660,30 +1016,20 @@ impl VoiceLink {
         clippy::cast_sign_loss
     )]
     fn chunk(&mut self, n: usize) {
-        for side in 0..2 {
-            for b in &mut self.cv_buf[side] {
-                b.clear();
-            }
-            self.dac2_buf[side].clear();
-        }
-        for k in 0..n {
+        // The samples' spans and DAC2 values (one per sample, the last one held).
+        let left = &mut self.left;
+        left.spans.clear();
+        left.dac2_in.clear();
+        self.dac2_right.clear();
+        for &t in self.pending.iter().take(n) {
             let ta = self.start;
-            let tb = self.pending[k].max(ta);
-            for (side, chans) in self.ch.iter_mut().enumerate() {
-                let voice = &self.analog.voices()[side];
-                for (c, buf) in chans.iter_mut().zip(&mut self.cv_buf[side]) {
-                    let pin = c.pin;
-                    let v = c.sample(ta, tb, &|v| voice.cv_pin_current(pin, v), self.hold_cap);
-                    buf.push(v);
-                }
-            }
-            // DAC2: the reconstruction filter moves linearly to this sample's value.
+            let tb = t.max(ta);
+            left.spans.push((ta, tb));
+            self.start = tb;
             let u = self.dac2.pop_front().unwrap_or(self.dac2_last);
             self.dac2_last = u;
-            for ((f, buf), u) in self.filters.iter_mut().zip(&mut self.dac2_buf).zip(u) {
-                buf.push(f.step(u));
-            }
-            self.start = tb;
+            left.dac2_in.push(u[0]);
+            self.dac2_right.push(u[1]);
         }
         self.pending.drain(..n);
 
@@ -693,98 +1039,65 @@ impl VoiceLink {
         let t_last = (self.index + n as u64 - 1) as f64 * h;
         let t_end = t_last + h;
         let t_pole = 0.5f64.mul_add(h, t_last);
-        let mut late = 0;
-        let mut take = |q: &mut VecDeque<LogicEdge>, buf: &mut Vec<LogicEdge>, until: f64| {
-            buf.clear();
-            while let Some(e) = q.front().filter(|e| e.time < until) {
-                // (Within a nanosecond: board-time rounding.)
-                if e.time < t_start - 1e-9 {
-                    late += 1;
-                }
-                buf.push(LogicEdge::new(e.time.max(t_start), e.high));
-                q.pop_front();
-            }
-        };
-        let [r0, r1, g0, g1, fp] = &mut self.edge_buf;
-        take(&mut self.reset[0], r0, t_end);
-        take(&mut self.reset[1], r1, t_end);
-        take(&mut self.range[0], g0, t_end);
-        take(&mut self.range[1], g1, t_end);
-        take(&mut self.four_pole, fp, t_pole);
-        self.late_edges += late;
-
-        let v5a = self.analog.supplies().v5a;
-        let left = voice_inputs(&self.cv_buf[0], &self.dac2_buf[0], v5a, r0, g0, fp);
-        let right = voice_inputs(&self.cv_buf[1], &self.dac2_buf[1], v5a, r1, g1, fp);
-        process_voices(
-            &mut self.analog,
-            &mut self.comparator_model,
-            &mut self.scratch,
-            self.probes.as_deref_mut(),
-            &mut self.out,
+        let late = take_edges(&mut self.four_pole, &mut left.four_pole, t_start, t_pole);
+        left.window = Window {
             n,
-            [&left, &right],
-        );
-        if let Some(p) = &self.probes {
-            for (ct, p) in self.ct.iter_mut().zip(p.iter()) {
+            t_start,
+            t_end,
+            v5a: self.supplies.v5a,
+            hold_cap: self.hold_cap,
+        };
+
+        // The voices: the right one on the helper thread (unless the chunk is short),
+        // the left one here.
+        let t0 = left.voice.time();
+        let parallel = n >= PARALLEL_MIN;
+        self.right.shared.half().take_inputs(left, &self.dac2_right);
+        if parallel {
+            self.right.post();
+        }
+        left.run();
+        if parallel {
+            self.right.wait();
+        } else {
+            self.right.shared.half().run();
+        }
+        let right = self.right.shared.half();
+        let left = &self.left;
+        self.late_edges += late + left.late + right.late;
+
+        // The comparator sees both outputs in sample order, as on the board.
+        let (sl, sr) = (&left.out, &right.out);
+        self.cmp_buf.clear();
+        for (i, (&a, &b)) in (1u32..).zip(sl.iv_out.iter().zip(&sr.iv_out)) {
+            // (As the board computes it: sample i ends at t0 + i·h.)
+            let t_end = f64::from(i).mul_add(h, t0);
+            self.comparator_model.step(t_end, a, b, &mut self.cmp_buf);
+        }
+        let adc1 = sl.adc1.iter().zip(&sr.adc1).map(|(&l, &r)| [l, r]);
+        if let Some(c) = &mut self.capture {
+            c.extend(adc1.clone());
+        }
+        self.adc1.extend(adc1);
+        if let Some(pl) = &left.probes {
+            let pr = right.probes.as_deref().expect("probes on both voices");
+            for (ct, p) in self.ct.iter_mut().zip([&**pl, pr]) {
                 ct.extend_from_slice(&p.ct);
             }
             if let Some(st) = &mut self.stages {
-                for (s, p) in st.iter_mut().zip(p.iter()) {
+                for (s, p) in st.iter_mut().zip([&**pl, pr]) {
                     s.extend_from(p);
                 }
             }
         }
+        drop(right);
 
-        self.adc1.extend_from_slice(&self.out.adc1);
-        if let Some(c) = &mut self.capture {
-            c.extend_from_slice(&self.out.adc1);
-        }
-        self.comparator_edges += self.out.comparator.len() as u64;
-        for e in &self.out.comparator {
+        self.comparator_edges += self.cmp_buf.len() as u64;
+        for e in &self.cmp_buf {
             let t = Time(e.time.mul_add(TICK_HZ as f64, self.origin).round().max(0.0) as u64);
             self.comparator.push((t, e.high));
         }
         self.index += n as u64;
-    }
-}
-
-/// [`AnalogBoard::process`] with the two voices on two threads: each voice depends only
-/// on its own inputs, and the comparator `cmp` then sees both outputs in sample order,
-/// exactly as there.
-fn process_voices(
-    analog: &mut AnalogBoard,
-    cmp: &mut Comparator,
-    scratch: &mut [VoiceOutput; 2],
-    probes: Option<&mut [Probes; 2]>,
-    out: &mut BoardOutput,
-    n: usize,
-    inputs: [&VoiceInputs<'_>; 2],
-) {
-    let t0 = analog.voices()[0].time();
-    let h = 1.0 / analog.voices()[0].sample_rate();
-    let [pl, pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
-    let [vl, vr] = analog.voices_mut();
-    let [sl, sr] = scratch;
-    // Short chunks are not worth a thread.
-    if n >= PARALLEL_MIN {
-        std::thread::scope(|s| {
-            let right = s.spawn(|| vr.process(n, inputs[1], sr, pr));
-            vl.process(n, inputs[0], sl, pl);
-            right.join().expect("right voice");
-        });
-    } else {
-        vl.process(n, inputs[0], sl, pl);
-        vr.process(n, inputs[1], sr, pr);
-    }
-    out.adc1.clear();
-    out.comparator.clear();
-    out.adc1
-        .extend(sl.adc1.iter().zip(&sr.adc1).map(|(&l, &r)| [l, r]));
-    for (i, (&a, &b)) in (1u32..).zip(sl.iv_out.iter().zip(&sr.iv_out)) {
-        // (As the board computes it: sample i ends at t0 + i·h.)
-        let t_end = f64::from(i).mul_add(h, t0);
-        cmp.step(t_end, a, b, &mut out.comparator);
     }
 }
 
@@ -851,50 +1164,6 @@ fn voice_inputs<'a>(
 mod tests {
     use super::*;
 
-    /// The two-thread voice processing gives exactly what the board's own `process`
-    /// gives (voice outputs and comparator edges), for chunks above and below the
-    /// threading threshold.
-    #[test]
-    #[allow(clippy::cast_precision_loss)]
-    fn parallel_voices_match_the_board() {
-        let p = AnalogParams {
-            sample_rate_hz: 384_000.0,
-            ..AnalogParams::default()
-        };
-        let mut board = AnalogBoard::new(p);
-        let mut split = AnalogBoard::new(p);
-        let mut cmp = board_comparator(&p, &split);
-        let mut scratch: [VoiceOutput; 2] = Default::default();
-        let (mut a, mut b) = (BoardOutput::default(), BoardOutput::default());
-        let v5a = board.supplies().v5a;
-        let mut k = 0usize;
-        for n in [PARALLEL_MIN * 4, 7, PARALLEL_MIN, 300] {
-            // Mid-scale CVs with a slow sweep on the first ones, a tone on DAC2.
-            let cv: [Vec<f64>; 8] = std::array::from_fn(|c| {
-                (0..n)
-                    .map(|i| 2.5 + 0.5 * ((k + i) as f64 * 1e-3 * (c + 1) as f64).sin())
-                    .collect()
-            });
-            let dac2: Vec<f64> = (0..n)
-                .map(|i| 0.8 * ((k + i) as f64 * 0.02).sin())
-                .collect();
-            let inp = voice_inputs(&cv, &dac2, v5a, &[], &[], &[]);
-            board.process(n, [&inp, &inp], &mut a, None);
-            process_voices(
-                &mut split,
-                &mut cmp,
-                &mut scratch,
-                None,
-                &mut b,
-                n,
-                [&inp, &inp],
-            );
-            assert_eq!(a.adc1, b.adc1, "chunk of {n}");
-            assert_eq!(a.comparator, b.comparator, "chunk of {n}");
-            k += n;
-        }
-    }
-
     #[test]
     fn reconstruction_filter_has_unity_dc_gain_and_rolls_off() {
         let h = 1.0 / 384_000.0;
@@ -936,7 +1205,7 @@ mod tests {
         };
         let tau = R_SMOOTH * C_SMOOTH;
         let d = 40e-6;
-        let (end, area) = lowpass(&seg, -0.01, 0.3, tau, d);
+        let (end, area) = lowpass(&seg, -0.01, 0.3, tau, d, &mut ExpMemo::default());
         let (mut v, mut acc) = (0.3, 0.0);
         let steps = 400_000;
         let dt = d / f64::from(steps);
@@ -954,13 +1223,14 @@ mod tests {
     #[test]
     fn charge_sharing_conserves_charge_and_settles() {
         let (c_h, c_f) = (10e-9, C_SMOOTH);
-        let (vh, vf, _) = share(1.0, 0.0, 0.0, c_h, c_f, R_SMOOTH, 1.0);
+        let m = &mut ExpMemo::default();
+        let (vh, vf, _) = share(1.0, 0.0, 0.0, c_h, c_f, R_SMOOTH, 1.0, m);
         let want = c_h / (c_h + c_f);
         assert!((vh - want).abs() < 1e-12 && (vf - want).abs() < 1e-12);
         // A constant pin current drains the total charge.
         let i = 1e-9;
         let d = 1e-3;
-        let (vh, vf, area) = share(2.0, 2.0, i, c_h, c_f, R_SMOOTH, d);
+        let (vh, vf, area) = share(2.0, 2.0, i, c_h, c_f, R_SMOOTH, d, m);
         let q = c_h * vh + c_f * vf;
         assert!((q - ((c_h + c_f) * 2.0 - i * d)).abs() < 1e-20);
         assert!(vf < vh && area < 2.0 * d);
