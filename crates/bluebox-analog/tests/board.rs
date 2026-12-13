@@ -166,8 +166,10 @@ fn dac2_path_reaches_the_filter() {
         pin * 1e3,
         adc
     );
-    // Divider 1/(47 k·(1/R_src + 1/R_in + 1/47 k)) ≈ 1.6 %.
-    assert!((0.010..0.025).contains(&pin), "{pin}");
+    // Divider 1/(47 k·(1/R_src + 1/R_in + 1/47 k)) ≈ 8.2 % (R_src ≈ 8 k): ±1 V gives
+    // about half the internal mix's ±175 mV (AS3397: ±1 V through 47 k → ±80 µA at the
+    // VCA output, about half its maximum).
+    assert!((0.065..0.10).contains(&pin), "{pin}");
     assert!(adc > 0.1, "{adc}");
 }
 
