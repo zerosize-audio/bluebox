@@ -25,7 +25,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use super::super::effects::{EffReg, Effects};
 use super::super::fast::{NO_WATCH, POLL_NO};
 use super::super::regs::{DagRegs, DataRegs};
-use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, cactl, icntl, term};
+use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, LoopEntry, cactl, icntl, term};
 use super::{
     BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, IcAlloc, IcSlot, JIT_WORDS, Key,
     MAX_NODES, STEP_GONE,
@@ -65,6 +65,12 @@ const WATCH: usize = offset_of!(Core, fast.watch_head);
 const CONFLICT: usize = offset_of!(Core, stats.conflict_stalls);
 const CACHE: usize = offset_of!(Core, cache);
 const CACHE_HITS: usize = offset_of!(Core, cache) + ICache::HITS;
+const PC_STACK: usize = offset_of!(Core, pc_stack);
+const PC_SP: usize = offset_of!(Core, pc_sp);
+const STACKA: usize = offset_of!(Core, stacka);
+const STACKP: usize = offset_of!(Core, stackp);
+const LOOPS: usize = offset_of!(Core, loops);
+const LOOP_SP: usize = offset_of!(Core, loop_sp);
 
 fn ready_i(n: usize) -> usize {
     offset_of!(Core, ready_i) + 8 * n
@@ -2349,10 +2355,7 @@ impl Em<'_, '_> {
                 let fl = if delayed { Fl::Slots } else { Fl::Next };
                 self.sequence(node, now, words, fl, None, ms, None);
                 self.b.switch_to_block(taken);
-                let core = self.p_core;
-                let r = self
-                    .call(self.sigs.pop, h_pop as *const () as usize, &[core])
-                    .expect("result");
+                let r = self.pc_pop();
                 let t = self.b.ins().ireduce(I32, r);
                 let raised = self.b.ins().ushr_imm_s(r, 32);
                 let raised = self.b.ins().ireduce(I32, raised);
@@ -2423,10 +2426,8 @@ impl Em<'_, '_> {
         self.sequence(node, now, words, fl, None, node.mstat, None);
         self.b.switch_to_block(taken);
         let force = call_ret.map(|ret| {
-            let core = self.p_core;
             let r = self.c32(i64::from(ret));
-            self.call(self.sigs.push, h_push as *const () as usize, &[core, r])
-                .expect("result")
+            self.pc_push(r)
         });
         // A subroutine is followed with its return address predicted (nested up to
         // `RET_DEPTH`); deeper ones are regions of their own.
@@ -2452,6 +2453,155 @@ impl Em<'_, '_> {
             force,
         );
         self.cur_ret = saved;
+    }
+
+    /// `Core::pc_push` of `v` (I32): the `h_push` result (I32, IRPTL changed). Pushes
+    /// that neither overflow nor cross a stack-level watermark are made here.
+    fn pc_push(&mut self, v: Value) -> Value {
+        let o = |off: usize| i32::try_from(off).expect("offset");
+        let f_sp = self.fco(PC_SP);
+        let sp = self.b.ins().load(I64, f_sp, self.p_core, o(PC_SP));
+        // `Core::pc_level` stays the same (and there is room) for these depths.
+        let room = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, sp, 27);
+        let not3 = self.b.ins().icmp_imm_s(IntCC::NotEqual, sp, 3);
+        let fast = self.b.ins().band(room, not3);
+        let fb = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        let r = self.b.append_block_param(join, I32);
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(fast, fb, &[], slow, &[]);
+        self.b.switch_to_block(fb);
+        let off = self.b.ins().ishl_imm_s(sp, 2);
+        let a = self.b.ins().iadd(self.p_core, off);
+        let f_st = self.fco(PC_STACK);
+        self.b.ins().store(f_st, v, a, o(PC_STACK));
+        let sp1 = self.b.ins().iadd_imm_s(sp, 1);
+        self.b.ins().store(f_sp, sp1, self.p_core, o(PC_SP));
+        self.st16(STACKA, v);
+        let hi = self.b.ins().ushr_imm_s(v, 16);
+        let hi = self.b.ins().band_imm_s(hi, 0xFF);
+        self.st16(STACKP, hi);
+        let z = self.c32(0);
+        self.b.ins().jump(join, &[z.into()]);
+        self.b.switch_to_block(slow);
+        let core = self.p_core;
+        let rs = self
+            .call(self.sigs.push, h_push as *const () as usize, &[core, v])
+            .expect("result");
+        self.b.ins().jump(join, &[rs.into()]);
+        self.b.switch_to_block(join);
+        r
+    }
+
+    /// `Core::pc_pop`: the `h_pop` result (I64). Pops that neither underflow nor
+    /// cross the watermark that requests the stack interrupt are made here.
+    fn pc_pop(&mut self) -> Value {
+        let o = |off: usize| i32::try_from(off).expect("offset");
+        let f_sp = self.fco(PC_SP);
+        let sp = self.b.ins().load(I64, f_sp, self.p_core, o(PC_SP));
+        let not0 = self.b.ins().icmp_imm_s(IntCC::NotEqual, sp, 0);
+        let not4 = self.b.ins().icmp_imm_s(IntCC::NotEqual, sp, 4);
+        let fast = self.b.ins().band(not0, not4);
+        let fb = self.b.create_block();
+        let top = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        let r = self.b.append_block_param(join, I64);
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(fast, fb, &[], slow, &[]);
+        self.b.switch_to_block(fb);
+        let sp1 = self.b.ins().iadd_imm_s(sp, -1);
+        self.b.ins().store(f_sp, sp1, self.p_core, o(PC_SP));
+        let off = self.b.ins().ishl_imm_s(sp1, 2);
+        let a = self.b.ins().iadd(self.p_core, off);
+        let f_st = self.fco(PC_STACK);
+        let v = self.b.ins().load(I32, f_st, a, o(PC_STACK));
+        let v64 = self.b.ins().uextend(I64, v);
+        // STACKA/STACKP show the new top, if any.
+        self.b.ins().brif(sp1, top, &[], join, &[v64.into()]);
+        self.b.switch_to_block(top);
+        let t = self.b.ins().load(I32, f_st, a, o(PC_STACK) - 4);
+        self.st16(STACKA, t);
+        let hi = self.b.ins().ushr_imm_s(t, 16);
+        let hi = self.b.ins().band_imm_s(hi, 0xFF);
+        self.st16(STACKP, hi);
+        self.b.ins().jump(join, &[v64.into()]);
+        self.b.switch_to_block(slow);
+        let core = self.p_core;
+        let rs = self
+            .call(self.sigs.pop, h_pop as *const () as usize, &[core])
+            .expect("result");
+        self.b.ins().jump(join, &[rs.into()]);
+        self.b.switch_to_block(join);
+        r
+    }
+
+    /// The loop-end test: the `h_loop_end` result (I32). Counted and endless loops
+    /// past their first loop-back go on here.
+    fn loop_test(&mut self, now: Value) -> Value {
+        let o = |off: usize| i32::try_from(off).expect("offset");
+        let f_sp = self.fco(LOOP_SP);
+        let sp = self.b.ins().load(I64, f_sp, self.p_core, o(LOOP_SP));
+        let k = self.b.ins().iadd_imm_s(sp, -1);
+        let off = self
+            .b
+            .ins()
+            .imul_imm_s(k, i64::try_from(size_of::<LoopEntry>()).expect("small"));
+        let e = self.b.ins().iadd(self.p_core, off);
+        let f_l = self.fco(LOOPS);
+        let at = |f: usize| o(LOOPS + f);
+        let tm = self
+            .b
+            .ins()
+            .uload8(I32, f_l, e, at(offset_of!(LoopEntry, term)));
+        let ss = self
+            .b
+            .ins()
+            .uload8(I32, f_l, e, at(offset_of!(LoopEntry, short_setup)));
+        let n = self
+            .b
+            .ins()
+            .uload16(I32, f_l, e, at(offset_of!(LoopEntry, count)));
+        let ce = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tm, i64::from(term::CE));
+        let more = self.b.ins().icmp_imm_s(IntCC::NotEqual, n, 1);
+        let counted = self.b.ins().band(ce, more);
+        let ever = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tm, i64::from(term::FOREVER));
+        let again = self.b.ins().bor(counted, ever);
+        let long = self.b.ins().icmp_imm_s(IntCC::Equal, ss, 0);
+        let fast = self.b.ins().band(again, long);
+        let fb = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        let r = self.b.append_block_param(join, I32);
+        self.b.ins().brif(fast, fb, &[], slow, &[]);
+        self.b.switch_to_block(fb);
+        let dec = self.b.ins().iadd_imm_s(n, -1);
+        let n2 = self.b.ins().select(ce, dec, n);
+        self.b
+            .ins()
+            .istore16(f_l, n2, e, at(offset_of!(LoopEntry, count)));
+        let one = self.c32(1);
+        self.b.ins().jump(join, &[one.into()]);
+        self.b.switch_to_block(slow);
+        let core = self.p_core;
+        let astat = self.get(eff_off(EffReg::Astat));
+        let rs = self
+            .call(
+                self.sigs.loop_end,
+                h_loop_end as *const () as usize,
+                &[core, astat, now],
+            )
+            .expect("result");
+        self.b.ins().jump(join, &[rs.into()]);
+        self.b.switch_to_block(join);
+        r
     }
 
     /// Memory-block and fetch conflicts (`Core::conflicts`): the extra cycles (I64).
@@ -2679,15 +2829,7 @@ impl Em<'_, '_> {
         ms2: u16,
         force: Option<Value>,
     ) {
-        let core = self.p_core;
-        let astat = self.get(eff_off(EffReg::Astat));
-        let r = self
-            .call(
-                self.sigs.loop_end,
-                h_loop_end as *const () as usize,
-                &[core, astat, now],
-            )
-            .expect("result");
+        let r = self.loop_test(now);
         let mut c = self.b.ins().iadd_imm_s(now, cost);
         if let Some(e) = extra {
             c = self.b.ins().iadd(c, e);
