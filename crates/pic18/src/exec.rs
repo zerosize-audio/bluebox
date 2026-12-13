@@ -47,8 +47,11 @@ impl<B: Board> Pic18<B> {
     }
 
     /// `a + b + cin` with C, DC, Z, OV, N.
-    #[inline]
-    fn add(&mut self, lhs: u8, rhs: u8, cin: bool) -> u8 {
+    // Out of line (as the second caller in `loops` would leave it), every arithmetic
+    // instruction pays a call.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn add(&mut self, lhs: u8, rhs: u8, cin: bool) -> u8 {
         let carry_in = u8::from(cin);
         let sum = u16::from(lhs) + u16::from(rhs) + u16::from(carry_in);
         let res = sum as u8;
@@ -66,8 +69,9 @@ impl<B: Board> Pic18<B> {
     }
 
     /// `a − b − borrow` (C and DC are "no borrow").
-    #[inline]
-    fn sub(&mut self, a: u8, b: u8, borrow: bool) -> u8 {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn sub(&mut self, a: u8, b: u8, borrow: bool) -> u8 {
         self.add(a, !b, !borrow)
     }
 
@@ -377,7 +381,10 @@ impl<B: Board> Pic18<B> {
                 2
             }
             0xD0..=0xD7 => {
-                self.branch(i32::from(((op << 5) as i16) >> 5));
+                let offset = i32::from(((op << 5) as i16) >> 5);
+                self.branch(offset);
+                // A loop head: the run loop may fast-forward it.
+                self.back_branch = offset < 0;
                 2
             }
             0xD8..=0xDF => {

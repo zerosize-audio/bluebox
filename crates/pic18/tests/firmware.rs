@@ -128,6 +128,53 @@ fn firmware_with_dsp_answering_f0() {
     assert!(stats.irq_high > 0, "interrupt-driven scheduler running");
 }
 
+/// Busy-loop fast-forwarding changes nothing: the firmware, with the DSP answering,
+/// ends every run in the same state either way.
+#[test]
+fn firmware_fast_forward_matches_interpretation() {
+    let Some(img) = load() else { return };
+    let chip = |ff: bool| {
+        let board = Recorder {
+            answer: Some(0xF0),
+            ..Recorder::default()
+        };
+        let mut pic = Pic18::new(board, ConfigWords::default());
+        pic.load_image(&img);
+        pic.set_fast_forward(ff);
+        pic
+    };
+    let (mut on, mut off) = (chip(true), chip(false));
+    let mut t = 0;
+    for k in 0..2000u64 {
+        // 0.1 ms to ~10 ms runs: 400 ms in all.
+        t += 4_000 + (k * 7_919) % 16_000;
+        on.run_until(t);
+        off.run_until(t);
+        let state = |p: &Pic18<Recorder>| {
+            (
+                (p.now(), p.pc(), p.w(), p.status(), p.bsr()),
+                [p.fsr(0), p.fsr(1), p.fsr(2)],
+                (p.stack_pointer(), p.tos(), p.stats().clone()),
+            )
+        };
+        assert_eq!(state(&on), state(&off), "run {k}");
+        assert!(
+            (0..0x1000).all(|a| on.peek_data(a) == off.peek_data(a)),
+            "data, run {k}"
+        );
+        let (a, b) = (on.board(), off.board());
+        assert_eq!(
+            (&a.spi, &a.tx, &a.selects, a.pin_events),
+            (&b.spi, &b.tx, &b.selects, b.pin_events),
+            "board, run {k}"
+        );
+    }
+    assert!(
+        on.stats().irq_high > 0,
+        "interrupt-driven scheduler running"
+    );
+}
+
 /// Runs `tcy` instruction cycles and prints a summary.
 #[allow(clippy::too_many_lines)]
 fn run(img: &FirmwareImage, answer: Option<u8>, tcy: u64) -> Pic18<Recorder> {
