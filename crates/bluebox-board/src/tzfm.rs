@@ -176,6 +176,12 @@ impl TzTap {
         self.osc[k].store(i32::from(v), Ordering::Relaxed);
     }
 
+    /// Sets the published depth sum of destination `69 + k` (as the swap hook would;
+    /// for tools and tests).
+    pub fn set_depth(&self, k: usize, v: i32) {
+        self.published[k].store(v.clamp(-32767, 32767), Ordering::Relaxed);
+    }
+
     /// The published depth sum of destination `69 + k`.
     #[must_use]
     pub fn depth(&self, k: usize) -> i32 {
@@ -286,8 +292,9 @@ fn patch_dsp_limits(core: &mut Core) -> usize {
     n
 }
 
-/// Registers the TZFM hooks on the DSP core.
-pub fn install(core: &mut Core, tap: &Arc<TzTap>) {
+/// Registers the TZFM hooks on the DSP core; `osc_hooks`: also take osc 3/4 from the
+/// firmware's stores (off when [`crate::mathosc`] reports them).
+pub fn install(core: &mut Core, tap: &Arc<TzTap>, osc_hooks: bool) {
     let t = Arc::clone(tap);
     core.add_hook(
         addr::LOAD_CHECK,
@@ -314,6 +321,9 @@ pub fn install(core: &mut Core, tap: &Arc<TzTap>) {
             HookAction::Continue
         }),
     );
+    if !osc_hooks {
+        return;
+    }
     for (k, pc) in [addr::OSC3_STORE, addr::OSC4_STORE].into_iter().enumerate() {
         let t = Arc::clone(tap);
         core.add_hook(

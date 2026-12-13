@@ -152,9 +152,23 @@ impl Machine {
         codec.tz_tap.clone_from(&tz);
         let side = DspSide::new(flash, codec);
         let mut dsp = DspRunner::new(side, &p);
-        if let Some(tap) = &tz {
-            let tap = std::sync::Arc::clone(tap);
-            let setup = move |core: &mut adsp219x::core::Core| crate::tzfm::install(core, &tap);
+        let math = p.extensions.math_osc.then(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(crate::mathosc::MathOsc::new(
+                tz.clone(),
+            )))
+        });
+        dsp.chip.io.board.codec.math_osc.clone_from(&math);
+        if tz.is_some() || math.is_some() {
+            let tz = tz.clone();
+            let setup = move |core: &mut adsp219x::core::Core| {
+                if let Some(tap) = &tz {
+                    // With the math oscillators on they report osc 3/4 to the tap.
+                    crate::tzfm::install(core, tap, math.is_none());
+                }
+                if let Some(m) = &math {
+                    crate::mathosc::install(core, m);
+                }
+            };
             setup(&mut dsp.chip.core);
             dsp.core_setup = Some(Box::new(setup));
         }

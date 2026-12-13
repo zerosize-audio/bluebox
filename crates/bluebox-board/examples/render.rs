@@ -5,7 +5,7 @@
 //! cargo run --release -p bluebox-board --example render -- \
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
-//!     [--no-tz] [--tz-core circuit|ideal]
+//!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -29,6 +29,8 @@
 //!   the DSP flash (whose wave area is empty), for osc 3/4 to play.
 //! * `--no-tz`: turns the thru-zero FM extension off (stock behaviour; destinations
 //!   69–74 then cannot be set).
+//! * `--no-math-osc`: osc 3/4 play the firmware's wavetables (silent: the flash has
+//!   none) instead of the math oscillators; with `--no-tz` this is the stock board.
 //! * `--tz-core`: the TZFM add-on's oscillator core (default `circuit`).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
@@ -52,6 +54,7 @@ const ADC_FULL_SCALE_PEAK: f64 = 2.18 * std::f64::consts::SQRT_2;
 /// AD1836 DAC full scale: 2.0 V rms differential.
 const DAC_FULL_SCALE_PEAK: f64 = 2.0 * std::f64::consts::SQRT_2;
 
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     program: usize,
     phrase: Vec<(Option<u8>, f64)>,
@@ -65,13 +68,14 @@ struct Args {
     sweep: Option<(u8, u8, u8)>,
     sine_wave: Option<usize>,
     tzfm: bool,
+    math_osc: bool,
     tz_core: TzCore,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
      [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
-     [--sine-wave <w>] [--no-tz] [--tz-core circuit|ideal]"
+     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal]"
         .to_owned()
 }
 
@@ -149,6 +153,7 @@ fn parse_args() -> Result<Args, String> {
     let mut sweep = None;
     let mut sine_wave = None;
     let mut tzfm = true;
+    let mut math_osc = true;
     let mut tz_core = TzCore::Circuit;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -177,6 +182,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--no-tz" => tzfm = false,
+            "--no-math-osc" => math_osc = false,
             "--tz-core" => {
                 tz_core = match it.next().as_deref() {
                     Some("circuit") => TzCore::Circuit,
@@ -201,6 +207,7 @@ fn parse_args() -> Result<Args, String> {
         sweep,
         sine_wave,
         tzfm,
+        math_osc,
         tz_core,
     })
 }
@@ -313,7 +320,10 @@ fn run(a: &Args) -> Result<(), String> {
     let params = bluebox_os::unpack_8to7(&dump[7..dump.len() - 1]);
     let mut board_params = BoardParams {
         engine: a.engine,
-        extensions: Extensions { tzfm: a.tzfm },
+        extensions: Extensions {
+            tzfm: a.tzfm,
+            math_osc: a.math_osc,
+        },
         ..BoardParams::default()
     };
     board_params.dsp.jit = a.jit;
@@ -323,6 +333,9 @@ fn run(a: &Args) -> Result<(), String> {
             tz_core: a.tz_core,
             ..VoiceLinkParams::default()
         });
+    }
+    if let Some(m) = &b.codec().math_osc {
+        m.lock().expect("math osc").timing = true;
     }
     let wall = Instant::now();
     b.run_until(Time::from_ms(1500.0));
@@ -474,6 +487,15 @@ fn run(a: &Args) -> Result<(), String> {
         cv.len(),
         digest(&dac)
     );
+    if let Some(m) = &b.codec().math_osc {
+        let m = m.lock().expect("math osc");
+        #[allow(clippy::cast_precision_loss)]
+        let us = m.busy_ns as f64 / 1e3 / m.samples.max(1) as f64;
+        println!(
+            "  math oscillators: {} samples, {us:.3} µs per sample in the synthesis hook",
+            m.samples
+        );
+    }
     let js = b.dsp_mut().chip.core.jit_stats();
     if js.calls > 0 {
         #[allow(clippy::cast_precision_loss)]

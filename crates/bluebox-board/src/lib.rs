@@ -104,6 +104,7 @@ pub mod dac8531;
 pub mod dsp_side;
 mod machine;
 pub mod flash;
+pub mod mathosc;
 pub mod midi;
 pub mod net;
 pub mod panel;

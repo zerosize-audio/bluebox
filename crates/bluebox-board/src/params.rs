@@ -153,11 +153,17 @@ pub enum Engine {
 pub struct Extensions {
     /// Thru-zero FM destinations 69–74 in the mod matrix ([`crate::tzfm`]).
     pub tzfm: bool,
+    /// Band-limited math oscillators for osc 3/4 in place of the (absent) wavetables
+    /// ([`crate::mathosc`]).
+    pub math_osc: bool,
 }
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { tzfm: true }
+        Self {
+            tzfm: true,
+            math_osc: true,
+        }
     }
 }
 
