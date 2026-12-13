@@ -340,17 +340,12 @@ impl Core {
             }
             // Compiled code, where it applies (it stops wherever the interpreter has to
             // take over, with the same state the interpreter would have reached).
-            match self.jit_dispatch(&mut tap, &mut lim) {
-                JitRun::No => {}
+            let now = match self.jit_dispatch(&mut tap, &mut lim) {
+                JitRun::No => now,
                 JitRun::Done => continue,
-                JitRun::Interpret => {
-                    if let Some(e) = self.fast_step(&mut tap, self.cycle, &mut lim) {
-                        return e;
-                    }
-                    continue;
-                }
+                JitRun::Interpret => self.cycle,
                 JitRun::Exit(e) => return e,
-            }
+            };
             if let Some(e) = self.fast_step(&mut tap, now, &mut lim) {
                 return e;
             }
