@@ -6,8 +6,9 @@ use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::VoiceInputs;
 use crate::tolerance::{Draw, Tolerances};
+use crate::tzfm::TzfmInputs;
 use crate::voice::{
-    DEFAULT_SAMPLE_RATE, Probes, Supplies, Thermal, Voice, VoiceOutput, VoiceParams,
+    DEFAULT_SAMPLE_RATE, Probes, Supplies, Thermal, Voice, VoiceOutput, VoiceParams, process_pair,
 };
 
 /// Construction parameters of the analog board.
@@ -154,6 +155,35 @@ impl AnalogBoard {
         let [sl, sr] = &mut self.scratch;
         self.voices[0].process(n, inputs[0], sl, pl);
         self.voices[1].process(n, inputs[1], sr, pr);
+        self.finish(n, t0, out);
+    }
+
+    /// Processes `n` samples of both voices with the thru-zero FM add-ons (configured
+    /// per voice with [`Voice::set_tzfm`] through [`Self::voices_mut`]); `tz[k]` drives
+    /// voice `k`'s add-on (`None`: none this block). The voices run in lock-step, so
+    /// either may take the other's converter output as its modulator
+    /// ([`crate::tzfm::Modulator::OtherVoice`]). Without add-on inputs, or at depth 0, the
+    /// result is bit-identical to [`Self::process`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if an input stream is shorter than `n`.
+    pub fn process_tzfm(
+        &mut self,
+        n: usize,
+        inputs: [&VoiceInputs<'_>; 2],
+        tz: [Option<&TzfmInputs<'_>>; 2],
+        out: &mut BoardOutput,
+        probes: Option<&mut [Probes; 2]>,
+    ) {
+        let t0 = self.voices[0].time();
+        process_pair(&mut self.voices, n, inputs, tz, &mut self.scratch, probes);
+        self.finish(n, t0, out);
+    }
+
+    /// Collects both voices' ADC1 samples and runs the comparator on their I/V outputs.
+    fn finish(&mut self, n: usize, t0: f64, out: &mut BoardOutput) {
+        let [sl, sr] = &self.scratch;
         out.adc1.clear();
         out.comparator.clear();
         out.adc1

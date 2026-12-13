@@ -130,7 +130,8 @@
 //! and the per-sample moments `∫w, ∫t·w, ∫t²·w` of the exact piecewise waveform go to
 //! the voice's quadratic B-spline kernel like the converter's. The band-limiting of every
 //! discontinuity (steps and kinks, at any sub-sample time, in either direction) comes
-//! from that projection; no separate BLEP is needed (alias ≤ −105 dBc, see the tests).
+//! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
+//! see the tests).
 
 use crate::dco::{GAUSS5, Moments, Shaper, cube_span};
 use crate::physics::exprel;

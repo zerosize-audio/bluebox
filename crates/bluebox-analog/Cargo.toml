@@ -8,5 +8,9 @@ description = "Component-level physical model of the instrument analog voice: Cu
 
 [dependencies]
 
+[dev-dependencies]
+ad1836 = { path = "../ad1836" }
+bluebox-mathosc = { path = "../bluebox-mathosc" }
+
 [lints]
 workspace = true
