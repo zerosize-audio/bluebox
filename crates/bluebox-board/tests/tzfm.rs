@@ -279,3 +279,209 @@ fn static_slot_on_dest_69_modulates_osc1_by_osc3() {
         fr[1]
     );
 }
+
+/// Rate of rising edges of timer `k` at or after `t0`, Hz.
+fn timer_rate(b: &Machine, k: u8, t0: Time) -> f64 {
+    let rises: Vec<f64> = b
+        .timer_edges()
+        .iter()
+        .filter(|e| e.timer == k && e.level && e.t >= t0)
+        .map(|e| e.t.as_secs())
+        .collect();
+    if rises.len() < 3 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let n = (rises.len() - 1) as f64;
+    n / (rises[rises.len() - 1] - rises[0])
+}
+
+/// In-place radix-2 FFT (`re.len()` a power of two).
+#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::many_single_char_names)]
+fn fft(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -std::f64::consts::TAU / len as f64;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (s, c) = (ang * k as f64).sin_cos();
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Fraction of the audio-band (below 20 kHz) power of `x` within ±3 bins of the
+/// harmonics of `f`: how periodic at `f` the signal is, with room for slow jitter.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+#[allow(clippy::many_single_char_names)]
+fn periodic_fraction(x: &[f64], fs: f64, f: f64) -> f64 {
+    let n = x.len().next_power_of_two();
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    let mut re: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
+            (v - mean) * w
+        })
+        .collect();
+    re.resize(n, 0.0);
+    let mut im = vec![0.0; n];
+    fft(&mut re, &mut im);
+    let df = fs / n as f64;
+    let top = (20e3 / df) as usize;
+    let (mut harm, mut total) = (0.0, 0.0);
+    for k in 1..top {
+        let p = re[k].mul_add(re[k], im[k] * im[k]);
+        total += p;
+        let fk = k as f64 * df;
+        let h = (fk / f).round();
+        if h >= 1.0 && (fk - h * f).abs() <= 3.0 * fs / x.len() as f64 {
+            harm += p;
+        }
+    }
+    harm / total
+}
+
+/// Program 1 with hard sync (p65) on or off: osc 1 (the slave) 7 semitones and 30 cents
+/// above osc 2 (the master), osc 3 at osc 2's pitch (wave 1, level 0: a modulator
+/// only), mod slot 1 = `slot`.
+fn sync_program(prog: &[u8], slot: Option<(u8, u8, u8)>, sync: bool) -> Vec<u8> {
+    let mut p = program_params(&program(prog, slot));
+    p[4] = p[0] - 7;
+    p[5] = 50;
+    p[1] = 80;
+    p[8] = p[4];
+    p[9] = 50;
+    p[10] = 1;
+    p[11] = 0;
+    p[65] = u8::from(sync);
+    dump_with(prog, &p)
+}
+
+/// Relative RMS difference of `a` from `b`.
+#[allow(clippy::many_single_char_names)]
+fn rms_diff(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let d: f64 = a[..n]
+        .iter()
+        .zip(&b[..n])
+        .map(|(x, y)| (x - y).powi(2))
+        .sum();
+    let e: f64 = b[..n].iter().map(|y| y * y).sum();
+    (d / e).sqrt()
+}
+
+/// Hard sync (p65) with thru-zero FM on osc 1. `f₀` comes from the firmware's timer
+/// period, not from the reset edges (which the sync restarts crowd), and the add-on
+/// restarts its phase at each sync restart: a tiny depth sounds like stock sync, full
+/// depth (osc 2 or osc 3 modulating) stays periodic at osc 2's frequency (no missed or
+/// extra restarts), and with no TZFM destination the extension is transparent with sync
+/// on.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+#[allow(clippy::type_complexity)]
+fn hard_sync_with_tzfm_on_osc1() {
+    let Some(prog) = first_program() else {
+        return;
+    };
+    let run = |slot: Option<(u8, u8, u8)>, sync: bool, tzfm: bool| {
+        let mut b = board_with_sine(
+            BoardParams {
+                extensions: Extensions {
+                    tzfm,
+                    math_osc: false,
+                },
+                ..BoardParams::default()
+            },
+            1,
+        )
+        .expect("firmware");
+        b.connect_voices(VoiceLinkParams::default());
+        let (x, _, audio) = play(&mut b, &sync_program(&prog, slot, sync), 0.4, 0.25);
+        let t0 = b.now() - Time::from_secs(0.25);
+        let (f1, f2) = (timer_rate(&b, 0, t0), timer_rate(&b, 1, t0));
+        let f0 = b
+            .codec()
+            .tz_tap
+            .as_ref()
+            .map_or(f64::NAN, |t| t.record().f0[0]);
+        let main: Vec<[f64; 2]> = audio.iter().map(|f| f.main).collect();
+        (x, f1, f2, f0, main)
+    };
+    let (_, f1_free, _, f0_free, _) = run(None, false, true);
+    let stock = run(None, true, true);
+    let off = run(None, true, false);
+    println!(
+        "osc 1 free {f1_free:.3} Hz, f0 {f0_free:.3}; synced: osc 1 resets {:.2}/s, \
+         osc 2 {:.3} Hz, f0 {:.3}",
+        stock.1, stock.2, stock.3
+    );
+    assert!(
+        stock.0 == off.0 && stock.4 == off.4,
+        "depth 0 with sync is stock"
+    );
+    assert!((f0_free / f1_free - 1.0).abs() < 1e-6, "f0 is the timer's");
+    assert!(
+        (stock.3 / f1_free - 1.0).abs() < 1e-6,
+        "f0 is unaffected by sync"
+    );
+    assert!(
+        stock.1 > 2.5 * stock.2,
+        "two sync resets and one own reset per cycle"
+    );
+    let fs = 384_000.0;
+    let f2 = stock.2;
+    let h_stock = periodic_fraction(&stock.0, fs, f2);
+    println!("stock sync: periodic fraction at osc 2 {h_stock:.5}");
+    assert!(h_stock > 0.99);
+    // Amount 100 is the smallest positive one (depth 255/32768).
+    for (slot, close) in [
+        ((0, 100, 73), true),
+        ((0, 198, 73), false),
+        ((0, 0, 73), false),
+        ((0, 100, 69), true),
+        ((0, 198, 69), false),
+    ] {
+        let r = run(Some(slot), true, true);
+        let h = periodic_fraction(&r.0, fs, f2);
+        let d = rms_diff(&r.0, &stock.0);
+        println!(
+            "slot {slot:?}: periodic fraction at osc 2 {h:.5}, rms difference from stock {d:.4}"
+        );
+        assert!(r.0.iter().all(|v| v.is_finite()));
+        if close {
+            assert!(d < 0.25, "a tiny depth sounds like stock sync");
+            assert!(h > h_stock - 0.005);
+        } else {
+            assert!(d > 0.3, "full depth changes the sound");
+            assert!(h > 0.96, "periodic at osc 2");
+        }
+    }
+}

@@ -499,7 +499,7 @@ struct Half {
     tz: HalfTz,
 }
 
-/// One voice's thru-zero FM inputs for a chunk, and the timer period it tracks.
+/// One voice's thru-zero FM inputs for a chunk.
 #[derive(Default)]
 struct HalfTz {
     /// The add-on runs this chunk.
@@ -507,52 +507,28 @@ struct HalfTz {
     /// The modulator includes the other voice (both voices then run together).
     cross: bool,
     /// Per sample: gate (1 while a depth is non-zero), the sample-stream term
-    /// (depth × osc 3/4), the other voice's weight (its depth), `f₀`.
+    /// (depth × osc 3/4), the other voice's weight (its depth), `f₀` (the firmware's
+    /// timer period).
     gate: Vec<f64>,
     samples: Vec<f64>,
     other: Vec<f64>,
     f0: Vec<f64>,
-    /// Last rising timer edge (analog s) and the period before it.
-    last_rise: f64,
-    period: f64,
+    /// Hard-sync events not yet taken, and those of the chunk (analog s).
+    sync_queue: VecDeque<f64>,
+    sync: Vec<f64>,
 }
 
 impl HalfTz {
-    fn new() -> Self {
-        Self {
-            last_rise: f64::NAN,
-            period: f64::NAN,
-            ..Self::default()
-        }
-    }
-
-    /// Follows the rising timer edges of the chunk (the oscillator's period, from which
-    /// the add-on takes `f₀`); with the add-on active, also fills `f₀` per sample.
-    #[allow(clippy::cast_precision_loss)]
-    fn track(&mut self, reset: &[LogicEdge], w: &Window, h: f64) {
-        let mut rises = reset.iter().filter(|e| e.high).map(|e| e.time).peekable();
-        let (mut last, mut period) = (self.last_rise, self.period);
-        let mut rise = |t: f64, period: &mut f64| {
-            if last.is_finite() && t > last {
-                *period = t - last;
-            }
-            last = t;
-        };
-        if self.active {
-            self.f0.clear();
-            for i in 0..w.n {
-                let ts = (i as f64).mul_add(h, w.t_start);
-                while let Some(t) = rises.next_if(|&t| t <= ts) {
-                    rise(t, &mut period);
-                }
-                self.f0.push(1.0 / period);
+    /// Moves the sync events before `until` into the chunk (those before `t_start`
+    /// moved up to it; dropped while the add-on is off).
+    fn take_sync(&mut self, t_start: f64, until: f64) {
+        self.sync.clear();
+        while let Some(t) = self.sync_queue.front().copied().filter(|&t| t < until) {
+            self.sync_queue.pop_front();
+            if self.active {
+                self.sync.push(t.max(t_start));
             }
         }
-        for t in rises {
-            rise(t, &mut period);
-        }
-        self.last_rise = last;
-        self.period = period;
     }
 
     fn inputs(&self) -> Option<TzfmInputs<'_>> {
@@ -567,7 +543,7 @@ impl HalfTz {
                 Modulator::Samples(Signal::Samples(&self.samples))
             },
             f0: Some(Signal::Samples(&self.f0)),
-            sync: &[],
+            sync: &self.sync,
         })
     }
 }
@@ -591,7 +567,7 @@ impl Half {
             out: VoiceOutput::default(),
             probes: None,
             late: 0,
-            tz: HalfTz::new(),
+            tz: HalfTz::default(),
         }
     }
 
@@ -645,13 +621,12 @@ impl Half {
         }
         self.late = take_edges(&mut self.reset, &mut self.reset_buf, w.t_start, w.t_end)
             + take_edges(&mut self.range, &mut self.range_buf, w.t_start, w.t_end);
-        #[allow(clippy::cast_precision_loss)]
-        let h = (w.t_end - w.t_start) / w.n.max(1) as f64;
-        self.tz.track(&self.reset_buf, &w, h);
+        self.tz.take_sync(w.t_start, w.t_end);
     }
 
     /// Sets up the chunk's thru-zero FM from `tz` (one per sample) with this voice's
-    /// destinations (`own` with the sample stream `m`, `cross` with the other voice).
+    /// destinations (`own` with the sample stream `m`, `cross` with the other voice);
+    /// `m` is also the voice's index for `f₀`.
     fn set_tz(&mut self, tz: &[TzSample], m: usize, own: usize, cross: usize) {
         let t = &mut self.tz;
         let engaged = self
@@ -663,6 +638,7 @@ impl Half {
         t.gate.clear();
         t.samples.clear();
         t.other.clear();
+        t.f0.clear();
         if !t.active {
             return;
         }
@@ -671,6 +647,7 @@ impl Half {
             t.gate.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 });
             t.samples.push(a * s.m[m]);
             t.other.push(b);
+            t.f0.push(s.f0[m]);
         }
     }
 }
@@ -902,6 +879,10 @@ pub struct VoiceLink {
     tz: VecDeque<TzSample>,
     tz_last: TzSample,
     tz_chunk: Vec<TzSample>,
+    /// Hard sync is on (from the latest record), and the last rising TMR1 edge
+    /// (analog s).
+    tz_sync: bool,
+    tmr1_rise: f64,
     /// Chunks computed with both voices on one thread for cross-voice FM.
     pub tz_pair_chunks: u64,
     /// Comparator edges produced so far.
@@ -987,6 +968,8 @@ impl VoiceLink {
             tz: VecDeque::new(),
             tz_last: TzSample::default(),
             tz_chunk: Vec::new(),
+            tz_sync: false,
+            tmr1_rise: f64::NAN,
             tz_pair_chunks: 0,
             comparator_edges: 0,
             late_edges: 0,
@@ -1122,11 +1105,20 @@ impl VoiceLink {
     }
 
     /// DSP timer `timer` (0 = left, 1 = right) pin level change at `t`.
+    /// With hard sync on, a rising TMR0 edge shortly after a rising TMR1 edge is a sync
+    /// restart and also goes to osc 1's thru-zero FM add-on (see [`crate::tzfm`]).
     pub fn timer_edge(&mut self, timer: u8, t: Time, level: bool) {
-        let e = LogicEdge::new(self.analog_time(t), level);
+        let ta = self.analog_time(t);
+        let e = LogicEdge::new(ta, level);
         if timer & 1 == 0 {
+            if level && self.tz_sync && ta - self.tmr1_rise < crate::tzfm::SYNC_WINDOW {
+                self.left.tz.sync_queue.push_back(ta);
+            }
             self.left.reset.push_back(e);
         } else {
+            if level {
+                self.tmr1_rise = ta;
+            }
             self.right.shared.half().reset.push_back(e);
         }
     }
@@ -1166,6 +1158,7 @@ impl VoiceLink {
 
     /// Queues the thru-zero FM record of a frame started (see [`crate::tzfm`]).
     pub fn queue_tz(&mut self, rec: TzFrame) {
+        self.tz_sync = rec.sync;
         self.tz_records.push_back(rec);
     }
 
