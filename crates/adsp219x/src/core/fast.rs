@@ -128,7 +128,7 @@ pub(super) struct PollSnap {
 /// The bus as seen by fast execution: forwards everything, noting the accesses.
 pub(super) struct Tap<'a, B> {
     bus: &'a mut B,
-    cycle: u64,
+    pub(super) cycle: u64,
     touched: bool,
 }
 

@@ -109,6 +109,19 @@ mod asm {
 
     /// Type 30: `NOP`.
     pub const NOP: u32 = 0;
+
+    /// Type 20: `IF cond RTI`.
+    pub fn rti(cond: u8) -> u32 {
+        0x0A_4000 | u32::from(cond) << 4
+    }
+
+    /// Type 11: `DO pc+off UNTIL term` (the loop's last instruction at pc+off).
+    pub fn do_until(off: u16, term: u8) -> u32 {
+        0x16_0000 | u32::from(off & 0xFFF) << 4 | u32::from(term)
+    }
+
+    pub const FOREVER: u8 = 0xF;
+    pub const GE: u8 = 0x5;
 }
 
 /// `SplitMix64`.
@@ -535,16 +548,11 @@ fn call_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
             a
         };
     // Main program: set-up, then a loop of random statements.
+    // GIE, INE for odd seeds, and the PC stack level interrupt for every other pair.
+    let icntl = 1 << 5 | u16::from(seed % 2 == 1) << 4 | u16::from(seed % 4 >= 2) << 10;
     let setup = [
         asm::imm(names::IMASK, 0xFFF0),
-        asm::imm(
-            names::ICNTL,
-            if seed.is_multiple_of(2) {
-                1 << 5
-            } else {
-                1 << 5 | 1 << 4
-            },
-        ),
+        asm::imm(names::ICNTL, icntl),
         asm::imm(names::IOPG, 2),
         asm::imm(names::AY0, 1),
     ];
@@ -565,6 +573,11 @@ fn call_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
             a += 1;
         }
         image[a] = filler(&mut rng);
+        // Sometimes a conditional RTI first (not taken: one more cycle, then on).
+        if rng.below(2) == 0 {
+            image[a + 1] = asm::rti([asm::EQ, asm::NE, asm::LT][rng.below(3) as usize]);
+            a += 1;
+        }
         image[a + 1] = asm::RTI;
     }
     for k in 0..SUBS {
@@ -717,6 +730,141 @@ fn interpreted_transfers_hand_back_to_compiled_code_exactly() {
     }
     eprintln!("compiled {compiled}, chained {chained}, interrupts {interrupts}");
     assert!(compiled > 0 && chained > 0 && interrupts > 0);
+}
+
+/// The programs of [`call_image`] with PC hooks at random addresses (main loop,
+/// service routines, subroutines) that let their instruction run or skip it, write
+/// registers (`MSTAT` too, switching banks and modes), raise interrupts and store over
+/// code (the same words: the compiled code is discarded): compiled code runs every hook where the interpreter does, leaves
+/// after it when an interrupt can be taken, and hands the instruction to the
+/// interpreter when a hook changed what the code was compiled for.
+#[test]
+fn random_hooks_match_the_interpreter() {
+    let seeds = if cfg!(debug_assertions) { 8 } else { 120 };
+    let mut compiled = 0;
+    let mut calls = 0;
+    for seed in 0..seeds {
+        let image = call_image(seed + 5000);
+        let (mut a, mut b) = (interpreting(&image), translating(&image));
+        let count = [Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0))];
+        let mut rng = Rng(seed ^ 0x400C);
+        for _ in 0..48 {
+            let pc = match rng.below(3) {
+                0 => 4 + rng.below(0x7A),
+                1 => 0x80 + 0x20 * rng.below(12) + rng.below(4),
+                _ => 0x400 + rng.below(0x2A0),
+            } as u32;
+            let key = rng.next();
+            for (c, n) in [(&mut a, &count[0]), (&mut b, &count[1])] {
+                let mut r = Rng(key);
+                let n = Arc::clone(n);
+                c.add_hook(
+                    pc,
+                    Box::new(move |core: &mut Core| {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        let x = r.next();
+                        let v = (x >> 8) as u16;
+                        match x % 16 {
+                            0 | 1 => core.set_reg(names::AR, v),
+                            2 => core.raise_irq(1 << (4 + v % 12)),
+                            3 => core.set_reg(names::MSTAT, v & 0x7F),
+                            4 => {
+                                let a = usize::from(v % 0x700);
+                                let w = core.mem()[a];
+                                core.write_mem(a as u16, w);
+                            }
+                            5 => core.regs_mut().ax0 = v,
+                            6 => core.dag_mut().i[usize::from(v % 8)] = v,
+                            7 => core.set_reg(names::ASTAT, v & 0xFF),
+                            _ => {}
+                        }
+                        if x >> 60 < 5 {
+                            HookAction::Skip
+                        } else {
+                            HookAction::Continue
+                        }
+                    }),
+                );
+            }
+        }
+        compiled += lockstep(&mut a, &mut b, seed, 60, 5);
+        let (ca, cb) = (
+            count[0].load(Ordering::Relaxed),
+            count[1].load(Ordering::Relaxed),
+        );
+        assert_eq!(ca, cb, "seed {seed}: hook calls differ");
+        calls += cb;
+    }
+    eprintln!("compiled instructions: {compiled}, hook calls {calls}");
+    assert!(compiled > 0 && calls > 0);
+}
+
+/// Nested DO loops of every kind: counted (counts 0, 1 and more), endless,
+/// condition-terminated, short ones with their first-pass refill, ending on a jump.
+fn loop_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
+    let mut rng = Rng(seed.wrapping_mul(0x51_7CC1) ^ 0x100F);
+    let mut image = Box::new([0u32; INTERNAL_WORDS]);
+    let mut code: Vec<u32> = vec![
+        asm::imm(names::AY0, 1),
+        asm::imm(names::AR, rng.below(40) as u16),
+    ];
+    let head = code.len();
+    // A body statement (flags for the conditions).
+    let stmt = |rng: &mut Rng| match rng.below(6) {
+        0 => asm::inc_ar(),
+        1 => asm::dec_ar(),
+        2 => asm::NOP,
+        3 => asm::imm(names::AX0, rng.next() as u16),
+        _ => asm::mv(names::AX1, names::AR),
+    };
+    for _ in 0..6 {
+        code.push(asm::imm(names::CNTR, rng.below(3) as u16 + 2));
+        let start = code.len();
+        code.push(0);
+        code.push(stmt(&mut rng));
+        // The inner loop: counted, condition-terminated or (rarely) endless.
+        let len = 1 + rng.below(4) as u16;
+        let term = match rng.below(8) {
+            0 => asm::GE,
+            1 => asm::EQ,
+            2 if seed % 3 == 0 => asm::FOREVER,
+            _ => asm::NOT_CE,
+        };
+        code.push(asm::imm(
+            names::CNTR,
+            [0, 1, 2, 3, 7][rng.below(5) as usize],
+        ));
+        code.push(asm::do_until(len, term));
+        for _ in 0..len {
+            code.push(stmt(&mut rng));
+        }
+        if rng.below(3) == 0 {
+            // The outer loop ends on a conditional jump.
+            code.push(asm::jump(1, asm::EQ));
+        } else {
+            code.push(stmt(&mut rng));
+        }
+        let end = code.len() - 1;
+        code[start] = asm::do_until(u16::try_from(end - start).expect("short"), asm::NOT_CE);
+    }
+    let end = code.len();
+    code.push(asm::jump(rel(head, end), asm::TRUE));
+    image[..code.len()].copy_from_slice(&code);
+    image
+}
+
+/// [`loop_image`]: the loop-end test in compiled code matches the interpreter's.
+#[test]
+fn do_loops_match_the_interpreter() {
+    let seeds = if cfg!(debug_assertions) { 10 } else { 150 };
+    let mut compiled = 0;
+    for seed in 0..seeds {
+        let image = loop_image(seed);
+        let (mut a, mut b) = (interpreting(&image), translating(&image));
+        compiled += lockstep(&mut a, &mut b, seed, 80, 4);
+    }
+    eprintln!("compiled instructions: {compiled}");
+    assert!(compiled > 0, "no compiled code ran");
 }
 
 /// The DSP firmware on a bus of random answers and interrupts: compiled code ends every

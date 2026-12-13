@@ -370,6 +370,10 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
     let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
     let discarded = c.jit.stats.invalidated;
     let instr = c.instr_at(pc as usize);
+    // As `fast_step` before the hook (compiled code has counted the instruction).
+    let now = c.cycle;
+    c.acc_n = 0;
+    tap.cycle = now;
     let run = c.hooked(pc, instr);
     let fine = c.ds_left == 0
         && c.bubbles == 0
@@ -386,8 +390,11 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
         let leave = c.irptl != 0 && c.irq_candidate().is_some();
         return u32::from(matches!(run, Instr::Nop)) * HOOK_SKIP | u32::from(leave) * HOOK_LEAVE;
     }
-    // Compiled hook nodes are never in delay slots.
-    let now = c.cycle;
+    // Compiled hook nodes are never in delay slots. Compiled code has counted the
+    // two-word stall too.
+    if instr.words() == 2 {
+        c.stats.two_cycle_stalls -= 1;
+    }
     let code = match c.fast_finish(tap, now, &mut ctx.lim, pc, run, false, instr.words()) {
         Some(FastExit::Idle) => 2,
         Some(_) => 3,
