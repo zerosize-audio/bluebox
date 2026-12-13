@@ -3,14 +3,15 @@
 //! return path to the codec.
 
 use crate::cv::{CvPin, CvPins};
-use crate::dco::{ConverterEvent, ConverterParams, Moments, WaveConverter};
+use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
 use crate::filter::{Control, Filter, FilterParams};
 use crate::output::{OutputParams, OutputStage};
 use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
 use crate::precision::Precision;
 use crate::rng::Rng;
-use crate::signal::VoiceInputs;
+use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
+use crate::tzfm::{Drive as TzDrive, Modulator, Tzfm, TzfmConfig, TzfmInputs};
 use crate::vca::{Vca, VcaParams};
 
 /// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
@@ -314,6 +315,9 @@ pub struct Probes {
     pub adc1: Vec<f64>,
     /// Control pins (balance, frequency, resonance, gain) as the chip saw them, V.
     pub cv: Vec<[f64; 4]>,
+    /// Converter A's sloped waveform averaged over each sample, as `2·s − 1` (the
+    /// filter-FM and cross-voice TZFM modulator).
+    pub slope_a: Vec<f64>,
 }
 
 impl Probes {
@@ -328,6 +332,7 @@ impl Probes {
         self.iv_out.clear();
         self.adc1.clear();
         self.cv.clear();
+        self.slope_a.clear();
     }
 
     /// Appends `other`'s samples to `self`.
@@ -342,6 +347,7 @@ impl Probes {
         self.iv_out.extend_from_slice(&other.iv_out);
         self.adc1.extend_from_slice(&other.adc1);
         self.cv.extend_from_slice(&other.cv);
+        self.slope_a.extend_from_slice(&other.slope_a);
     }
 }
 
@@ -378,6 +384,95 @@ pub struct Voice {
     noise_vcf: Vec<f64>,
     /// Converter-side results of a block for the filter-side pass.
     stage: Vec<Staged>,
+    /// Thru-zero FM add-on on converter A.
+    tz: Option<Box<Tzfm>>,
+    /// Converter A's normalised slope over the last sample (cross-voice modulator).
+    last_mod: f64,
+    /// Converter A's waveshaper (for the add-on).
+    shaper_a: Shaper,
+}
+
+/// Per-block state of the converter pass.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cursor {
+    /// Next reset, range, pole and sync edge.
+    ri: usize,
+    gi: usize,
+    fi: usize,
+    si: usize,
+    noise: bool,
+    pin15_noise: bool,
+    vcf_per_sample: usize,
+}
+
+fn tz_len_ok(tz: &TzfmInputs<'_>, n: usize) -> bool {
+    let ok = |s: &Signal<'_>| match s {
+        Signal::Const(_) => true,
+        Signal::Samples(v) => v.len() >= n,
+    };
+    ok(&tz.depth)
+        && tz.f0.as_ref().is_none_or(ok)
+        && match &tz.modulator {
+            Modulator::Samples(s) => ok(s),
+            Modulator::OtherVoice => true,
+        }
+}
+
+/// Processes `n` samples of two voices in lock-step, so that either may take the
+/// other's converter output as its TZFM modulator ([`Modulator::OtherVoice`]): osc 2
+/// modulating osc 1 and vice versa. A voice modulated by the other sees the other's
+/// sample `i` when only one direction is used (the modulator is then evaluated first);
+/// with both directions the second voice sees the first's sample `i − 1`. Each voice's
+/// output is the same as from [`Voice::process_tzfm`] given the same modulator
+/// samples.
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+pub fn process_pair(
+    voices: &mut [Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: &mut [VoiceOutput; 2],
+    probes: Option<&mut [Probes; 2]>,
+) {
+    for t in tz.iter().flatten() {
+        assert!(tz_len_ok(t, n), "TZFM streams shorter than the block");
+    }
+    let cross = tz.map(|t| t.is_some_and(|t| t.modulator == Modulator::OtherVoice));
+    // Order: a voice that takes the other's output runs second.
+    let order = if cross[0] && !cross[1] {
+        [1, 0]
+    } else {
+        [0, 1]
+    };
+    let [mut pl, mut pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+    let [vl, vr] = voices;
+    let [ol, or] = outs;
+    let mut cur = [
+        vl.begin_block(n, inputs[0], ol, pl.as_deref_mut()),
+        vr.begin_block(n, inputs[1], or, pr.as_deref_mut()),
+    ];
+    let mut last = [vl.last_mod, vr.last_mod];
+    for i in 0..n {
+        for &k in &order {
+            let other = last[1 - k];
+            let tzk = tz[k].map(|t| {
+                let m = match t.modulator {
+                    Modulator::Samples(s) => s.at(i),
+                    Modulator::OtherVoice => other,
+                };
+                (t, m)
+            });
+            let v = if k == 0 { &mut *vl } else { &mut *vr };
+            last[k] = v.converter_sample(i, inputs[k], &mut cur[k], tzk);
+        }
+    }
+    vl.last_mod = last[0];
+    vr.last_mod = last[1];
+    vl.finish_block(n, inputs[0], &cur[0], ol, pl);
+    vr.finish_block(n, inputs[1], &cur[1], or, pr);
 }
 
 /// One sample's converter-side results.
@@ -388,6 +483,8 @@ struct Staged {
     four_pole: bool,
     ct: f64,
     mix: f64,
+    /// Converter A's normalised slope.
+    slope: f64,
     /// Filter-output pin voltage (filled by the filter pass).
     vcf: f64,
 }
@@ -422,8 +519,9 @@ impl Voice {
         let noise_seed = params.noise.then_some(params.seed);
         let mut pins = comp.pins.clone();
         pins.set_temperature(t_chip);
+        let converter_a = comp.converter_a;
         let mut v = Self {
-            conv_a: WaveConverter::new(comp.converter_a, t_ambient),
+            conv_a: WaveConverter::new(converter_a, t_ambient),
             band_limit: MixBandLimit::new(comp.mixer.bandwidth_hz, fs),
             filter: Filter::new(comp.filter, fs, t_chip, t_ambient, params.noise),
             vca: Vca::new(comp.vca, fs, t_chip, params.noise),
@@ -448,6 +546,9 @@ impl Voice {
             noise_dco: Vec::new(),
             noise_vcf: Vec::new(),
             stage: Vec::new(),
+            tz: None,
+            last_mod: 0.0,
+            shaper_a: Shaper::new(&converter_a),
         };
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
@@ -569,7 +670,6 @@ impl Voice {
     /// # Panics
     ///
     /// Panics if a sample stream in `inputs` is shorter than `n`.
-    #[allow(clippy::too_many_lines)] // one fused per-sample loop over all blocks
     pub fn process(
         &mut self,
         n: usize,
@@ -577,12 +677,67 @@ impl Voice {
         out: &mut VoiceOutput,
         mut probes: Option<&mut Probes>,
     ) {
+        let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
+        for i in 0..n {
+            self.converter_sample(i, inputs, &mut cur, None);
+        }
+        self.finish_block(n, inputs, &cur, out, probes);
+    }
+
+    /// Processes `n` samples with the thru-zero FM add-on (see [`crate::tzfm`]); the
+    /// modulator must be a sample stream (cross-voice modulation runs through
+    /// [`process_pair`]). Without a configured add-on, or at depth 0, the output is
+    /// bit-identical to [`Voice::process`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a stream is shorter than `n` or the modulator is
+    /// [`Modulator::OtherVoice`].
+    pub fn process_tzfm(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        tz: &TzfmInputs<'_>,
+        out: &mut VoiceOutput,
+        mut probes: Option<&mut Probes>,
+    ) {
+        let Modulator::Samples(ms) = tz.modulator else {
+            panic!("cross-voice modulation needs process_pair");
+        };
+        assert!(tz_len_ok(tz, n), "TZFM streams shorter than the block");
+        let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
+        for i in 0..n {
+            self.converter_sample(i, inputs, &mut cur, Some((tz, ms.at(i))));
+        }
+        self.finish_block(n, inputs, &cur, out, probes);
+    }
+
+    /// Enables (or with `None` removes) the thru-zero FM add-on on converter A.
+    pub fn set_tzfm(&mut self, cfg: Option<TzfmConfig>) {
+        self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
+    }
+
+    /// The thru-zero FM add-on, if configured.
+    #[must_use]
+    pub fn tzfm(&self) -> Option<&Tzfm> {
+        self.tz.as_deref()
+    }
+
+    /// Start of a block: clears the outputs, advances the chip temperature and draws the
+    /// block's noise.
+    fn begin_block(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        out: &mut VoiceOutput,
+        probes: Option<&mut Probes>,
+    ) -> Cursor {
         assert!(inputs.len_ok(n), "input streams shorter than the block");
         out.adc1.clear();
         out.iv_out.clear();
         out.adc1.reserve(n);
         out.iv_out.reserve(n);
-        if let Some(p) = probes.as_deref_mut() {
+        if let Some(p) = probes {
             p.clear();
         }
         self.update_thermal(n);
@@ -604,111 +759,214 @@ impl Voice {
                 *z = rng_vcf.gaussian_in(zig);
             }
         });
-        let h = self.h;
-        let cv = &inputs.cv;
-        let (mut ri, mut gi, mut fi) = (0, 0, 0);
-        let b = &self.comp.converter_b;
-        let mx = self.comp.mixer;
         // Converter, mixer and the filter's control laws for the whole block first:
         // none of them depends on the signal path that follows, their dependency chains
         // are independent of each other (so the core overlaps them), and two short loops
         // keep each chain visible to the out-of-order window.
         self.stage.clear();
-        for i in 0..n {
-            let t0 = (self.sample + i as u64) as f64 * h;
-            let t1 = t0 + h;
-            // Converter events inside this sample, merged in time order.
-            self.events.clear();
-            loop {
-                let r = inputs.reset.get(ri).filter(|e| e.time < t1);
-                let g = inputs.range.get(gi).filter(|e| e.time < t1);
-                let (e, ev) = match (r, g) {
-                    (Some(r), Some(g)) if g.time < r.time => {
-                        gi += 1;
-                        (g, ConverterEvent::Range(g.high))
-                    }
-                    (Some(r), _) => {
-                        ri += 1;
-                        (r, ConverterEvent::Timer(r.high))
-                    }
-                    (None, Some(g)) => {
-                        gi += 1;
-                        (g, ConverterEvent::Range(g.high))
-                    }
-                    (None, None) => break,
-                };
-                debug_assert!(e.time >= t0 - h, "edge before the block start");
-                self.events.push(((e.time - t0).max(0.0), ev));
-            }
-            while let Some(e) = inputs.four_pole.get(fi).filter(|e| e.time < t0 + 0.5 * h) {
-                self.four_pole = e.high;
-                fi += 1;
-            }
-            let v_ws_a = cv.wave_shape_a.at(i);
-            let v_pw_a = cv.pulse_width_a.at(i);
-            let v_pw_b = cv.pulse_width_b.at(i);
-            let v_wsel = cv.wave_select.at(i);
-            let v_bal = cv.balance.at(i);
-
-            // Converter A over the sample, converter B with its CT pin grounded.
-            let ma: Moments = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
-            if noise {
-                self.conv_a.add_shot_noise(h, self.noise_dco[i]);
-            }
-            let s_b = b.shaper(0.0);
-            let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
-            let (ea, eb) = self.select(v_wsel);
-            let ga = logistic((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
-            let gb = 1.0 - ga;
-            let dc =
-                mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
-            let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
-            let ka = ga * ea;
-            let kp = ga * mx.pulse_gain[0];
-            let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
-            let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-            let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-            // Quadratic B-spline kernel over this sample and the two before it, centred
-            // on the middle of the previous sample. With u = (t − t₀)/h in this sample,
-            // its weight here is (1 − u)²/2, in the next output's (1 + 2u − 2u²)/2 and
-            // in the one after u²/2 (all over h), so each output sums three samples'
-            // moments. Against the triangular kernel (centred on this sample's start)
-            // the output is h/2 later: 1.3 µs at 384 kHz.
-            let hb1 = h * b1;
-            let hhb0 = h * h * b0;
-            let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
-            let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
-            let norm = 0.5 / (h * h * h);
-            let mix = (self.kernel_next + here) * norm;
-            self.kernel_next = self.kernel_after + next;
-            self.kernel_after = b2;
-            let i_n15 = if pin15_noise {
-                self.sigma_pin15 * self.noise_vcf[i * vcf_per_sample]
-            } else {
-                0.0
-            };
-            let v15 = self
-                .filter
-                .pin15(self.band_limit.step(mix), inputs.dac2.at(i), i_n15);
-            let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
-            let control = self.filter.control(
-                cv.frequency.at(i),
-                cv.resonance.at(i),
-                cv.filter_mod.at(i),
-                fm,
-            );
-            self.stage.push(Staged {
-                v15,
-                control,
-                four_pole: self.four_pole,
-                ct: self.conv_a.ct_voltage(),
-                mix,
-                vcf: 0.0,
-            });
+        Cursor {
+            noise,
+            pin15_noise,
+            vcf_per_sample,
+            ..Cursor::default()
         }
+    }
+
+    /// The converter, mixer and filter-control part of sample `i`; returns converter A's
+    /// normalised sloped waveform over the sample (the cross-voice modulator).
+    // One call site per loop; inlining keeps the per-sample state in registers.
+    #[inline(always)]
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    fn converter_sample(
+        &mut self,
+        i: usize,
+        inputs: &VoiceInputs<'_>,
+        cur: &mut Cursor,
+        tz: Option<(&TzfmInputs<'_>, f64)>,
+    ) -> f64 {
+        let h = self.h;
+        let cv = &inputs.cv;
+        let mx = self.comp.mixer;
+        let noise = cur.noise;
+        let t0 = (self.sample + i as u64) as f64 * h;
+        let t1 = t0 + h;
+        // Converter events inside this sample, merged in time order.
+        self.events.clear();
+        loop {
+            let r = inputs.reset.get(cur.ri).filter(|e| e.time < t1);
+            let g = inputs.range.get(cur.gi).filter(|e| e.time < t1);
+            let (e, ev) = match (r, g) {
+                (Some(r), Some(g)) if g.time < r.time => {
+                    cur.gi += 1;
+                    (g, ConverterEvent::Range(g.high))
+                }
+                (Some(r), _) => {
+                    cur.ri += 1;
+                    (r, ConverterEvent::Timer(r.high))
+                }
+                (None, Some(g)) => {
+                    cur.gi += 1;
+                    (g, ConverterEvent::Range(g.high))
+                }
+                (None, None) => break,
+            };
+            debug_assert!(e.time >= t0 - h, "edge before the block start");
+            self.events.push(((e.time - t0).max(0.0), ev));
+        }
+        while let Some(e) = inputs
+            .four_pole
+            .get(cur.fi)
+            .filter(|e| e.time < t0 + 0.5 * h)
+        {
+            self.four_pole = e.high;
+            cur.fi += 1;
+        }
+        let v_ws_a = cv.wave_shape_a.at(i);
+        let v_pw_a = cv.pulse_width_a.at(i);
+        let v_pw_b = cv.pulse_width_b.at(i);
+        let v_wsel = cv.wave_select.at(i);
+        let v_bal = cv.balance.at(i);
+
+        // Converter A over the sample, converter B with its CT pin grounded.
+        let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
+        let mut ma: Moments = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
+        if noise {
+            self.conv_a.add_shot_noise(h, self.noise_dco[i]);
+        }
+        let mut ct = self.conv_a.ct_voltage();
+        if let Some((tzi, m)) = tz
+            && let Some(mt) = self.tz_sample(i, t0, inputs, tzi, m, cur, v_ref, resetting)
+        {
+            ma = mt;
+            ct = self.tz.as_deref().map_or(ct, Tzfm::v_eq);
+        }
+        let b = &self.comp.converter_b;
+        let s_b = b.shaper(0.0);
+        let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
+        let (ea, eb) = self.select(v_wsel);
+        let ga = logistic((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
+        let gb = 1.0 - ga;
+        let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
+        let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
+        let ka = ga * ea;
+        let kp = ga * mx.pulse_gain[0];
+        let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
+        let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
+        let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
+        // Quadratic B-spline kernel over this sample and the two before it, centred
+        // on the middle of the previous sample. With u = (t − t₀)/h in this sample,
+        // its weight here is (1 − u)²/2, in the next output's (1 + 2u − 2u²)/2 and
+        // in the one after u²/2 (all over h), so each output sums three samples'
+        // moments. Against the triangular kernel (centred on this sample's start)
+        // the output is h/2 later: 1.3 µs at 384 kHz.
+        let hb1 = h * b1;
+        let hhb0 = h * h * b0;
+        let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
+        let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
+        let norm = 0.5 / (h * h * h);
+        let mix = (self.kernel_next + here) * norm;
+        self.kernel_next = self.kernel_after + next;
+        self.kernel_after = b2;
+        let i_n15 = if cur.pin15_noise {
+            self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
+        } else {
+            0.0
+        };
+        let v15 = self
+            .filter
+            .pin15(self.band_limit.step(mix), inputs.dac2.at(i), i_n15);
+        let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
+        let control = self.filter.control(
+            cv.frequency.at(i),
+            cv.resonance.at(i),
+            cv.filter_mod.at(i),
+            fm,
+        );
+        self.stage.push(Staged {
+            v15,
+            control,
+            four_pole: self.four_pole,
+            ct,
+            mix,
+            slope: fm,
+            vcf: 0.0,
+        });
+        fm
+    }
+
+    /// The add-on's part of sample `i`: its moments when engaged.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tz_sample(
+        &mut self,
+        i: usize,
+        t0: f64,
+        inputs: &VoiceInputs<'_>,
+        tzi: &TzfmInputs<'_>,
+        m: f64,
+        cur: &mut Cursor,
+        v_ref: f64,
+        resetting: bool,
+    ) -> Option<Moments> {
+        let h = self.h;
+        let t1 = t0 + h;
+        let core = self.tz.as_deref_mut()?;
+        let mut rises = [0.0f64; 4];
+        let mut nr = 0;
+        for &(tau, ev) in &self.events {
+            if ev == ConverterEvent::Timer(true) && nr < rises.len() {
+                rises[nr] = tau;
+                nr += 1;
+            }
+        }
+        let mut syncs = [0.0f64; 4];
+        let mut ns = 0;
+        while let Some(&ts) = tzi.sync.get(cur.si).filter(|&&ts| ts < t1) {
+            if ns < syncs.len() {
+                syncs[ns] = (ts - t0).max(0.0);
+                ns += 1;
+            }
+            cur.si += 1;
+        }
+        let pa = self.conv_a.params();
+        let drive = TzDrive {
+            i0: self.conv_a.charge_current(),
+            i_os: pa.i_offset,
+            v_a: pa.mirror_va,
+            c_t: pa.ct + pa.c_stray,
+            v_ref,
+            resetting,
+            v_pw: inputs.cv.pulse_width_a.at(i) + pa.pw_offset,
+        };
+        let depth = tzi.depth.at(i);
+        core.step(
+            t0,
+            h,
+            &drive,
+            &self.shaper_a,
+            &rises[..nr],
+            &syncs[..ns],
+            depth,
+            depth * m,
+            tzi.f0.map(|f| f.at(i)),
+        )
+    }
+
+    /// End of a block: filter, VCA and return path over the staged samples.
+    fn finish_block(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        cur: &Cursor,
+        out: &mut VoiceOutput,
+        mut probes: Option<&mut Probes>,
+    ) {
+        let cv = &inputs.cv;
+        let noise = cur.noise;
+        let vcf_per_sample = cur.vcf_per_sample;
         // Filter for the block (its Newton chain is the long one), then VCA and return
         // path, whose short chains then run at throughput.
-        let first_z = usize::from(pin15_noise);
+        let first_z = usize::from(cur.pin15_noise);
         for (i, st) in self.stage.iter_mut().enumerate() {
             let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
             let z = if noise {
@@ -738,6 +996,7 @@ impl Voice {
             if let Some(p) = probes.as_deref_mut() {
                 p.ct.push(st.ct);
                 p.mix.push(st.mix);
+                p.slope_a.push(st.slope);
                 p.pin15.push(st.v15);
                 p.vcf_out.push(st.vcf);
                 p.vca_out.push(vo.left);
@@ -757,8 +1016,8 @@ impl Voice {
             self.last_cv = CvPin::ALL.map(|p| cv.pin(p).at(last));
         }
         // Edges past the block end belong to the next block.
-        debug_assert!(ri == inputs.reset.len(), "reset edges beyond the block");
-        debug_assert!(gi == inputs.range.len(), "range edges beyond the block");
+        debug_assert!(cur.ri == inputs.reset.len(), "reset edges beyond the block");
+        debug_assert!(cur.gi == inputs.range.len(), "range edges beyond the block");
         self.sample += n as u64;
     }
 

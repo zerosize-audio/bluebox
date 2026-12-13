@@ -1,0 +1,820 @@
+//! Thru-zero linear FM (TZFM) for converter A: an enhancement over the hardware.
+//!
+//! The instrument's analog oscillator is a timer-reset ramp: the DSP timer discharges the
+//! timing capacitor once per period, so the frequency cannot go through zero. This
+//! module adds what a thru-zero add-on board on converter A would do, plus an ideal
+//! reference, both feeding the chip's own waveshaper (saw/triangle from the CT
+//! voltage), pulse comparator, mixer, filter, VCA and return path unchanged:
+//!
+//! ```text
+//! f(t) = f₀ · (1 + k · x(t)),   x = depth · m,   m ∈ [−1, 1],   k = 4 (DEPTH_LAW)
+//! ```
+//!
+//! so full depth swings the frequency by ±4·f₀ (−3 f₀ … +5 f₀). `f₀` is the frequency
+//! the firmware sets with the reset timer: measured from the period between rising
+//! timer edges, or given explicitly by the board (which knows the timer's period
+//! register). Depth 0 bypasses the add-on: the voice output is then bit-identical to the
+//! voice without it.
+//!
+//! # Circuit core ([`TzCore::Circuit`], the default)
+//!
+//! A classic thru-zero triangle core (integrator + window comparator + direction
+//! flip-flop) whose triangle is turned back into the ramp the chip's shaper expects:
+//!
+//! ```text
+//!            WS_A ─► chip V/I ─► mirror ─► CT pin ◄── U1 forcing buffer (holds CT = V_eq)
+//!                                          │ I_M sensed in U1's output (R_s, diff amp U2)
+//!                ┌─────────────── 1:1 ─────┴────── 4:1 ───────┐
+//!                ▼                                            ▼ I_ABC = 4·I_M
+//!   period integrator (ping-pong C_R,                OTA (LM13700 half, linearising
+//!   switched at each rising timer edge)               diodes) ◄── x = depth·m (V/I, R_in)
+//!        │ S&H: Q_T = ∫_T I_M dt                              │ I_FM = 4·I_M·x
+//!        ▼                                                    ▼
+//!   V_hi = Q_T / (2 C_R) ──────┐               I_core = I_M + I_FM  (bipolar)
+//!                              │                              │
+//!                              │            D-controlled polarity switch (CD4053 + inverter)
+//!                              │                              ▼
+//!                              │        op-amp integrator on C_Z:  dv/dt = D·I_core / C_Z
+//!                              ▼                              │
+//!                window comparator {lo = 0, hi = V_hi} ──► toggle flip-flop D
+//!                              │                              │
+//!                              └── reconstruction: V_eq = V_hi + D·(v − V_hi) ──► U1
+//! ```
+//!
+//! The flip-flop toggles whenever the integrator voltage `v` leaves the window
+//! `[lo, hi]`; the toggle reverses the capacitor current, so `v` reflects off the window
+//! instead of being reset, whichever the sign of `I_core`. `D` is the half of the cycle
+//! the true phase φ is in (`D = +1` for φ < ½), so `(v, D)` encodes φ uniquely:
+//! `φ = v/(2V_hi)` for `D = +1`, `1 − v/(2V_hi)` for `D = −1`. The reconstruction stage
+//! (an analog switch selecting a buffer or an inverter around `V_hi`, summed with
+//! `V_hi`) forms `V_eq = V_hi + D(v − V_hi) = 2V_hi·φ`, the ramp the original converter
+//! would produce: it rises from 0 to `2V_hi` for positive frequency, wraps from `2V_hi`
+//! to 0 at the bottom reflection with `D = −1` (the saw's reset), and for negative
+//! frequency runs downwards and wraps from 0 to `2V_hi` (the time-reverse). The top
+//! reflection is continuous in `V_eq`. Between toggles
+//!
+//! ```text
+//! dV_eq/dt = I_core / C_Z = (1 + F(x)) · (α + β·V_eq) / C_Z,   α = I₀ + I_os,  β = I₀/V_A
+//! ```
+//!
+//! whatever `D` is, where `I₀(1 + V_eq/V_A) + I_os` is the chip mirror's output at the CT
+//! pin voltage (Early effect and offset current of [`crate::dco`]), and every toggle maps
+//! `V_eq → 2V_hi − V_eq`.
+//!
+//! The period integrator takes the same sensed current over the last timer period, so its
+//! steady-state output is the charge the core needs per cycle: with the Early effect
+//! `V_hi = α·T/(2C_R) · exprel(βT/C_R)`, and the core's cycle at `x = 0` is exactly
+//! `T·C_Z/C_R`. The waveform therefore spans the voltage the firmware set with `WS_A`
+//! (the chip's ramp reaches `I₀T/C_T` raised by its Early effect), so the shaper still
+//! gives saw below 2.5 V and triangle up to 5 V.
+//!
+//! Every part and its non-ideality (all drawn per unit from the voice seed's own
+//! `tzfm.components` stream; [`TzfmParams::ideal`] removes them):
+//!
+//! * OTA with linearising diodes: `I_FM = I_ABC/x_max · tanh((1+ε_g)·atanh(x_max·x) + ε_o)`
+//!   (ideal: `I_ABC·x`); `x_max` = 0.8 is the diode drive at full scale, ε_g the
+//!   linearisation residue (diode/pair mismatch), ε_o the residual input offset after
+//!   trimming; the 4:1 mirror for `I_ABC` has a ratio error.
+//! * Matched timing capacitors: `C_Z/C_R` sets the pitch accuracy (0.1 % pair).
+//! * Window comparator offsets `lo = ε_lo`, `hi = V_hi + ε_hi`: they change the span and
+//!   leave a step of `2ε_hi` in `V_eq` at the top reflection (the reconstruction is
+//!   centred on `V_hi`, the comparator on `V_hi + ε_hi`).
+//! * The chip mirror's Early effect and offset current enter through the sensed current.
+//!
+//! ASSUMPTION: the op-amp integrator, the forcing buffer and the polarity switch are
+//! ideal (integrator offset and the switch's charge injection are trimmed or negligible
+//! against the comparator offsets); the comparators and the flip-flop have no delay (a
+//! 5 ns comparator would overshoot by < 0.1 mV and shift the pitch by < 2e-5 at 1 kHz);
+//! the period integrator and the threshold divider are modelled by their steady-state
+//! output (a one-period lag of `V_hi` after a pitch change is not modelled; with an
+//! explicit `f₀` the board's own value is used). The reference ramp (C_T and the reset
+//! transistor of [`crate::dco`]) keeps running from a replica of the mirror current, so
+//! the bypass at depth 0 and the hand-over in both directions are seamless.
+//!
+//! # Ideal core ([`TzCore::Ideal`])
+//!
+//! A pure phase oscillator: `dφ/dt = f₀(1 + k·x)`, `φ` wrapping in `[0, 1)` in both
+//! directions, `V_eq = φ·V_pk` with `V_pk = α·T/C_T` (a linear ramp at the mirror's
+//! zero-volt current). With [`TzfmParams::ideal`] the circuit core reduces to exactly
+//! this.
+//!
+//! # Through zero, sync, range
+//!
+//! * Negative instantaneous frequency runs the phase backwards: the output is the
+//!   time-reverse of the positive-frequency waveform (saw falls and wraps upwards,
+//!   pulse edges swap order, the triangle is symmetric). Zero frequency holds the phase.
+//! * Hard sync (`TzfmInputs::sync`) resets the phase to 0 (mod 1): the circuit
+//!   discharges `C_Z` with `D = +1`. With negative frequency the core reflects off the
+//!   bottom at once, so the waveform restarts from the top of its span (φ = 1) and runs
+//!   down; with positive frequency it restarts from 0. Both are the waveform's period
+//!   boundary approached from the side the phase is moving.
+//! * Range switching changes the mirror current `I₀`; the threshold and the core current
+//!   both follow it, so the pitch is unchanged and only the span changes with `WS_A`.
+//!
+//! # Hand-over
+//!
+//! The add-on engages at the start of the first sample with non-zero depth once `f₀` is
+//! known and the reference ramp is not in a reset; the core starts at the reference
+//! ramp's voltage (phase-continuous). When depth returns to 0 the core keeps running at
+//! `f₀` and is synced by the next rising timer edge, the moment the reference ramp
+//! resets too; the voice returns to the reference ramp from the next sample.
+//!
+//! # Numerics
+//!
+//! The modulator is presented once per sample (`x[i]`, at the voice rate, latency one
+//! sample): the core's frequency (current) is linear in time between `x[i−1]` at the
+//! sample start and `x[i]` at its end, so the phase is quadratic within a sample. Every
+//! event — window reflections, wraps, sync, zero frequency, the shaper's corners and the
+//! pulse comparator's crossings — is located in closed form (quadratic roots; with the
+//! Early effect `V_eq` is the exponential of a quadratic phase, inverted with `ln_1p`),
+//! and the per-sample moments `∫w, ∫t·w, ∫t²·w` of the exact piecewise waveform go to
+//! the voice's quadratic B-spline kernel like the converter's. The band-limiting of every
+//! discontinuity (steps and kinks, at any sub-sample time, in either direction) comes
+//! from that projection; no separate BLEP is needed (alias ≤ −105 dBc, see the tests).
+
+use crate::dco::{GAUSS5, Moments, Shaper, cube_span};
+use crate::physics::exprel;
+use crate::rng::Rng;
+use crate::signal::Signal;
+use crate::tolerance::{Draw, Tolerances};
+
+/// Deviation per unit `depth·m`: full depth swings the frequency by ±4·f₀.
+pub const DEPTH_LAW: f64 = 4.0;
+
+/// Which oscillator core runs while TZFM is engaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TzCore {
+    /// Component-level thru-zero triangle core with ramp reconstruction (the default).
+    #[default]
+    Circuit,
+    /// Pure phase oscillator with the same waveform outputs.
+    Ideal,
+    /// Uncorrected reference: phase accumulated with the frequency held per sample and
+    /// the waveform point-sampled at the sample end (no events, no band-limiting). For
+    /// comparisons only.
+    Naive,
+}
+
+/// Drawn parameters of the thru-zero add-on (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TzfmParams {
+    /// Deviation per unit `depth·m` (nominally [`DEPTH_LAW`]).
+    pub k: f64,
+    /// Relative error of the 4:1 `I_ABC` mirror.
+    pub mirror_k: f64,
+    /// Linearising-diode drive at full scale (fraction of the diode bias).
+    pub x_max: f64,
+    /// Linearisation residue ε_g (gain of the tanh argument minus one).
+    pub ota_gain: f64,
+    /// Residual input offset ε_o of the OTA after trimming (tanh argument).
+    pub ota_offset: f64,
+    /// `C_Z / C_R` (core over period-integrator capacitor).
+    pub c_ratio: f64,
+    /// Lower window-comparator offset, V.
+    pub thr_lo: f64,
+    /// Upper window-comparator offset, V.
+    pub thr_hi: f64,
+    /// The core current follows the chip mirror's Early effect (as the sensed current
+    /// does); `false` makes the core ramp linear.
+    pub early: bool,
+}
+
+impl TzfmParams {
+    /// Every part at its ideal value: the circuit core then equals the ideal core.
+    #[must_use]
+    pub const fn ideal() -> Self {
+        Self {
+            k: DEPTH_LAW,
+            mirror_k: 0.0,
+            x_max: 0.8,
+            ota_gain: 0.0,
+            ota_offset: 0.0,
+            c_ratio: 1.0,
+            thr_lo: 0.0,
+            thr_hi: 0.0,
+            early: false,
+        }
+    }
+
+    /// Draws a unit from `seed`'s own `tzfm.components` stream (the voice's other parts
+    /// are not disturbed).
+    #[must_use]
+    pub fn draw(seed: u64, tol: Tolerances) -> Self {
+        let mut d = Draw::new(Rng::stream(seed, "tzfm.components"), tol);
+        Self {
+            k: DEPTH_LAW,
+            // ASSUMPTION: matched-transistor 4:1 mirror, ±0.5 % typ / ±2 % max.
+            mirror_k: d.signed_typ(0.005, 0.02),
+            x_max: 0.8,
+            // ASSUMPTION: LM13700 diode/pair mismatch leaves ±0.5 % typ (±2 % max) of
+            // the tanh argument; the input offset is trimmed to ±10 µV typ (±50 µV max)
+            // over 2V_T.
+            ota_gain: d.signed_typ(0.005, 0.02),
+            ota_offset: d.signed_typ(10e-6, 50e-6) / 0.0517,
+            // ASSUMPTION: C0G/polystyrene pair matched to 0.1 %.
+            c_ratio: d.passive(1.0, 0.001),
+            // ASSUMPTION: precision comparators, ±0.5 mV typ / ±2 mV max.
+            thr_lo: d.signed_typ(0.5e-3, 2e-3),
+            thr_hi: d.signed_typ(0.5e-3, 2e-3),
+            early: true,
+        }
+    }
+
+    fn is_ideal_ota(&self) -> bool {
+        self.mirror_k == 0.0 && self.ota_gain == 0.0 && self.ota_offset == 0.0
+    }
+
+    /// Relative FM current `F(x) = I_FM / I_M` for drive `x = depth·m`.
+    #[must_use]
+    pub fn fm_gain(&self, x: f64) -> f64 {
+        if self.is_ideal_ota() {
+            return self.k * x;
+        }
+        let k = self.k * (1.0 + self.mirror_k);
+        // The diodes starve beyond ±1: the pair's output saturates at ±I_ABC.
+        let u = (self.x_max * x).clamp(-1.0 + 1e-12, 1.0 - 1e-12);
+        k / self.x_max
+            * (1.0 + self.ota_gain)
+                .mul_add(u.atanh(), self.ota_offset)
+                .tanh()
+    }
+}
+
+impl Default for TzfmParams {
+    fn default() -> Self {
+        Self::ideal()
+    }
+}
+
+/// TZFM configuration of one voice.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TzfmConfig {
+    /// Core used while engaged.
+    pub core: TzCore,
+    /// Add-on parts (used by the circuit core).
+    pub params: TzfmParams,
+}
+
+/// Where the modulator comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Modulator<'a> {
+    /// A sequence at the voice rate (e.g. digital oscillator 3/4, upsampled by the
+    /// board), nominally in `[−1, 1]`.
+    Samples(Signal<'a>),
+    /// The other voice's converter output (`2·slope − 1`, the normalised sloped
+    /// waveform), sample by sample; needs [`crate::voice::process_pair`].
+    OtherVoice,
+}
+
+impl Default for Modulator<'_> {
+    fn default() -> Self {
+        Self::Samples(Signal::Const(0.0))
+    }
+}
+
+/// Per-block TZFM inputs of one voice.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TzfmInputs<'a> {
+    /// Depth per sample (0 = bypass; nominally `[0, 1]`, negative inverts).
+    pub depth: Signal<'a>,
+    /// Modulator.
+    pub modulator: Modulator<'a>,
+    /// `f₀` per sample, Hz; `None` measures it from the period between rising timer
+    /// edges on the reset input.
+    pub f0: Option<Signal<'a>>,
+    /// Hard-sync times (absolute, s, sorted, inside the block).
+    pub sync: &'a [f64],
+}
+
+/// Converter-side quantities the add-on needs for one sample.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Drive {
+    /// Mirror current at 0 V (with range), A.
+    pub i0: f64,
+    /// Mirror offset current, A.
+    pub i_os: f64,
+    /// Mirror Early voltage, V.
+    pub v_a: f64,
+    /// Timing capacitance of the reference ramp (C_T + stray), F.
+    pub c_t: f64,
+    /// Reference ramp voltage at the sample start, V.
+    pub v_ref: f64,
+    /// Reference ramp in a reset at the sample start.
+    pub resetting: bool,
+    /// Pulse comparator threshold including its offset, V.
+    pub v_pw: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    /// `V_eq` and the flip-flop `D` (±1).
+    Circuit { v: f64, d: f64 },
+    /// Phase in cycles.
+    Phase { phi: f64 },
+}
+
+/// The add-on of one voice.
+#[derive(Debug, Clone)]
+pub struct Tzfm {
+    cfg: TzfmConfig,
+    engaged: bool,
+    pending_off: bool,
+    state: State,
+    /// Rate knot at the end of the previous sample (core units).
+    a_prev: f64,
+    /// Last rising timer edge (absolute), s.
+    last_rise: f64,
+    /// Measured timer period, s.
+    period: f64,
+    /// `V_hi` of the previous sample (circuit).
+    v_hi_prev: f64,
+    /// `V_eq` at the end of the last sample.
+    v_eq: f64,
+}
+
+impl Tzfm {
+    /// A disengaged add-on.
+    #[must_use]
+    pub fn new(cfg: TzfmConfig) -> Self {
+        Self {
+            cfg,
+            engaged: false,
+            pending_off: false,
+            state: State::Phase { phi: 0.0 },
+            a_prev: 0.0,
+            last_rise: f64::NAN,
+            period: f64::NAN,
+            v_hi_prev: 0.0,
+            v_eq: 0.0,
+        }
+    }
+
+    /// Configuration.
+    #[must_use]
+    pub const fn config(&self) -> &TzfmConfig {
+        &self.cfg
+    }
+
+    /// Whether the core drives the shaper (rather than the reference ramp).
+    #[must_use]
+    pub const fn engaged(&self) -> bool {
+        self.engaged
+    }
+
+    /// CT pin voltage driven by the add-on (`V_eq`) at the end of the last engaged
+    /// sample, V.
+    #[must_use]
+    pub const fn v_eq(&self) -> f64 {
+        self.v_eq
+    }
+
+    /// Measured timer period (NaN until two rising edges were seen), s.
+    #[must_use]
+    pub const fn measured_period(&self) -> f64 {
+        self.period
+    }
+
+    /// One sample. `t0` is the absolute sample start, `timer_rises` the rising timer
+    /// edges inside it (offsets), `syncs` the sync times inside it (offsets), `x` the
+    /// drive `depth·m`. Returns the moments when engaged, `None` when the reference ramp
+    /// drives the shaper.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn step(
+        &mut self,
+        t0: f64,
+        h: f64,
+        drive: &Drive,
+        shaper: &Shaper,
+        timer_rises: &[f64],
+        syncs: &[f64],
+        depth: f64,
+        x: f64,
+        f0: Option<f64>,
+    ) -> Option<Moments> {
+        for &tau in timer_rises {
+            let t = t0 + tau;
+            if self.last_rise.is_finite() && t > self.last_rise {
+                self.period = t - self.last_rise;
+            }
+            self.last_rise = t;
+        }
+        let period = f0.map_or(self.period, |f| 1.0 / f);
+        let circuit = self.cfg.core == TzCore::Circuit;
+        let p = if circuit {
+            self.cfg.params
+        } else {
+            TzfmParams::ideal()
+        };
+        // The span: what the reference ramp reaches in one period (with the Early
+        // effect only where the core's current has it).
+        let alpha = drive.i0 + drive.i_os;
+        let beta = if p.early { drive.i0 / drive.v_a } else { 0.0 };
+        let v_pk = if period.is_finite() && period > 0.0 {
+            alpha * period / drive.c_t * exprel(beta * period / drive.c_t)
+        } else {
+            f64::NAN
+        };
+        // Rate knot at the sample end: dV_eq/dt = a·(α + βV) (circuit, a = (1+F)/C_Z)
+        // or dφ/dt = a (phase cores, a = f₀(1 + k·x)).
+        let a_end = if circuit {
+            (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
+        } else {
+            (1.0 + p.k * x) / period
+        };
+        if !self.engaged {
+            if depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting {
+                return None;
+            }
+            self.engage(drive.v_ref, v_pk, circuit, a_end);
+        }
+        self.pending_off = depth == 0.0;
+        // The hand-back sync: the next rising timer edge once depth is back at 0.
+        let off_at = if self.pending_off {
+            timer_rises.first().copied()
+        } else {
+            None
+        };
+        let mut m = Moments::default();
+        let a0 = self.a_prev;
+        let a1 = (a_end - a0) / h;
+        match self.cfg.core {
+            TzCore::Naive => {
+                let State::Phase { phi } = &mut self.state else {
+                    unreachable!()
+                };
+                if !syncs.is_empty() || off_at.is_some() {
+                    *phi = 0.0;
+                }
+                *phi += 0.5 * (a0 + a_end) * h;
+                *phi -= phi.floor();
+                let v = *phi * v_pk;
+                let s = shaper.eval(v);
+                let (dt, dm, dq) = (h, 0.5 * h * h, h * h * h / 3.0);
+                m.slope = [s * dt, s * dm, s * dq];
+                if v < drive.v_pw {
+                    m.pulse = [dt, dm, dq];
+                }
+                self.v_eq = v;
+            }
+            TzCore::Ideal => {
+                let State::Phase { phi } = self.state else {
+                    unreachable!()
+                };
+                let mut w = Walker {
+                    x: phi,
+                    d: 1.0,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    scale: v_pk,
+                    reflect: 1.0,
+                    mode: Mode::Phase,
+                };
+                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                self.state = State::Phase { phi: w.x };
+                self.v_eq = w.x * v_pk;
+            }
+            TzCore::Circuit => {
+                let State::Circuit { mut v, mut d } = self.state else {
+                    unreachable!()
+                };
+                let v_hi = 0.5 * v_pk;
+                if d < 0.0 {
+                    // The integrator holds its voltage; the reconstruction moves with
+                    // the threshold.
+                    v += 2.0 * (v_hi - self.v_hi_prev);
+                }
+                self.v_hi_prev = v_hi;
+                let lo = p.thr_lo;
+                let hi = v_hi + p.thr_hi;
+                let mut w = Walker {
+                    x: v,
+                    d,
+                    alpha,
+                    beta,
+                    scale: 1.0,
+                    reflect: 2.0 * v_hi,
+                    mode: if hi > lo + 1e-9 {
+                        Mode::Window(lo, hi)
+                    } else {
+                        Mode::Stopped
+                    },
+                };
+                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                (v, d) = (w.x, w.d);
+                self.state = State::Circuit { v, d };
+                self.v_eq = v;
+            }
+        }
+        self.a_prev = a_end;
+        if off_at.is_some() {
+            self.engaged = false;
+            self.pending_off = false;
+        }
+        Some(m)
+    }
+
+    fn engage(&mut self, v_ref: f64, v_pk: f64, circuit: bool, a: f64) {
+        let v = v_ref.clamp(0.0, v_pk * (1.0 - 1e-12));
+        self.state = if circuit {
+            State::Circuit {
+                v,
+                d: if v < 0.5 * v_pk { 1.0 } else { -1.0 },
+            }
+        } else {
+            State::Phase { phi: v / v_pk }
+        };
+        self.v_hi_prev = 0.5 * v_pk;
+        self.a_prev = a;
+        self.engaged = true;
+        self.pending_off = false;
+    }
+}
+
+/// One closed-form piece of the core's trajectory from `t0`:
+/// `x(t) = x₀ + (α + βx₀)·P·exprel(βP)` with `P(t) = ∫a = a₀(t − t₀) + a₁(t − t₀)²/2`.
+#[derive(Debug, Clone, Copy)]
+struct Ramp {
+    t0: f64,
+    x0: f64,
+    g: f64,
+    beta: f64,
+    a0: f64,
+    a1: f64,
+}
+
+impl Ramp {
+    #[inline]
+    fn x(&self, t: f64) -> f64 {
+        let d = t - self.t0;
+        let p = d * (0.5 * self.a1).mul_add(d, self.a0);
+        if self.beta == 0.0 {
+            self.g.mul_add(p, self.x0)
+        } else {
+            (self.g * p).mul_add(exprel(self.beta * p), self.x0)
+        }
+    }
+
+    /// The time in `[ta, tb]` at which the (monotone) piece reaches `x`.
+    fn t_at(&self, x: f64, ta: f64, tb: f64) -> f64 {
+        let dx = x - self.x0;
+        let p = if self.beta == 0.0 {
+            dx / self.g
+        } else {
+            (self.beta * dx / self.g).ln_1p() / self.beta
+        };
+        // Root of a₁d²/2 + a₀d = p with d ≥ 0. The piece moves in the direction of `p`
+        // (a₀ itself may carry the wrong sign by rounding when the piece starts at the
+        // rate's zero), and the form 2p/(a₀ ± √·) avoids cancellation.
+        let disc = (2.0 * self.a1).mul_add(p, self.a0 * self.a0).max(0.0);
+        let q = self.a0 + disc.sqrt().copysign(p);
+        let d = if q == 0.0 { 0.0 } else { 2.0 * p / q };
+        (self.t0 + d).clamp(ta, tb)
+    }
+}
+
+/// The event loop of a core over one sample.
+struct Walker {
+    /// State in ramp units (`V_eq` for the circuit, φ for the ideal core).
+    x: f64,
+    /// Flip-flop (circuit).
+    d: f64,
+    alpha: f64,
+    beta: f64,
+    /// `V_eq = scale·x`.
+    scale: f64,
+    /// Every reflection maps `x → reflect − x` (2V_hi; 1 for the phase).
+    reflect: f64,
+    mode: Mode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    /// Phase core: wraps at 0 and 1.
+    Phase,
+    /// Circuit: window `[lo, hi]` on the integrator voltage.
+    Window(f64, f64),
+    /// Collapsed window (no current): the core holds.
+    Stopped,
+}
+
+impl Walker {
+    /// The level ahead in direction `s` (in `x` units).
+    fn target(&self, s: f64) -> f64 {
+        match self.mode {
+            Mode::Phase | Mode::Stopped => {
+                if s > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Mode::Window(lo, hi) => {
+                // x = V_eq; the integrator is v = V_hi + D(V_eq − V_hi).
+                let r = self.reflect;
+                match (self.d > 0.0, s > 0.0) {
+                    (true, true) => hi,
+                    (true, false) => lo,
+                    (false, true) => r - lo,
+                    (false, false) => r - hi,
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        h: f64,
+        a0: f64,
+        a1: f64,
+        syncs: &[f64],
+        off_at: Option<f64>,
+        sh: &Shaper,
+        v_pw: f64,
+        m: &mut Moments,
+    ) {
+        let mut ev = [0.0f64; 8];
+        let mut ne = 0;
+        for &s in syncs.iter().chain(off_at.iter()) {
+            if ne < ev.len() {
+                ev[ne] = s.clamp(0.0, h);
+                ne += 1;
+            }
+        }
+        let ev = &mut ev[..ne];
+        ev.sort_unstable_by(f64::total_cmp);
+        // The rate's zero (the frequency passes through zero there).
+        let tz = if a1 == 0.0 { f64::NAN } else { -a0 / a1 };
+        let mut t = 0.0;
+        let mut k = 0;
+        loop {
+            while k < ev.len() && ev[k] <= t {
+                self.sync();
+                k += 1;
+            }
+            if t >= h {
+                break;
+            }
+            let mut c = if k < ev.len() { ev[k] } else { h };
+            if tz > t && tz < c {
+                c = tz;
+            }
+            self.piece(t, c, a0, a1, sh, v_pw, m);
+            t = c;
+        }
+    }
+
+    /// Advances over `[t, c]`, inside which the rate keeps its sign.
+    #[allow(clippy::too_many_arguments)]
+    fn piece(
+        &mut self,
+        mut t: f64,
+        c: f64,
+        a0: f64,
+        a1: f64,
+        sh: &Shaper,
+        v_pw: f64,
+        m: &mut Moments,
+    ) {
+        let rate = |t: f64| a1.mul_add(t, a0);
+        let s = rate(0.5 * (t + c)).signum();
+        if s == 0.0 || self.mode == Mode::Stopped {
+            self.flat(t, c, sh, v_pw, m);
+            return;
+        }
+        // Each reflection moves the state into the window; more than a few per piece
+        // cannot happen at audio rates (the guard only stops a degenerate window).
+        for _ in 0..64 {
+            if t >= c {
+                return;
+            }
+            let ramp = Ramp {
+                t0: t,
+                x0: self.x,
+                g: self.beta.mul_add(self.x, self.alpha),
+                beta: self.beta,
+                a0: rate(t),
+                a1,
+            };
+            let target = self.target(s);
+            let beyond = if s > 0.0 {
+                self.x > target
+            } else {
+                self.x < target
+            };
+            if beyond {
+                // Outside the window and moving out: the comparator is already asserted
+                // and the flip-flop toggles at once.
+                self.x = self.reflect - self.x;
+                self.d = -self.d;
+                continue;
+            }
+            let xc = ramp.x(c);
+            let crossed = if s > 0.0 { xc >= target } else { xc <= target };
+            if crossed {
+                let tx = ramp.t_at(target, t, c);
+                integrate(&ramp, self.scale, t, tx, sh, v_pw, m);
+                self.x = self.reflect - target;
+                self.d = -self.d;
+                t = tx;
+            } else {
+                integrate(&ramp, self.scale, t, c, sh, v_pw, m);
+                self.x = xc;
+                return;
+            }
+        }
+        self.flat(t, c, sh, v_pw, m);
+    }
+
+    /// Phase reset: the circuit discharges C_Z with D = +1 (V_eq = 0); the phase core
+    /// goes to 0. A negative rate then reflects at once (see [`Walker::run`]).
+    fn sync(&mut self) {
+        self.x = 0.0;
+        self.d = 1.0;
+    }
+
+    fn flat(&self, a: f64, b: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
+        let v = self.scale * self.x;
+        let s = sh.eval(v);
+        let (dt, dm, dq) = (b - a, 0.5 * (b * b - a * a), cube_span(a, b));
+        m.slope[0] += s * dt;
+        m.slope[1] += s * dm;
+        m.slope[2] += s * dq;
+        if v < v_pw {
+            m.pulse[0] += dt;
+            m.pulse[1] += dm;
+            m.pulse[2] += dq;
+        }
+    }
+}
+
+/// Moments of the shaper and pulse outputs along a monotone piece on `[ta, tb]`, split at
+/// the shaper's corner edges and the pulse threshold: linear pieces by 3-point
+/// Gauss–Legendre (exact: the shaper is linear in `V_eq`, `V_eq` quadratic in `t`), the
+/// rounded corners by 5-point (exact for the quartic they are), the pulse exactly.
+fn integrate(r: &Ramp, scale: f64, ta: f64, tb: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
+    if tb <= ta {
+        return;
+    }
+    let va = scale * r.x(ta);
+    let vb = scale * r.x(tb);
+    let (lo, hi) = if va <= vb { (va, vb) } else { (vb, va) };
+    let mut cuts = [0.0f64; 8];
+    let mut n = 0;
+    if hi > lo {
+        for level in sh.edges() {
+            if level > lo && level < hi {
+                cuts[n] = r.t_at(level / scale, ta, tb);
+                n += 1;
+            }
+        }
+        if v_pw > lo && v_pw < hi {
+            cuts[n] = r.t_at(v_pw / scale, ta, tb);
+            n += 1;
+        }
+    }
+    let cuts = &mut cuts[..n];
+    cuts.sort_unstable_by(f64::total_cmp);
+    let mut a = ta;
+    for &b in cuts.iter().chain(std::iter::once(&tb)) {
+        if b > a {
+            let (c, w) = (0.5 * (a + b), 0.5 * (b - a));
+            let vm = scale * r.x(c);
+            let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+            match sh.linear(sh.region(vm)) {
+                Some((k0, k1)) => {
+                    const X: f64 = 0.774_596_669_241_483_4; // √(3/5)
+                    for (x, wt, v) in [
+                        (-X, 5.0 / 9.0, scale * r.x(w.mul_add(-X, c))),
+                        (0.0, 8.0 / 9.0, vm),
+                        (X, 5.0 / 9.0, scale * r.x(w.mul_add(X, c))),
+                    ] {
+                        let t = w.mul_add(x, c);
+                        let y = wt * k1.mul_add(v, k0);
+                        s0 += y;
+                        s1 += y * t;
+                        s2 += y * t * t;
+                    }
+                }
+                None => {
+                    for (x, wt) in GAUSS5 {
+                        let t = w.mul_add(x, c);
+                        let y = wt * sh.eval(scale * r.x(t));
+                        s0 += y;
+                        s1 += y * t;
+                        s2 += y * t * t;
+                    }
+                }
+            }
+            m.slope[0] += w * s0;
+            m.slope[1] += w * s1;
+            m.slope[2] += w * s2;
+            if vm < v_pw {
+                m.pulse[0] += b - a;
+                m.pulse[1] += 0.5 * (b * b - a * a);
+                m.pulse[2] += cube_span(a, b);
+            }
+        }
+        a = b;
+    }
+}
