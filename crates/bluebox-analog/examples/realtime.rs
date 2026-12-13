@@ -22,7 +22,11 @@
 //!   (the reference the reset tables are checked against; very slow);
 //! * `--dump DIR` — write each configuration's ADC1 samples (little-endian f64) to `DIR`;
 //! * `--compare DIR` — compare each configuration's ADC1 with a dump in `DIR` and report
-//!   the largest deviation in dB relative to the codec full scale (3.1 V peak).
+//!   the largest deviation in dB relative to the codec full scale (3.1 V peak);
+//! * `--tzfm CORE` — thru-zero FM on (`circuit` or `ideal`): a sine modulator at 1.41 ×
+//!   the pitch, depth swept 0.05 … 1 … 0.05 over each run (through zero for depth > ¼),
+//!   `f₀` given per block; the board benchmark then runs osc 2 → osc 1 cross
+//!   modulation in lock-step.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -39,6 +43,8 @@ use bluebox_analog::dco::ResetSolver;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::reset::OracleTolerance;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
+use bluebox_analog::tolerance::Tolerances;
+use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
 use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams};
 
 const BLOCK: usize = 384;
@@ -175,6 +181,7 @@ struct Options {
     pitch: Option<f64>,
     dump: Option<PathBuf>,
     compare: Option<PathBuf>,
+    tzfm: Option<TzCore>,
 }
 
 fn options() -> Options {
@@ -192,6 +199,7 @@ fn options() -> Options {
         pitch: None,
         dump: None,
         compare: None,
+        tzfm: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -214,10 +222,46 @@ fn options() -> Options {
             }
             "--dump" => o.dump = args.next().map(PathBuf::from),
             "--compare" => o.compare = args.next().map(PathBuf::from),
+            "--tzfm" => {
+                o.tzfm = match args.next().as_deref() {
+                    Some("ideal") => Some(TzCore::Ideal),
+                    Some("naive") => Some(TzCore::Naive),
+                    _ => Some(TzCore::Circuit),
+                }
+            }
             other => o.pitch = other.parse().ok(),
         }
     }
     o
+}
+
+/// Thru-zero FM inputs: a sine modulator at 1.41 × the pitch, depth swept
+/// 0.05 → 1 → 0.05 over `seconds`.
+#[derive(Default)]
+struct TzStim {
+    depth: Vec<f64>,
+    m: Vec<f64>,
+}
+
+impl TzStim {
+    fn block(&mut self, b: usize, pitch: f64, fs: f64, seconds: f64) -> TzfmInputs<'_> {
+        self.depth.clear();
+        self.m.clear();
+        for i in 0..BLOCK {
+            let t = (b * BLOCK + i + 1) as f64 / fs;
+            let u = (t / seconds).min(1.0);
+            self.depth
+                .push(0.95f64.mul_add(1.0 - 2.0f64.mul_add(u, -1.0).abs(), 0.05));
+            self.m
+                .push((std::f64::consts::TAU * 1.41 * pitch * t).sin());
+        }
+        TzfmInputs {
+            depth: Signal::Samples(&self.depth),
+            modulator: Modulator::Samples(Signal::Samples(&self.m)),
+            f0: Some(Signal::Const(pitch)),
+            sync: &[],
+        }
+    }
 }
 
 /// One voice over one configuration, `o.repeat` times: returns the best real-time factor
@@ -244,16 +288,25 @@ fn run_voice_once(o: &Options, cfg: Config) -> (f64, Vec<f64>) {
         voice.set_ambient_temperature(t);
     }
     voice.set_reset_solver(o.reset);
+    voice.set_tzfm(o.tzfm.map(|core| TzfmConfig {
+        core,
+        params: TzfmParams::draw(o.seed, Tolerances::typical()),
+    }));
     let fs = voice.sample_rate();
     let blocks = (o.seconds * fs / BLOCK as f64) as usize;
     let mut stim = Stimulus::new(cfg, o.drift, fs, o.pulse);
     let mut out = VoiceOutput::default();
     let mut adc = Vec::with_capacity(blocks * BLOCK);
     let mut busy = 0.0;
+    let mut tz = TzStim::default();
     for b in 0..blocks {
         let inputs = stim.block(b);
+        let tz_inputs = o.tzfm.map(|_| tz.block(b, cfg.pitch, fs, o.seconds));
         let start = Instant::now();
-        voice.process(BLOCK, &inputs, &mut out, None);
+        match &tz_inputs {
+            Some(t) => voice.process_tzfm(BLOCK, &inputs, t, &mut out, None),
+            None => voice.process(BLOCK, &inputs, &mut out, None),
+        }
         busy += start.elapsed().as_secs_f64();
         adc.extend_from_slice(&out.adc1);
     }
@@ -292,10 +345,30 @@ fn run_board(o: &Options, pitch: f64) -> f64 {
     let mut stim = Stimulus::new(cfg, o.drift, fs, o.pulse);
     let blocks = (o.seconds * fs / BLOCK as f64) as usize;
     let mut out = BoardOutput::default();
+    if let Some(core) = o.tzfm {
+        board.voices_mut()[0].set_tzfm(Some(TzfmConfig {
+            core,
+            params: TzfmParams::draw(o.seed, Tolerances::typical()),
+        }));
+    }
     let start = Instant::now();
     for b in 0..blocks {
         let inputs = stim.block(b);
-        board.process(BLOCK, [&inputs, &inputs], &mut out, None);
+        if o.tzfm.is_some() {
+            let depth = 0.95f64.mul_add(
+                1.0 - 2.0f64.mul_add(b as f64 / blocks as f64, -1.0).abs(),
+                0.05,
+            );
+            let tz = TzfmInputs {
+                depth: Signal::Const(depth),
+                modulator: Modulator::OtherVoice,
+                f0: Some(Signal::Const(pitch)),
+                sync: &[],
+            };
+            board.process_tzfm(BLOCK, [&inputs, &inputs], [Some(&tz), None], &mut out, None);
+        } else {
+            board.process(BLOCK, [&inputs, &inputs], &mut out, None);
+        }
     }
     o.seconds / start.elapsed().as_secs_f64()
 }
