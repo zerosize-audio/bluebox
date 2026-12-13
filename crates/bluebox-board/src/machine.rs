@@ -149,6 +149,13 @@ impl Machine {
         let mut codec = codec;
         codec.set_fast(p.engine == crate::params::Engine::Fast);
         let tz = p.extensions.tzfm.then(TzTap::new);
+        if let Some(tap) = &tz {
+            // HCLK = CLKIN × 8 (the firmware's PLL setting: 160 MHz core, HCLK half).
+            #[allow(clippy::cast_precision_loss)]
+            tap.set_hclk_hz(
+                8.0 * crate::dsp_side::CLKIN_HZ as f64 * (1.0 + p.crystals.dsp_ppm * 1e-6),
+            );
+        }
         codec.tz_tap.clone_from(&tz);
         let side = DspSide::new(flash, codec);
         let mut dsp = DspRunner::new(side, &p);

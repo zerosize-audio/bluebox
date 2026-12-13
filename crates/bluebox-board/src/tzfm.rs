@@ -50,10 +50,30 @@
 //! * the depths, a 12 kHz staircase, are interpolated linearly over each 12 kHz period
 //!   (a first-order hold, one control period late): no steps, so no zipper and no
 //!   wide-band sidebands from depth changes; a constant depth stays exactly constant
-//!   and depth 0 stays exactly 0, so the voices take the stock path then.
+//!   and depth 0 stays exactly 0, so the voices take the stock path then;
+//! * `f₀` of osc 1/2 is the firmware's own timer period: hooks on the firmware's writes
+//!   of the TMR0/TMR1 period registers (low and high word, committed by the width-low
+//!   write, as the timer does) keep the committed period, and `f₀ = HCLK / period`
+//!   (the PWM period is exactly `period` HCLK cycles). The temporary 5 µs period the
+//!   TMR1 interrupt loads into TMR0 for hard sync (`0x01D3`) is not the oscillator's
+//!   and is not committed here.
+//!
+//! # Hard sync (p65)
+//!
+//! With sync on (DM `0xF663` ≠ 0), the TMR1 interrupt (osc 2's reset) stops TMR0 and
+//! restarts it with a 5 µs period (`0x190` HCLK); the TMR0 interrupt then reloads the real
+//! period, so osc 1 sees a reset at the restart and, usually, another 5 µs later (when
+//! the SPI handler commits the real period during those 5 µs, the second one does not
+//! come). Measuring `f₀` from the spacing of rising edges is therefore wrong under sync
+//! (hence the period registers above). The record carries the sync switch, and the voice
+//! side takes every rising TMR0 edge less than [`SYNC_WINDOW`] after a rising TMR1 edge
+//! (the restart, and the second reset when it comes) as a hard-sync event for osc 1's
+//! add-on: the core restarts its phase there, as the reference ramp does. The sync
+//! source is osc 2's timer, i.e. its `f₀` grid, also when osc 2 itself is thru-zero
+//! modulated (the firmware syncs to the timer, which the add-on does not change).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use ad1836::dsp::Oversampling;
 use ad1836::dsp::fir::FilterKind;
@@ -87,7 +107,58 @@ pub mod addr {
     pub const LOAD_CHECK: u32 = 0x097F;
     /// The DSP's per-parameter maximum table (PM; the maximum in bits 15–8).
     pub const MAX_TABLE: u32 = 0x1800;
+    /// Program parameter 65, osc sync (DM; tested ≠ 0 by the TMR1 interrupt).
+    pub const SYNC: u32 = 0xF663;
+    /// The firmware's writes of the TMR0/TMR1 period and width-low registers
+    /// `(pc, instruction word)`; the word is `IO(0x2xy) = reg` (IO page 5): bits 11–4
+    /// the IO address, bits 3–0 the source register (0 = AX0, 0xA = AR).
+    pub const TIMER_WRITES: [(u32, u32); 34] = [
+        (0x01AD, 0x06_D04A),
+        (0x01AF, 0x06_D05A),
+        (0x01B1, 0x06_D06A),
+        (0x01CF, 0x06_D05A),
+        (0x01D1, 0x06_D04A),
+        (0x01D3, 0x06_D06A),
+        (0x04D7, 0x06_D04A),
+        (0x04D8, 0x06_D0CA),
+        (0x04D9, 0x06_D050),
+        (0x04DA, 0x06_D0D0),
+        (0x04DC, 0x06_D060),
+        (0x04DD, 0x06_D0E0),
+        (0x0D3C, 0x06_D040),
+        (0x0D4C, 0x06_D050),
+        (0x0D4D, 0x06_D0D0),
+        (0x0D4F, 0x06_D040),
+        (0x0D50, 0x06_D0C0),
+        (0x0D55, 0x06_D060),
+        (0x0D56, 0x06_D0E0),
+        (0x0D67, 0x06_D040),
+        (0x0D68, 0x06_D050),
+        (0x0D69, 0x06_D060),
+        (0x1182, 0x06_D040),
+        (0x1183, 0x06_D05A),
+        (0x1185, 0x06_D06A),
+        (0x11F4, 0x06_D0C0),
+        (0x11F5, 0x06_D0DA),
+        (0x11F7, 0x06_D0EA),
+        (0x128E, 0x06_D04A),
+        (0x1290, 0x06_D05A),
+        (0x1292, 0x06_D06A),
+        (0x12B0, 0x06_D0CA),
+        (0x12B2, 0x06_D0DA),
+        (0x12B4, 0x06_D0EA),
+    ];
+    /// The TMR1 interrupt's commit of the 5 µs sync-restart period into TMR0.
+    pub const SYNC_RESTART_COMMIT: u32 = 0x01D3;
 }
+
+/// A rising TMR0 edge less than this after a rising TMR1 edge is a hard-sync restart
+/// while sync is on (the interrupt's latency plus the 5 µs restart period, with room;
+/// the firmware's shortest oscillator period is 80 µs), s.
+pub const SYNC_WINDOW: f64 = 20e-6;
+
+/// HCLK of the DSP at its nominal crystal (10 MHz × 8), Hz.
+pub const HCLK_HZ: f64 = 80e6;
 
 /// Mod slots `(source, amount, destination)` parameter numbers.
 pub const SLOTS: [(u32, u32, u32); 4] = [(85, 86, 87), (90, 91, 92), (93, 94, 95), (96, 97, 98)];
@@ -118,12 +189,17 @@ pub fn patch_pic_limits(flash: &mut [u8]) -> usize {
 }
 
 /// What the codec side takes at each frame start.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TzFrame {
     /// Latest osc 3 and osc 4 samples (DM 0xF7D0, 0xF7D2).
     pub osc: [i16; 2],
     /// Published depth sums of destinations 69–74 (±32767 = depth ±1).
     pub depth: [i16; DESTS],
+    /// Osc 1 and osc 2 `f₀` from the committed timer periods, Hz (NaN until the
+    /// firmware wrote one).
+    pub f0: [f64; 2],
+    /// Hard sync (osc 1 to osc 2) is on.
+    pub sync: bool,
 }
 
 impl TzFrame {
@@ -148,6 +224,12 @@ pub struct TzTap {
     acc: [AtomicI32; DESTS],
     published: [AtomicI32; DESTS],
     osc: [AtomicI32; 2],
+    /// TMR0/TMR1 period: written (not yet committed) and committed, HCLK cycles.
+    prd_written: [AtomicU32; 2],
+    prd: [AtomicU32; 2],
+    /// HCLK, Hz (`f64` bits; 0 = [`HCLK_HZ`]).
+    hclk: AtomicU64,
+    sync: AtomicBool,
     check: AtomicU32,
     calls: AtomicU32,
     /// Routings collected (excluding the sequencer's).
@@ -165,9 +247,73 @@ impl TzTap {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn record(&self) -> TzFrame {
+        let hclk = self.hclk_hz();
         TzFrame {
             osc: [0, 1].map(|k| self.osc[k].load(Ordering::Relaxed) as i16),
             depth: std::array::from_fn(|k| self.published[k].load(Ordering::Relaxed) as i16),
+            f0: [0, 1].map(|k| match self.prd[k].load(Ordering::Relaxed) {
+                0 => f64::NAN,
+                p => hclk / f64::from(p),
+            }),
+            sync: self.sync.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Sets the DSP's HCLK (from its crystal), Hz.
+    pub fn set_hclk_hz(&self, hz: f64) {
+        self.hclk.store(hz.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The DSP's HCLK, Hz.
+    #[must_use]
+    pub fn hclk_hz(&self) -> f64 {
+        match self.hclk.load(Ordering::Relaxed) {
+            0 => HCLK_HZ,
+            b => f64::from_bits(b),
+        }
+    }
+
+    /// Sets the sync switch (as the swap hook would; for tools and tests).
+    pub fn set_sync(&self, on: bool) {
+        self.sync.store(on, Ordering::Relaxed);
+    }
+
+    /// Sets the committed period of timer `k` (0 = osc 1), HCLK cycles (as the hooks
+    /// would; for tools and tests).
+    pub fn set_period(&self, k: usize, counts: u32) {
+        self.prd[k].store(counts, Ordering::Relaxed);
+    }
+
+    /// The committed period of timer `k` (0 = osc 1), HCLK cycles (0 = none yet).
+    #[must_use]
+    pub fn period(&self, k: usize) -> u32 {
+        self.prd[k].load(Ordering::Relaxed)
+    }
+
+    /// A firmware write of a timer period or width-low register at `pc` (see
+    /// [`addr::TIMER_WRITES`]).
+    fn timer_write(&self, core: &Core, pc: u32, word: u32) {
+        if core.mem()[pc as usize] != word || !self.firmware_ok(core) {
+            return;
+        }
+        let r = core.regs();
+        let v = u32::from(if word & 0xF == 0xA { r.ar } else { r.ax0 });
+        let io = (word >> 4) & 0xFF;
+        let k = usize::from(io & 8 != 0);
+        let w = &self.prd_written[k];
+        match io & 7 {
+            4 => w.store(
+                (w.load(Ordering::Relaxed) & 0xFFFF_0000) | v,
+                Ordering::Relaxed,
+            ),
+            5 => w.store(
+                (w.load(Ordering::Relaxed) & 0xFFFF) | v << 16,
+                Ordering::Relaxed,
+            ),
+            _ if pc != addr::SYNC_RESTART_COMMIT => {
+                self.prd[k].store(w.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 
@@ -231,6 +377,7 @@ impl TzTap {
         }
         let mem = core.mem();
         let dm = |a: u32| mem[a as usize] & 0xFFFF;
+        self.sync.store(dm(addr::SYNC) != 0, Ordering::Relaxed);
         let mut stat = [0i32; DESTS];
         for (src, amt, dst) in SLOTS {
             let p = |n: u32| dm(addr::PARAMS + n);
@@ -313,6 +460,16 @@ pub fn install(core: &mut Core, tap: &Arc<TzTap>, osc_hooks: bool) {
             HookAction::Continue
         }),
     );
+    for (pc, word) in addr::TIMER_WRITES {
+        let t = Arc::clone(tap);
+        core.add_hook(
+            pc,
+            Box::new(move |c: &mut Core| {
+                t.timer_write(c, pc, word);
+                HookAction::Continue
+            }),
+        );
+    }
     let t = Arc::clone(tap);
     core.add_hook(
         addr::SWAP,
@@ -344,6 +501,8 @@ pub struct TzSample {
     pub m: [f64; 2],
     /// Depths of destinations 69–74.
     pub d: [f64; DESTS],
+    /// Osc 1 and osc 2 `f₀` (from the firmware's timer periods), Hz.
+    pub f0: [f64; 2],
 }
 
 impl TzSample {
@@ -477,6 +636,7 @@ impl TzUpsampler {
             let mut s = TzSample {
                 m: *b,
                 d: [0.0; DESTS],
+                f0: rec.f0,
             };
             for (r, d) in self.ramp.iter_mut().zip(&mut s.d) {
                 if r.2 > 0 {
@@ -516,6 +676,8 @@ mod tests {
         let rec = TzFrame {
             osc: [16384, -32768],
             depth: [0; DESTS],
+            f0: [100.0, 200.0],
+            sync: false,
         };
         for _ in 0..64 {
             u.frame(&rec, &mut out);
