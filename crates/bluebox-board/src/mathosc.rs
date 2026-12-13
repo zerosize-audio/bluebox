@@ -61,7 +61,9 @@ use std::sync::{Arc, Mutex};
 
 use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
-use bluebox_mathosc::{BandLimit, I16_HEADROOM, MAX_HARMONIC, band_limited_with};
+use bluebox_mathosc::{
+    BandLimit, I16_HEADROOM, MAX_HARMONIC, band_limited_pair, band_limited_with,
+};
 
 use crate::tzfm::{self, DepthRamp, FINGERPRINT_35, TzTap};
 
@@ -394,13 +396,15 @@ impl MathOsc {
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();
-                let limit = if modulated[k] { &WIDE } else { &NARROW };
-                v[k] = band_limited_with(wave[k], self.phase[k], inc, limit) * I16_HEADROOM;
-                let nm = if modulating[k] && modulated[k] {
-                    band_limited_with(wave[k], self.phase[k], inc, &NARROW) * I16_HEADROOM
+                let (wide, narrow) = if modulating[k] && modulated[k] {
+                    band_limited_pair(wave[k], self.phase[k], inc, &WIDE, &NARROW)
                 } else {
-                    v[k]
+                    let limit = if modulated[k] { &WIDE } else { &NARROW };
+                    let x = band_limited_with(wave[k], self.phase[k], inc, limit);
+                    (x, x)
                 };
+                v[k] = wide * I16_HEADROOM;
+                let nm = narrow * I16_HEADROOM;
                 out[k] = v[k] * 32767.0 * gain(c.level[k], c.rm[k], mo);
                 if mutual {
                     // Taken by the other oscillator from the next sub-step on.
@@ -1003,33 +1007,41 @@ mod tests {
     }
 
     /// Cost of the oscillators per 48 kHz sample with osc 3 and osc 4 frequency-
-    /// modulating each other (the most expensive case), at a few pitches.
+    /// modulating each other (the most expensive case), at a few pitches; then osc 3
+    /// modulated by an unmodulated osc 4, and both unmodulated, for comparison.
     #[test]
     #[ignore = "a benchmark: cargo test --release -p bluebox-board --lib mutual_fm_cost -- --ignored --nocapture"]
     fn mutual_fm_cost() {
         let m = mem([15, 15]);
-        let mut total = 0.0;
-        for (a, b) in [(36.0, 43.0), (48.0, 55.0), (60.0, 67.0), (72.0, 79.0)] {
-            let mut o = MathOsc::new(None);
-            o.ctl = Controls {
-                pitch: [pitch(a), pitch(b)],
-                fm: [25.0 * 163.0, 25.0 * 163.0],
-                ..Controls::default()
-            };
-            for _ in 0..4800 {
-                o.run(&m);
+        let depth = 25.0 * 163.0;
+        for (name, fm) in [
+            ("mutual FM 25", [depth, depth]),
+            ("FM 25 of osc 3", [depth, 0.0]),
+            ("unmodulated", [0.0, 0.0]),
+        ] {
+            let mut total = 0.0;
+            for (a, b) in [(36.0, 43.0), (48.0, 55.0), (60.0, 67.0), (72.0, 79.0)] {
+                let mut o = MathOsc::new(None);
+                o.ctl = Controls {
+                    pitch: [pitch(a), pitch(b)],
+                    fm,
+                    ..Controls::default()
+                };
+                for _ in 0..4800 {
+                    o.run(&m);
+                }
+                let n = 48_000;
+                let t = std::time::Instant::now();
+                let mut acc = 0.0;
+                for _ in 0..n {
+                    acc += o.run(&m)[0];
+                }
+                let ns = t.elapsed().as_nanos() as f64 / f64::from(n);
+                total += ns;
+                println!("{name}, saws at semitones {a}/{b}: {ns:.0} ns per sample ({acc:.3})");
             }
-            let n = 48_000;
-            let t = std::time::Instant::now();
-            let mut acc = 0.0;
-            for _ in 0..n {
-                acc += o.run(&m)[0];
-            }
-            let ns = t.elapsed().as_nanos() as f64 / f64::from(n);
-            total += ns;
-            println!("mutual FM 25, saws at semitones {a}/{b}: {ns:.0} ns per sample ({acc:.3})");
+            println!("{name}: mean {:.0} ns per sample", total / 4.0);
         }
-        println!("mean {:.0} ns per sample", total / 4.0);
         let mut d = Decimator::new();
         let t = std::time::Instant::now();
         let mut acc = 0.0;
@@ -1058,6 +1070,19 @@ mod tests {
             println!(
                 "eval {semi} {:?}: {:.1} ns ({acc:.2})",
                 lim.stop * 192e3,
+                t.elapsed().as_nanos() as f64 / 1e5
+            );
+        }
+        for semi in [36.0, 72.0] {
+            let inc = MathOsc::increment(&m, pitch(semi));
+            let t = std::time::Instant::now();
+            let mut acc = 0.0;
+            for i in 0..100_000 {
+                let (w, n) = band_limited_pair(15, f64::from(i) * 0.000_37, inc, &WIDE, &NARROW);
+                acc += w + n;
+            }
+            println!(
+                "eval {semi} 80000 + 20000 jointly: {:.1} ns ({acc:.2})",
                 t.elapsed().as_nanos() as f64 / 1e5
             );
         }
