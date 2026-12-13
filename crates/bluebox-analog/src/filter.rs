@@ -78,6 +78,25 @@
 //! output unchanged (the gain-set figure, +2.6 V with no input and 0 V with full-scale
 //! DC, holds at any resonance, to within the compensation mismatch).
 //!
+//! # Drive and swing limits
+//!
+//! The cells are bare pairs, so the filter distorts where their differential inputs are
+//! large: near and above the pole, and in the first cell, whose input carries the
+//! resonance pair's `(1 + c·k)` input compensation. One analog oscillator at full scale
+//! (±175 mV at pin 15, ±19 mV at the cells) stays below 0.1 % THD; the whole mix with
+//! DAC2 at full scale (≈ ±0.4 V) passes 0.4 %, and loud inputs squelch the resonant peak
+//! (+24 dB small-signal against +9 dB at full scale, RES 3.9 V). The pin-15 level plan
+//! is set by [`R_MIX_SOURCE`].
+//!
+//! The last (×70) cell's output node swings volts. Its buffer limits the output pin at
+//! [`FilterParams::out_rails`], outside the loop, but the node itself is limited by the
+//! cell's own compliance ([`FilterParams::cell4_rails`]), and that limit is inside the
+//! loop: a hot, resonant input then clips the node that the resonance pair reads, as
+//! the chip's does. The clamp is a soft diode law (`CELL4_SOFT` wide, strong enough to
+//! absorb the cell's whole tail current) included in the Newton Jacobian; its θ follows
+//! the clamp's conductance so a clamped node is not left ringing by the trapezoidal
+//! rule.
+//!
 //! # Numerics
 //!
 //! Each node is advanced with the θ-method (trapezoidal, θ = ½, for cells whose pole is
@@ -140,8 +159,9 @@ pub struct FilterParams {
     pub v_a: f64,
     /// Effective Early voltage of the last cell's output, V.
     pub v_a4: f64,
-    /// Pin-15 network: source resistance of the internal mix (≈800 Ω), resistance into
-    /// the filter input divider (≈8.95 k) and the divider ratio to the first cell.
+    /// Pin-15 network: source resistance of the internal mix (≈8 k, see [`R_MIX_SOURCE`]),
+    /// resistance into the filter input divider (≈8.95 k) and the divider ratio to the
+    /// first cell.
     pub r_src: f64,
     /// See `r_src`.
     pub r_in: f64,
@@ -174,6 +194,9 @@ pub struct FilterParams {
     pub out_gain: f64,
     /// Output swing limits, V.
     pub out_rails: (f64, f64),
+    /// Compliance of the last (×70) cell's output node, V (see the module docs, "Drive and
+    /// swing limits").
+    pub cell4_rails: (f64, f64),
     /// Pole-switch transistors (for CAPA, CAPB), their base resistors (1.5 k) and the
     /// port-pin high level.
     pub q_sw: [BjtModel; 2],
@@ -187,6 +210,29 @@ pub struct FilterParams {
     pub noise_factor: f64,
 }
 
+/// Nominal source resistance of the internal oscillator mix into pin 15, Ω.
+///
+/// ASSUMPTION: 8 k. The AS3397 description gives "800 Ohm" from the mix to pin 15 (then 8 k
+/// to the filter input and ground), but three independent figures say the node is about
+/// ten times higher in impedance, which an 8 k source gives (pin 15 ≈ 3.9 k to ground):
+///
+/// * the same data sheet: ±1 V through 47 k into pin 15 gives ±80 µA at the VCA output,
+///   about half the ±150 µA maximum that the internal mix's ±150–200 mV reach. With 8 k
+///   the 47 k injection gives ±82 mV at pin 15 (≈ ±70 µA); with 800 Ω it gives ±15 mV
+///   (≈ ±13 µA);
+/// * the firmware's level plan: osc 3/4 at level 100 drive DAC2 at full scale with no
+///   attenuation, and the manual treats all four oscillators as peers. DAC2 full scale
+///   (±2.83 V through the unity-gain reconstruction filter and 47 k) gives ±232 mV at pin
+///   15 with 8 k against an analog oscillator's ±175 mV (+2.4 dB); with 800 Ω, ±44 mV
+///   (−12 dB);
+/// * the factory programs: with 800 Ω, the ten programs of bank 1 that use only osc 3/4
+///   peaked at −23 dBFS at ADC1 (median) against −3 dBFS for programs that use only the
+///   analog oscillators, a balance no sound designer would have left.
+///
+/// The full-scale level of the internal mix at pin 15 ([`FilterParams::v_mix_fs`]) does not
+/// depend on this choice.
+pub const R_MIX_SOURCE: f64 = 8.0e3;
+
 impl FilterParams {
     /// Draws a unit for supplies `vcc`, `vee`.
     #[must_use]
@@ -195,7 +241,7 @@ impl FilterParams {
         // On-chip resistors: absolute spread ±20 %, ratios within ~1 %.
         let sheet = d.relative(1.0, 0.08, Some(0.2));
         let mix_gain = d.relative(1.0, 0.03, Some(0.1));
-        let r_src = 800.0 * sheet * d.relative(1.0, 0.005, None);
+        let r_src = R_MIX_SOURCE * sheet * d.relative(1.0, 0.005, None);
         let r_in = 8950.0 * sheet * d.relative(1.0, 0.005, None);
         Self {
             c_ext: [
@@ -246,6 +292,10 @@ impl FilterParams {
             v_out_q: d.relative(2.6, 0.03, None),
             out_gain: d.relative(1.0, 0.01, None),
             out_rails: (vee + 1.6, vcc - 1.0),
+            // ASSUMPTION: the last cell's mirror output reaches within ≈ 0.8 V of the
+            // negative supply (a saturated sinking transistor plus its emitter
+            // degeneration) and 1 V of the positive one, like the buffer.
+            cell4_rails: (vee + 0.8, vcc - 1.0),
             q_sw: [Q2N3904.draw(d), Q2N3904.draw(d)],
             r_base_sw: [d.passive(1.5e3, 0.05), d.passive(1.5e3, 0.05)],
             v_port_high: d.supply(4.9, 0.02),
@@ -309,6 +359,9 @@ pub struct Filter<C: Cell = BipolarPair> {
     ln_i_f: f64,
     v_prev: [f64; 4],
     u_prev: f64,
+    /// The last cell's compliance-clamp conductance at the end of the previous sample
+    /// (chooses its θ), S.
+    g_clamp: f64,
 }
 
 /// Nominal small-signal pole frequency of a 33 nF cell at 0 V on the FREQ pin and 20 °C,
@@ -317,6 +370,12 @@ pub const F_POLE_0V: f64 = 1590.0;
 
 /// Softness of the output buffer's swing limits, V.
 const OUT_SOFT: f64 = 0.05;
+/// Softness of the last cell's compliance limits, V.
+const CELL4_SOFT: f64 = 0.1;
+/// Strength of the last cell's compliance limit: the clamp conductance in units of the
+/// cell's tail current per [`CELL4_SOFT`] (enough to absorb the whole tail current within
+/// a tenth of the knee).
+const CELL4_CLAMP: f64 = 10.0;
 /// Newton tolerance on node voltages, V.
 const TOL: f64 = 1e-11;
 /// Fast mode: Newton step below which the iterate is converged to ~2e-10 V.
@@ -356,6 +415,7 @@ impl<C: Cell> Filter<C> {
             v: [0.0; 4],
             w: [0.0; 2],
             f_prev: [0.0; 4],
+            g_clamp: 0.0,
             u: 0.0,
             i_f: p.i_ref,
             expo_key: (u64::MAX, u64::MAX),
@@ -549,6 +609,24 @@ impl<C: Cell> Filter<C> {
         self.mod_depth = (1.0 - p.mod_floor).mul_add(x, p.mod_floor);
     }
 
+    /// The last cell's compliance limit: the current that holds its output node inside
+    /// [`FilterParams::cell4_rails`] and its conductance (−∂i/∂v), for node voltage `v3`
+    /// and tail current `i_tail`.
+    #[inline]
+    fn clamp4(&self, v3: f64, i_tail: f64) -> (f64, f64) {
+        let (lo, hi) = self.p.cell4_rails;
+        let (a_lo, a_hi) = ((lo - v3) / CELL4_SOFT, (v3 - hi) / CELL4_SOFT);
+        if a_lo < -35.0 && a_hi < -35.0 {
+            return (0.0, 0.0);
+        }
+        let g = CELL4_CLAMP * i_tail / CELL4_SOFT;
+        let sig = |a: f64| 1.0 / (1.0 + (-a).exp());
+        (
+            g * CELL4_SOFT * (softplus(a_lo) - softplus(a_hi)),
+            g * (sig(a_lo) + sig(a_hi)),
+        )
+    }
+
     /// Advances one sample.
     ///
     /// * `v15`: pin-15 node voltage (see [`Filter::pin15`]), V;
@@ -653,7 +731,8 @@ impl<C: Cell> Filter<C> {
                     cp * v0 + c * (v0 - w0) + c * beta[i] + h * (1.0 - t) * self.f_prev[i] + h * n;
             } else {
                 e[i] = cp + c;
-                let a = h * lin_g / e[i];
+                let g_cl = if i == 3 { self.g_clamp } else { 0.0 };
+                let a = h * (lin_g + g_cl) / e[i];
                 th[i] = if a <= 1.0 { 0.5 } else { 1.0 - 0.5 / a };
                 r[i] = e[i] * self.v[i] + h * (1.0 - th[i]) * self.f_prev[i] + h * n;
             }
@@ -689,8 +768,13 @@ impl<C: Cell> Filter<C> {
                 };
                 let (ic, g) = self.cell.current(vd, i_tail[i], vt);
                 lin[i] = (vd, ic, g);
-                let f0 = ic - g_o[i] * v[i];
-                let fv = -g * dvd_dv - g_o[i];
+                let (icl, gcl) = if i == 3 {
+                    self.clamp4(v[3], i_tail[3])
+                } else {
+                    (0.0, 0.0)
+                };
+                let f0 = ic - g_o[i] * v[i] + icl;
+                let fv = -g * dvd_dv - g_o[i] - gcl;
                 let ht = h * th[i];
                 let den = e[i] - ht * fv;
                 aa[i] = (r[i] + ht * (f0 - g * x - fv * v[i])) / den;
@@ -735,7 +819,14 @@ impl<C: Cell> Filter<C> {
             } else {
                 self.cell.current(vd, i_tail[i], vt).0
             };
-            self.f_prev[i] = ic - g_o[i] * v[i];
+            let icl = if i == 3 {
+                let (icl, gcl) = self.clamp4(v[3], i_tail[3]);
+                self.g_clamp = gcl;
+                icl
+            } else {
+                0.0
+            };
+            self.f_prev[i] = ic - g_o[i] * v[i] + icl;
         }
         if fast {
             self.v_prev = self.v;

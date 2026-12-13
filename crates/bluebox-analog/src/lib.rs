@@ -38,7 +38,9 @@
 //!   signal level, the 1/70 last capacitor read as a ×70 last stage).
 //! * [`vca`] — the coupling network into the current-mode gain-set input, the linear
 //!   VCA (90 dB cut-off, linear law to 4.5 V, current gain 0.5 at full control),
-//!   control feedthrough, and the pan stage.
+//!   control feedthrough, and the pan stage; by default ([`vca::Headroom::Analog`],
+//!   an "extended headroom" re-staging) a soft, oversampled output limit that keeps a hot voice
+//!   below the codec's full scale, with the stock hard clip at ADC1 still selectable.
 //! * [`output`] — the I/V converter and inverter with single-pole, slew-limited,
 //!   rail-limited TLC2272 models and the ADC input RC network, solved exactly (matrix
 //!   exponential, first-order hold) while linear and with an implicit nonlinear
@@ -144,15 +146,17 @@
 //!    0.5 the hottest of bank 1 programs 1–8 peaks at −0.4 dBFS. Open: whether the
 //!    swing, the resistance or the gain carries the factor (the same output level either
 //!    way, but a different VCA input current and so a different VCA distortion), the
-//!    gain's spread, and the DAC2 path's level (the AS3397's "±1 V through 47 k gives
-//!    ±80 µA at the output" is 14 dB above the model's pin-15 divider). The balance
+//!    gain's spread. The DAC2 path's level follows the AS3397's "±1 V through 47 k gives
+//!    ±80 µA at the output", the firmware's level plan and the factory programs' balance
+//!    rather than the data sheet's "800 Ohm" mix source ([`filter::R_MIX_SOURCE`]). The balance
 //!    input's law (here exponential, 80 dB at ±2 V) sets the analog oscillator level
 //!    knob: the firmware maps level 0–100 linearly to −2.93..+2.05 V, so level 39 is
 //!    ≈ −40 dB and levels above ≈ 70 are within 1 dB of full; a linear crossfade between
 //!    ±2 V would make level 39 −12 dB instead.
 //! 2. **Filter cell topology.** Plain bipolar pairs with a ×70 last stage reproduce the
 //!    data-sheet levels, tempco and gain-set DC; a linearised or ladder-like cell would
-//!    change the overdrive character. The [`filter::Cell`] trait makes the law
+//!    change the overdrive character. The last cell's compliance (≈ 0.8 V above the
+//!    negative supply) is assumed. The [`filter::Cell`] trait makes the law
 //!    swappable.
 //! 3. **Resonance law and limiting.** Onset voltage, the softness of the feedback
 //!    limiter (here a differential pair with a 2 V_T range) and the exact

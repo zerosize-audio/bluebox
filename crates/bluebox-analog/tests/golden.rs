@@ -185,10 +185,12 @@ fn reference_quiet_voice_run_is_bit_exact() {
     );
 }
 
-/// The stock output staging ([`Headroom::Stock`]) reproduces the output of the model
-/// before the soft analog limit existed, bit for bit.
+/// The stock output staging ([`Headroom::Stock`]). When the soft analog limit was added
+/// (commit 5faeb80) this reproduced the earlier model's output bit for bit
+/// (`0xb770_defc_67b1_76fa` and `0xcc6d_db6b_62f1_d2ae`); see [`GOLDEN_STOCK`] for what has
+/// changed in the voice since.
 #[test]
-fn stock_headroom_reproduces_the_previous_output() {
+fn stock_headroom_run_is_bit_exact() {
     let mut voice = Voice::new(VoiceParams {
         seed: 0x5EED,
         headroom: Headroom::Stock,
@@ -239,14 +241,20 @@ fn stock_headroom_reproduces_the_previous_output() {
 /// drops by ≈ 27 dB (saw at 997 Hz −98 → −125 dBc) and the converter's output is
 /// h/2 = 1.3 µs later.
 ///
-/// [`Headroom::Stock`] still gives exactly these: they are [`GOLDEN_STOCK`] and
-/// [`GOLDEN_STOCK_QUIET`]. The default staging since then ([`Headroom::Analog`], the
-/// soft output limit below the codec's full scale) changes only the samples whose VCA
-/// output passes the knee at −4 dBFS (the run's resonant segment does).
-const GOLDEN_STOCK: u64 = 0xb770_defc_67b1_76fa;
+/// Split after the soft analog output limit ([`Headroom::Analog`], the default): the
+/// stock staging ([`Headroom::Stock`]) gave the hashes above unchanged
+/// (`0xb770_defc_67b1_76fa`, `0xcc6d_db6b_62f1_d2ae`); the default staging changes the
+/// samples whose VCA output passes the knee at −4 dBFS, delays the output by 14 samples
+/// and drops the VCA core's input knee.
+///
+/// Re-recorded (both stagings) after the pin-15 network's mix source resistance went from
+/// 800 Ω to 8 k (`filter::R_MIX_SOURCE`: the DAC2 path is 14.6 dB hotter and the node's
+/// thermal noise higher) and the last filter cell got its compliance limit (the loop now
+/// sees the ×70 node clip).
+const GOLDEN_STOCK: u64 = 0xb4cc_725d_7f4f_038a;
 /// Recorded with the same numerics as [`GOLDEN_STOCK`].
-const GOLDEN_STOCK_QUIET: u64 = 0xcc6d_db6b_62f1_d2ae;
+const GOLDEN_STOCK_QUIET: u64 = 0x9059_1e74_47b5_8f7a;
 /// The default staging ([`Headroom::Analog`]); otherwise as [`GOLDEN_STOCK`].
-const GOLDEN: u64 = 0x9866_eaa1_a13e_5157;
+const GOLDEN: u64 = 0xb0b3_9f89_9e7f_9291;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xbea6_aab5_e2a8_038b;
+const GOLDEN_QUIET: u64 = 0xd601_45f6_cabc_c39d;
