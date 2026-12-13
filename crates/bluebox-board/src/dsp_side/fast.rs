@@ -141,6 +141,9 @@ pub(super) struct FastDsp {
     th: u64,
     /// Every comparator edge up to this time is on `COMPOUT` (frame mode).
     cmp_known: Time,
+    /// While nothing samples `COMPOUT`, the comparator stream is not waited for: the
+    /// changes up to this time are dropped once something may sample it again.
+    cmp_drop: Option<Time>,
     /// The codec frame grid followed (by epoch) and the next moment: frame, index.
     epoch: u64,
     grid: Option<FrameClock>,
@@ -615,8 +618,12 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
 /// full as well, as the cycle-exact engine does.
 fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cycle: u64) {
     let target = f.hclk_at(cycle);
-    if periph.timers.watches_input(2) {
+    if periph.timers.may_watch_input(2) {
         // (Otherwise the comparator stream is not waited for: nothing samples it.)
+        if let Some(td) = f.cmp_drop.take() {
+            sync_comparator(f, board, td);
+            board.codec.comp_out.at(td);
+        }
         sync_comparator(f, board, f.time_of(cycle));
     }
     while f.th < target {
@@ -645,9 +652,13 @@ fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cyc
         f.src_dirty = true;
     }
     if !periph.timers.watches_input(2) {
-        // Nothing samples the pin: let its past changes go.
+        // Nothing samples the pin: let its past changes go (once they are known).
         let t = f.time_of(f.hclk_cycle(f.th));
-        board.codec.comp_out.at(t);
+        if periph.timers.may_watch_input(2) {
+            board.codec.comp_out.at(t);
+        } else {
+            f.cmp_drop = Some(t);
+        }
     }
 }
 
@@ -868,6 +879,7 @@ impl DspRunner {
             div: u64::from(clock.hclk_div()),
             th: periph.hclk_count(),
             cmp_known: Time::ZERO,
+            cmp_drop: None,
             epoch: u64::MAX,
             grid: None,
             frame: 0,

@@ -293,6 +293,16 @@ impl Timers {
         )
     }
 
+    /// Whether timer `n` reacts to its input pin now or may come to without a register
+    /// write (it is starting, or in a capture or external-clock state).
+    #[must_use]
+    pub fn may_watch_input(&self, n: usize) -> bool {
+        !matches!(
+            self.t[n].phase,
+            Phase::Off | Phase::PwmActive | Phase::PwmIdle
+        )
+    }
+
     /// Applies `edges` HCLK edges that are pure counts (fewer than
     /// [`Self::quiet_edges`], with the input pins unchanged since the last tick).
     pub fn advance(&mut self, edges: u64) {
