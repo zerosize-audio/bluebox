@@ -386,12 +386,13 @@ fn run(a: &Args) -> Result<(), String> {
             analog: AnalogParams {
                 headroom: a.headroom,
                 noise: a.noise,
-                vca_gate: a.vca_gate,
                 ..link.analog
             },
             ..link
         });
     }
+    // The VCA gate is a global setting, switched at run time like a UI toggle.
+    b.set_vca_gate(a.vca_gate);
     if let Some(m) = &b.codec().math_osc {
         m.lock().expect("math osc").timing = true;
     }

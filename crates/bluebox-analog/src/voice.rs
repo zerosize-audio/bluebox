@@ -464,6 +464,17 @@ pub fn process_pair(
     process_pair_split([vl, vr], n, inputs, tz, [ol, or], [pl, pr]);
 }
 
+/// The zero-cross gate of a voice in gate mode `mode` at sample rate `fs`, if any.
+fn gate_for(mode: VcaGate, fs: f64) -> Option<Box<ZeroCrossGate>> {
+    mode.gates().then(|| {
+        Box::new(if mode.resets_phase() {
+            ZeroCrossGate::with_settle(fs)
+        } else {
+            ZeroCrossGate::new(fs)
+        })
+    })
+}
+
 /// [`process_pair`] for two voices (and their outputs and probes) held apart, e.g. in
 /// different structures.
 ///
@@ -614,13 +625,7 @@ impl Voice {
             tz: None,
             last_mod: 0.0,
             shaper_a: Shaper::new(&converter_a),
-            gate: params.vca_gate.gates().then(|| {
-                Box::new(if params.vca_gate.resets_phase() {
-                    ZeroCrossGate::with_settle(fs)
-                } else {
-                    ZeroCrossGate::new(fs)
-                })
-            }),
+            gate: gate_for(params.vca_gate, fs),
             phase: params
                 .vca_gate
                 .resets_phase()
@@ -832,6 +837,19 @@ impl Voice {
     #[must_use]
     pub fn vca_closed_below(&self) -> f64 {
         self.vca.closed_below()
+    }
+
+    /// Switches the VCA gate mode (a global setting, flipped at any time). A gate taken
+    /// out drops its lag (the VCA jumps to the firmware's CV); one put in starts closed
+    /// (a sounding note pauses until the next zero). The phase reset taken out drops its
+    /// delay (the oscillator returns to the DSP's timing at its next pulse).
+    pub fn set_vca_gate(&mut self, mode: VcaGate) {
+        if mode == self.params.vca_gate {
+            return;
+        }
+        self.params.vca_gate = mode;
+        self.gate = gate_for(mode, 1.0 / self.h);
+        self.phase = mode.resets_phase().then(|| Box::new(PhaseReset::new()));
     }
 
     /// The zero-cross VCA gate, if enabled.

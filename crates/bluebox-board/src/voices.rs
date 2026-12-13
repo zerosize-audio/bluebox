@@ -1010,6 +1010,21 @@ impl VoiceLink {
         self.right.shared.half().voice.set_ambient_temperature(t_c);
     }
 
+    /// Switches both voices' VCA gate mode (see
+    /// [`bluebox_analog::voice::Voice::set_vca_gate`]).
+    pub fn set_vca_gate(&mut self, mode: bluebox_analog::vca_gate::VcaGate) {
+        self.left.voice.set_vca_gate(mode);
+        self.right.shared.half().voice.set_vca_gate(mode);
+    }
+
+    /// Gain CV below which both voices' VCAs count as closed, V.
+    #[must_use]
+    pub fn vca_closed_below(&self) -> f64 {
+        (0..2)
+            .map(|side| self.with_voice(side, bluebox_analog::voice::Voice::vca_closed_below))
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Analog sample rate, Hz.
     #[must_use]
     pub fn sample_rate(&self) -> f64 {

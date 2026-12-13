@@ -351,12 +351,11 @@ impl Machine {
             }
         }
         link.four_pole_edge(t, four_pole);
-        let xgate = p.analog.vca_gate.resets_phase().then(|| {
-            let v = (0..2)
-                .map(|side| link.with_voice(side, bluebox_analog::voice::Voice::vca_closed_below))
-                .fold(f64::INFINITY, f64::min);
-            crate::xgate::XGateTap::new(v)
-        });
+        let xgate = p
+            .analog
+            .vca_gate
+            .resets_phase()
+            .then(|| crate::xgate::XGateTap::new(link.vca_closed_below()));
         let loads: Vec<_> = (0..2)
             .flat_map(|side| (0..8u8).map(move |ch| (side, ch)))
             .map(|(side, ch)| (side, ch, link.load(side, ch)))
@@ -365,6 +364,24 @@ impl Machine {
             self.set_cv_load(side, ch, load);
         }
         self.set_xgate(xgate);
+    }
+
+    /// Switches the VCA gate of the connected voices (a global setting; off by default,
+    /// see [`bluebox_analog::vca_gate`]); `VcaGate::XGate` is the x-gate VCA. Does
+    /// nothing without the voice board.
+    pub fn set_vca_gate(&mut self, mode: bluebox_analog::vca_gate::VcaGate) {
+        let Some(mut v) = self.voices_mut() else {
+            return;
+        };
+        v.set_vca_gate(mode);
+        let tap = mode
+            .resets_phase()
+            .then(|| crate::xgate::XGateTap::new(v.vca_closed_below()));
+        drop(v);
+        let keep = tap.is_some() && self.pic.board_mut().dsp.side_mut().codec.xgate.is_some();
+        if !keep {
+            self.set_xgate(tap);
+        }
     }
 
     /// Hands the x-gate VCA's onset tap to the digital oscillators (or its own hook)
