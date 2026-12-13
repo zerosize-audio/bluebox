@@ -150,11 +150,17 @@ impl Sic {
     /// IRPTL bits (4–15) for a source mask.
     #[must_use]
     pub fn lines(&self, sources: u16) -> u16 {
-        Source::ALL
-            .iter()
-            .filter(|s| sources & s.bit() != 0)
-            .filter_map(|&s| self.level(s))
-            .fold(0, |acc, p| acc | 1 << (p + 4))
+        let mut rest = sources & ((1 << Source::ALL.len()) - 1);
+        let mut acc = 0;
+        while rest != 0 {
+            let n = rest.trailing_zeros();
+            rest &= rest - 1;
+            let p = (self.ipr[(n / 4) as usize] >> ((n % 4) * 4)) & 0xF;
+            if p < 12 {
+                acc |= 1 << (p + 4);
+            }
+        }
+        acc
     }
 
     /// Reads IPR0–3 (0x200–0x203) or INTRD0–11 (0x204–0x20F) of page 1.

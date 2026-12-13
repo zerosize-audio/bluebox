@@ -92,6 +92,12 @@ impl<T: Copy + PartialEq> Net<T> {
         self.pending.iter().copied()
     }
 
+    /// Number of pending changes.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Time of the next pending change.
     #[must_use]
     pub fn next_change(&self) -> Option<Time> {
