@@ -7,13 +7,19 @@
 //! instruction an approximate cost (see `adsp219x::core::Core::run_fast`), so the DSP's
 //! background tasks can drift by an instruction or two against the audio frames. That
 //! shows as rare ±1–2 step differences in slowly computed control values (and, through
-//! them, tiny differences in the DSP's outputs); the message timing is identical. The bounds below are those observed on the
-//! reference phrases with margin (see the `compare` example for the full report).
+//! them, tiny differences in the DSP's outputs); the message timing is identical. The
+//! bounds below are those observed on the reference phrases with margin (see the
+//! `compare` example for the full report).
+//!
+//! The fast engine stops the DSP only where an interrupt it can take may be requested:
+//! with this firmware, at the SPORT0 transmit words (the receive interrupt is masked),
+//! at the rare timer interrupts and where a run returns to the board.
 
 #![allow(clippy::cast_precision_loss)]
 
 use bluebox_board::analog::{AnalogInputs, AnalogSource, VBIAS};
 use bluebox_board::cv::CvSample;
+use bluebox_board::dsp_side::FastStats;
 use bluebox_board::{
     AudioFrame, BoardParams, Engine, Machine, SpiRecord, Time, TimerEdge, VoiceLinkParams, files,
 };
@@ -39,6 +45,8 @@ struct Run {
     cv: Vec<CvSample>,
     timers: Vec<TimerEdge>,
     note_on: Time,
+    stops: Option<FastStats>,
+    emulated: f64,
 }
 
 /// Factory program 1-81 (file index 80).
@@ -79,6 +87,8 @@ fn play(engine: Engine, dump: &[u8], voices: bool) -> Option<Run> {
         cv: b.cv().samples().to_vec(),
         timers: b.timer_edges().to_vec(),
         note_on,
+        stops: b.dsp().fast_stats(),
+        emulated: b.now().as_secs(),
     })
 }
 
@@ -147,7 +157,7 @@ fn fast_engine_matches_the_exact_engine() {
             let null = 10.0 * (err / sig).log10();
             eprintln!("{name} {c}: null {null:.1} dB");
             assert!(
-                null < -60.0,
+                null < -90.0,
                 "{name} channel {c} nulls to only {null:.1} dB"
             );
         }
@@ -166,7 +176,7 @@ fn fast_engine_matches_the_exact_engine() {
     }
     eprintln!("SPI: {differ} of {} bytes differ", exact.spi.len());
     assert!(
-        differ * 10_000 < exact.spi.len(),
+        differ * 50_000 < exact.spi.len(),
         "{differ} SPI bytes differ"
     );
 
@@ -191,7 +201,7 @@ fn fast_engine_matches_the_exact_engine() {
     }
     eprintln!("CV: {cv_differ} of {} samples differ", exact.cv.len());
     assert!(
-        cv_differ * 1000 < exact.cv.len(),
+        cv_differ * 10_000 < exact.cv.len(),
         "{cv_differ} CV samples differ"
     );
 
@@ -202,7 +212,7 @@ fn fast_engine_matches_the_exact_engine() {
     let (Some(le), Some(lf)) = (le, lf) else {
         panic!("no CV after the note-on");
     };
-    assert!((le - lf).abs() < 50e-6, "latency {le} vs {lf}");
+    assert!((le - lf).abs() < 5e-6, "latency {le} vs {lf}");
 
     // Oscillator-reset timer periods.
     for k in 0..2 {
@@ -216,6 +226,25 @@ fn fast_engine_matches_the_exact_engine() {
         eprintln!("timer {k}: periods differ by at most {:.1} ns", worst * 1e9);
         assert!(worst < 1e-6, "timer {k} period differs by {worst} s");
     }
+
+    // Where the fast engine stopped the DSP: no received words (their interrupt is
+    // masked), no slave-select or comparator edges, hardly any timer edges; the
+    // transmit words (48 kHz × 8 channels at most) and the returns to the board (one
+    // per SPI byte at most) make nearly all of them.
+    let st = fast.stops.expect("fast engine statistics");
+    eprintln!("fast engine: {st:?}");
+    assert_eq!((st.sport_rx, st.select, st.comparator), (0, 0, 0));
+    assert!(st.timer < 1000, "{} timer stops", st.timer);
+    assert!(
+        (st.sport_tx as f64) < 48_000.0 * 8.0 * fast.emulated,
+        "{} transmit stops",
+        st.sport_tx
+    );
+    assert!(
+        st.runs <= exact.spi.len() as u64 + 100_000,
+        "{} runs",
+        st.runs
+    );
 }
 
 #[test]
