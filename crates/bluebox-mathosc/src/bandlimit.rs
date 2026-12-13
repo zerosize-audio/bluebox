@@ -34,6 +34,16 @@
 //! come from a single `sin_cos` by complex doubling. Harmonics with weight exactly 1 are
 //! summed straight from the stored coefficients; the few in the fade are first weighted
 //! into a small stack buffer, so the recurrence loop is the same branch-free code for both.
+//!
+//! # Two limits at once
+//!
+//! [`Spectrum::eval_pair`] evaluates one series for two band limits (an FM oscillator's
+//! wide output and the narrow copy it feeds to another oscillator). The block width and
+//! recurrence are those of the limit that keeps more harmonics; the harmonics both limits
+//! pass in full are summed once, the partial sums are then copied, and up to the end of
+//! the other limit's band every term goes into both sets of sums with its two weights.
+//! The rest is that limit's single evaluation, so its value is bit-identical to
+//! [`Spectrum::eval_with`]; the other differs from its own by rounding only.
 
 // The lane loops index several fixed-size arrays in lockstep, the numeric kernel uses the
 // short names of its formulas, and the per-block helpers must be inlined into their
@@ -307,33 +317,92 @@ fn weigh<const COS: bool, const CAP: bool>(
     }
 }
 
+/// Coefficients of a run of whole blocks: `b`/`a` (sine/cosine) feed the first
+/// accumulators, `b2`/`a2` the second ones (read only when the loop is `DUAL`). For a sine
+/// series `a` aliases `b`, and when not `DUAL` `b2`/`a2` alias `b`/`a`.
+#[derive(Clone, Copy)]
+struct Coefs<'a> {
+    b: &'a [f64],
+    a: &'a [f64],
+    b2: &'a [f64],
+    a2: &'a [f64],
+}
+
+impl<'a> Coefs<'a> {
+    #[inline(always)]
+    fn single(b: &'a [f64], a: &'a [f64]) -> Self {
+        Self { b, a, b2: b, a2: a }
+    }
+
+    #[inline(always)]
+    fn from(self, i: usize) -> Self {
+        Self {
+            b: &self.b[i..],
+            a: &self.a[i..],
+            b2: &self.b2[i..],
+            a2: &self.a2[i..],
+        }
+    }
+}
+
+/// Per-lane partial sums of the sine (`s`) and cosine (`c`) terms.
+#[derive(Clone, Copy)]
+struct Accs<const V: usize> {
+    s: [F2; V],
+    c: [F2; V],
+}
+
+impl<const V: usize> Accs<V> {
+    fn new() -> Self {
+        let z = [F2::splat(0.0); V];
+        Self { s: z, c: z }
+    }
+
+    /// Sum of all lanes, pairwise.
+    fn total<const COS: bool>(&self) -> f64 {
+        let mut acc = self.s;
+        if COS {
+            for v in 0..V {
+                acc[v] = acc[v].add(self.c[v]);
+            }
+        }
+        let mut n = V;
+        while n > 1 {
+            n /= 2;
+            for v in 0..n {
+                acc[v] = acc[v].add(acc[v + n]);
+            }
+        }
+        let [x, y] = acc[0].to_array();
+        x + y
+    }
+}
+
 /// One [`CHEB`] block in sign-rotated form. With σ = +, +, −, − for m ≡ 0, 1, 2, 3
 /// (mod 4) and σ₋₁ = −, the registers hold zₘ = σₘyₘ, and
 /// `zₘ₊₁ = zₘ₋₁ + σₘ₊₁σₘ·2cos φ·zₘ`, where `σₘ₊₁σₘ` alternates +, −: every step is a
 /// single FMLA or FMLS overwriting the older term, with no negation. Phase `P` = m mod 4;
-/// the current term is in `q` for even P and in `p` for odd P.
+/// the current term is in `q` for even P and in `p` for odd P. `DUAL`: each term also
+/// goes, with the second coefficients, into the second accumulators.
 #[inline(always)]
-fn cheb_block<const V: usize, const COS: bool, const P: u8>(
-    b: &[f64],
-    a: &[f64],
+fn cheb_block<const V: usize, const COS: bool, const DUAL: bool, const P: u8>(
+    k: Coefs,
     st: &mut State<V>,
-    acc: &mut [F2; V],
-    accc: &mut [F2; V],
+    ac: &mut Accs<V>,
+    ac2: &mut Accs<V>,
 ) {
     let lam = st.lam;
+    let acc = |a: F2, c: F2, y: F2| if P < 2 { a.fma(c, y) } else { a.fms(c, y) };
     for v in 0..V {
-        let cb = F2::load(&b[2 * v..]);
-        let ca = if COS { F2::load(&a[2 * v..]) } else { cb };
         let ys = if P.is_multiple_of(2) {
             st.sin.q[v]
         } else {
             st.sin.p[v]
         };
-        acc[v] = if P < 2 {
-            acc[v].fma(cb, ys)
-        } else {
-            acc[v].fms(cb, ys)
-        };
+        ac.s[v] = acc(ac.s[v], F2::load(&k.b[2 * v..]), ys);
+        if DUAL {
+            ac2.s[v] = acc(ac2.s[v], F2::load(&k.b2[2 * v..]), ys);
+        }
         if P.is_multiple_of(2) {
             st.sin.p[v] = st.sin.p[v].fma(lam, ys);
         } else {
@@ -345,11 +414,10 @@ fn cheb_block<const V: usize, const COS: bool, const P: u8>(
             } else {
                 st.cos.p[v]
             };
-            accc[v] = if P < 2 {
-                accc[v].fma(ca, xs)
-            } else {
-                accc[v].fms(ca, xs)
-            };
+            ac.c[v] = acc(ac.c[v], F2::load(&k.a[2 * v..]), xs);
+            if DUAL {
+                ac2.c[v] = acc(ac2.c[v], F2::load(&k.a2[2 * v..]), xs);
+            }
             if P.is_multiple_of(2) {
                 st.cos.p[v] = st.cos.p[v].fma(lam, xs);
             } else {
@@ -361,26 +429,26 @@ fn cheb_block<const V: usize, const COS: bool, const P: u8>(
 
 /// One [`LOW`] or [`HIGH`] block.
 #[inline(always)]
-fn reinsch_block<const V: usize, const COS: bool, const MODE: u8>(
-    b: &[f64],
-    a: &[f64],
+fn reinsch_block<const V: usize, const COS: bool, const DUAL: bool, const MODE: u8>(
+    k: Coefs,
     st: &mut State<V>,
-    acc: &mut [F2; V],
-    accc: &mut [F2; V],
+    ac: &mut Accs<V>,
+    ac2: &mut Accs<V>,
 ) {
     let lam = st.lam;
+    let sgn = |x: F2| if MODE == HIGH { x.mul(st.sgn) } else { x };
     for v in 0..V {
-        let mut cb = F2::load(&b[2 * v..]);
-        let mut ca = if COS { F2::load(&a[2 * v..]) } else { cb };
-        if MODE == HIGH {
-            cb = cb.mul(st.sgn);
-            ca = ca.mul(st.sgn);
+        ac.s[v] = ac.s[v].fma(sgn(F2::load(&k.b[2 * v..])), st.sin.q[v]);
+        if DUAL {
+            ac2.s[v] = ac2.s[v].fma(sgn(F2::load(&k.b2[2 * v..])), st.sin.q[v]);
         }
-        acc[v] = acc[v].fma(cb, st.sin.q[v]);
         st.sin.q[v] = st.sin.q[v].add(st.sin.p[v]);
         st.sin.p[v] = st.sin.p[v].fms(lam, st.sin.q[v]);
         if COS {
-            accc[v] = accc[v].fma(ca, st.cos.q[v]);
+            ac.c[v] = ac.c[v].fma(sgn(F2::load(&k.a[2 * v..])), st.cos.q[v]);
+            if DUAL {
+                ac2.c[v] = ac2.c[v].fma(sgn(F2::load(&k.a2[2 * v..])), st.cos.q[v]);
+            }
             st.cos.q[v] = st.cos.q[v].add(st.cos.p[v]);
             st.cos.p[v] = st.cos.p[v].fms(lam, st.cos.q[v]);
         }
@@ -390,48 +458,88 @@ fn reinsch_block<const V: usize, const COS: bool, const MODE: u8>(
     }
 }
 
-/// Σ over whole blocks of `sin`/`cos` (multiples of `2V` long), continuing the state.
-/// `COS`: the shape has cosine terms. `MODE`: the recurrence form.
+/// Σ over whole blocks of the coefficients `k` (multiples of `2V` long), continuing the
+/// state. `COS`: the shape has cosine terms. `MODE`: the recurrence form. `DUAL`: also sum
+/// the second coefficients into the second accumulators.
 ///
-/// Kept out of line so each loop gets the whole register file: the widest loop holds
-/// 24 vectors of state.
+/// Kept out of line so each loop gets the whole register file: the widest single loop
+/// holds 24 vectors of state.
 #[inline(never)]
 fn sum<const V: usize, const COS: bool, const MODE: u8>(
-    sin: &[f64],
-    cos: &[f64],
+    b: &[f64],
+    a: &[f64],
     st: &mut State<V>,
-    acc: &mut [F2; V],
-    accc: &mut [F2; V],
+    ac: &mut Accs<V>,
+) {
+    let mut unused = Accs::new();
+    sum_impl::<V, COS, MODE, false>(Coefs::single(b, a), st, ac, &mut unused);
+}
+
+/// [`sum`] into both sets of accumulators.
+#[inline(never)]
+fn sum2<const V: usize, const COS: bool, const MODE: u8>(
+    k: Coefs,
+    st: &mut State<V>,
+    ac: &mut Accs<V>,
+    ac2: &mut Accs<V>,
+) {
+    sum_impl::<V, COS, MODE, true>(k, st, ac, ac2);
+}
+
+#[inline(always)]
+fn sum_impl<const V: usize, const COS: bool, const MODE: u8, const DUAL: bool>(
+    k: Coefs,
+    st: &mut State<V>,
+    ac: &mut Accs<V>,
+    ac2: &mut Accs<V>,
 ) {
     let lanes = 2 * V;
+    let len = k.b.len();
     if MODE == CHEB {
         let quad = 4 * lanes;
-        let mut groups = sin.chunks_exact(quad).zip(cos.chunks_exact(quad));
-        for (b, a) in &mut groups {
-            cheb_block::<V, COS, 0>(b, a, st, acc, accc);
-            cheb_block::<V, COS, 1>(&b[lanes..], &a[lanes..], st, acc, accc);
-            cheb_block::<V, COS, 2>(&b[2 * lanes..], &a[2 * lanes..], st, acc, accc);
-            cheb_block::<V, COS, 3>(&b[3 * lanes..], &a[3 * lanes..], st, acc, accc);
+        let quads = |q: Coefs, st: &mut State<V>, ac: &mut Accs<V>, ac2: &mut Accs<V>| {
+            cheb_block::<V, COS, DUAL, 0>(q, st, ac, ac2);
+            cheb_block::<V, COS, DUAL, 1>(q.from(lanes), st, ac, ac2);
+            cheb_block::<V, COS, DUAL, 2>(q.from(2 * lanes), st, ac, ac2);
+            cheb_block::<V, COS, DUAL, 3>(q.from(3 * lanes), st, ac, ac2);
+        };
+        // The single loop walks only the coefficients it reads.
+        if DUAL {
+            let groups = (k.b.chunks_exact(quad).zip(k.a.chunks_exact(quad)))
+                .zip(k.b2.chunks_exact(quad).zip(k.a2.chunks_exact(quad)));
+            for ((b, a), (b2, a2)) in groups {
+                quads(Coefs { b, a, b2, a2 }, st, ac, ac2);
+            }
+        } else {
+            for (b, a) in k.b.chunks_exact(quad).zip(k.a.chunks_exact(quad)) {
+                quads(Coefs::single(b, a), st, ac, ac2);
+            }
         }
-        let done = sin.len() / quad * quad;
-        let (b, a) = (&sin[done..], &cos[done..]);
-        let r = b.len() / lanes;
+        let done = len / quad * quad;
+        let q = k.from(done);
+        let r = (len - done) / lanes;
         if r > 0 {
-            cheb_block::<V, COS, 0>(b, a, st, acc, accc);
+            cheb_block::<V, COS, DUAL, 0>(q, st, ac, ac2);
         }
         if r > 1 {
-            cheb_block::<V, COS, 1>(&b[lanes..], &a[lanes..], st, acc, accc);
+            cheb_block::<V, COS, DUAL, 1>(q.from(lanes), st, ac, ac2);
         }
         if r > 2 {
-            cheb_block::<V, COS, 2>(&b[2 * lanes..], &a[2 * lanes..], st, acc, accc);
+            cheb_block::<V, COS, DUAL, 2>(q.from(2 * lanes), st, ac, ac2);
         }
         st.sin.cheb_normalize(r);
         if COS {
             st.cos.cheb_normalize(r);
         }
+    } else if DUAL {
+        let blocks = (k.b.chunks_exact(lanes).zip(k.a.chunks_exact(lanes)))
+            .zip(k.b2.chunks_exact(lanes).zip(k.a2.chunks_exact(lanes)));
+        for ((b, a), (b2, a2)) in blocks {
+            reinsch_block::<V, COS, DUAL, MODE>(Coefs { b, a, b2, a2 }, st, ac, ac2);
+        }
     } else {
-        for (b, a) in sin.chunks_exact(lanes).zip(cos.chunks_exact(lanes)) {
-            reinsch_block::<V, COS, MODE>(b, a, st, acc, accc);
+        for (b, a) in k.b.chunks_exact(lanes).zip(k.a.chunks_exact(lanes)) {
+            reinsch_block::<V, COS, DUAL, MODE>(Coefs::single(b, a), st, ac, ac2);
         }
     }
 }
@@ -477,6 +585,24 @@ impl Bounds {
             },
         }
     }
+
+    /// Weights entries `m..m + b.len()` of `(b, a)` into `(wb, wa)`.
+    #[inline(always)]
+    fn weigh<const COS: bool>(
+        &self,
+        stride: usize,
+        m: usize,
+        (b, a): (&[f64], &[f64]),
+        (wb, wa): (&mut [f64], &mut [f64]),
+    ) {
+        let stride = stride as f64;
+        let k0 = (m as f64).mul_add(stride, 1.0);
+        if self.cap {
+            weigh::<COS, true>(b, a, wb, wa, k0, stride, &self.taper);
+        } else {
+            weigh::<COS, false>(b, a, wb, wa, k0, stride, &self.taper);
+        }
+    }
 }
 
 impl Spectrum {
@@ -491,87 +617,149 @@ impl Spectrum {
     /// [`Spectrum::eval`] with an explicit band limit.
     #[must_use]
     pub fn eval_with(&self, phase: f64, inc: f64, limit: &BandLimit) -> f64 {
-        let b = Bounds::new(self, inc, limit);
-        if b.live == 0 {
-            return self.dc;
-        }
-        // Narrow blocks for short sums: the setup cost scales with the block width.
-        match (self.cos.is_empty(), b.live) {
-            (true, 0..=2) => self.eval_impl::<1, false>(phase, &b),
-            (true, 3..=4) => self.eval_impl::<2, false>(phase, &b),
-            (true, 5..=256) => self.eval_impl::<4, false>(phase, &b),
-            (true, _) => self.eval_impl::<{ L / 2 }, false>(phase, &b),
-            (false, 0..=2) => self.eval_impl::<1, true>(phase, &b),
-            (false, 3..=4) => self.eval_impl::<2, true>(phase, &b),
-            (false, _) => self.eval_impl::<{ L / 4 }, true>(phase, &b),
+        self.eval_bounds::<false>(phase, &Bounds::new(self, inc, limit), None)
+            .0
+    }
+
+    /// [`Spectrum::eval_with`] for two band limits at once: `(eval_with(…, a),
+    /// eval_with(…, b))`, from a single harmonic series.
+    ///
+    /// The harmonics both limits pass in full are summed once, those in either fade feed
+    /// two sums with their two weights, and the rest feed only the wider limit, so the
+    /// cost is about that of the wider limit alone. The value for the limit that keeps
+    /// more harmonics is bit-identical to its [`Spectrum::eval_with`]; the other one
+    /// differs from its own by rounding only (the recurrence then runs on a different
+    /// block width), a few ulp of the series' magnitude.
+    #[must_use]
+    pub fn eval_pair(&self, phase: f64, inc: f64, a: &BandLimit, b: &BandLimit) -> (f64, f64) {
+        let (ba, bb) = (Bounds::new(self, inc, a), Bounds::new(self, inc, b));
+        if bb.live > ba.live {
+            let (y, x) = self.eval_bounds::<true>(phase, &bb, Some(&ba));
+            (x, y)
+        } else {
+            self.eval_bounds::<true>(phase, &ba, Some(&bb))
         }
     }
 
-    fn eval_impl<const V: usize, const COS: bool>(&self, phase: f64, bounds: &Bounds) -> f64 {
+    /// The values for `main` and for `second` (`dc` without it), where `second` keeps no
+    /// more entries than `main`. `PAIR` is whether `second` is given (the single
+    /// evaluation compiles to its own code, free of the joint one's bookkeeping).
+    #[inline(always)]
+    fn eval_bounds<const PAIR: bool>(
+        &self,
+        phase: f64,
+        main: &Bounds,
+        second: Option<&Bounds>,
+    ) -> (f64, f64) {
+        if main.live == 0 {
+            return (self.dc, self.dc);
+        }
+        match second.filter(|s| PAIR && s.live > 0) {
+            Some(sec) => self.eval_blocks::<true>(phase, main, Some(sec)),
+            None => self.eval_blocks::<false>(phase, main, None),
+        }
+    }
+
+    /// [`Spectrum::eval_bounds`] for `main.live > 0`, with `second` given iff `PAIR`.
+    #[inline(always)]
+    fn eval_blocks<const PAIR: bool>(
+        &self,
+        phase: f64,
+        main: &Bounds,
+        second: Option<&Bounds>,
+    ) -> (f64, f64) {
+        // Narrow blocks for short sums: the setup cost scales with the block width.
+        match (self.cos.is_empty(), main.live) {
+            (true, 0..=2) => self.eval_impl::<PAIR, 1, false>(phase, main, second),
+            (true, 3..=4) => self.eval_impl::<PAIR, 2, false>(phase, main, second),
+            (true, 5..=256) => self.eval_impl::<PAIR, 4, false>(phase, main, second),
+            (true, _) => self.eval_impl::<PAIR, { L / 2 }, false>(phase, main, second),
+            (false, 0..=2) => self.eval_impl::<PAIR, 1, true>(phase, main, second),
+            (false, 3..=4) => self.eval_impl::<PAIR, 2, true>(phase, main, second),
+            (false, _) => self.eval_impl::<PAIR, { L / 4 }, true>(phase, main, second),
+        }
+    }
+
+    fn eval_impl<const PAIR: bool, const V: usize, const COS: bool>(
+        &self,
+        phase: f64,
+        main: &Bounds,
+        second: Option<&Bounds>,
+    ) -> (f64, f64) {
         let mut st = State::<V>::new(phase - phase.floor(), self.stride);
         // Separate accumulators for the sine and cosine terms keep each FMA chain one
         // deep per block.
-        let mut acc = [F2::splat(0.0); V];
-        let mut accc = [F2::splat(0.0); V];
+        let mut ac = Accs::<V>::new();
+        let mut ac2 = Accs::<V>::new();
         match st.mode {
-            CHEB => self.run::<V, COS, CHEB>(&mut st, &mut acc, &mut accc, bounds),
-            LOW => self.run::<V, COS, LOW>(&mut st, &mut acc, &mut accc, bounds),
-            _ => self.run::<V, COS, HIGH>(&mut st, &mut acc, &mut accc, bounds),
+            CHEB => self.run::<PAIR, V, COS, CHEB>(&mut st, &mut ac, &mut ac2, main, second),
+            LOW => self.run::<PAIR, V, COS, LOW>(&mut st, &mut ac, &mut ac2, main, second),
+            _ => self.run::<PAIR, V, COS, HIGH>(&mut st, &mut ac, &mut ac2, main, second),
         }
-        if COS {
-            for v in 0..V {
-                acc[v] = acc[v].add(accc[v]);
-            }
-        }
-        // Pairwise reduction.
-        let mut n = V;
-        while n > 1 {
-            n /= 2;
-            for v in 0..n {
-                acc[v] = acc[v].add(acc[v + n]);
-            }
-        }
-        let [x, y] = acc[0].to_array();
-        self.dc + (x + y)
+        let x = self.dc + ac.total::<COS>();
+        let y = if PAIR {
+            self.dc + ac2.total::<COS>()
+        } else {
+            self.dc
+        };
+        (x, y)
     }
 
-    /// The weight-1 entries, then the tapered ones (weighted a chunk at a time into a
-    /// stack buffer), in whole blocks.
+    /// In whole blocks: for `main` alone, its weight-1 entries, then its tapered ones
+    /// (weighted a chunk at a time into a stack buffer). With `second`, the entries both
+    /// pass in full come first, summed once and copied into the second accumulators, then
+    /// those up to the end of `second`'s band feed both, each with its own weights.
     #[inline]
-    fn run<const V: usize, const COS: bool, const MODE: u8>(
+    fn run<const PAIR: bool, const V: usize, const COS: bool, const MODE: u8>(
         &self,
         st: &mut State<V>,
-        acc: &mut [F2; V],
-        accc: &mut [F2; V],
-        bounds: &Bounds,
+        ac: &mut Accs<V>,
+        ac2: &mut Accs<V>,
+        main: &Bounds,
+        second: Option<&Bounds>,
     ) {
         let lanes = 2 * V;
-        let plain_end = bounds.ones / lanes * lanes;
-        let live_end = bounds.live.div_ceil(lanes) * lanes;
+        let plain_end = main.ones / lanes * lanes;
+        let live_end = main.live.div_ceil(lanes) * lanes;
         let cos = if COS { &self.cos[..] } else { &self.sin[..] };
-        if plain_end > 0 {
-            sum::<V, COS, MODE>(&self.sin[..plain_end], &cos[..plain_end], st, acc, accc);
+        let mut m = 0;
+        if let Some(sec) = second.filter(|_| PAIR) {
+            let shared = plain_end.min(sec.ones / lanes * lanes);
+            // `second` keeps no more entries than `main`, so this stays within live_end.
+            let sec_end = sec.live.div_ceil(lanes) * lanes;
+            if shared > 0 {
+                sum::<V, COS, MODE>(&self.sin[..shared], &cos[..shared], st, ac);
+            }
+            *ac2 = *ac;
+            if sec_end - shared <= SHORT {
+                self.band2::<V, COS, MODE, SHORT>(st, [ac, ac2], [main, sec], shared..sec_end);
+            } else {
+                self.band2::<V, COS, MODE, CHUNK>(st, [ac, ac2], [main, sec], shared..sec_end);
+            }
+            m = sec_end;
         }
-        if live_end - plain_end <= SHORT {
-            self.band::<V, COS, MODE, SHORT>(st, acc, accc, bounds, plain_end, live_end);
+        if m < plain_end {
+            sum::<V, COS, MODE>(&self.sin[m..plain_end], &cos[m..plain_end], st, ac);
+            m = plain_end;
+        }
+        if live_end - m <= SHORT {
+            self.band::<V, COS, MODE, SHORT>(st, ac, main, m, live_end);
         } else {
-            self.band::<V, COS, MODE, CHUNK>(st, acc, accc, bounds, plain_end, live_end);
+            self.band::<V, COS, MODE, CHUNK>(st, ac, main, m, live_end);
         }
     }
 
     /// The tapered entries `start..end`, weighted `N` at a time into a stack buffer (sized
     /// to the band, so short bands don't pay for initialising a long buffer).
-    #[inline]
+    #[inline(always)]
     fn band<const V: usize, const COS: bool, const MODE: u8, const N: usize>(
         &self,
         st: &mut State<V>,
-        acc: &mut [F2; V],
-        accc: &mut [F2; V],
+        ac: &mut Accs<V>,
         bounds: &Bounds,
         start: usize,
         end: usize,
     ) {
-        let stride = self.stride as f64;
         let cos = if COS { &self.cos[..] } else { &self.sin[..] };
         let mut wb = [0.0; N];
         let mut wa = [0.0; N];
@@ -579,16 +767,38 @@ impl Spectrum {
         while m < end {
             let stop = end.min(m + N);
             let n = stop - m;
-            let (b, a) = (&self.sin[m..stop], &cos[m..stop]);
-            let k0 = (m as f64).mul_add(stride, 1.0);
-            let t = &bounds.taper;
-            if bounds.cap {
-                weigh::<COS, true>(b, a, &mut wb, &mut wa, k0, stride, t);
-            } else {
-                weigh::<COS, false>(b, a, &mut wb, &mut wa, k0, stride, t);
-            }
+            let src = (&self.sin[m..stop], &cos[m..stop]);
+            bounds.weigh::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
             let wa = if COS { &wa[..n] } else { &wb[..n] };
-            sum::<V, COS, MODE>(&wb[..n], wa, st, acc, accc);
+            sum::<V, COS, MODE>(&wb[..n], wa, st, ac);
+            m = stop;
+        }
+    }
+
+    /// [`Spectrum::band`] for two band limits: entries `range` weighted for each and
+    /// summed into the matching accumulators.
+    #[inline]
+    fn band2<const V: usize, const COS: bool, const MODE: u8, const N: usize>(
+        &self,
+        st: &mut State<V>,
+        [ac, ac2]: [&mut Accs<V>; 2],
+        [main, second]: [&Bounds; 2],
+        range: std::ops::Range<usize>,
+    ) {
+        let (start, end) = (range.start, range.end);
+        let cos = if COS { &self.cos[..] } else { &self.sin[..] };
+        let (mut wb, mut wa) = ([0.0; N], [0.0; N]);
+        let (mut wb2, mut wa2) = ([0.0; N], [0.0; N]);
+        let mut m = start;
+        while m < end {
+            let stop = end.min(m + N);
+            let n = stop - m;
+            let src = (&self.sin[m..stop], &cos[m..stop]);
+            main.weigh::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
+            second.weigh::<COS>(self.stride, m, src, (&mut wb2[..n], &mut wa2[..n]));
+            let (b, b2) = (&wb[..n], &wb2[..n]);
+            let (a, a2) = if COS { (&wa[..n], &wa2[..n]) } else { (b, b2) };
+            sum2::<V, COS, MODE>(Coefs { b, a, b2, a2 }, st, ac, ac2);
             m = stop;
         }
     }
