@@ -70,6 +70,12 @@ fn run(seed: u64, gate: VcaGate) -> (Vec<f64>, Option<GateCounts>) {
         reset: &resets,
         ..VoiceInputs::default()
     };
+    // x-gate VCA: the onsets the instrument would pass on (the CV's rising edges).
+    let onsets: Vec<f64> = e.iter().step_by(2).copied().collect();
+    let inputs = VoiceInputs {
+        onset: &onsets,
+        ..inputs
+    };
     let mut out = VoiceOutput::default();
     let mut pr = Probes::default();
     v.process(n, &inputs, &mut out, Some(&mut pr));
@@ -175,7 +181,7 @@ fn note_is_shifted_not_shortened() {
 /// waveform. The notes here differ only in where the free-running oscillator was.
 #[test]
 fn phase_reset_starts_every_note_alike() {
-    let (on, counts) = run(3, VcaGate::ZeroCrossReset);
+    let (on, counts) = run(3, VcaGate::XGate);
     let c = counts.expect("gate enabled");
     assert_eq!((c.crossings, c.silent), (16, 0));
     let e = edges();

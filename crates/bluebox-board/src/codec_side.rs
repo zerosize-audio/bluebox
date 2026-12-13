@@ -77,6 +77,9 @@ pub struct CodecSide {
     pub tz_tap: Option<std::sync::Arc<crate::tzfm::TzTap>>,
     /// The math oscillators' state ([`crate::mathosc`]), if on.
     pub math_osc: Option<std::sync::Arc<std::sync::Mutex<crate::mathosc::MathOsc>>>,
+    /// x-gate VCA onsets ([`crate::xgate`]), if on, and the count passed on so far.
+    pub xgate: Option<std::sync::Arc<crate::xgate::XGateTap>>,
+    xgate_seen: u32,
 }
 
 impl std::fmt::Debug for CodecSide {
@@ -144,7 +147,26 @@ impl CodecSide {
             epochs: 0,
             tz_tap: None,
             math_osc: None,
+            xgate: None,
+            xgate_seen: 0,
         }
+    }
+
+    /// At a frame start `t`: the x-gate VCA onset to pass to the voices, if the DSP
+    /// found one in the last sample. It reaches them with the restarted digital
+    /// oscillators: the DSP's words of that sample leave in this frame and come out of
+    /// the DAC its interpolation filter's group delay later.
+    pub(crate) fn xgate_onset(&mut self, t: Time) -> Option<Time> {
+        let n = self.xgate.as_ref()?.onsets();
+        if n == self.xgate_seen {
+            return None;
+        }
+        self.xgate_seen = n;
+        let cfg = self.codec.config();
+        let delay = ad1836::dsp::FilterKind::Dac.group_delay(cfg.oversampling);
+        #[allow(clippy::cast_precision_loss)]
+        let frame = crate::pipeline::FRAME_EDGES as f64 / self.half.hz();
+        Some(t + Time::from_secs(delay * frame))
     }
 
     /// Selects frame-level operation (the fast engine).
@@ -344,6 +366,11 @@ impl CodecSide {
             if let (Some(tap), Some(v)) = (&self.tz_tap, self.voices.as_deref_mut()) {
                 v.queue_tz(tap.record());
                 v.next_tz_frame();
+            }
+            if let Some(at) = self.xgate_onset(t)
+                && let Some(v) = self.voices.as_deref_mut()
+            {
+                v.onset(at);
             }
         }
         self.prev_fs = fs;

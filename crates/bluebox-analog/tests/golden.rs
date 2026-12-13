@@ -150,6 +150,7 @@ fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
                 range: &range_edge,
                 four_pole: &pole_edge,
                 dac2: Signal::Samples(&cv[8]),
+                onset: &[],
             };
             voice.process(BLOCK, &inputs, &mut out, None);
             for (&a, &v) in out.adc1.iter().zip(&out.iv_out) {

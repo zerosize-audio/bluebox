@@ -7,7 +7,7 @@
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
 //!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
 //!     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] [--dac2-wav <dac2.wav>] [--no-noise]
-//!     [--zero-cross-gate] [--phase-reset]
+//!     [--zero-cross-gate] [--x-gate]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -47,8 +47,8 @@
 //! * `--no-noise`: turns the analog voices' noise sources off (for measurements).
 //! * `--zero-cross-gate`: the zero-cross VCA gate add-on (see `bluebox_analog::vca_gate`):
 //!   each voice's VCA opens and closes only where its input is at zero.
-//! * `--phase-reset`: the gate with each voice's oscillator restarted at note onset
-//!   (`bluebox_analog::phase_reset`).
+//! * `--x-gate`: the x-gate VCA: the gate with all four oscillators restarted at note
+//!   onset (`bluebox_board::xgate`).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
@@ -104,7 +104,7 @@ fn usage() -> String {
      [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
      [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
      [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
-     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--phase-reset]"
+     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--x-gate]"
         .to_owned()
 }
 
@@ -222,7 +222,7 @@ fn parse_args() -> Result<Args, String> {
             "--voice-wav" => voice_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--no-noise" => noise = false,
             "--zero-cross-gate" => vca_gate = VcaGate::ZeroCross,
-            "--phase-reset" => vca_gate = VcaGate::ZeroCrossReset,
+            "--x-gate" => vca_gate = VcaGate::XGate,
             "--dac2-wav" => dac2_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--voice-raw" => voice_raw = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--tz-core" => {

@@ -255,6 +255,7 @@ mod tests {
                 range: &[],
                 four_pole: &[],
                 dac2: Signal::Samples(&dac2),
+                onset: &[],
             };
             board.process(n, [&inp, &inp], &mut out, None);
             let t0 = vl.time();

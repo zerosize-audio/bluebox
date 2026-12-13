@@ -351,12 +351,39 @@ impl Machine {
             }
         }
         link.four_pole_edge(t, four_pole);
+        let xgate = p.analog.vca_gate.resets_phase().then(|| {
+            let v = (0..2)
+                .map(|side| link.with_voice(side, bluebox_analog::voice::Voice::vca_closed_below))
+                .fold(f64::INFINITY, f64::min);
+            crate::xgate::XGateTap::new(v)
+        });
         let loads: Vec<_> = (0..2)
             .flat_map(|side| (0..8u8).map(move |ch| (side, ch)))
             .map(|(side, ch)| (side, ch, link.load(side, ch)))
             .collect();
         for (side, ch, load) in loads {
             self.set_cv_load(side, ch, load);
+        }
+        self.set_xgate(xgate);
+    }
+
+    /// Hands the x-gate VCA's onset tap to the digital oscillators (or its own hook)
+    /// and the codec side; `None` removes it.
+    fn set_xgate(&mut self, tap: Option<std::sync::Arc<crate::xgate::XGateTap>>) {
+        let dsp = &mut self.pic.board_mut().dsp;
+        let codec = &mut dsp.side_mut().codec;
+        codec.xgate.clone_from(&tap);
+        if let Some(m) = &codec.math_osc {
+            m.lock().expect("math osc").xgate.clone_from(&tap);
+        } else if let Some(tap) = tap {
+            crate::xgate::install(&mut dsp.chip.core, &tap);
+            let old = dsp.core_setup.take();
+            dsp.core_setup = Some(Box::new(move |core: &mut adsp219x::core::Core| {
+                if let Some(f) = &old {
+                    f(core);
+                }
+                crate::xgate::install(core, &tap);
+            }));
         }
     }
 
@@ -365,7 +392,9 @@ impl Machine {
     pub fn disconnect_voices(&mut self) -> Option<Box<VoiceLink>> {
         let board = self.pic.board_mut();
         board.cv.set_tap(false);
-        board.dsp.side_mut().codec.take_voices()
+        let link = board.dsp.side_mut().codec.take_voices();
+        self.set_xgate(None);
+        link
     }
 
     /// The analog voice board, if connected, with every sample up to now computed (in

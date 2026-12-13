@@ -20,11 +20,14 @@
 //!   full-scale signal), so a silent input (oscillators off, nothing at the filter) opens
 //!   at once, and an input left with a DC step gets there as the coupling capacitor
 //!   discharges. A periodic signal crosses at least twice a period, so the wait is at
-//!   most one period of its lowest component. With [`VcaGate::ZeroCrossReset`] the
-//!   voice's oscillator also restarts at the onset (see [`crate::phase_reset`]), and
-//!   the gate ignores zeros for [`SETTLE_S`] after the onset: the restart steps the
-//!   oscillator while the filter still carries the old waveform, and that transient can
-//!   swing the input through zero at a point that depends on where the old waveform
+//!   most one period of its lowest component.
+//! * **x-gate VCA** ([`VcaGate::XGate`]): the gate with every oscillator restarted at
+//!   note onset: the instrument restarts the digital oscillators (osc 3/4) where the
+//!   firmware's VCA word opens and the voices restart their analog oscillators when the
+//!   restarted digital ones reach them (see [`crate::phase_reset`]). The gate ignores
+//!   zeros for [`SETTLE_S`] after its onset and after each restart: a restart steps the
+//!   oscillators while the filter still carries the old waveform, and that transient
+//!   can swing the input through zero at a point that depends on where the old waveform
 //!   was. After it the input is the restarted waveform, so every note opens at the same
 //!   point of it.
 //! * **True zero.** While closed the VCA's gain is exactly zero: neither its residual
@@ -49,9 +52,9 @@ pub enum VcaGate {
     Off,
     /// The zero-cross gate (see the module docs).
     ZeroCross,
-    /// The zero-cross gate with the voice's oscillator restarted at each onset (see
-    /// [`crate::phase_reset`]).
-    ZeroCrossReset,
+    /// The x-gate VCA: the zero-cross gate with every oscillator restarted at note
+    /// onset (see the module docs).
+    XGate,
 }
 
 impl VcaGate {
@@ -61,17 +64,18 @@ impl VcaGate {
         !matches!(self, Self::Off)
     }
 
-    /// Whether onsets restart the oscillator.
+    /// Whether onsets restart the oscillators.
     #[must_use]
     pub const fn resets_phase(self) -> bool {
-        matches!(self, Self::ZeroCrossReset)
+        matches!(self, Self::XGate)
     }
 }
 
 /// Current gain below which the VCA counts as closed (−90 dB, the CEM3396's specified
 /// off attenuation).
 pub const CLOSED_GAIN: f64 = 3.162_277_660_168_379_4e-5;
-/// With the phase reset: time after the onset during which the gate ignores zeros, s.
+/// x-gate VCA: time after the onset and after each oscillator restart during which the
+/// gate ignores zeros, s.
 pub const SETTLE_S: f64 = 1.5e-3;
 /// VCA input current below which the input counts as at zero, A: −100 dB re the
 /// ≈ 100 µA of a full-scale filter output.
@@ -127,8 +131,9 @@ pub struct ZeroCrossGate {
     /// Last open CV passed on.
     last_open: f64,
     prev_i: f64,
-    /// Samples to ignore zeros for after an onset.
+    /// Samples to ignore zeros for after an onset or restart, and those left.
     settle: usize,
+    quiet: usize,
     counts: GateCounts,
 }
 
@@ -149,12 +154,14 @@ impl ZeroCrossGate {
             last_open: 0.0,
             prev_i: 0.0,
             settle: 0,
+            quiet: 0,
             counts: GateCounts::default(),
         }
     }
 
-    /// A closed gate at sample rate `fs` for a voice whose oscillator restarts at each
-    /// onset: it ignores zeros for [`SETTLE_S`] after an onset.
+    /// A closed gate at sample rate `fs` for a voice whose oscillators restart at each
+    /// onset (x-gate VCA): it ignores zeros for [`SETTLE_S`] after its onset and after
+    /// each [`Self::restart`].
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
@@ -166,6 +173,12 @@ impl ZeroCrossGate {
             settle: (SETTLE_S * fs).round() as usize,
             ..Self::new(fs)
         }
+    }
+
+    /// The oscillators restart at this sample (x-gate VCA): zeros are ignored for the
+    /// settling time from here.
+    pub const fn restart(&mut self) {
+        self.quiet = self.settle;
     }
 
     /// Current lag of the VCA behind the firmware's CV, samples.
@@ -202,17 +215,20 @@ impl ZeroCrossGate {
         let crossed = (i_in < 0.0) != (self.prev_i < 0.0);
         let zero = crossed || i_in.abs() < ZERO_CURRENT;
         self.prev_i = i_in;
+        let quiet = self.quiet > 0;
+        self.quiet = self.quiet.saturating_sub(1);
         if self.state == State::Closed {
             if cv < v_closed {
                 return GateOut::CLOSED;
             }
             self.state = State::Waiting;
             self.wait = 0;
+            self.quiet = self.quiet.max(self.settle);
         }
         self.buf.push_back(cv);
         match self.state {
             State::Waiting => {
-                if !zero || self.wait < self.settle {
+                if !zero || quiet || self.wait < self.settle {
                     self.wait += 1;
                     return GateOut::CLOSED;
                 }

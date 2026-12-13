@@ -828,6 +828,12 @@ impl Voice {
         self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
     }
 
+    /// Gain CV below which the VCA counts as closed (−90 dB), V.
+    #[must_use]
+    pub fn vca_closed_below(&self) -> f64 {
+        self.vca.closed_below()
+    }
+
     /// The zero-cross VCA gate, if enabled.
     #[must_use]
     pub fn vca_gate(&self) -> Option<&ZeroCrossGate> {
@@ -853,20 +859,9 @@ impl Voice {
             std::mem::take(&mut self.phase_edges),
             std::mem::take(&mut self.phase_sync),
         );
-        let t0 = self.sample as f64 * self.h;
-        let v_closed = self.vca.closed_below();
-        let gain = &inputs.cv.gain;
-        p.block(
-            t0,
-            self.h,
-            n,
-            inputs.reset,
-            sync,
-            |i| gain.at(i),
-            v_closed,
-            &mut e,
-            &mut s,
-        );
+        #[allow(clippy::cast_precision_loss)]
+        let t_end = (self.sample + n as u64) as f64 * self.h;
+        p.block(t_end, inputs.reset, sync, inputs.onset, &mut e, &mut s);
         Some((e, s))
     }
 
@@ -1124,6 +1119,15 @@ impl Voice {
         let cv = &inputs.cv;
         let noise = cur.noise;
         let vcf_per_sample = cur.vcf_per_sample;
+        // With the oscillator restart: the samples at which the oscillators restart.
+        #[allow(clippy::cast_precision_loss)]
+        let t_start = self.sample as f64 * self.h;
+        let mut restarts = inputs
+            .onset
+            .iter()
+            .filter(|_| self.phase.is_some())
+            .map(|&t| ((t - t_start) / self.h).ceil().max(0.0))
+            .peekable();
         // Filter for the block (its Newton chain is the long one), then VCA and return
         // path, whose short chains then run at throughput.
         let first_z = usize::from(cur.pin15_noise);
@@ -1142,6 +1146,10 @@ impl Voice {
             let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
             let zv = if noise { zs[first_z + 4] } else { 0.0 };
             let vo = if let Some(g) = &mut self.gate {
+                #[allow(clippy::cast_precision_loss)]
+                while restarts.next_if(|&k| k <= i as f64).is_some() {
+                    g.restart();
+                }
                 let i_in = self.vca.input_current(st.vcf);
                 let o = g.step(cv.gain.at(i), i_in, self.vca.closed_below());
                 self.vca
