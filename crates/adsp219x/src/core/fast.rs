@@ -291,8 +291,34 @@ impl Core {
     ///
     /// Interrupt requests latched with [`Self::raise_irq`] or returned by the bus are
     /// serviced at the next instruction boundary that allows it.
-    #[allow(clippy::too_many_lines)] // one loop: the per-instruction path stays together
+    ///
+    /// When the run reaches its limit (directly, through a skipped polling loop or in
+    /// IDLE), the bus may move the limit on in place ([`Bus::fast_deadline`]) instead of
+    /// ending the run.
     pub fn run_fast<B: Bus>(&mut self, bus: &mut B, limit: u64) -> FastExit {
+        let mut lim = limit;
+        loop {
+            let exit = self.run_fast_pass(bus, lim);
+            if exit == FastExit::Idle {
+                if self.irq_ready() {
+                    // The wake-up happens at the start of the next pass.
+                    continue;
+                }
+                self.idle_until(lim);
+            }
+            let now = self.cycle;
+            match bus.fast_deadline(now) {
+                Some((bits, l)) => {
+                    self.raise_irq(bits);
+                    lim = l.max(now + 1);
+                }
+                None => return exit,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one loop: the per-instruction path stays together
+    fn run_fast_pass<B: Bus>(&mut self, bus: &mut B, limit: u64) -> FastExit {
         let mut tap = Tap {
             bus,
             cycle: self.cycle,

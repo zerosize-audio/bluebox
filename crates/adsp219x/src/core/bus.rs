@@ -145,6 +145,15 @@ pub trait Bus {
     fn fast_sync(&mut self) -> (u16, u64) {
         (0, u64::MAX)
     }
+
+    /// Fast execution: the run reached its limit at `cycle` (or skipped a polling loop
+    /// or an IDLE wait up to it). A bus that can bring everything outside the core up to
+    /// `cycle` without ending the run returns the IRPTL bits (4–15) to latch now and the
+    /// new limit (later than `cycle`); `None` (the default) ends the run.
+    fn fast_deadline(&mut self, cycle: u64) -> Option<(u16, u64)> {
+        let _ = cycle;
+        None
+    }
 }
 
 /// A bus with nothing attached: external reads return 0, writes vanish, no interrupts.

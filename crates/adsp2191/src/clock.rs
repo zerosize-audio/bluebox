@@ -214,6 +214,12 @@ impl Clock {
         self.syscr & syscr::OPMODE != 0
     }
 
+    /// Whether a SWRST request is pending.
+    #[must_use]
+    pub const fn soft_reset_pending(&self) -> bool {
+        self.soft_reset
+    }
+
     /// Takes a pending SWRST request.
     pub const fn take_soft_reset(&mut self) -> bool {
         std::mem::replace(&mut self.soft_reset, false)
