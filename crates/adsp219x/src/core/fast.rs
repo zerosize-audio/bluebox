@@ -68,9 +68,9 @@ pub(super) enum JitRun {
     No,
     /// Ran compiled code; nothing left to do.
     Done,
-    /// Ran compiled code; the instruction at this address completed last and its
-    /// polling check is due.
-    After(u32),
+    /// Ran compiled code, then made the loop's checks up to the dispatch (limit,
+    /// effects, interrupts) at the current cycle: interpret the next instruction.
+    Interpret,
     /// Ran compiled code, which ended the run.
     Exit(FastExit),
 }
@@ -343,9 +343,9 @@ impl Core {
             match self.jit_dispatch(&mut tap, &mut lim) {
                 JitRun::No => {}
                 JitRun::Done => continue,
-                JitRun::After(last) => {
-                    if self.poll_after(last, lim) {
-                        return FastExit::Polling;
+                JitRun::Interpret => {
+                    if let Some(e) = self.fast_step(&mut tap, self.cycle, &mut lim) {
+                        return e;
                     }
                     continue;
                 }
@@ -469,6 +469,33 @@ impl Core {
             return Some(FastExit::Polling);
         }
         None
+    }
+
+    /// For compiled code: the effects of the I/O or system-register access `instr` at
+    /// `pc`, executed in cycle `now` exactly as [`Self::fast_step`] executes it (the
+    /// same bus path, the same synchronisation with the bus afterwards), without the
+    /// sequencing. Returns the stall cycles the access cost (wait states included).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) fn fast_bus_access<B: Bus>(
+        &mut self,
+        tap: &mut Tap<'_, B>,
+        instr: Instr,
+        pc: u32,
+        now: u64,
+        lim: &mut u64,
+    ) -> u32 {
+        self.acc_n = 0;
+        tap.cycle = now;
+        let _ = self.execute(instr, pc, tap);
+        let stall = std::mem::take(&mut self.stall);
+        if tap.touched {
+            tap.touched = false;
+            let (bits, l) = tap.bus.fast_sync();
+            self.raise_irq(bits);
+            *lim = (*lim).min(l);
+            self.fast.watch_head = NO_WATCH;
+        }
+        stall
     }
 
     /// Polling loops, after the instruction at `pc` completed: a short backward transfer

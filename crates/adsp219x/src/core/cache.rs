@@ -31,6 +31,15 @@ impl Default for ICache {
 }
 
 impl ICache {
+    /// Byte offsets of the tags, the LRU bits and the hit counter (compiled code looks
+    /// up the cache itself and calls out only on a miss).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) const TAGS: usize = std::mem::offset_of!(Self, tags);
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) const LRU: usize = std::mem::offset_of!(Self, lru);
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) const HITS: usize = std::mem::offset_of!(Self, hits);
+
     /// Tags and replacement state (for loop fast-forward).
     pub(super) const fn state(&self) -> (&[[u32; 2]; SETS], &[u8; SETS]) {
         (&self.tags, &self.lru)
