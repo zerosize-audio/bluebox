@@ -495,6 +495,24 @@ impl Core {
         self.stats.instructions += 1;
         tap.cycle = now;
         let instr = self.hooked(pc, instr);
+        self.fast_finish(tap, now, lim, pc, instr, in_slot, words)
+    }
+
+    /// The rest of [`Self::fast_step`] once the hook at `pc` (if any) has run: `instr`
+    /// is what executes (a NOP if the hook skipped it), `in_slot` and `words` are as
+    /// before the hook.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn fast_finish<B: Bus>(
+        &mut self,
+        tap: &mut Tap<'_, B>,
+        now: u64,
+        lim: &mut u64,
+        pc: u32,
+        instr: Instr,
+        in_slot: bool,
+        words: u32,
+    ) -> Option<FastExit> {
         if touches_irptl(&instr) {
             // Everything requested so far must be in IRPTL before it is read or written.
             self.fast.mask_seen = u16::MAX;

@@ -102,6 +102,7 @@ use cranelift_module::{Linkage, Module, default_libcall_names};
 
 use super::fast::{JitRun, Tap};
 use super::{Bus, Core, FastExit, effects::EffReg};
+use crate::decode::Instr;
 
 /// Addresses that can hold compiled code (the 24-bit internal blocks 0 and 1).
 pub(super) const JIT_WORDS: usize = 0x8000;
@@ -174,6 +175,7 @@ pub(super) struct Ctx {
     pub tap: *mut (),
     pub step: StepFn,
     pub bus: BusFn,
+    pub hook: StepFn,
     /// The cycle limit, kept current by `step`.
     pub lim: u64,
     /// The innermost loop the region was compiled for.
@@ -346,6 +348,72 @@ unsafe extern "C" fn h_step<B: Bus>(
 
 /// [`h_step`]: the instruction went on elsewhere, and compiled code may chain there.
 pub(super) const STEP_GONE: u32 = 4;
+
+/// Bits of [`h_hook`]'s result.
+pub(super) const HOOK_SKIP: u32 = 1;
+pub(super) const HOOK_LEAVE: u32 = 2;
+/// [`h_hook`]: the interpreter finished the instruction; the [`h_step`] code (1–3) is
+/// in the bits above this shift.
+pub(super) const HOOK_DONE_SHIFT: u32 = 8;
+
+/// Runs the hook at `pc` for compiled code, which has counted the instruction and
+/// stored its state (the cycle is the instruction's). If compiled code can go on with
+/// the instruction (its static context still holds, effective MSTAT `ms`), returns
+/// [`HOOK_SKIP`] if the hook skipped it, with [`HOOK_LEAVE`] if compiled code must
+/// leave after it (an interrupt can now be taken). Otherwise the interpreter finishes
+/// the instruction ([`Core::fast_finish`]) and the result is the [`h_step`] code
+/// shifted by [`HOOK_DONE_SHIFT`].
+unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms: u32) -> u32 {
+    // SAFETY: as for `h_step`.
+    let (c, ctx) = unsafe { (&mut *core, &mut *ctx) };
+    // SAFETY: as for `h_step`.
+    let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
+    let discarded = c.jit.stats.invalidated;
+    let instr = c.instr_at(pc as usize);
+    let run = c.hooked(pc, instr);
+    let fine = c.ds_left == 0
+        && c.bubbles == 0
+        && c.eff.is_empty()
+        && c.dmpg1 == 0
+        && c.dmpg2 == 0
+        && c.astat == c.eff.get(EffReg::Astat)
+        && u32::from(c.eff.get(EffReg::Mstat)) == ms
+        && !c.mask_changed()
+        && c.loop_end == ctx.loop_end
+        && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
+        && c.jit.stats.invalidated == discarded;
+    if fine {
+        let leave = c.irptl != 0 && c.irq_candidate().is_some();
+        return u32::from(matches!(run, Instr::Nop)) * HOOK_SKIP | u32::from(leave) * HOOK_LEAVE;
+    }
+    // Compiled hook nodes are never in delay slots.
+    let now = c.cycle;
+    let code = match c.fast_finish(tap, now, &mut ctx.lim, pc, run, false, instr.words()) {
+        Some(FastExit::Idle) => 2,
+        Some(_) => 3,
+        None => 1,
+    };
+    code << HOOK_DONE_SHIFT
+}
+
+/// RTI for compiled code, executed at cycle `now` (the instruction completes at
+/// `next`): pops the PC and status stacks and leaves the service routine. Returns the
+/// return address, with bit 32 set if the dispatcher would only look up the region to
+/// enter there (the checks of [`Core::step_gone`] at `next` passed; effects due by then
+/// have taken effect).
+pub(super) unsafe extern "C" fn h_rti(core: *mut Core, ctx: *mut Ctx, now: u64, next: u64) -> u64 {
+    // SAFETY: as for `h_step`.
+    let (c, ctx) = unsafe { (&mut *core, &*ctx) };
+    let saved = std::mem::replace(&mut c.cycle, now);
+    let t = c.pc_pop() & 0xFF_FFFF;
+    c.sts_pop();
+    c.leave_interrupt();
+    c.cycle = next;
+    c.pc = t;
+    let ok = c.step_gone(ctx);
+    c.cycle = saved;
+    u64::from(t) | u64::from(ok) << 32
+}
 
 impl Core {
     /// After an instruction executed by [`h_step`] that didn't go on sequentially in
@@ -897,6 +965,7 @@ impl Core {
             tap: std::ptr::from_mut(tap).cast(),
             step: h_step::<B>,
             bus: h_bus::<B>,
+            hook: h_hook::<B>,
             lim: *lim,
             loop_end: key.loop_end,
             loop_begin: key.loop_begin,
