@@ -739,6 +739,7 @@ fn interpreted_transfers_hand_back_to_compiled_code_exactly() {
 /// after it when an interrupt can be taken, and hands the instruction to the
 /// interpreter when a hook changed what the code was compiled for.
 #[test]
+#[allow(clippy::many_single_char_names)]
 fn random_hooks_match_the_interpreter() {
     let seeds = if cfg!(debug_assertions) { 8 } else { 120 };
     let mut compiled = 0;
@@ -827,7 +828,7 @@ fn loop_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
         let term = match rng.below(8) {
             0 => asm::GE,
             1 => asm::EQ,
-            2 if seed % 3 == 0 => asm::FOREVER,
+            2 if seed.is_multiple_of(3) => asm::FOREVER,
             _ => asm::NOT_CE,
         };
         code.push(asm::imm(
