@@ -26,7 +26,9 @@ use super::super::effects::{EffReg, Effects};
 use super::super::fast::{NO_WATCH, POLL_NO};
 use super::super::regs::{DagRegs, DataRegs};
 use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, cactl, icntl, term};
-use super::{BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_STOP, JIT_WORDS, Key, MAX_NODES};
+use super::{
+    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES,
+};
 use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
 use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
 
@@ -573,6 +575,8 @@ struct Em<'a, 'c> {
     bus_extra: Option<Value>,
     /// The address of the node being translated.
     cur_addr: u32,
+    /// Inline-cache slots for the exits.
+    ic: &'c mut IcAlloc,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -585,6 +589,7 @@ pub(super) fn build(
     key: Key,
     cfg: cranelift_codegen::isa::TargetFrontendConfig,
     elsewhere: &dyn Fn(Key) -> bool,
+    ic: &mut IcAlloc,
 ) -> Option<Built> {
     let ptr = cfg.pointer_type();
     let entry_instr = core.instr_at(key.pc as usize);
@@ -707,6 +712,7 @@ pub(super) fn build(
         stops: Vec::new(),
         bus_extra: None,
         cur_addr: key.pc,
+        ic,
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -1935,12 +1941,117 @@ impl Em<'_, '_> {
         let code = self.b.ins().select(one, z, shifted);
         self.exit_dyn(code, pc);
         self.b.switch_to_block(cont);
-        match self.goto(seq, mstat, Ds::None) {
-            Some(blk) if expect != u32::MAX => {
-                self.b.ins().jump(blk, &[]);
-            }
-            _ => self.exit(EXIT_STOP, Pc::S(seq), Ds::None),
+        if expect == u32::MAX {
+            self.exit(EXIT_STOP, Pc::S(seq), Ds::None);
+        } else if let Some(blk) = self.goto(seq, mstat, Ds::None) {
+            self.b.ins().jump(blk, &[]);
+        } else {
+            // `h_step` made the polling check and every dispatch check.
+            self.chain(EXIT_STOP, Pc::S(seq), None);
         }
+    }
+
+    /// Leaves for `pc` from a state the dispatcher could enter compiled code from
+    /// (no delay slot, nothing forcing an exit, effective MSTAT `ms`), going on in the
+    /// region the dispatcher would call next if this exit's inline cache holds it (the
+    /// slot is per exit, whose MSTAT and loop are static).
+    /// `code` is the exit code otherwise; `after` is the address of the instruction
+    /// that completed when the dispatcher's polling check follows the exit.
+    ///
+    /// The dispatcher, after such an exit, finds: no effect pending, no interrupt that
+    /// could be taken (compiled code leaves through a forced exit when one may have
+    /// appeared), the same loop, and, outside the polling check's reach, nothing for
+    /// `poll_after` to do; what remains is the cycle limit and the lookup, made here.
+    fn chain(&mut self, code: u64, pc: Pc, after: Option<u32>) {
+        if let Pc::S(t) = pc
+            && t as usize >= JIT_WORDS
+        {
+            self.exit(code, pc, Ds::None);
+            return;
+        }
+        let Some((site, slot)) = self.ic.take() else {
+            self.exit(code, pc, Ds::None);
+            return;
+        };
+        let leave = self.b.create_block();
+        match (pc, after) {
+            (Pc::S(t), Some(a)) if a.wrapping_sub(t) < POLL_SPAN => {
+                // A loop head known not to poll only clears the watch (as in `finish`).
+                let p =
+                    self.b
+                        .ins()
+                        .uload8(I32, trusted(), self.poll, i32::try_from(t).expect("o"));
+                let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
+                let cont = self.b.create_block();
+                self.b.ins().brif(no, cont, &[], leave, &[]);
+                self.b.switch_to_block(cont);
+                let w = self.c32(i64::from(NO_WATCH));
+                let fl = self.fco(WATCH);
+                self.b
+                    .ins()
+                    .store(fl, w, self.p_core, i32::try_from(WATCH).expect("o"));
+            }
+            (Pc::D(v), Some(a)) => {
+                let ac = self.c32(i64::from(a));
+                let d = self.b.ins().isub(ac, v);
+                let near =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, d, i64::from(POLL_SPAN));
+                let cont = self.b.create_block();
+                self.b.ins().brif(near, leave, &[], cont, &[]);
+                self.b.switch_to_block(cont);
+            }
+            _ => {}
+        }
+        let now = self.get(CYCLE);
+        let lim = self.b.use_var(self.v_lim);
+        let over = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now, lim);
+        let look = self.b.create_block();
+        self.b.ins().brif(over, leave, &[], look, &[]);
+        self.b.switch_to_block(look);
+        let base = self.b.ins().iconst(self.ptr, slot as i64);
+        let off = |o: usize| i32::try_from(o).expect("offset");
+        let spc = self
+            .b
+            .ins()
+            .load(I32, fx(), base, off(offset_of!(IcSlot, pc)));
+        let tv = match pc {
+            Pc::S(t) => self.c32(i64::from(t)),
+            Pc::D(v) => v,
+        };
+        let hit = self.b.ins().icmp(IntCC::Equal, spc, tv);
+        let hit_b = self.b.create_block();
+        let miss = self.b.create_block();
+        self.b.ins().brif(hit, hit_b, &[], miss, &[]);
+        self.b.switch_to_block(hit_b);
+        let f = self
+            .b
+            .ins()
+            .load(self.ptr, fx(), base, off(offset_of!(IcSlot, f)));
+        let idx = self
+            .b
+            .ins()
+            .load(I32, fx(), base, off(offset_of!(IcSlot, idx)));
+        self.b
+            .ins()
+            .store(fx(), f, self.p_ctx, off(offset_of!(Ctx, next)));
+        self.b
+            .ins()
+            .store(fx(), idx, self.p_ctx, off(offset_of!(Ctx, next_idx)));
+        let c = self.c64(EXIT_CHAIN as i64);
+        self.b.ins().jump(self.exit_blk, &[tv.into(), c.into()]);
+        self.b.switch_to_block(miss);
+        let sv = self.c32(i64::from(site));
+        self.b
+            .ins()
+            .store(fx(), sv, self.p_ctx, off(offset_of!(Ctx, ic)));
+        self.exit(code, pc, Ds::None);
+        self.b.switch_to_block(leave);
+        self.exit(code, pc, Ds::None);
     }
 
     /// The shared exit: stores the deferred slots and the PC, returns the code.
@@ -2513,11 +2624,19 @@ impl Em<'_, '_> {
             self.b.switch_to_block(stay);
         }
         let Pc::S(t) = next else {
-            self.exit(after, next, ds2);
+            if ds2 == Ds::None {
+                self.chain(after, next, Some(addr));
+            } else {
+                self.exit(after, next, ds2);
+            }
             return;
         };
         let Some(blk) = self.goto(t, ms2, ds2) else {
-            self.exit(after, next, ds2);
+            if ds2 == Ds::None {
+                self.chain(after, next, Some(addr));
+            } else {
+                self.exit(after, next, ds2);
+            }
             return;
         };
         if t <= addr && addr - t < POLL_SPAN && ds2 == Ds::None {
