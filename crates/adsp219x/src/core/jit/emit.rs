@@ -314,6 +314,9 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
         (_, 0 | 1 | 4 | 8 | 9) => false,
         _ => true,
     };
+    // IRPTL reads go through the interpreter (`Core::fast_step` brings it up to date
+    // first, see `Bus::fast_mask`).
+    let reg_r = |r: Reg| !(r.group & 3 == 1 && r.code == 13);
     match *instr {
         Instr::Nop
         | Instr::Undefined(_)
@@ -333,10 +336,10 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
         | Instr::Sat { .. }
         | Instr::DmImmOffset { .. } => true,
         Instr::CondCompute { cond, .. } | Instr::CondShift { cond, .. } => cond_ok(cond),
-        Instr::DirectDm { reg, write, .. } => write || reg_w(reg),
+        Instr::DirectDm { reg, write, .. } => (write && reg_r(reg)) || reg_w(reg),
         Instr::LoadImm { reg, .. } => reg_w(reg),
-        Instr::Move { dst, .. } => reg_w(dst),
-        Instr::RegMem { reg, write, .. } => write || reg_w(reg),
+        Instr::Move { dst, src } => reg_w(dst) && reg_r(src),
+        Instr::RegMem { reg, write, .. } => (write && reg_r(reg)) || reg_w(reg),
         Instr::DagStore { reg, .. } => reg_w(reg),
         Instr::Mode(t) => t[7].is_none(),
         Instr::SysReg { .. } | Instr::Io { .. } => true,

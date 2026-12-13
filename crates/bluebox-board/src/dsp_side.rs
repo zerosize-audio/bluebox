@@ -16,6 +16,8 @@ use crate::time::{ClockDomain, Ticker, Time};
 
 mod fast;
 
+pub use fast::FastStats;
+
 /// DSP CLKIN crystal.
 pub const CLKIN_HZ: u64 = 10_000_000;
 
@@ -714,6 +716,12 @@ impl DspRunner {
     #[must_use]
     pub fn is_fast(&self) -> bool {
         self.fast_dsp.is_some()
+    }
+
+    /// What made the fast engine's runs stop since it started (`None` outside it).
+    #[must_use]
+    pub fn fast_stats(&self) -> Option<FastStats> {
+        self.fast_dsp.as_deref().map(|f| f.stats)
     }
 
     fn anchor(&mut self, t: Time) {

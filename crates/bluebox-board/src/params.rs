@@ -114,7 +114,8 @@ pub struct DspParams {
     // ASSUMPTION(HWR p14-31 "approximately 500 clock cycles"): LOCKCNT reset 512 CLKIN.
     /// PLL lock time in CLKIN cycles after reset.
     pub pll_lock_clkin: u32,
-    /// Core cycles between PC histogram samples.
+    /// Core cycles between PC histogram samples (at least: the fast engine samples where
+    /// its runs return to the board).
     pub pc_sample_cycles: u32,
     /// Fast engine: translate the DSP program to native code (results are identical
     /// with and without; off is for diagnostics and as the translator's oracle).

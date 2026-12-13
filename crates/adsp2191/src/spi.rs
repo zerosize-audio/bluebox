@@ -267,6 +267,18 @@ impl Spi {
         }
     }
 
+    /// Whether the slave select falling now could raise the interrupt request (a slave
+    /// with clock phase 0 loads its transmit word on the select's falling edge, which
+    /// with `TIMOD` = 1 empties `TDBR`). Its rising edge never does.
+    #[must_use]
+    pub const fn select_may_raise(&self) -> bool {
+        !self.irq()
+            && self.enabled()
+            && !self.master()
+            && self.ctl & ctl::CPHA == 0
+            && self.timod() == 1
+    }
+
     /// PF pins driven as slave selects in master mode: `(mask, levels)`.
     ///
     /// `FLSn` enables PF(2n) for SPI0 and PF(2n+1) for SPI1 (HWR Tables 10-4/10-5). With

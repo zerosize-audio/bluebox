@@ -496,6 +496,22 @@ fn run(a: &Args) -> Result<(), String> {
             m.samples
         );
     }
+    if let Some(f) = b.dsp().fast_stats() {
+        println!(
+            "  fast engine: {} runs; stops for SPORT0 tx {}, rx {}, timers {}, select {}, \
+             comparator {}, PLL {}, run end {}; {} bus syncs, {} mask changes",
+            f.runs,
+            f.sport_tx,
+            f.sport_rx,
+            f.timer,
+            f.select,
+            f.comparator,
+            f.lock,
+            f.other,
+            f.syncs,
+            f.masks
+        );
+    }
     let js = b.dsp_mut().chip.core.jit_stats();
     if js.calls > 0 {
         #[allow(clippy::cast_precision_loss)]

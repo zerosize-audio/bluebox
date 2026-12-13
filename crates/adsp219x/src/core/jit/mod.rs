@@ -303,6 +303,9 @@ unsafe extern "C" fn h_step<B: Bus>(
         // or an interrupt is taken first.
         let now = c.cycle;
         c.eff.tick(now);
+        if c.mask_changed() {
+            c.report_mask(tap, now, &mut ctx.lim);
+        }
         if now < ctx.lim
             && c.eff.is_empty()
             && !(c.irptl != 0
