@@ -49,6 +49,24 @@ mod asm {
         0x10_0000 | 0b100 << 17 | (off as u32 & 0x1FFF) << 4 | u32::from(cond)
     }
 
+    /// Type 34: `dreg = IO(addr)` / `IO(addr) = dreg`.
+    pub fn io(dreg: Reg, addr: u16, write: bool) -> u32 {
+        let a = u32::from(addr);
+        0x06_8000
+            | (a >> 8 & 3) << 13
+            | u32::from(write) << 12
+            | (a & 0xFF) << 4
+            | u32::from(dreg.code)
+    }
+
+    /// Type 35: `dreg = REG(addr)` / `REG(addr) = dreg`.
+    pub fn sysreg(dreg: Reg, addr: u8, write: bool) -> u32 {
+        0x06_0000 | u32::from(write) << 12 | u32::from(addr) << 4 | u32::from(dreg.code)
+    }
+
+    /// Type 20: `RTI`.
+    pub const RTI: u32 = 0x0A_40F0;
+
     /// Type 9: `AR = AR + AY0`.
     pub fn inc_ar() -> u32 {
         0x20_0000 | 0x13 << 13 | 2 << 8 | u32::from(TRUE)
@@ -207,7 +225,8 @@ fn random_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
         *w = rng.next() as u32 & 0xFF_FFFF;
     }
     // Common shapes: register loads, moves, ALU/MAC, DM accesses through DAGs and
-    // direct addresses, conditional jumps backwards and forwards.
+    // direct addresses, conditional jumps backwards and forwards, I/O and
+    // system-register accesses (compiled as calls into the interpreter's bus path).
     for a in 0..0x400 {
         let r = rng.next() as u32;
         image[a] = match rng.below(10) {
@@ -218,6 +237,7 @@ fn random_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
             4 => 0x60_0000 | (r & 0x1F_FFFF),                     // DM ↔ dreg via DAG
             5 => 0x80_0000 | (r & 0x7F_FFFF),                     // dual reads / multifunction
             6 => 0x18_0000 | (r & 0x3FFF) << 4 | 0xF,             // conditional jumps
+            7 => 0x06_0000 | (r & 0xFFFF),                        // I/O, system registers
             _ => r & 0xFF_FFFF,
         };
     }
@@ -342,6 +362,40 @@ fn pc_hooks_act_identically_in_every_engine() {
     }
     assert_eq!(b.reg(names::AX0), 0x55);
     assert_eq!(b.pc(), 8);
+}
+
+/// I/O and system-register accesses in compiled code go through the interpreter's bus
+/// path: the same traffic, the same cycles, and an interrupt the bus raises during the
+/// access is taken right after it, as by the interpreter.
+#[test]
+fn bus_accesses_in_compiled_code_match_the_interpreter() {
+    let mut image = Box::new([0u32; INTERNAL_WORDS]);
+    let prog = [
+        asm::imm(names::IMASK, 0xFFF0),       // 0
+        asm::imm(names::ICNTL, 1 << 5),       // 1  GIE
+        asm::imm(names::IOPG, 2),             // 2
+        asm::imm(names::AY0, 1),              // 3
+        asm::io(names::AR, 0x203, false),     // 4  AR = IO(0x203)
+        asm::io(names::AR, 0x005, true),      // 5  IO(0x005) = AR
+        asm::inc_ar(),                        // 6
+        asm::sysreg(names::AX0, 0x30, false), // 7  AX0 = REG(0x30)
+        asm::sysreg(names::AX0, 0x31, true),  // 8  REG(0x31) = AX0
+        asm::sysreg(names::AX1, 0x0F, true),  // 9  CACTL = AX1
+        asm::imm(names::AX1, 0),              // 10
+        asm::sysreg(names::AX1, 0x02, true),  // 11 B2 = AX1
+        asm::jump(-8, asm::TRUE),             // 12 to 4
+    ];
+    image[..prog.len()].copy_from_slice(&prog);
+    // Interrupts 4–15 return at once.
+    for n in 4..16 {
+        image[0x20 * n] = asm::RTI;
+    }
+    for seed in 0..16 {
+        let (mut a, mut b) = (interpreting(&image), translating(&image));
+        lockstep(&mut a, &mut b, seed, 200, 1);
+        assert!(b.jit_stats().instructions > 0, "no compiled code ran");
+        assert!(a.stats().interrupts > 0, "no interrupt was taken");
+    }
 }
 
 /// Stores into code discard the compiled code built from it.

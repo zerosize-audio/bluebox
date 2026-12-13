@@ -125,7 +125,9 @@
 //!     `IRPTL = x` takes effect immediately (its listed 1-cycle latency coincides with the
 //!     recognition cycle). `MSTAT.TIMER` is stored but has no core effect.
 //! 26. **I/O and system-register accesses** complete in one cycle; [`Bus::io_read`] has
-//!     no wait-state channel, so peripheral-bus latency is not modelled.
+//!     no wait-state channel, so peripheral-bus latency is not modelled. Compiled code
+//!     performs these accesses through the interpreter's own code (`Core::execute`),
+//!     taking whatever stall it reports, so a cost added there applies to every engine.
 
 // Register and word widths are mixed constantly (24-bit memory, 16-bit registers, 8-bit
 // pages); every narrowing cast in this module is a deliberate bit-field extraction.

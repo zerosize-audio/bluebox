@@ -100,7 +100,7 @@ const HOT: u8 = 3;
 pub(super) const MAX_NODES: usize = 128;
 /// Whether a region ends where another one can be entered (less code, more
 /// transitions between regions).
-const STOP_AT_COVERED: bool = false;
+const STOP_AT_COVERED: bool = true;
 /// Discarded regions after which all code is dropped and memory reclaimed.
 const DEAD_LIMIT: usize = 4096;
 
@@ -150,6 +150,7 @@ pub(super) struct Ctx {
     /// The run's bus (`Tap<B>`) and the interpreter step for it.
     pub tap: *mut (),
     pub step: StepFn,
+    pub bus: BusFn,
     /// The cycle limit, kept current by `step`.
     pub lim: u64,
     /// The innermost loop the region was compiled for.
@@ -159,6 +160,26 @@ pub(super) struct Ctx {
 
 /// `h_step::<B>`.
 pub(super) type StepFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u32, u32) -> u32;
+/// `h_bus::<B>`.
+pub(super) type BusFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u32, u64) -> u32;
+
+/// Bit of `h_bus`'s result: compiled code must leave after the instruction.
+pub(super) const BUS_LEAVE: u32 = 1 << 31;
+
+/// Executes the I/O or system-register access at `pc` in cycle `now` through the
+/// interpreter's own code ([`Core::fast_bus_access`]), from compiled code. Returns the
+/// stall cycles it cost, with [`BUS_LEAVE`] set if an interrupt can now be taken or a
+/// register effect is pending (compiled code then leaves after the instruction).
+unsafe extern "C" fn h_bus<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, now: u64) -> u32 {
+    // SAFETY: as for `h_step`.
+    let (c, ctx) = unsafe { (&mut *core, &mut *ctx) };
+    // SAFETY: as for `h_step`.
+    let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
+    let instr = c.instr_at(pc as usize);
+    let stall = c.fast_bus_access(tap, instr, pc, now, &mut ctx.lim);
+    let leave = !c.eff.is_empty() || (c.irptl != 0 && c.irq_candidate().is_some());
+    stall | if leave { BUS_LEAVE } else { 0 }
+}
 
 /// Executes the instruction at the current PC through the interpreter (from compiled
 /// code, for instructions it doesn't implement). 0: done, and compiled code may go on
@@ -672,37 +693,41 @@ impl Core {
         n > 0
     }
 
-    /// Runs compiled code from the current state if possible. `None`: not applicable,
-    /// interpret the next instruction. `Some(None)`: ran, nothing left to do.
-    /// `Some(Some(pc))`: ran; the instruction at `pc` completed last and the polling
-    /// check is due for it.
-    pub(super) fn jit_dispatch<B: Bus>(&mut self, tap: &mut Tap<'_, B>, lim: &mut u64) -> JitRun {
-        if !self.jit.on {
-            return JitRun::No;
-        }
-        let pc = self.pc;
+    /// Whether compiled code may run from the current state (the dispatch conditions
+    /// in the module documentation, interrupts aside).
+    fn jit_ready(&self) -> bool {
         // Refill cycles still owed (a short loop set up by a branch at its end) are
         // charged by the next sequential instruction, which the interpreter runs.
-        if pc as usize >= JIT_WORDS
-            || self.ds_left != 0
-            || self.bubbles != 0
-            || !self.eff.is_empty()
-            || self.dmpg1 != 0
-            || self.dmpg2 != 0
-            || (self.irptl != 0 && self.irq_candidate().is_some())
-        {
-            return JitRun::No;
-        }
-        let key = Key {
-            pc,
+        (self.pc as usize) < JIT_WORDS
+            && self.ds_left == 0
+            && self.bubbles == 0
+            && self.eff.is_empty()
+            && self.dmpg1 == 0
+            && self.dmpg2 == 0
+    }
+
+    fn jit_key(&self) -> Key {
+        Key {
+            pc: self.pc,
             mstat: self.eff.get(EffReg::Mstat),
             loop_end: self.loop_end,
             loop_begin: self
                 .loop_sp
                 .checked_sub(1)
                 .map_or(0, |k| self.loops[k].begin),
-        };
-        let Some((f, idx)) = self.jit_lookup(key) else {
+        }
+    }
+
+    /// Runs compiled code from the current state if possible, going on from region to
+    /// region for as long as the interpreter's loop would only dispatch again (see
+    /// [`JitRun`]).
+    pub(super) fn jit_dispatch<B: Bus>(&mut self, tap: &mut Tap<'_, B>, lim: &mut u64) -> JitRun {
+        if !self.jit.on || !self.jit_ready() || (self.irptl != 0 && self.irq_candidate().is_some())
+        {
+            return JitRun::No;
+        }
+        let mut key = self.jit_key();
+        let Some((mut f, mut idx)) = self.jit_lookup(key) else {
             return JitRun::No;
         };
         let mut ctx = Ctx {
@@ -711,24 +736,55 @@ impl Core {
             poll: self.fast.poll.as_ptr(),
             tap: std::ptr::from_mut(tap).cast(),
             step: h_step::<B>,
+            bus: h_bus::<B>,
             lim: *lim,
             loop_end: key.loop_end,
             loop_begin: key.loop_begin,
         };
         let before = self.stats.instructions;
-        self.jit.stats.calls += 1;
-        // SAFETY: `f` was compiled for this core layout; it accesses the core only through
-        // the pointer and the helpers, and `ctx` points into buffers the core owns that
-        // are neither moved nor resized while it runs.
-        let r = unsafe { f(std::ptr::from_mut(self), &raw mut ctx, *lim, idx) };
+        let run = loop {
+            ctx.loop_end = key.loop_end;
+            ctx.loop_begin = key.loop_begin;
+            self.jit.stats.calls += 1;
+            // SAFETY: `f` was compiled for this core layout; it accesses the core only
+            // through the pointer and the helpers, and `ctx` points into buffers the
+            // core owns that are neither moved nor resized while it runs.
+            let r = unsafe { f(std::ptr::from_mut(self), &raw mut ctx, ctx.lim, idx) };
+            match r >> 32 {
+                0 => {}
+                1 => {
+                    if self.poll_after(r as u32, ctx.lim) {
+                        break JitRun::Exit(FastExit::Polling);
+                    }
+                }
+                2 => break JitRun::Exit(FastExit::Idle),
+                _ => break JitRun::Exit(FastExit::Polling),
+            }
+            // What the interpreter's loop does next, up to its dispatch.
+            let now = self.cycle;
+            if now >= ctx.lim {
+                break JitRun::Done;
+            }
+            self.eff.tick(now);
+            if self.irptl != 0
+                && self.ds_left == 0
+                && now >= self.irq_ok_at
+                && self.irq_candidate().is_some()
+            {
+                break JitRun::Done;
+            }
+            if !self.jit_ready() || (self.irptl != 0 && self.irq_candidate().is_some()) {
+                break JitRun::Interpret;
+            }
+            key = self.jit_key();
+            match self.jit_lookup(key) {
+                Some((g, i)) => (f, idx) = (g, i),
+                None => break JitRun::Interpret,
+            }
+        };
         *lim = ctx.lim;
         self.jit.stats.instructions += self.stats.instructions - before;
-        match r >> 32 {
-            0 => JitRun::Done,
-            1 => JitRun::After(r as u32),
-            2 => JitRun::Exit(FastExit::Idle),
-            _ => JitRun::Exit(FastExit::Polling),
-        }
+        run
     }
 
     fn jit_lookup(&mut self, key: Key) -> Option<(RegionFn, u32)> {
