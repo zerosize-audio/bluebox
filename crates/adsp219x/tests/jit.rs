@@ -638,6 +638,87 @@ fn chained_targets_are_invalidated_with_their_code() {
     assert_eq!(b.reg(names::AX0), a.reg(names::AX0));
 }
 
+/// Instructions the interpreter executes for compiled code that go elsewhere (RTI from
+/// service routines that switch register banks, possibly nested; `ASTAT` writes with
+/// their latency read by the next condition) hand back to compiled code exactly where
+/// the dispatcher would: computed jumps to many targets (through the per-address entry
+/// table), returns into either bank, pending flag writes never stored over.
+fn handback_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9) ^ 0x4A11);
+    let mut image = Box::new([0u32; INTERNAL_WORDS]);
+    let prog = [
+        asm::imm(names::IMASK, 0xFFF0),
+        asm::imm(
+            names::ICNTL,
+            if seed.is_multiple_of(2) {
+                1 << 5
+            } else {
+                1 << 5 | 1 << 4
+            },
+        ),
+        asm::imm(names::IOPG, 2),
+        asm::imm(names::AY0, 1),
+    ];
+    image[..prog.len()].copy_from_slice(&prog);
+    let head = prog.len();
+    let mut a = head;
+    // The loop: flags, a flag write with latency and its reader, a bank switch, I/O
+    // (its bus sync raises interrupts), a computed jump to one of eight stubs that
+    // come back.
+    for k in 0..6u16 {
+        image[a] = asm::inc_ar();
+        image[a + 1] = asm::imm(names::ASTAT, rng.next() as u16 & 0xFF);
+        image[a + 2] = asm::jump(2, [asm::EQ, asm::NE, asm::LT][usize::from(k % 3)]);
+        image[a + 3] = asm::mv(names::AX1, names::AR);
+        image[a + 4] = asm::mode(5, k % 2 == 0);
+        image[a + 5] = asm::io(names::AX0, 0x200 | k, k % 2 == 1);
+        // The stub comes back through I2 to the next group.
+        image[a + 6] = asm::imm(names::I2, (a + 9) as u16);
+        image[a + 7] = asm::imm(names::I1, 0x600 + 0x10 * (rng.below(8) as u16));
+        image[a + 8] = asm::jump_i(1, asm::TRUE, false);
+        a += 9;
+    }
+    image[a] = asm::jump(rel(head, a), asm::TRUE);
+    for t in 0..8 {
+        let b = 0x600 + 0x10 * t;
+        image[b] = asm::dec_ar();
+        image[b + 1] = if t % 2 == 0 {
+            asm::mode(5, true)
+        } else {
+            asm::NOP
+        };
+        image[b + 2] = asm::jump_i(2, asm::TRUE, false);
+    }
+    // Interrupt vectors 4–15: switch banks, touch AR (and maybe the flags), RTI.
+    for n in 4..16 {
+        let v = 0x20 * n;
+        image[v] = asm::mode(5, rng.below(2) == 0);
+        image[v + 1] = asm::inc_ar();
+        image[v + 2] = if rng.below(2) == 0 {
+            asm::imm(names::ASTAT, rng.next() as u16 & 0xFF)
+        } else {
+            asm::NOP
+        };
+        image[v + 3] = asm::RTI;
+    }
+    image
+}
+
+#[test]
+fn interpreted_transfers_hand_back_to_compiled_code_exactly() {
+    let seeds = if cfg!(debug_assertions) { 6 } else { 60 };
+    let (mut compiled, mut chained, mut interrupts) = (0, 0, 0);
+    for seed in 0..seeds {
+        let image = handback_image(seed);
+        let (mut a, mut b) = (interpreting(&image), translating(&image));
+        compiled += lockstep(&mut a, &mut b, seed, 150, 5);
+        chained += b.jit_stats().chained;
+        interrupts += a.stats().interrupts;
+    }
+    eprintln!("compiled {compiled}, chained {chained}, interrupts {interrupts}");
+    assert!(compiled > 0 && chained > 0 && interrupts > 0);
+}
+
 /// The DSP firmware on a bus of random answers and interrupts: compiled code ends every
 /// run where the interpreter does. Skipped without the private firmware files.
 #[test]
