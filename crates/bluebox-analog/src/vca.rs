@@ -12,12 +12,335 @@
 //! The VCA core is modelled as a predistorted (diode-linearised) current multiplier:
 //! exactly linear while the input current stays inside the linearising diodes' bias,
 //! limiting beyond it, with an emitter-area mismatch giving a small even-order term.
+//!
+//! # Headroom: "extended headroom" soft output limit (an emulator enhancement)
+//!
+//! In the stock instrument a hot voice reaches the AD1836's ADC1 full scale (±3.08 V
+//! differential) and is clipped hard there, digitally, inside the modulator (the panel
+//! clip LED watches that ADC). The VCA core itself only saturates at about +1.4…+2.5
+//! dBFS (its diode bias, 450 µA ± 8 % at current gain 0.5, through the 2 × 8.2 k return
+//! path). [`Headroom::Stock`] keeps exactly that, bit for bit.
+//!
+//! [`Headroom::Analog`] (the default) is a re-staged variant of the same parts in which
+//! the analog chain saturates before the converter:
+//!
+//! * The output (pan) stage's current limit — specified as "maximum output current
+//!   300 µA min, 400 µA typ", far above anything the stock staging uses — is taken down
+//!   to just below the current that fills the codec, and the stage approaches it
+//!   softly:
+//!
+//!   - `|i| ≤ I_on`: `L(i) = i` exactly;
+//!   - `|i| > I_on`: `L(i) = sgn(i)·(I_on + H·(1 − e^{−(|i| − I_on)/H}))`,
+//!     `H = I_ceil − I_on`,
+//!
+//!   a knee with continuous slope (1 at the onset) that approaches `I_ceil`
+//!   exponentially, as an output pair whose tail current runs out does (each further
+//!   `H` of overdrive takes the remaining headroom down by e). ASSUMPTION ("extended headroom
+//!   headroom", not the stock part): `I_ceil` = −1 dBFS at ADC1 (±2.75 V, 168 µA
+//!   through the nominal 2 × 8.2 k), the onset 3 dB lower (−4 dBFS, ±1.95 V, 119 µA).
+//!   With the I/V resistor's ±5 % the ceiling stays ≥ 0.5 dB below full scale, and the
+//!   1 dB keeps it out of the codec peak register's top (0 dB) step. The limit acts on
+//!   the output current, after the gain control: it depends on the level that reaches
+//!   the codec, not on how far the VCA is open.
+//! * ASSUMPTION: the gain-set input's linearising diodes are biased well above the
+//!   filter output's swing, so the core no longer saturates at its 450 µA input (the
+//!   stock `x/(1 + x⁶)^{1/6}` knee is gone; the drawn emitter mismatch and its
+//!   even-order term stay). Below the onset this changes the output by less than
+//!   `x⁶/6` relative (5e-4 at a full-scale waveform's ±1.3 V filter swing, −65 dB),
+//!   and it keeps a second, un-anti-aliased knee out of the path.
+//! * The limit runs on its residual `L(i) − i` at four times the voice rate
+//!   ([`OversampledLimit`]), with first-order ADAA there, and the output is delayed by
+//!   [`LIMIT_DELAY`] samples (36 µs) to line up with it. A hard-driven limit turns
+//!   edges into steps far shorter than a sample at 384 kHz: at the voice rate, even with
+//!   ADAA, a saw 12 dB into the limit folded back at −58 dBc; here every tested saw and
+//!   pulse up to +12 dB stays at or below −100 dBc after the codec's decimation. The
+//!   band limit of the decimated residual lets the peaks overshoot the ceiling by a
+//!   few tenths of a dB at the top of the range (−0.6 … −0.9 dBFS at +12 dB).
+//! * The return path's slewing fallback uses θ = 0.55 sub-steps instead of backward
+//!   Euler (see [`crate::output::OutputStage::set_theta`]); the stock staging keeps
+//!   backward Euler.
 
 use crate::physics::{
     ELEMENTARY_CHARGE, T_REF_CURTIS, logistic, sample_sigma, softplus, thermal_voltage,
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
+
+/// How the voice's output reaches the codec's range: see the module docs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Headroom {
+    /// Stock gain staging: the VCA stays linear past ADC1 full scale and the codec clips
+    /// hard (the real instrument).
+    Stock,
+    /// "extended headroom": the VCA's output stage limits softly below ADC1 full scale.
+    #[default]
+    Analog,
+}
+
+/// Output-current ceiling of the [`Headroom::Analog`] staging at full gain, A: −1 dBFS
+/// of the AD1836 ADC1 (2.18 V rms differential full scale) through the nominal
+/// 2 × 8.2 k return path.
+pub const HEADROOM_CEILING_A: f64 =
+    2.18 * std::f64::consts::SQRT_2 * 0.891_250_938_133_745_5 / (2.0 * 8.2e3);
+/// Onset of the [`Headroom::Analog`] knee relative to its ceiling (−3 dB: −4 dBFS).
+pub const HEADROOM_ONSET: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// The soft output-current limit of [`Headroom::Analog`]: identity up to `onset`, then an
+/// exponential approach to `ceiling` (see the module docs), with first-order ADAA on
+/// the residual.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoftLimit {
+    onset: f64,
+    h: f64,
+    prev: f64,
+}
+
+/// Below this step (relative to the knee width) the residual's average is taken at the
+/// step's midpoint instead of the difference quotient (which loses precision there).
+const ADAA_MIN_STEP: f64 = 1e-9;
+
+impl SoftLimit {
+    /// A limit with knee onset `onset` and ceiling `ceiling`, at rest.
+    ///
+    /// # Panics
+    ///
+    /// Unless `0 < onset < ceiling`.
+    #[must_use]
+    pub fn new(onset: f64, ceiling: f64) -> Self {
+        assert!(0.0 < onset && onset < ceiling, "{onset} {ceiling}");
+        Self {
+            onset,
+            h: ceiling - onset,
+            prev: 0.0,
+        }
+    }
+
+    /// Onset of the knee.
+    #[must_use]
+    pub const fn onset(&self) -> f64 {
+        self.onset
+    }
+
+    /// Ceiling (the asymptote).
+    #[must_use]
+    pub fn ceiling(&self) -> f64 {
+        self.onset + self.h
+    }
+
+    /// The static curve `L(x)`.
+    #[must_use]
+    pub fn curve(&self, x: f64) -> f64 {
+        x + self.residual(x)
+    }
+
+    /// `L(x) − x`.
+    fn residual(&self, x: f64) -> f64 {
+        let e = x.abs() - self.onset;
+        if e <= 0.0 {
+            return 0.0;
+        }
+        // h·(1 − e^{−e/h}) − e = −h·g(e/h), g(u) = u − 1 + e^{−u} ≥ 0.
+        let u = e / self.h;
+        -(self.h * (u + (-u).exp_m1())).copysign(x)
+    }
+
+    /// Antiderivative of the residual, zero inside the onset (even in `x`).
+    fn residual_integral(&self, x: f64) -> f64 {
+        let e = x.abs() - self.onset;
+        if e <= 0.0 {
+            return 0.0;
+        }
+        // ∫₀ᵉ −h·g(s/h) ds = −h²·(u²/2 − u + 1 − e^{−u}).
+        let u = e / self.h;
+        -self.h * self.h * (u.mul_add(0.5 * u, -u) - (-u).exp_m1())
+    }
+
+    /// Limits one sample: the residual averaged over the linear segment from the previous
+    /// sample to `x`, added to `x`. Exactly `x` while neither end is beyond the onset.
+    #[inline]
+    pub fn process(&mut self, x: f64) -> f64 {
+        let x0 = std::mem::replace(&mut self.prev, x);
+        if x.abs() <= self.onset && x0.abs() <= self.onset {
+            return x;
+        }
+        let dx = x - x0;
+        let r = if dx.abs() < ADAA_MIN_STEP * self.h {
+            self.residual(0.5 * (x + x0))
+        } else {
+            (self.residual_integral(x) - self.residual_integral(x0)) / dx
+        };
+        x + r
+    }
+}
+
+/// Oversampling factor of [`OversampledLimit`].
+pub const LIMIT_OVERSAMPLING: usize = 4;
+/// Delay of the [`Headroom::Analog`] output path, samples of the voice rate.
+pub const LIMIT_DELAY: usize = 14;
+/// Taps of the interpolation and decimation filters at the oversampled rate.
+const LIMIT_TAPS: usize = LIMIT_OVERSAMPLING * LIMIT_DELAY + 1;
+/// Phase taps (base-rate samples spanned by one interpolation phase).
+const LIMIT_SPAN: usize = LIMIT_TAPS.div_ceil(LIMIT_OVERSAMPLING);
+
+/// Zeroth-order modified Bessel function (power series), for the Kaiser window.
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term) = (1.0, 1.0);
+    let q = 0.25 * x * x;
+    for k in 1..60 {
+        term *= q / f64::from(k * k);
+        sum += term;
+        if term < 1e-17 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Kaiser-windowed sinc (β = 10.06, ≈ 100 dB) of `N` taps cut at half the voice rate on
+/// the oversampled grid, symmetric (delay `(N − 1)/2`); unity DC gain.
+fn kaiser_lowpass<const N: usize>() -> [f64; N] {
+    let beta = 10.06;
+    let half = (N - 1) as f64 / 2.0;
+    let m = half;
+    let fc = 0.5 / LIMIT_OVERSAMPLING as f64;
+    let mut h: [f64; N] = std::array::from_fn(|k| {
+        let t = k as f64 - m;
+        let sinc = if t == 0.0 {
+            2.0 * fc
+        } else {
+            (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+        };
+        let r = (k as f64 - half) / (half + 0.5);
+        sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
+    });
+    let g: f64 = h.iter().sum();
+    for v in &mut h {
+        *v /= g;
+    }
+    h
+}
+
+/// [`SoftLimit`] run at [`LIMIT_OVERSAMPLING`] times the voice rate on its *residual*
+/// only, so that it stays exact below the onset and does not alias above it.
+///
+/// A hard-driven limit turns the edges of a waveform into steps much faster than the
+/// voice rate (an open filter passes the oscillator's edges at the mixer path's 60 kHz;
+/// driven 12 dB into the limit, the output crosses from one ceiling to the other in a
+/// quarter of that edge). At the voice rate, even with first-order ADAA, the steps fold
+/// back into the audio band at −57 dBc (saw, +12 dB). Here the input is interpolated by
+/// a linear-phase FIR (Kaiser, β = 10, 57 taps at 4 × 384 kHz: flat to ≈ 100 kHz, images
+/// above 280 kHz down 100 dB), the knee's residual `L(x) − x` is taken on the
+/// oversampled stream with first-order ADAA, decimated by the same FIR, and added to the
+/// input delayed by the two filters' delay ([`LIMIT_DELAY`] samples, 36 µs at 384 kHz).
+/// While the input stays below the onset (with the interpolator's overshoot bound) the
+/// residual is exactly zero, nothing is computed and the output is the delayed input,
+/// bit for bit.
+#[derive(Debug, Clone)]
+pub struct OversampledLimit {
+    knee: SoftLimit,
+    /// Interpolation phases: `phase[p][q]` weighs the input `q` samples back.
+    phase: [[f64; LIMIT_SPAN]; LIMIT_OVERSAMPLING],
+    /// Decimation filter (unity DC gain, delay `(LIMIT_TAPS − 2)/2`).
+    h: [f64; LIMIT_TAPS - 1],
+    /// Input below which the oversampled stream cannot pass the onset.
+    quiet: f64,
+    /// Input history, newest first (`hist[q]` = input `q` samples back).
+    hist: [f64; LIMIT_SPAN + 1],
+    /// Oversampled residual history, newest first (the decimator's taps start
+    /// `LIMIT_OVERSAMPLING − 1` in).
+    rho: [f64; LIMIT_TAPS + LIMIT_OVERSAMPLING - 1],
+    /// Samples left in which the interpolator / the decimator still sees a hot input /
+    /// a nonzero residual.
+    interp_left: usize,
+    decim_left: usize,
+}
+
+impl OversampledLimit {
+    /// The limit with knee onset `onset` and ceiling `ceiling`, at rest.
+    #[must_use]
+    pub fn new(onset: f64, ceiling: f64) -> Self {
+        let h: [f64; LIMIT_TAPS] = kaiser_lowpass();
+        // The ADAA'd residual at oversampled index j is the average over (j − 1, j), centred
+        // at j − ½: the decimator, one tap shorter (delay (N − 2)/2), lines it up with the
+        // delayed input.
+        let hd: [f64; LIMIT_TAPS - 1] = kaiser_lowpass();
+        let os = LIMIT_OVERSAMPLING as f64;
+        let phase: [[f64; LIMIT_SPAN]; LIMIT_OVERSAMPLING] = std::array::from_fn(|p| {
+            std::array::from_fn(|q| h.get(p + q * LIMIT_OVERSAMPLING).map_or(0.0, |c| os * c))
+        });
+        let bound = phase
+            .iter()
+            .map(|c| c.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0.0, f64::max);
+        Self {
+            knee: SoftLimit::new(onset, ceiling),
+            phase,
+            h: hd,
+            quiet: onset / bound,
+            hist: [0.0; LIMIT_SPAN + 1],
+            rho: [0.0; LIMIT_TAPS + LIMIT_OVERSAMPLING - 1],
+            interp_left: 0,
+            decim_left: 0,
+        }
+    }
+
+    /// The static curve.
+    #[must_use]
+    pub const fn knee(&self) -> &SoftLimit {
+        &self.knee
+    }
+
+    /// Oversampled input of phase `p`, `back` input samples ago.
+    fn interp(&self, p: usize, back: usize) -> f64 {
+        let c = &self.phase[p];
+        let x = &self.hist[back..back + LIMIT_SPAN];
+        c.iter().zip(x).fold(0.0, |a, (c, x)| c.mul_add(*x, a))
+    }
+
+    /// Limits one sample; the output is [`LIMIT_DELAY`] samples late.
+    #[inline]
+    pub fn process(&mut self, x: f64) -> f64 {
+        self.hist.copy_within(0..LIMIT_SPAN, 1);
+        self.hist[0] = x;
+        if x.abs() > self.quiet {
+            if self.interp_left == 0 {
+                // Resuming: the ADAA's previous point is the last oversampled input.
+                self.knee.prev = self.interp(LIMIT_OVERSAMPLING - 1, 1);
+            }
+            self.interp_left = LIMIT_SPAN;
+        }
+        let delayed = self.hist[LIMIT_DELAY];
+        if self.interp_left == 0 && self.decim_left == 0 {
+            return delayed;
+        }
+        self.rho.copy_within(0..LIMIT_TAPS - 1, LIMIT_OVERSAMPLING);
+        if self.interp_left > 0 {
+            self.interp_left -= 1;
+            for p in 0..LIMIT_OVERSAMPLING {
+                let u = self.interp(p, 0);
+                let r = self.knee.process(u) - u;
+                self.rho[LIMIT_OVERSAMPLING - 1 - p] = r;
+                if r != 0.0 {
+                    self.decim_left = LIMIT_SPAN + 1;
+                }
+            }
+        } else {
+            self.rho[..LIMIT_OVERSAMPLING].fill(0.0);
+        }
+        if self.decim_left == 0 {
+            return delayed;
+        }
+        self.decim_left -= 1;
+        // The newest oversampled sample is phase OS − 1 (index 0); the decimated output
+        // takes phase 0 of this sample, index OS − 1, as its newest tap.
+        let r = self
+            .h
+            .iter()
+            .zip(&self.rho[LIMIT_OVERSAMPLING - 1..])
+            .fold(0.0, |a, (c, v)| c.mul_add(*v, a));
+        delayed + r
+    }
+}
 
 /// Drawn VCA parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +373,10 @@ pub struct VcaParams {
     pub pan_slope: f64,
     /// Equivalent core current for output shot noise at full gain, A.
     pub i_noise: f64,
+    /// [`Headroom::Analog`]: output-current ceiling, A, and knee onset relative to it.
+    pub limit_ceiling: f64,
+    /// See `limit_ceiling`.
+    pub limit_onset: f64,
 }
 
 impl VcaParams {
@@ -88,6 +415,9 @@ impl VcaParams {
             // gain 0.5: ≈ 87 µA, ≈ 53 µA rms for a sine of that peak) in 20 kHz ⇒
             // 6 pA/√Hz ⇒ 2qI with I ≈ 112 µA.
             i_noise: 112e-6,
+            // Not drawn (see the module docs).
+            limit_ceiling: HEADROOM_CEILING_A,
+            limit_onset: HEADROOM_ONSET,
         }
     }
 }
@@ -95,7 +425,8 @@ impl VcaParams {
 /// VCA output currents.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VcaOut {
-    /// Current out of pin 26 (VCA_L), A.
+    /// Current out of pin 26 (VCA_L), A ([`LIMIT_DELAY`] samples late with
+    /// [`Headroom::Analog`]).
     pub left: f64,
     /// Current out of pin 27 (VCA_R), A.
     pub right: f64,
@@ -119,6 +450,8 @@ pub struct Vca {
     /// `tanh(mismatch)`: the core's output at zero input.
     core_zero: f64,
     precision: Precision,
+    /// The output limit, when the staging is [`Headroom::Analog`].
+    limit: Option<Box<OversampledLimit>>,
 }
 
 impl Vca {
@@ -144,6 +477,10 @@ impl Vca {
             },
             core_zero: p.mismatch.tanh(),
             precision: Precision::Reference,
+            limit: Some(Box::new(OversampledLimit::new(
+                p.limit_ceiling * p.limit_onset,
+                p.limit_ceiling,
+            ))),
         };
         v.norm = 1.0 / v.raw_gain(5.0);
         v
@@ -161,6 +498,27 @@ impl Vca {
     /// Selects the numerics (see [`Precision`]); the reference by default.
     pub const fn set_precision(&mut self, precision: Precision) {
         self.precision = precision;
+    }
+
+    /// Selects the output staging (see [`Headroom`]); [`Headroom::Analog`] by default.
+    pub fn set_headroom(&mut self, headroom: Headroom) {
+        let p = &self.p;
+        self.limit = (headroom == Headroom::Analog).then(|| {
+            Box::new(OversampledLimit::new(
+                p.limit_ceiling * p.limit_onset,
+                p.limit_ceiling,
+            ))
+        });
+    }
+
+    /// The output staging in use.
+    #[must_use]
+    pub const fn headroom(&self) -> Headroom {
+        if self.limit.is_some() {
+            Headroom::Analog
+        } else {
+            Headroom::Stock
+        }
     }
 
     /// Drawn parameters.
@@ -200,18 +558,30 @@ impl Vca {
         self.v_c = target + (self.v_c - target) * self.decay;
         // Predistorted multiplier core.
         let x = i_in / p.i_lin;
-        let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
-        let a = xs * 0.999_999;
-        let core = if self.precision == Precision::Fast {
-            // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
-            // transcendental calls.
+        let core = if self.limit.is_some() {
+            // "extended headroom": the linearising diodes' bias is taken as ample (the core does not
+            // saturate within the filter output's swing; see the module docs), with the
+            // drawn emitter mismatch: tanh(atanh(a) + m) − tanh m as the bilinear form.
+            // (|a| < 10 keeps it far from the form's pole at −1/tanh m.)
+            let a = (x * 0.999_999).clamp(-10.0, 10.0);
             (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
         } else {
-            (a.atanh() + p.mismatch).tanh() - self.core_zero
+            let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
+            let a = xs * 0.999_999;
+            if self.precision == Precision::Fast {
+                // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
+                // transcendental calls.
+                (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
+            } else {
+                (a.atanh() + p.mismatch).tanh() - self.core_zero
+            }
         };
         let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * self.gain;
         if self.sigma > 0.0 {
             i_out += z * self.sigma * (p.i_noise * self.gain + 5e-6).sqrt();
+        }
+        if let Some(l) = &mut self.limit {
+            i_out = l.process(i_out);
         }
         VcaOut {
             left: i_out * self.pan_l,
@@ -245,7 +615,11 @@ mod tests {
     #[test]
     fn pan_at_zero_volts_routes_to_pin_26() {
         let mut v = vca();
-        let o = v.step(2.0, 5.0, 0.0, 0.0);
+        // The default staging's output is LIMIT_DELAY samples late.
+        let o = (0..=LIMIT_DELAY)
+            .map(|_| v.step(2.0, 5.0, 0.0, 0.0))
+            .last()
+            .unwrap();
         assert!(o.right.abs() < 0.01 * o.left.abs(), "{o:?}");
     }
 }

@@ -5,7 +5,7 @@
 //! cargo run --release -p bluebox-board --example render -- \
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
-//!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal]
+//!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -32,6 +32,9 @@
 //! * `--no-math-osc`: osc 3/4 play the firmware's wavetables (silent: the flash has
 //!   none) instead of the math oscillators; with `--no-tz` this is the stock board.
 //! * `--tz-core`: the TZFM add-on's oscillator core (default `circuit`).
+//! * `--stock-headroom`: the voices' stock output staging, where a hot voice clips the
+//!   codec's ADC1 (default: the soft analog limit below full scale, see
+//!   `bluebox_analog::vca`).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
@@ -45,8 +48,10 @@ use std::time::Instant;
 
 use ad1836::dsp::{Decimator, Oversampling};
 use bluebox_analog::tzfm::TzCore;
+use bluebox_analog::vca::Headroom;
 use bluebox_board::{
-    AudioFrame, BoardParams, Engine, Machine, Extensions, Time, VoiceLinkParams, files,
+    AnalogParams, AudioFrame, BoardParams, Engine, Machine, Extensions, Time, VoiceLinkParams,
+    files,
 };
 
 /// AD1836 ADC full scale: 2.18 V rms differential.
@@ -70,12 +75,13 @@ struct Args {
     tzfm: bool,
     math_osc: bool,
     tz_core: TzCore,
+    headroom: Headroom,
 }
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
      [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
-     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal]"
+     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]"
         .to_owned()
 }
 
@@ -155,6 +161,7 @@ fn parse_args() -> Result<Args, String> {
     let mut tzfm = true;
     let mut math_osc = true;
     let mut tz_core = TzCore::Circuit;
+    let mut headroom = Headroom::Analog;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -183,6 +190,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-tz" => tzfm = false,
             "--no-math-osc" => math_osc = false,
+            "--stock-headroom" => headroom = Headroom::Stock,
             "--tz-core" => {
                 tz_core = match it.next().as_deref() {
                     Some("circuit") => TzCore::Circuit,
@@ -209,6 +217,7 @@ fn parse_args() -> Result<Args, String> {
         tzfm,
         math_osc,
         tz_core,
+        headroom,
     })
 }
 
@@ -329,9 +338,14 @@ fn run(a: &Args) -> Result<(), String> {
     board_params.dsp.jit = a.jit;
     let mut b = build_board(board_params, a.sine_wave)?;
     if a.voices {
+        let link = VoiceLinkParams::default();
         b.connect_voices(VoiceLinkParams {
             tz_core: a.tz_core,
-            ..VoiceLinkParams::default()
+            analog: AnalogParams {
+                headroom: a.headroom,
+                ..link.analog
+            },
+            ..link
         });
     }
     if let Some(m) = &b.codec().math_osc {
