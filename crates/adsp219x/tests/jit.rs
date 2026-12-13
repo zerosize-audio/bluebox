@@ -71,6 +71,44 @@ mod asm {
     pub fn inc_ar() -> u32 {
         0x20_0000 | 0x13 << 13 | 2 << 8 | u32::from(TRUE)
     }
+
+    /// Type 9: `AR = AR - AY0` (sets the flags the conditions below test).
+    pub fn dec_ar() -> u32 {
+        0x20_0000 | 0x17 << 13 | 2 << 8 | u32::from(TRUE)
+    }
+
+    pub const EQ: u8 = 0x0;
+    pub const NE: u8 = 0x1;
+    pub const LT: u8 = 0x4;
+
+    /// Type 10a: `CALL pc+off` (`delayed`: with two delay slots).
+    #[allow(clippy::cast_sign_loss)]
+    pub fn call(off: i32, delayed: bool) -> u32 {
+        let o = off as u32 & 0xFFFF;
+        0x10_0000 | 0b11 << 18 | (o & 0x3FFF) << 4 | (o >> 14) | 1 << 2 | u32::from(delayed) << 3
+    }
+
+    /// Type 20: `[IF cond] RTS`.
+    pub fn rts(cond: u8) -> u32 {
+        0x0A_0000 | u32::from(cond) << 4
+    }
+
+    /// Type 19: `[IF cond] JUMP (Ii)` / `CALL (Ii)`.
+    pub fn jump_i(i: u8, cond: u8, call: bool) -> u32 {
+        0x0B_0000
+            | u32::from(i >> 2) << 13
+            | u32::from(i & 3) << 2
+            | u32::from(cond) << 4
+            | u32::from(call) << 14
+    }
+
+    /// Type 18: `ENA`/`DIS` of the mode bit at `k` (5 = `SEC_REG`).
+    pub fn mode(k: u32, on: bool) -> u32 {
+        0x0C_0000 | (0b10 | u32::from(on)) << (14 - 2 * k)
+    }
+
+    /// Type 30: `NOP`.
+    pub const NOP: u32 = 0;
 }
 
 /// `SplitMix64`.
@@ -422,6 +460,182 @@ fn self_modifying_code_is_retranslated() {
     }
     assert!(b.jit_stats().invalidated > 0);
     assert!(b.jit_stats().instructions > 0);
+}
+
+/// The offset of a relative branch at `from` to `to`.
+fn rel(to: usize, from: usize) -> i32 {
+    i32::try_from(to).expect("address") - i32::try_from(from).expect("address")
+}
+
+/// A random program made of subroutines: relative CALLs (some delayed), CALLs and
+/// JUMPs through I registers, conditional and unconditional RTS, nesting deeper than
+/// the translator's return prediction, a recursion that overflows the PC stack now and
+/// then, register-bank switches, I/O whose bus sync raises interrupts in the middle of
+/// compiled code, and service routines that call subroutines and return with RTI.
+fn call_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
+    const SUBS: usize = 14;
+    const SUB0: usize = 0x400;
+    const SUB_LEN: usize = 0x30;
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491) ^ 0xCA11);
+    let mut image = Box::new([0u32; INTERNAL_WORDS]);
+    let sub = |k: usize| SUB0 + k * SUB_LEN;
+    let filler = |rng: &mut Rng| -> u32 {
+        let r = rng.next() as u16;
+        match rng.below(8) {
+            0 => asm::imm(names::AY0, r & 3 | 1),
+            1 => asm::inc_ar(),
+            2 => asm::dec_ar(),
+            3 => asm::imm(names::AX0, r),
+            4 => asm::mv(names::AX1, names::AR),
+            5 => asm::io(names::AX0, 0x200 | (r & 0xFF), r & 0x100 != 0),
+            6 => asm::imm(names::AR, r & 7),
+            _ => asm::NOP,
+        }
+    };
+    // One routine body from `start` up to `end` (exclusive): random statements, calls
+    // to later subroutines only (so every call returns), forward jumps.
+    let body =
+        |rng: &mut Rng, image: &mut [u32; INTERNAL_WORDS], start: usize, end: usize, k: usize| {
+            let mut a = start;
+            while a + 4 < end {
+                let callee = k + 1 + rng.below(4) as usize;
+                let w = match rng.below(16) {
+                    0 | 1 if callee < SUBS => asm::call(rel(sub(callee), a), rng.below(4) == 0),
+                    2 if callee < SUBS => {
+                        image[a] = asm::imm(names::I1, sub(callee) as u16);
+                        a += 1;
+                        asm::jump_i(1, asm::TRUE, true)
+                    }
+                    3 => {
+                        // Computed forward jump within the routine.
+                        let t = (a + 2 + rng.below(3) as usize).min(end - 2);
+                        image[a] = asm::imm(names::I2, t as u16);
+                        a += 1;
+                        asm::jump_i(2, asm::TRUE, false)
+                    }
+                    4 if k < SUBS => asm::rts([asm::EQ, asm::NE, asm::LT][rng.below(3) as usize]),
+                    5 => asm::jump(
+                        1 + rng.below(3) as i32,
+                        [asm::EQ, asm::NE][rng.below(2) as usize],
+                    ),
+                    6 if k < SUBS && rng.below(4) == 0 => {
+                        // Recursion until AR < 0 (deep enough to overflow the stack
+                        // when AR starts large).
+                        image[a] = asm::dec_ar();
+                        image[a + 1] = asm::jump(2, asm::LT);
+                        a += 2;
+                        asm::call(rel(sub(k), a), false)
+                    }
+                    7 => asm::mode(5, rng.below(2) == 0),
+                    _ => filler(rng),
+                };
+                image[a] = w;
+                a += 1;
+            }
+            a
+        };
+    // Main program: set-up, then a loop of random statements.
+    let setup = [
+        asm::imm(names::IMASK, 0xFFF0),
+        asm::imm(
+            names::ICNTL,
+            if seed.is_multiple_of(2) {
+                1 << 5
+            } else {
+                1 << 5 | 1 << 4
+            },
+        ),
+        asm::imm(names::IOPG, 2),
+        asm::imm(names::AY0, 1),
+    ];
+    image[..setup.len()].copy_from_slice(&setup);
+    let head = setup.len();
+    let end = body(&mut rng, &mut image, head, 0x7E, SUBS);
+    image[end] = asm::jump(rel(head, end), asm::TRUE);
+    // Interrupt vectors 4–15: a few statements, maybe a call, then RTI.
+    for n in 4..16 {
+        let v = 0x20 * n;
+        let mut a = v;
+        if rng.below(2) == 0 {
+            image[a] = asm::mode(5, true);
+            a += 1;
+        }
+        if rng.below(2) == 0 {
+            image[a] = asm::call(rel(sub(rng.below(SUBS as u64) as usize), a), false);
+            a += 1;
+        }
+        image[a] = filler(&mut rng);
+        image[a + 1] = asm::RTI;
+    }
+    for k in 0..SUBS {
+        let end = body(&mut rng, &mut image, sub(k), sub(k + 1) - 1, k);
+        image[end] = asm::rts(asm::TRUE);
+    }
+    image
+}
+
+/// Calls and returns in every pattern [`call_image`] makes: exits chained through
+/// inline caches (static targets, returns, computed jumps) leave exactly the
+/// interpreter's state.
+#[test]
+fn random_call_patterns_match_the_interpreter() {
+    let seeds = if cfg!(debug_assertions) { 6 } else { 80 };
+    let (mut compiled, mut chained, mut interrupts) = (0, 0, 0);
+    for seed in 0..seeds {
+        let image = call_image(seed);
+        let (mut a, mut b) = (interpreting(&image), translating(&image));
+        compiled += lockstep(&mut a, &mut b, seed, 120, 6);
+        chained += b.jit_stats().chained;
+        interrupts += a.stats().interrupts;
+    }
+    eprintln!("compiled {compiled}, chained {chained}, interrupts {interrupts}");
+    assert!(compiled > 0 && chained > 0 && interrupts > 0);
+}
+
+/// A subroutine called from compiled code (through a chained exit) is rewritten, from
+/// outside and by the program itself: no exit may chain into the discarded code.
+#[test]
+fn chained_targets_are_invalidated_with_their_code() {
+    let mut image = Box::new([0u32; INTERNAL_WORDS]);
+    // The main loop calls the subroutine at 0x100 (on a page of its own), which loads
+    // AX0 and returns; every 8th pass the loop stores `AX0 = n` over it (AX1 << 8,
+    // with AX1 = 0x40xx, is such a load).
+    let prog = [
+        asm::imm(names::AY0, 1),                         // 0
+        asm::imm(names::AR, 0x4000),                     // 1
+        asm::call(0x100 - 2, false),                     // 2
+        asm::inc_ar(),                                   // 3
+        asm::mv(names::AX1, names::AR),                  // 4
+        asm::imm(names::AY1, 7),                         // 5
+        0x20_0000 | 0x1C << 13 | 1 << 11 | 2 << 8 | 0xF, // 6  AR = AR AND AY1
+        asm::jump(2, asm::NE),                           // 7
+        0x90_1001,                                       // 8  DM(0x100) = AX1
+        asm::mv(names::AR, names::AX1),                  // 9
+        asm::jump(-8, asm::TRUE),                        // 10 to 2
+    ];
+    image[..prog.len()].copy_from_slice(&prog);
+    image[0x100] = asm::imm(names::AX0, 0x11);
+    image[0x101] = asm::rts(asm::TRUE);
+    let mut a = interpreting(&image);
+    let mut b = translating(&image);
+    let (mut bus_a, mut bus_b) = (TestBus::new(3), TestBus::new(3));
+    for i in 0..60u16 {
+        let lim = a.cycles() + 40 + u64::from(i % 7) * 13;
+        assert_eq!(a.run_fast(&mut bus_a, lim), b.run_fast(&mut bus_b, lim));
+        assert!(
+            a.state_fingerprint() == b.state_fingerprint(),
+            "run {i}: {}",
+            first_difference(&a.state_fingerprint(), &b.state_fingerprint())
+        );
+        if i % 3 == 0 {
+            let w = asm::imm(names::AX0, 0x20 + i);
+            a.write_mem(0x100, w);
+            b.write_mem(0x100, w);
+        }
+    }
+    assert!(b.jit_stats().invalidated > 0);
+    assert!(b.jit_stats().chained > 0, "no exit chained");
+    assert_eq!(b.reg(names::AX0), a.reg(names::AX0));
 }
 
 /// The DSP firmware on a bus of random answers and interrupts: compiled code ends every

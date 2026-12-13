@@ -54,6 +54,18 @@
 //! leave the polling check to the interpreter unless the loop head is known not to
 //! poll.
 //!
+//! # Chaining
+//!
+//! An exit that leaves from a state the dispatcher would only look up and enter again
+//! (no delay slot, nothing forcing the exit, below the cycle limit, out of the polling
+//! check's reach) has an inline cache: a slot holding the target address and the entry
+//! the dispatcher used from it last time ([`IcSlot`]). The slot is per exit, so the
+//! rest of the key (MSTAT, loop) is static; static targets, returns and computed jumps
+//! all go through one. On a hit the region returns [`EXIT_CHAIN`] and the dispatcher
+//! calls the cached entry straight away; on a miss the exit names its slot in the
+//! context and the dispatcher fills it with the entry it then looks up. All slots are
+//! cleared whenever a region is discarded.
+//!
 //! # Compilation
 //!
 //! An entry is compiled after [`HOT`] visits. The IR is built on the calling thread
@@ -110,6 +122,13 @@ pub(super) const EXIT_STOP: u64 = 0;
 /// Exit code: the instruction at the address in the low 32 bits completed and set `pc`;
 /// the caller runs the polling-loop check for it.
 pub(super) const EXIT_AFTER: u64 = 1 << 32;
+/// Exit code: go on in the region in [`Ctx::next`] at once (the exit's inline cache
+/// hit: the state at `pc` is one the dispatcher would enter that region with).
+pub(super) const EXIT_CHAIN: u64 = 4 << 32;
+/// Inline-cache slots per [`State`] (sites that ran out of slots just leave).
+const IC_SLOTS: usize = 1 << 15;
+/// [`Ctx::ic`] when no exit asks for its slot to be filled.
+pub(super) const NO_IC: u32 = u32::MAX;
 
 /// Translator statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,6 +149,8 @@ pub struct JitStats {
     pub compile_ns: u64,
     /// Instructions translated (an instruction in several regions counts in each).
     pub translated: u64,
+    /// Calls made straight from an exit's inline cache (included in `calls`).
+    pub chained: u64,
 }
 
 /// What a region is specialised on.
@@ -156,6 +177,51 @@ pub(super) struct Ctx {
     /// The innermost loop the region was compiled for.
     pub loop_end: u32,
     pub loop_begin: u32,
+    /// Set by an [`EXIT_CHAIN`] exit: the region and entry index to call next.
+    pub next: Option<RegionFn>,
+    pub next_idx: u32,
+    /// Set by an exit whose inline cache missed: its slot, for the dispatcher to fill
+    /// with the region it enters next ([`NO_IC`] otherwise).
+    pub ic: u32,
+}
+
+/// An exit's inline cache: the entry last used from it (`pc` = `u32::MAX` if none).
+/// The region key is the exit's static context with this `pc` (and `mstat`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct IcSlot {
+    pub pc: u32,
+    pub mstat: u32,
+    pub idx: u32,
+    pub f: Option<RegionFn>,
+}
+
+impl IcSlot {
+    const EMPTY: Self = Self {
+        pc: u32::MAX,
+        mstat: u32::MAX,
+        idx: 0,
+        f: None,
+    };
+}
+
+/// Inline-cache slots handed out to the exits of regions being built.
+pub(super) struct IcAlloc {
+    /// Address of slot 0.
+    pub base: usize,
+    pub next: u32,
+}
+
+impl IcAlloc {
+    /// The index and address of a fresh slot, if any is left.
+    pub fn take(&mut self) -> Option<(u32, usize)> {
+        let k = self.next;
+        if k as usize >= IC_SLOTS {
+            return None;
+        }
+        self.next += 1;
+        Some((k, self.base + k as usize * std::mem::size_of::<IcSlot>()))
+    }
 }
 
 /// `h_step::<B>`.
@@ -183,7 +249,8 @@ unsafe extern "C" fn h_bus<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, now:
 
 /// Executes the instruction at the current PC through the interpreter (from compiled
 /// code, for instructions it doesn't implement). 0: done, and compiled code may go on
-/// at `expect_pc` with effective MSTAT `expect_ms` (all dispatch conditions hold);
+/// at `expect_pc` with effective MSTAT `expect_ms` (all dispatch conditions hold and no
+/// compiled code was discarded);
 /// 1: done, return to the interpreter; 2: the core went idle; 3: a polling loop was
 /// skipped (both end the run).
 unsafe extern "C" fn h_step<B: Bus>(
@@ -200,6 +267,7 @@ unsafe extern "C" fn h_step<B: Bus>(
     let tap = unsafe { &mut *ctx.tap.cast::<Tap<'_, B>>() };
     let now = c.cycle;
     let before = c.stats.instructions;
+    let discarded = c.jit.stats.invalidated;
     let mut step = c.fast_step(tap, now, &mut ctx.lim);
     if step.is_none() && c.stats.instructions == before {
         // Only an interlock stall was taken: the interpreter's loop would come back to
@@ -230,13 +298,15 @@ unsafe extern "C" fn h_step<B: Bus>(
                 && u32::from(c.eff.get(EffReg::Mstat)) == expect_ms
                 && c.loop_end == ctx.loop_end
                 && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
-                && (c.irptl == 0 || c.irq_candidate().is_none());
+                && (c.irptl == 0 || c.irq_candidate().is_none())
+                // A hook may have rewritten code, this region's included.
+                && c.jit.stats.invalidated == discarded;
             u32::from(!ok)
         }
     }
 }
 
-type RegionFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u64, u32) -> u64;
+pub(super) type RegionFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u64, u32) -> u64;
 
 /// How regions get compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +466,9 @@ struct State {
     next_job: u32,
     dead: usize,
     names: u32,
+    /// The exits' inline caches (compiled code holds their addresses: never moved).
+    ic: Box<[IcSlot]>,
+    ic_alloc: IcAlloc,
 }
 
 impl State {
@@ -437,7 +510,16 @@ impl State {
             next_job: 0,
             dead: 0,
             names: 0,
+            ic: Box::new([]),
+            ic_alloc: IcAlloc { base: 0, next: 0 },
         }
+        .with_ic()
+    }
+
+    fn with_ic(mut self) -> Self {
+        self.ic = vec![IcSlot::EMPTY; IC_SLOTS].into_boxed_slice();
+        self.ic_alloc.base = self.ic.as_ptr() as usize;
+        self
     }
 
     /// Page `p` was written: discards the regions built from it; returns how many
@@ -465,6 +547,10 @@ impl State {
         let hi = ((p + 1) << PAGE_SHIFT).min(JIT_WORDS);
         for a in lo..hi {
             self.nojit[a] = false;
+        }
+        if n > 0 {
+            // No exit may chain into a discarded region.
+            self.ic.fill(IcSlot::EMPTY);
         }
         n
     }
@@ -740,6 +826,9 @@ impl Core {
             lim: *lim,
             loop_end: key.loop_end,
             loop_begin: key.loop_begin,
+            next: None,
+            next_idx: 0,
+            ic: NO_IC,
         };
         let before = self.stats.instructions;
         let run = loop {
@@ -750,6 +839,14 @@ impl Core {
             // through the pointer and the helpers, and `ctx` points into buffers the
             // core owns that are neither moved nor resized while it runs.
             let r = unsafe { f(std::ptr::from_mut(self), &raw mut ctx, ctx.lim, idx) };
+            if r >> 32 == EXIT_CHAIN >> 32 {
+                // Everything the checks below would find holds (see `Em::chain`).
+                f = ctx.next.expect("chained region");
+                idx = ctx.next_idx;
+                self.jit.stats.chained += 1;
+                continue;
+            }
+            let site = std::mem::replace(&mut ctx.ic, NO_IC);
             match r >> 32 {
                 0 => {}
                 1 => {
@@ -778,7 +875,19 @@ impl Core {
             }
             key = self.jit_key();
             match self.jit_lookup(key) {
-                Some((g, i)) => (f, idx) = (g, i),
+                Some((g, i)) => {
+                    (f, idx) = (g, i);
+                    if site != NO_IC
+                        && let Some(st) = self.jit.st.as_deref_mut()
+                    {
+                        st.ic[site as usize] = IcSlot {
+                            pc: key.pc,
+                            mstat: u32::from(key.mstat),
+                            idx: i,
+                            f: Some(g),
+                        };
+                    }
+                }
                 None => break JitRun::Interpret,
             }
         };
@@ -853,7 +962,15 @@ impl Core {
         let cfg = st.module.target_config();
         let (map, queued) = (&st.map, &st.queued);
         let elsewhere = |k: Key| STOP_AT_COVERED && (map.contains_key(&k) || queued.contains(&k));
-        let Some(built) = emit::build(self, &mut func, &mut st.fctx, key, cfg, &elsewhere) else {
+        let Some(built) = emit::build(
+            self,
+            &mut func,
+            &mut st.fctx,
+            key,
+            cfg,
+            &elsewhere,
+            &mut st.ic_alloc,
+        ) else {
             st.nojit[key.pc as usize] = true;
             return;
         };
