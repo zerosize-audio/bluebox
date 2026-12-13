@@ -161,6 +161,10 @@ struct FastBus<'a> {
     cycle: u64,
     /// A register write changed the clock: stop after this instruction.
     pll_write: bool,
+    /// The run ends at this cycle.
+    end: u64,
+    /// PC samples are due every this many cycles (the run ends for them).
+    pc_every: u64,
 }
 
 impl FastBus<'_> {
@@ -310,6 +314,36 @@ impl Bus for FastBus<'_> {
             refresh_stop(self.f, self.periph, self.board, self.cycle);
         }
         (bits, self.f.stop.max(self.cycle))
+    }
+
+    /// What [`DspRunner::run_fast`]'s loop does at a stop, in place, while nothing needs
+    /// the runner itself (the end of the run, a clock change or soft reset, the PLL
+    /// lock, a PC sample).
+    fn fast_deadline(&mut self, cycle: u64) -> Option<(u16, u64)> {
+        let f = &mut *self.f;
+        let clock = &self.periph.clock;
+        if cycle >= self.end
+            || self.pll_write
+            || clock.soft_reset_pending()
+            || (clock.read(0x200), clock.locking()) != f.pll
+            || f.lock_end.is_some_and(|l| l <= cycle)
+            || cycle - f.sampled_at >= self.pc_every
+        {
+            return None;
+        }
+        self.cycle = cycle;
+        let t = f.time_of(cycle);
+        self.board.now = t;
+        timers_to(f, self.periph, self.board, cycle);
+        catch_up_sport(f, self.board, t);
+        apply_select(f, self.periph, self.board, t);
+        let bits = deliver(f, self.periph);
+        if f.stale {
+            refresh_stop(f, self.periph, self.board, cycle);
+        } else {
+            f.stop = f.stop.max(cycle);
+        }
+        Some((bits, self.end.min(f.stop.max(cycle + 1))))
     }
 }
 
@@ -775,6 +809,8 @@ impl DspRunner {
                 f,
                 cycle: now,
                 pll_write: false,
+                end,
+                pc_every,
             };
             let exit = chip.core.run_fast(&mut bus, limit);
             if matches!(exit, FastExit::Idle) && !chip.core.irq_ready() {
