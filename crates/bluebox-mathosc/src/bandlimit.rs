@@ -55,6 +55,7 @@
 )]
 
 use std::f64::consts::TAU;
+use std::mem::MaybeUninit;
 
 use crate::simd::F2;
 use crate::spectrum::{LANES as L, MAX_HARMONIC, Spectrum};
@@ -177,6 +178,7 @@ impl<const V: usize> Track<V> {
 
 /// Recurrence state for blocks of `2V` harmonics: lane j of block m is harmonic
 /// `k = 1 + stride·(2V·m + j)`; along m each lane steps by φ = stride·2V·θ.
+#[derive(Clone, Copy)]
 struct State<const V: usize> {
     /// Tracks sin kθ.
     sin: Track<V>,
@@ -285,17 +287,21 @@ fn taper2(k: F2, scale: F2, neg_offset: F2) -> F2 {
 
 /// Entries per weighting chunk (a multiple of every block width, and of four blocks).
 const CHUNK: usize = 128;
+/// Entries per weighting chunk of a joint evaluation (four widest blocks): it keeps six
+/// buffers, and its bands are short.
+const PAIR_CHUNK: usize = 64;
 /// Weighting buffer for short bands (one widest block).
 const SHORT: usize = 16;
 
 /// `wb = b·g`, `wa = a·g` (when `COS`) for the entries starting at harmonic `k0`, step
-/// `stride`, with g the band-limit weight. Lengths are even.
+/// `stride`, with g the band-limit weight: the product of the pass-band fade (if `PASS`)
+/// and the harmonic cap's fade (if `CAP`). Lengths are even.
 #[inline]
-fn weigh<const COS: bool, const CAP: bool>(
+fn weigh<const COS: bool, const PASS: bool, const CAP: bool>(
     b: &[f64],
     a: &[f64],
-    wb: &mut [f64],
-    wa: &mut [f64],
+    wb: &mut [MaybeUninit<f64>],
+    wa: &mut [MaybeUninit<f64>],
     k0: f64,
     stride: f64,
     t: &Taper,
@@ -304,45 +310,38 @@ fn weigh<const COS: bool, const CAP: bool>(
     let (kc, c0) = (F2::splat(t.kc), F2::splat(-t.c0));
     let step = F2::splat(2.0 * stride);
     let mut k = F2::new(k0, k0 + stride);
-    for i in (0..b.len()).step_by(2) {
-        let mut g = taper2(k, kp, p0);
-        if CAP {
-            g = g.mul(taper2(k, kc, c0));
-        }
-        wb[i..i + 2].copy_from_slice(&F2::load(&b[i..]).mul(g).to_array());
+    // Pairs as whole chunks, so that no access needs a bounds check.
+    let src = b.chunks_exact(2).zip(a.chunks_exact(2));
+    let dst = wb.chunks_exact_mut(2).zip(wa.chunks_exact_mut(2));
+    for ((b, a), (wb, wa)) in src.zip(dst) {
+        let g = match (PASS, CAP) {
+            (true, true) => taper2(k, kp, p0).mul(taper2(k, kc, c0)),
+            (true, false) => taper2(k, kp, p0),
+            _ => taper2(k, kc, c0),
+        };
+        F2::load(b).mul(g).store(wb);
         if COS {
-            wa[i..i + 2].copy_from_slice(&F2::load(&a[i..]).mul(g).to_array());
+            F2::load(a).mul(g).store(wa);
         }
         k = k.add(step);
     }
 }
 
-/// Coefficients of a run of whole blocks: `b`/`a` (sine/cosine) feed the first
-/// accumulators, `b2`/`a2` the second ones (read only when the loop is `DUAL`). For a sine
-/// series `a` aliases `b`, and when not `DUAL` `b2`/`a2` alias `b`/`a`.
-#[derive(Clone, Copy)]
-struct Coefs<'a> {
-    b: &'a [f64],
-    a: &'a [f64],
-    b2: &'a [f64],
-    a2: &'a [f64],
-}
+/// A weighting or term buffer: written in full before it is read.
+type Buf<const N: usize> = [MaybeUninit<f64>; N];
 
-impl<'a> Coefs<'a> {
-    #[inline(always)]
-    fn single(b: &'a [f64], a: &'a [f64]) -> Self {
-        Self { b, a, b2: b, a2: a }
-    }
+const UNINIT: MaybeUninit<f64> = MaybeUninit::uninit();
 
-    #[inline(always)]
-    fn from(self, i: usize) -> Self {
-        Self {
-            b: &self.b[i..],
-            a: &self.a[i..],
-            b2: &self.b2[i..],
-            a2: &self.a2[i..],
-        }
-    }
+/// `s` as initialised values.
+///
+/// # Safety
+///
+/// Every element of `s` must have been written.
+#[inline(always)]
+unsafe fn assume_init(s: &[MaybeUninit<f64>]) -> &[f64] {
+    // SAFETY: MaybeUninit<f64> has f64's layout, and the caller guarantees that every
+    // element is initialised.
+    unsafe { &*(std::ptr::from_ref(s) as *const [f64]) }
 }
 
 /// Per-lane partial sums of the sine (`s`) and cosine (`c`) terms.
@@ -378,30 +377,37 @@ impl<const V: usize> Accs<V> {
     }
 }
 
+/// `&mut x[i..]`, or `x` itself when empty (the term buffers of a single sum).
+#[inline(always)]
+fn tail<T>(x: &mut [T], i: usize) -> &mut [T] {
+    if x.is_empty() { x } else { &mut x[i..] }
+}
+
 /// One [`CHEB`] block in sign-rotated form. With σ = +, +, −, − for m ≡ 0, 1, 2, 3
 /// (mod 4) and σ₋₁ = −, the registers hold zₘ = σₘyₘ, and
 /// `zₘ₊₁ = zₘ₋₁ + σₘ₊₁σₘ·2cos φ·zₘ`, where `σₘ₊₁σₘ` alternates +, −: every step is a
 /// single FMLA or FMLS overwriting the older term, with no negation. Phase `P` = m mod 4;
-/// the current term is in `q` for even P and in `p` for odd P. `DUAL`: each term also
-/// goes, with the second coefficients, into the second accumulators.
+/// the current term is in `q` for even P and in `p` for odd P. `TERMS`: the block's
+/// `sin kθ` and `cos kθ` are also stored, in `ts` and `tc`.
 #[inline(always)]
-fn cheb_block<const V: usize, const COS: bool, const DUAL: bool, const P: u8>(
-    k: Coefs,
+fn cheb_block<const V: usize, const COS: bool, const TERMS: bool, const P: u8>(
+    (b, a): (&[f64], &[f64]),
+    (ts, tc): (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>]),
     st: &mut State<V>,
     ac: &mut Accs<V>,
-    ac2: &mut Accs<V>,
 ) {
     let lam = st.lam;
     let acc = |a: F2, c: F2, y: F2| if P < 2 { a.fma(c, y) } else { a.fms(c, y) };
+    let unsign = |y: F2| if P < 2 { y } else { F2::splat(0.0).sub(y) };
     for v in 0..V {
         let ys = if P.is_multiple_of(2) {
             st.sin.q[v]
         } else {
             st.sin.p[v]
         };
-        ac.s[v] = acc(ac.s[v], F2::load(&k.b[2 * v..]), ys);
-        if DUAL {
-            ac2.s[v] = acc(ac2.s[v], F2::load(&k.b2[2 * v..]), ys);
+        ac.s[v] = acc(ac.s[v], F2::load(&b[2 * v..]), ys);
+        if TERMS {
+            unsign(ys).store(&mut ts[2 * v..]);
         }
         if P.is_multiple_of(2) {
             st.sin.p[v] = st.sin.p[v].fma(lam, ys);
@@ -414,9 +420,9 @@ fn cheb_block<const V: usize, const COS: bool, const DUAL: bool, const P: u8>(
             } else {
                 st.cos.p[v]
             };
-            ac.c[v] = acc(ac.c[v], F2::load(&k.a[2 * v..]), xs);
-            if DUAL {
-                ac2.c[v] = acc(ac2.c[v], F2::load(&k.a2[2 * v..]), xs);
+            ac.c[v] = acc(ac.c[v], F2::load(&a[2 * v..]), xs);
+            if TERMS {
+                unsign(xs).store(&mut tc[2 * v..]);
             }
             if P.is_multiple_of(2) {
                 st.cos.p[v] = st.cos.p[v].fma(lam, xs);
@@ -429,25 +435,25 @@ fn cheb_block<const V: usize, const COS: bool, const DUAL: bool, const P: u8>(
 
 /// One [`LOW`] or [`HIGH`] block.
 #[inline(always)]
-fn reinsch_block<const V: usize, const COS: bool, const DUAL: bool, const MODE: u8>(
-    k: Coefs,
+fn reinsch_block<const V: usize, const COS: bool, const TERMS: bool, const MODE: u8>(
+    (b, a): (&[f64], &[f64]),
+    (ts, tc): (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>]),
     st: &mut State<V>,
     ac: &mut Accs<V>,
-    ac2: &mut Accs<V>,
 ) {
     let lam = st.lam;
     let sgn = |x: F2| if MODE == HIGH { x.mul(st.sgn) } else { x };
     for v in 0..V {
-        ac.s[v] = ac.s[v].fma(sgn(F2::load(&k.b[2 * v..])), st.sin.q[v]);
-        if DUAL {
-            ac2.s[v] = ac2.s[v].fma(sgn(F2::load(&k.b2[2 * v..])), st.sin.q[v]);
+        ac.s[v] = ac.s[v].fma(sgn(F2::load(&b[2 * v..])), st.sin.q[v]);
+        if TERMS {
+            sgn(st.sin.q[v]).store(&mut ts[2 * v..]);
         }
         st.sin.q[v] = st.sin.q[v].add(st.sin.p[v]);
         st.sin.p[v] = st.sin.p[v].fms(lam, st.sin.q[v]);
         if COS {
-            ac.c[v] = ac.c[v].fma(sgn(F2::load(&k.a[2 * v..])), st.cos.q[v]);
-            if DUAL {
-                ac2.c[v] = ac2.c[v].fma(sgn(F2::load(&k.a2[2 * v..])), st.cos.q[v]);
+            ac.c[v] = ac.c[v].fma(sgn(F2::load(&a[2 * v..])), st.cos.q[v]);
+            if TERMS {
+                sgn(st.cos.q[v]).store(&mut tc[2 * v..]);
             }
             st.cos.q[v] = st.cos.q[v].add(st.cos.p[v]);
             st.cos.p[v] = st.cos.p[v].fms(lam, st.cos.q[v]);
@@ -458,12 +464,12 @@ fn reinsch_block<const V: usize, const COS: bool, const DUAL: bool, const MODE: 
     }
 }
 
-/// Σ over whole blocks of the coefficients `k` (multiples of `2V` long), continuing the
-/// state. `COS`: the shape has cosine terms. `MODE`: the recurrence form. `DUAL`: also sum
-/// the second coefficients into the second accumulators.
+/// Σ over whole blocks of the coefficients `(b, a)` (sine, cosine; multiples of `2V`
+/// long), continuing the state. `COS`: the shape has cosine terms. `MODE`: the recurrence
+/// form.
 ///
-/// Kept out of line so each loop gets the whole register file: the widest single loop
-/// holds 24 vectors of state.
+/// Kept out of line so each loop gets the whole register file: the widest loop holds
+/// 24 vectors of state.
 #[inline(never)]
 fn sum<const V: usize, const COS: bool, const MODE: u8>(
     b: &[f64],
@@ -471,75 +477,107 @@ fn sum<const V: usize, const COS: bool, const MODE: u8>(
     st: &mut State<V>,
     ac: &mut Accs<V>,
 ) {
-    let mut unused = Accs::new();
-    sum_impl::<V, COS, MODE, false>(Coefs::single(b, a), st, ac, &mut unused);
+    sum_impl::<V, COS, MODE, false>((b, a), (&mut [], &mut []), st, ac);
 }
 
-/// [`sum`] into both sets of accumulators.
+/// [`sum`] that also stores every `sin kθ` (and `cos kθ`) in `ts` (and `tc`), with the
+/// recurrence's sign rotation undone, for a second weighted sum of the same terms.
 #[inline(never)]
-fn sum2<const V: usize, const COS: bool, const MODE: u8>(
-    k: Coefs,
+fn sum_keep<const V: usize, const COS: bool, const MODE: u8>(
+    coefs: (&[f64], &[f64]),
+    terms: (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>]),
     st: &mut State<V>,
     ac: &mut Accs<V>,
-    ac2: &mut Accs<V>,
 ) {
-    sum_impl::<V, COS, MODE, true>(k, st, ac, ac2);
+    sum_impl::<V, COS, MODE, true>(coefs, terms, st, ac);
+}
+
+/// Runs on local copies of the state and sums, so that no store of a term can be taken
+/// to alias them and they stay in registers.
+#[inline(always)]
+fn sum_impl<const V: usize, const COS: bool, const MODE: u8, const TERMS: bool>(
+    k: (&[f64], &[f64]),
+    t: (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>]),
+    st: &mut State<V>,
+    ac: &mut Accs<V>,
+) {
+    let (mut s, mut c) = (*st, *ac);
+    sum_body::<V, COS, MODE, TERMS>(k, t, &mut s, &mut c);
+    (*st, *ac) = (s, c);
 }
 
 #[inline(always)]
-fn sum_impl<const V: usize, const COS: bool, const MODE: u8, const DUAL: bool>(
-    k: Coefs,
+fn sum_body<const V: usize, const COS: bool, const MODE: u8, const TERMS: bool>(
+    (b, a): (&[f64], &[f64]),
+    (ts, tc): (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>]),
     st: &mut State<V>,
     ac: &mut Accs<V>,
-    ac2: &mut Accs<V>,
 ) {
     let lanes = 2 * V;
-    let len = k.b.len();
+    let len = b.len();
     if MODE == CHEB {
         let quad = 4 * lanes;
-        let quads = |q: Coefs, st: &mut State<V>, ac: &mut Accs<V>, ac2: &mut Accs<V>| {
-            cheb_block::<V, COS, DUAL, 0>(q, st, ac, ac2);
-            cheb_block::<V, COS, DUAL, 1>(q.from(lanes), st, ac, ac2);
-            cheb_block::<V, COS, DUAL, 2>(q.from(2 * lanes), st, ac, ac2);
-            cheb_block::<V, COS, DUAL, 3>(q.from(3 * lanes), st, ac, ac2);
+        let mut quads = |b: &[f64],
+                         a: &[f64],
+                         ts: &mut [MaybeUninit<f64>],
+                         tc: &mut [MaybeUninit<f64>]| {
+            cheb_block::<V, COS, TERMS, 0>((b, a), (&mut *ts, &mut *tc), st, ac);
+            let (b1, a1) = (&b[lanes..], &a[lanes..]);
+            cheb_block::<V, COS, TERMS, 1>((b1, a1), (tail(ts, lanes), tail(tc, lanes)), st, ac);
+            let (i, j) = (2 * lanes, 3 * lanes);
+            let (b2, a2) = (&b[i..], &a[i..]);
+            cheb_block::<V, COS, TERMS, 2>((b2, a2), (tail(ts, i), tail(tc, i)), st, ac);
+            let (b3, a3) = (&b[j..], &a[j..]);
+            cheb_block::<V, COS, TERMS, 3>((b3, a3), (tail(ts, j), tail(tc, j)), st, ac);
         };
-        // The single loop walks only the coefficients it reads.
-        if DUAL {
-            let groups = (k.b.chunks_exact(quad).zip(k.a.chunks_exact(quad)))
-                .zip(k.b2.chunks_exact(quad).zip(k.a2.chunks_exact(quad)));
-            for ((b, a), (b2, a2)) in groups {
-                quads(Coefs { b, a, b2, a2 }, st, ac, ac2);
+        // A plain sum walks only the coefficients.
+        if TERMS {
+            let groups = (b.chunks_exact(quad).zip(a.chunks_exact(quad)))
+                .zip(ts.chunks_exact_mut(quad).zip(tc.chunks_exact_mut(quad)));
+            for ((b, a), (ts, tc)) in groups {
+                quads(b, a, ts, tc);
             }
         } else {
-            for (b, a) in k.b.chunks_exact(quad).zip(k.a.chunks_exact(quad)) {
-                quads(Coefs::single(b, a), st, ac, ac2);
+            for (b, a) in b.chunks_exact(quad).zip(a.chunks_exact(quad)) {
+                quads(b, a, &mut [], &mut []);
             }
         }
+        // The last (up to three) blocks one at a time, back in canonical form after each,
+        // as a loop over whole-block chunks: the state stays in registers and every access
+        // is provably in range.
         let done = len / quad * quad;
-        let q = k.from(done);
-        let r = (len - done) / lanes;
-        if r > 0 {
-            cheb_block::<V, COS, DUAL, 0>(q, st, ac, ac2);
+        let mut step =
+            |k: (&[f64], &[f64]), t: (&mut [MaybeUninit<f64>], &mut [MaybeUninit<f64>])| {
+                cheb_block::<V, COS, TERMS, 0>(k, t, st, ac);
+                st.sin.cheb_normalize(1);
+                if COS {
+                    st.cos.cheb_normalize(1);
+                }
+            };
+        let rest = b[done..]
+            .chunks_exact(lanes)
+            .zip(a[done..].chunks_exact(lanes));
+        if TERMS {
+            let terms = ts[done..]
+                .chunks_exact_mut(lanes)
+                .zip(tc[done..].chunks_exact_mut(lanes));
+            for (k, t) in rest.zip(terms) {
+                step(k, t);
+            }
+        } else {
+            for k in rest {
+                step(k, (&mut [], &mut []));
+            }
         }
-        if r > 1 {
-            cheb_block::<V, COS, DUAL, 1>(q.from(lanes), st, ac, ac2);
-        }
-        if r > 2 {
-            cheb_block::<V, COS, DUAL, 2>(q.from(2 * lanes), st, ac, ac2);
-        }
-        st.sin.cheb_normalize(r);
-        if COS {
-            st.cos.cheb_normalize(r);
-        }
-    } else if DUAL {
-        let blocks = (k.b.chunks_exact(lanes).zip(k.a.chunks_exact(lanes)))
-            .zip(k.b2.chunks_exact(lanes).zip(k.a2.chunks_exact(lanes)));
-        for ((b, a), (b2, a2)) in blocks {
-            reinsch_block::<V, COS, DUAL, MODE>(Coefs { b, a, b2, a2 }, st, ac, ac2);
+    } else if TERMS {
+        let blocks = (b.chunks_exact(lanes).zip(a.chunks_exact(lanes)))
+            .zip(ts.chunks_exact_mut(lanes).zip(tc.chunks_exact_mut(lanes)));
+        for (k, t) in blocks {
+            reinsch_block::<V, COS, TERMS, MODE>(k, t, st, ac);
         }
     } else {
-        for (b, a) in k.b.chunks_exact(lanes).zip(k.a.chunks_exact(lanes)) {
-            reinsch_block::<V, COS, DUAL, MODE>(Coefs::single(b, a), st, ac, ac2);
+        for k in b.chunks_exact(lanes).zip(a.chunks_exact(lanes)) {
+            reinsch_block::<V, COS, TERMS, MODE>(k, (&mut [], &mut []), st, ac);
         }
     }
 }
@@ -586,22 +624,39 @@ impl Bounds {
         }
     }
 
-    /// Weights entries `m..m + b.len()` of `(b, a)` into `(wb, wa)`.
+    /// Entries `m..m + b.len()` of `(b, a)` weighted (into `(wb, wa)`), as `(sine, cosine)`
+    /// slices; the cosine one is the sine one for a sine series.
+    ///
+    /// Each fade is applied only if it reaches the top entry (its `u` there is above 0;
+    /// `u` grows with k), and the coefficients are returned as they are if neither does.
+    /// A fade left out is exactly 1 on every entry, so the values are the same either way.
     #[inline(always)]
-    fn weigh<const COS: bool>(
+    fn weighted<'a, const COS: bool>(
         &self,
         stride: usize,
         m: usize,
-        (b, a): (&[f64], &[f64]),
-        (wb, wa): (&mut [f64], &mut [f64]),
-    ) {
+        (b, a): (&'a [f64], &'a [f64]),
+        (wb, wa): (&'a mut [MaybeUninit<f64>], &'a mut [MaybeUninit<f64>]),
+    ) -> (&'a [f64], &'a [f64]) {
         let stride = stride as f64;
         let k0 = (m as f64).mul_add(stride, 1.0);
-        if self.cap {
-            weigh::<COS, true>(b, a, wb, wa, k0, stride, &self.taper);
-        } else {
-            weigh::<COS, false>(b, a, wb, wa, k0, stride, &self.taper);
+        let top = ((b.len() - 1) as f64).mul_add(stride, k0);
+        let t = &self.taper;
+        // A NaN increment still goes through the weights.
+        let reaches = |u: f64| u > 0.0 || u.is_nan();
+        let pass = reaches(top.mul_add(t.kp, -t.p0));
+        let cap = self.cap && reaches(top.mul_add(t.kc, -t.c0));
+        match (pass, cap) {
+            (false, false) => return (b, if COS { a } else { b }),
+            (true, true) => weigh::<COS, true, true>(b, a, wb, wa, k0, stride, t),
+            (true, false) => weigh::<COS, true, false>(b, a, wb, wa, k0, stride, t),
+            (false, true) => weigh::<COS, false, true>(b, a, wb, wa, k0, stride, t),
         }
+        debug_assert!(b.len().is_multiple_of(2) && wb.len() == b.len());
+        // SAFETY: `weigh` wrote every element of `wb` (one pair per step over the even
+        // length) and, for a cosine series, of `wa`.
+        let wb = unsafe { assume_init(wb) };
+        (wb, if COS { unsafe { assume_init(wa) } } else { wb })
     }
 }
 
@@ -734,7 +789,7 @@ impl Spectrum {
             if sec_end - shared <= SHORT {
                 self.band2::<V, COS, MODE, SHORT>(st, [ac, ac2], [main, sec], shared..sec_end);
             } else {
-                self.band2::<V, COS, MODE, CHUNK>(st, [ac, ac2], [main, sec], shared..sec_end);
+                self.band2::<V, COS, MODE, PAIR_CHUNK>(st, [ac, ac2], [main, sec], shared..sec_end);
             }
             m = sec_end;
         }
@@ -761,22 +816,21 @@ impl Spectrum {
         end: usize,
     ) {
         let cos = if COS { &self.cos[..] } else { &self.sin[..] };
-        let mut wb = [0.0; N];
-        let mut wa = [0.0; N];
+        let (mut wb, mut wa): (Buf<N>, Buf<N>) = ([UNINIT; N], [UNINIT; N]);
         let mut m = start;
         while m < end {
             let stop = end.min(m + N);
             let n = stop - m;
             let src = (&self.sin[m..stop], &cos[m..stop]);
-            bounds.weigh::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
-            let wa = if COS { &wa[..n] } else { &wb[..n] };
-            sum::<V, COS, MODE>(&wb[..n], wa, st, ac);
+            let (b, a) = bounds.weighted::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
+            sum::<V, COS, MODE>(b, a, st, ac);
             m = stop;
         }
     }
 
-    /// [`Spectrum::band`] for two band limits: entries `range` weighted for each and
-    /// summed into the matching accumulators.
+    /// [`Spectrum::band`] for two band limits: entries `range`, weighted for each, summed
+    /// into the matching accumulators. The recurrence runs once, feeding the first sums
+    /// and keeping its terms, which the second weights then sum.
     #[inline]
     fn band2<const V: usize, const COS: bool, const MODE: u8, const N: usize>(
         &self,
@@ -785,20 +839,36 @@ impl Spectrum {
         [main, second]: [&Bounds; 2],
         range: std::ops::Range<usize>,
     ) {
-        let (start, end) = (range.start, range.end);
+        let lanes = 2 * V;
         let cos = if COS { &self.cos[..] } else { &self.sin[..] };
-        let (mut wb, mut wa) = ([0.0; N], [0.0; N]);
-        let (mut wb2, mut wa2) = ([0.0; N], [0.0; N]);
-        let mut m = start;
-        while m < end {
-            let stop = end.min(m + N);
+        let (mut wb, mut wa): (Buf<N>, Buf<N>) = ([UNINIT; N], [UNINIT; N]);
+        let (mut wb2, mut wa2): (Buf<N>, Buf<N>) = ([UNINIT; N], [UNINIT; N]);
+        let (mut ts, mut tc): (Buf<N>, Buf<N>) = ([UNINIT; N], [UNINIT; N]);
+        let mut m = range.start;
+        while m < range.end {
+            let stop = range.end.min(m + N);
             let n = stop - m;
             let src = (&self.sin[m..stop], &cos[m..stop]);
-            main.weigh::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
-            second.weigh::<COS>(self.stride, m, src, (&mut wb2[..n], &mut wa2[..n]));
-            let (b, b2) = (&wb[..n], &wb2[..n]);
-            let (a, a2) = if COS { (&wa[..n], &wa2[..n]) } else { (b, b2) };
-            sum2::<V, COS, MODE>(Coefs { b, a, b2, a2 }, st, ac, ac2);
+            let k = main.weighted::<COS>(self.stride, m, src, (&mut wb[..n], &mut wa[..n]));
+            // (`tc` is written only for a cosine series, but walked in step with `ts`.)
+            let (ts, tc) = (&mut ts[..n], &mut tc[..n]);
+            sum_keep::<V, COS, MODE>(k, (&mut *ts, &mut *tc), st, ac);
+            // SAFETY: `sum_keep` stored a term for every entry (`n` is whole blocks), the
+            // cosine ones for a cosine series.
+            let ys = unsafe { assume_init(ts) };
+            let xs = if COS { unsafe { assume_init(tc) } } else { ys };
+            let (b2, a2) =
+                second.weighted::<COS>(self.stride, m, src, (&mut wb2[..n], &mut wa2[..n]));
+            let groups = (b2.chunks_exact(lanes).zip(ys.chunks_exact(lanes)))
+                .zip(a2.chunks_exact(lanes).zip(xs.chunks_exact(lanes)));
+            for ((b2, y), (a2, x)) in groups {
+                for v in 0..V {
+                    ac2.s[v] = ac2.s[v].fma(F2::load(&b2[2 * v..]), F2::load(&y[2 * v..]));
+                    if COS {
+                        ac2.c[v] = ac2.c[v].fma(F2::load(&a2[2 * v..]), F2::load(&x[2 * v..]));
+                    }
+                }
+            }
             m = stop;
         }
     }

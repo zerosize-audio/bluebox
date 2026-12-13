@@ -8,9 +8,11 @@
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod imp {
+    use core::mem::MaybeUninit;
+
     use core::arch::aarch64::{
         float64x2_t, vaddq_f64, vdupq_n_f64, vfmaq_f64, vfmsq_f64, vgetq_lane_f64, vld1q_f64,
-        vmaxq_f64, vminq_f64, vmulq_f64, vsubq_f64,
+        vmaxq_f64, vminq_f64, vmulq_f64, vst1q_f64, vsubq_f64,
     };
 
     // SAFETY (every `unsafe` block below): NEON is statically enabled, see the module
@@ -37,6 +39,16 @@ mod imp {
         #[inline]
         pub fn new(a: f64, b: f64) -> Self {
             Self::load(&[a, b])
+        }
+
+        /// Into the first two elements of `s` (which need not be initialised).
+        #[inline]
+        pub fn store(self, s: &mut [MaybeUninit<f64>]) {
+            assert!(s.len() >= 2);
+            // SAFETY: the assertion guarantees two writable f64 slots at the pointer
+            // (MaybeUninit<f64> has f64's layout); vst1q_f64 has no alignment requirement
+            // beyond f64's. NEON is statically enabled (see the module comment).
+            unsafe { vst1q_f64(s.as_mut_ptr().cast::<f64>(), self.0) }
         }
 
         #[inline]
@@ -81,6 +93,8 @@ mod imp {
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 mod imp {
+    use core::mem::MaybeUninit;
+
     #[derive(Clone, Copy)]
     pub struct F2([f64; 2]);
 
@@ -104,6 +118,13 @@ mod imp {
         #[inline]
         pub fn new(a: f64, b: f64) -> Self {
             Self([a, b])
+        }
+
+        /// Into the first two elements of `s` (which need not be initialised).
+        #[inline]
+        pub fn store(self, s: &mut [MaybeUninit<f64>]) {
+            s[0].write(self.0[0]);
+            s[1].write(self.0[1]);
         }
 
         #[inline]
