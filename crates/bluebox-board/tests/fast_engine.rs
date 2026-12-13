@@ -227,6 +227,11 @@ fn fast_engine_matches_the_exact_engine() {
         assert!(worst < 1e-6, "timer {k} period differs by {worst} s");
     }
 
+    check_stops(&fast, exact.spi.len());
+}
+
+/// Where the fast engine stopped the DSP in `fast` (a run with `spi_bytes` SPI bytes).
+fn check_stops(fast: &Run, spi_bytes: usize) {
     // Where the fast engine stopped the DSP: no received words (their interrupt is
     // masked), no slave-select or comparator edges, hardly any timer edges; the
     // transmit words (48 kHz × 8 channels at most) and the returns to the board (one
@@ -240,11 +245,7 @@ fn fast_engine_matches_the_exact_engine() {
         "{} transmit stops",
         st.sport_tx
     );
-    assert!(
-        st.runs <= exact.spi.len() as u64 + 100_000,
-        "{} runs",
-        st.runs
-    );
+    assert!(st.runs <= spi_bytes as u64 + 100_000, "{} runs", st.runs);
 }
 
 #[test]
