@@ -256,6 +256,7 @@ dependencies = [
  "adsp219x",
  "bluebox-analog",
  "bluebox-os",
+ "bluebox-mathosc",
  "pic18",
 ]
 
