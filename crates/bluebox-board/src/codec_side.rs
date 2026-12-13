@@ -75,6 +75,8 @@ pub struct CodecSide {
     /// Thru-zero FM state from the DSP hooks: a record goes to the voice board at every
     /// frame start.
     pub tz_tap: Option<std::sync::Arc<crate::tzfm::TzTap>>,
+    /// The math oscillators' state ([`crate::mathosc`]), if on.
+    pub math_osc: Option<std::sync::Arc<std::sync::Mutex<crate::mathosc::MathOsc>>>,
 }
 
 impl std::fmt::Debug for CodecSide {
@@ -141,6 +143,7 @@ impl CodecSide {
             frame_mode: None,
             epochs: 0,
             tz_tap: None,
+            math_osc: None,
         }
     }
 

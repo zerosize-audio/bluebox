@@ -217,7 +217,8 @@ fn lfo_slot_on_dest_69_is_collected() {
 }
 
 /// With the extension on and no program using destinations 69–74 the board's output
-/// (DAC1 and both voices' ADC1 inputs) is bit-identical to the board without it.
+/// (DAC1 and both voices' ADC1 inputs) is bit-identical to the board without it (math
+/// oscillators off in both).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 fn extension_is_transparent_for_stock_programs() {
@@ -226,7 +227,10 @@ fn extension_is_transparent_for_stock_programs() {
     };
     let run = |tzfm: bool| {
         let mut b = board(BoardParams {
-            extensions: Extensions { tzfm },
+            extensions: Extensions {
+                tzfm,
+                math_osc: false,
+            },
             ..BoardParams::default()
         })
         .expect("firmware");
