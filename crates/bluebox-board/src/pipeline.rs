@@ -50,6 +50,13 @@ pub const VOICE_DELAY: u64 = 3 * BLOCK;
 /// (and may send it) as soon as it reaches that frame's start: the DSP's timer and flag
 /// edges up to the end of a frame are only known once it has run past it.
 pub const VOICE_LAG: u64 = 2;
+/// Frames past the time asked for up to which [`Pipeline::comparator_until`] reports
+/// the voice return complete. The voice return's delay would allow up to
+/// [`VOICE_DELAY`] less a block and [`VOICE_LAG`] (a block the voice worker may not
+/// have been sent yet), but the digital side then needs each voice block one frame
+/// after sending it and waits for it in step; a block less leaves the voice worker a
+/// whole block of digital-side time for each block. (The results do not depend on it.)
+pub const VOICE_LEAD: u64 = VOICE_DELAY - 2 * BLOCK - VOICE_LAG - 1;
 /// MCLK half periods per frame.
 pub const FRAME_EDGES: u64 = 512;
 /// MCLK half periods per analog sample instant (8× oversampling).
@@ -440,16 +447,11 @@ impl Pipeline {
     ///
     /// The returned time depends only on the frames started, never on how far the
     /// workers have got, so that callers may stop on it deterministically: with the
-    /// voices, it reaches as far ahead of `t` as the voice return's delay guarantees
-    /// ([`VOICE_DELAY`] less a block and [`VOICE_LAG`] that the voice worker may not
-    /// have been sent yet).
-    /// The edges go to `edge` in order.
+    /// voices, it reaches [`VOICE_LEAD`] frames ahead of `t`. The edges go to `edge` in
+    /// order.
     pub fn comparator_until(&mut self, t: Time, mut edge: impl FnMut(Time, bool)) -> Time {
         if let Some(vs) = &mut self.voice {
-            let lead = self
-                .clock
-                .half
-                .time_of(FRAME_EDGES * (VOICE_DELAY - BLOCK - VOICE_LAG - 1));
+            let lead = self.clock.half.time_of(FRAME_EDGES * VOICE_LEAD);
             let want = t + lead;
             while vs.covered(&self.clock) <= want && vs.recv < vs.sent {
                 vs.recv_one();
