@@ -246,14 +246,20 @@ impl Decimator {
         self.hist[self.pos + TAPS] = x;
     }
 
+    /// The four streams' outputs. Four interleaved partial sums keep the
+    /// multiply-adds independent (a single chain per stream would wait on each one).
     fn output(&self) -> [f64; 4] {
-        let mut acc = [0.0; 4];
-        for (c, x) in self.h.iter().zip(&self.hist[self.pos..self.pos + TAPS]) {
-            for k in 0..4 {
-                acc[k] = c.mul_add(x[k], acc[k]);
+        const _: () = assert!(TAPS.is_multiple_of(4));
+        let mut acc = [[0.0; 4]; 4];
+        let hist = &self.hist[self.pos..self.pos + TAPS];
+        for (c, x) in self.h.chunks_exact(4).zip(hist.chunks_exact(4)) {
+            for j in 0..4 {
+                for k in 0..4 {
+                    acc[j][k] = c[j].mul_add(x[j][k], acc[j][k]);
+                }
             }
         }
-        acc
+        std::array::from_fn(|k| (acc[0][k] + acc[1][k]) + (acc[2][k] + acc[3][k]))
     }
 }
 
@@ -849,6 +855,67 @@ mod tests {
             rms(&neg),
             rms(&pos)
         );
+    }
+
+    /// Cost of the oscillators per 48 kHz sample with osc 3 and osc 4 frequency-
+    /// modulating each other (the most expensive case), at a few pitches.
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -p bluebox-board --lib mutual_fm_cost -- --ignored --nocapture"]
+    fn mutual_fm_cost() {
+        let m = mem([15, 15]);
+        let mut total = 0.0;
+        for (a, b) in [(36.0, 43.0), (48.0, 55.0), (60.0, 67.0), (72.0, 79.0)] {
+            let mut o = MathOsc::new(None);
+            o.ctl = Controls {
+                pitch: [pitch(a), pitch(b)],
+                fm: [25.0 * 163.0, 25.0 * 163.0],
+                ..Controls::default()
+            };
+            for _ in 0..4800 {
+                o.run(&m);
+            }
+            let n = 48_000;
+            let t = std::time::Instant::now();
+            let mut acc = 0.0;
+            for _ in 0..n {
+                acc += o.run(&m)[0];
+            }
+            let ns = t.elapsed().as_nanos() as f64 / f64::from(n);
+            total += ns;
+            println!("mutual FM 25, saws at semitones {a}/{b}: {ns:.0} ns per sample ({acc:.3})");
+        }
+        println!("mean {:.0} ns per sample", total / 4.0);
+        let mut d = Decimator::new();
+        let t = std::time::Instant::now();
+        let mut acc = 0.0;
+        for i in 0..48_000 {
+            for _ in 0..4 {
+                d.push([f64::from(i), 1.0, 2.0, 3.0]);
+            }
+            acc += d.output()[1];
+        }
+        println!(
+            "decimator {:.0} ns per sample ({acc})",
+            t.elapsed().as_nanos() as f64 / 48e3
+        );
+        for (semi, lim) in [
+            (36.0, &WIDE),
+            (36.0, &NARROW),
+            (72.0, &WIDE),
+            (72.0, &NARROW),
+        ] {
+            let inc = MathOsc::increment(&m, pitch(semi));
+            let t = std::time::Instant::now();
+            let mut acc = 0.0;
+            for i in 0..100_000 {
+                acc += band_limited_with(15, f64::from(i) * 0.000_37, inc, lim);
+            }
+            println!(
+                "eval {semi} {:?}: {:.1} ns ({acc:.2})",
+                lim.stop * 192e3,
+                t.elapsed().as_nanos() as f64 / 1e5
+            );
+        }
     }
 
     /// Linear thru-zero FM (destination 71) on osc 3: the mean frequency stays, so with
