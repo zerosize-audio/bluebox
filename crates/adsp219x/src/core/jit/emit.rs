@@ -27,7 +27,8 @@ use super::super::fast::{NO_WATCH, POLL_NO};
 use super::super::regs::{DagRegs, DataRegs};
 use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, cactl, icntl, term};
 use super::{
-    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES,
+    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, IcAlloc, IcSlot, JIT_WORDS, Key,
+    MAX_NODES, STEP_GONE,
 };
 use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
 use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
@@ -217,6 +218,13 @@ impl Ret {
 #[derive(Clone, Copy)]
 enum Pc {
     S(u32),
+    D(Value),
+}
+
+/// An effective `MSTAT`: static, or computed (I32).
+#[derive(Clone, Copy)]
+enum Ms {
+    S(u16),
     D(Value),
 }
 
@@ -1925,9 +1933,27 @@ impl Em<'_, '_> {
             i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
         );
         self.b.def_var(self.v_lim, l);
+        let other = self.b.create_block();
         let leave = self.b.create_block();
+        let gone = self.b.create_block();
         let cont = self.b.create_block();
-        self.b.ins().brif(r, leave, &[], cont, &[]);
+        self.b.ins().brif(r, other, &[], cont, &[]);
+        self.b.switch_to_block(other);
+        let is_gone = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, r, i64::from(STEP_GONE));
+        self.b.ins().brif(is_gone, gone, &[], leave, &[]);
+        self.b.switch_to_block(gone);
+        // Elsewhere, with everything the dispatcher checks done (`Core::step_gone`):
+        // straight on to the region it would enter.
+        let fl = self.fco(PC);
+        let pc = self
+            .b
+            .ins()
+            .load(I32, fl, self.p_core, i32::try_from(PC).expect("offset"));
+        let ms = self.ld16(eff_off(EffReg::Mstat));
+        self.chain(EXIT_STOP, Pc::D(pc), Ms::D(ms), None);
         self.b.switch_to_block(leave);
         let fl = self.fco(PC);
         let pc = self
@@ -1947,14 +1973,16 @@ impl Em<'_, '_> {
             self.b.ins().jump(blk, &[]);
         } else {
             // `h_step` made the polling check and every dispatch check.
-            self.chain(EXIT_STOP, Pc::S(seq), None);
+            self.chain(EXIT_STOP, Pc::S(seq), Ms::S(mstat), None);
         }
     }
 
     /// Leaves for `pc` from a state the dispatcher could enter compiled code from
     /// (no delay slot, nothing forcing an exit, effective MSTAT `ms`), going on in the
     /// region the dispatcher would call next if this exit's inline cache holds it (the
-    /// slot is per exit, whose MSTAT and loop are static).
+    /// slot is per exit, whose loop is static, and so is its MSTAT unless `ms` is
+    /// computed), or else the entry the dispatcher last used at `pc` ([`GSlot`]: what
+    /// its lookup finds first).
     /// `code` is the exit code otherwise; `after` is the address of the instruction
     /// that completed when the dispatcher's polling check follows the exit.
     ///
@@ -1962,7 +1990,7 @@ impl Em<'_, '_> {
     /// could be taken (compiled code leaves through a forced exit when one may have
     /// appeared), the same loop, and, outside the polling check's reach, nothing for
     /// `poll_after` to do; what remains is the cycle limit and the lookup, made here.
-    fn chain(&mut self, code: u64, pc: Pc, after: Option<u32>) {
+    fn chain(&mut self, code: u64, pc: Pc, ms: Ms, after: Option<u32>) {
         if let Pc::S(t) = pc
             && t as usize >= JIT_WORDS
         {
@@ -2023,9 +2051,20 @@ impl Em<'_, '_> {
             Pc::S(t) => self.c32(i64::from(t)),
             Pc::D(v) => v,
         };
-        let hit = self.b.ins().icmp(IntCC::Equal, spc, tv);
+        let mut hit = self.b.ins().icmp(IntCC::Equal, spc, tv);
+        if let Ms::D(m) = ms {
+            let sms = self
+                .b
+                .ins()
+                .load(I32, fx(), base, off(offset_of!(IcSlot, mstat)));
+            let same = self.b.ins().icmp(IntCC::Equal, sms, m);
+            hit = self.b.ins().band(hit, same);
+        }
         let hit_b = self.b.create_block();
         let miss = self.b.create_block();
+        let go = self.b.create_block();
+        let fv = self.b.append_block_param(go, self.ptr);
+        let iv = self.b.append_block_param(go, I32);
         self.b.ins().brif(hit, hit_b, &[], miss, &[]);
         self.b.switch_to_block(hit_b);
         let f = self
@@ -2036,15 +2075,47 @@ impl Em<'_, '_> {
             .b
             .ins()
             .load(I32, fx(), base, off(offset_of!(IcSlot, idx)));
+        self.b.ins().jump(go, &[f.into(), idx.into()]);
+        // The exit's own slot missed: for a computed target (returns and computed jumps
+        // reach many places), the dispatcher's last entry at `pc`.
+        self.b.switch_to_block(miss);
+        let other = self.b.create_block();
+        let g = match pc {
+            Pc::S(_) => {
+                self.b.ins().jump(other, &[]);
+                None
+            }
+            Pc::D(v) => {
+                let inside = self.b.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThan,
+                    v,
+                    i64::try_from(JIT_WORDS).expect("small"),
+                );
+                let ok = self.b.create_block();
+                self.b.ins().brif(inside, ok, &[], other, &[]);
+                self.b.switch_to_block(ok);
+                let w = self.b.ins().uextend(self.ptr, v);
+                let o = self
+                    .b
+                    .ins()
+                    .imul_imm_s(w, i64::try_from(size_of::<GSlot>()).expect("small"));
+                let gb = self.b.ins().iconst(self.ptr, self.ic.gent as i64);
+                Some(self.b.ins().iadd(gb, o))
+            }
+        };
+        if let Some(g) = g {
+            self.global_entry(g, ms, go, other);
+        }
+        self.b.switch_to_block(go);
         self.b
             .ins()
-            .store(fx(), f, self.p_ctx, off(offset_of!(Ctx, next)));
+            .store(fx(), fv, self.p_ctx, off(offset_of!(Ctx, next)));
         self.b
             .ins()
-            .store(fx(), idx, self.p_ctx, off(offset_of!(Ctx, next_idx)));
+            .store(fx(), iv, self.p_ctx, off(offset_of!(Ctx, next_idx)));
         let c = self.c64(EXIT_CHAIN as i64);
         self.b.ins().jump(self.exit_blk, &[tv.into(), c.into()]);
-        self.b.switch_to_block(miss);
+        self.b.switch_to_block(other);
         let sv = self.c32(i64::from(site));
         self.b
             .ins()
@@ -2052,6 +2123,50 @@ impl Em<'_, '_> {
         self.exit(code, pc, Ds::None);
         self.b.switch_to_block(leave);
         self.exit(code, pc, Ds::None);
+    }
+
+    /// The entry in [`GSlot`] `g` if it is for this region's loop and MSTAT `ms`: on to
+    /// `go` with it (region, entry index), else to `other`.
+    fn global_entry(&mut self, g: Value, ms: Ms, go: Block, other: Block) {
+        let off = |o: usize| i32::try_from(o).expect("offset");
+        let gf = self
+            .b
+            .ins()
+            .load(self.ptr, fx(), g, off(offset_of!(GSlot, f)));
+        let gms = self
+            .b
+            .ins()
+            .load(I32, fx(), g, off(offset_of!(GSlot, mstat)));
+        let gle = self
+            .b
+            .ins()
+            .load(I32, fx(), g, off(offset_of!(GSlot, loop_end)));
+        let glb = self
+            .b
+            .ins()
+            .load(I32, fx(), g, off(offset_of!(GSlot, loop_begin)));
+        let msv = match ms {
+            Ms::S(m) => self.c32(i64::from(m)),
+            Ms::D(v) => v,
+        };
+        let h1 = self.b.ins().icmp(IntCC::Equal, gms, msv);
+        let h2 = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, gle, i64::from(self.key.loop_end));
+        let h3 = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, glb, i64::from(self.key.loop_begin));
+        let h4 = self.b.ins().icmp_imm_s(IntCC::NotEqual, gf, 0);
+        let h = self.b.ins().band(h1, h2);
+        let h = self.b.ins().band(h, h3);
+        let h = self.b.ins().band(h, h4);
+        let ghit = self.b.create_block();
+        self.b.ins().brif(h, ghit, &[], other, &[]);
+        self.b.switch_to_block(ghit);
+        let gidx = self.b.ins().load(I32, fx(), g, off(offset_of!(GSlot, idx)));
+        self.b.ins().jump(go, &[gf.into(), gidx.into()]);
     }
 
     /// The shared exit: stores the deferred slots and the PC, returns the code.
@@ -2625,7 +2740,7 @@ impl Em<'_, '_> {
         }
         let Pc::S(t) = next else {
             if ds2 == Ds::None {
-                self.chain(after, next, Some(addr));
+                self.chain(after, next, Ms::S(ms2), Some(addr));
             } else {
                 self.exit(after, next, ds2);
             }
@@ -2633,7 +2748,7 @@ impl Em<'_, '_> {
         };
         let Some(blk) = self.goto(t, ms2, ds2) else {
             if ds2 == Ds::None {
-                self.chain(after, next, Some(addr));
+                self.chain(after, next, Ms::S(ms2), Some(addr));
             } else {
                 self.exit(after, next, ds2);
             }

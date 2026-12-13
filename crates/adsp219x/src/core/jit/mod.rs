@@ -205,11 +205,35 @@ impl IcSlot {
     };
 }
 
+/// The entry the dispatcher last used at an address (mirrors [`State::entry`] for
+/// compiled code; `f` is `None` if there is none, or its region was discarded).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GSlot {
+    pub f: Option<RegionFn>,
+    pub mstat: u32,
+    pub loop_end: u32,
+    pub loop_begin: u32,
+    pub idx: u32,
+}
+
+impl GSlot {
+    const EMPTY: Self = Self {
+        f: None,
+        mstat: 0,
+        loop_end: 0,
+        loop_begin: 0,
+        idx: 0,
+    };
+}
+
 /// Inline-cache slots handed out to the exits of regions being built.
 pub(super) struct IcAlloc {
     /// Address of slot 0.
     pub base: usize,
     pub next: u32,
+    /// Address of the [`GSlot`] of address 0.
+    pub gent: usize,
 }
 
 impl IcAlloc {
@@ -252,7 +276,9 @@ unsafe extern "C" fn h_bus<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, now:
 /// at `expect_pc` with effective MSTAT `expect_ms` (all dispatch conditions hold and no
 /// compiled code was discarded);
 /// 1: done, return to the interpreter; 2: the core went idle; 3: a polling loop was
-/// skipped (both end the run).
+/// skipped (both end the run); [`STEP_GONE`]: done, the PC went elsewhere (or the
+/// effective MSTAT changed) and the dispatcher would only look up the region to enter
+/// next (see [`Core::step_gone`]).
 unsafe extern "C" fn h_step<B: Bus>(
     core: *mut Core,
     ctx: *mut Ctx,
@@ -301,8 +327,38 @@ unsafe extern "C" fn h_step<B: Bus>(
                 && (c.irptl == 0 || c.irq_candidate().is_none())
                 // A hook may have rewritten code, this region's included.
                 && c.jit.stats.invalidated == discarded;
-            u32::from(!ok)
+            if ok {
+                0
+            } else if c.jit.stats.invalidated == discarded && c.step_gone(ctx) {
+                STEP_GONE
+            } else {
+                1
+            }
         }
+    }
+}
+
+/// [`h_step`]: the instruction went on elsewhere, and compiled code may chain there.
+pub(super) const STEP_GONE: u32 = 4;
+
+impl Core {
+    /// After an instruction executed by [`h_step`] that didn't go on sequentially in
+    /// the same context: makes the checks the dispatcher makes after an exit before
+    /// the instruction at the new PC ([`Core::jit_dispatch`], `EXIT_STOP`: the cycle
+    /// limit, the effects due, interrupts, the dispatch conditions), and returns
+    /// whether all that is left is the lookup of the region to enter (with the same
+    /// innermost loop as `ctx`).
+    fn step_gone(&mut self, ctx: &Ctx) -> bool {
+        let now = self.cycle;
+        if now >= ctx.lim {
+            return false;
+        }
+        self.eff.tick(now);
+        let k = self.jit_key();
+        (self.irptl == 0 || self.irq_candidate().is_none())
+            && self.jit_ready()
+            && k.loop_end == ctx.loop_end
+            && k.loop_begin == ctx.loop_begin
     }
 }
 
@@ -469,6 +525,8 @@ struct State {
     /// The exits' inline caches (compiled code holds their addresses: never moved).
     ic: Box<[IcSlot]>,
     ic_alloc: IcAlloc,
+    /// Per address: [`Self::entry`] as compiled code reads it (never moved either).
+    gent: Box<[GSlot]>,
 }
 
 impl State {
@@ -511,7 +569,12 @@ impl State {
             dead: 0,
             names: 0,
             ic: Box::new([]),
-            ic_alloc: IcAlloc { base: 0, next: 0 },
+            ic_alloc: IcAlloc {
+                base: 0,
+                next: 0,
+                gent: 0,
+            },
+            gent: Box::new([]),
         }
         .with_ic()
     }
@@ -519,6 +582,8 @@ impl State {
     fn with_ic(mut self) -> Self {
         self.ic = vec![IcSlot::EMPTY; IC_SLOTS].into_boxed_slice();
         self.ic_alloc.base = self.ic.as_ptr() as usize;
+        self.gent = vec![GSlot::EMPTY; JIT_WORDS].into_boxed_slice();
+        self.ic_alloc.gent = self.gent.as_ptr() as usize;
         self
     }
 
@@ -551,6 +616,7 @@ impl State {
         if n > 0 {
             // No exit may chain into a discarded region.
             self.ic.fill(IcSlot::EMPTY);
+            self.gent.fill(GSlot::EMPTY);
         }
         n
     }
@@ -933,6 +999,13 @@ impl Core {
                     rid: e.rid,
                     idx: e.idx,
                 });
+                st.gent[pc] = GSlot {
+                    f: Some(f),
+                    mstat: u32::from(key.mstat),
+                    loop_end: key.loop_end,
+                    loop_begin: key.loop_begin,
+                    idx: e.idx,
+                };
                 return Some((f, e.idx));
             }
             if st.nojit[pc] || st.queued.contains(&key) {
