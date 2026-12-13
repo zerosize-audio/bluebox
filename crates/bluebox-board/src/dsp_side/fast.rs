@@ -175,6 +175,8 @@ pub(super) struct FastDsp {
     mask: u16,
     /// What [`Self::stop`] was planned for.
     cause: Cause,
+    /// Slave-select changes pending when the last run returned.
+    ss_left: usize,
     pub(super) stats: FastStats,
 }
 
@@ -884,6 +886,7 @@ impl DspRunner {
             sampled_at: cycle,
             mask: u16::MAX,
             cause: Cause::None,
+            ss_left: usize::MAX,
             stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;
@@ -936,9 +939,12 @@ impl DspRunner {
         let pc_every = u64::from(self.params.dsp.pc_sample_cycles.max(1));
         if let Some(f) = self.fast_dsp.as_deref_mut() {
             // The PIC may have driven the slave select, and the comparator stream may
-            // have grown, since the last run.
-            f.stale = true;
-            f.src_dirty = true;
+            // have grown, since the last run (the interrupt sources only change through
+            // the DSP's own runs and [`Self::spi_word`], which delivers them).
+            let board = &self.chip.io.board;
+            if board.ss.pending_len() != f.ss_left || self.chip.io.periph.timers.watches_input(2) {
+                f.stale = true;
+            }
         }
         loop {
             let Some(f) = self.fast_dsp.as_deref_mut() else {
@@ -1031,6 +1037,7 @@ impl DspRunner {
             catch_up_sport(f, &mut io.periph, &mut io.board, until);
             // The PIC clocks SPI0 next, with the select as it is by now.
             apply_select(f, &mut io.periph, &mut io.board, until);
+            f.ss_left = io.board.ss.pending_len();
         }
         io.board.codec.advance_to(until);
         self.t = until;
