@@ -203,6 +203,7 @@ pub mod dco;
 pub mod filter;
 pub mod linalg;
 pub mod output;
+pub mod phase_reset;
 pub mod physics;
 pub mod precision;
 pub mod reset;
