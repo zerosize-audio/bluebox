@@ -35,6 +35,9 @@
 //!   cycle);
 //! * thru-zero FM 71 (osc 3 by osc 4) and 72 (osc 4 by osc 3) from [`crate::tzfm`]: the
 //!   increment times `1 + 4·depth·m`, signed (the phase runs backwards through zero);
+//!   the depth ramps linearly over each 12 kHz control period to its new value (a
+//!   first-order hold one period late, as for destinations 69/70/73/74), so depth
+//!   changes make no steps;
 //! * the waveform: [`bluebox_mathosc::band_limited_with`] at the firmware's wave number
 //!   (DM `0xF7FD`/`0xF7FE`). An unmodulated oscillator is band-limited to 20 kHz; one
 //!   that is frequency- or ring-modulated keeps its harmonics to 80 kHz (fade from
@@ -58,7 +61,7 @@ use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
 use bluebox_mathosc::{BandLimit, I16_HEADROOM, MAX_HARMONIC, band_limited_with};
 
-use crate::tzfm::{self, FINGERPRINT_35, TzTap};
+use crate::tzfm::{self, DepthRamp, FINGERPRINT_35, TzTap};
 
 /// DSP 3.5 addresses.
 pub mod addr {
@@ -285,6 +288,8 @@ pub struct MathOsc {
     modv: [f64; 2],
     next_mod: [f64; 2],
     dec: Decimator,
+    /// Thru-zero FM depths 71/72, ramped over each 12 kHz period.
+    tz: [DepthRamp; 2],
     /// Pending DAC2 terms (MR1 units).
     dac: [f64; 2],
     tap: Option<Arc<TzTap>>,
@@ -308,6 +313,7 @@ impl MathOsc {
             modv: [0.0; 2],
             next_mod: [0.0; 2],
             dec: Decimator::new(),
+            tz: [DepthRamp::default(); 2],
             dac: [0.0; 2],
             tap,
             ok: None,
@@ -348,13 +354,17 @@ impl MathOsc {
     fn run(&mut self, mem: &[u32]) -> [f64; 4] {
         let c = self.ctl;
         let wave = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
-        let tz = self.tap.as_ref().map_or([0.0; 2], |t| {
-            [t.depth(2), t.depth(3)].map(|d| f64::from(d) / 32768.0)
-        });
+        // Depths 71/72: a 12 kHz period is four samples of four sub-steps.
+        if let Some(t) = &self.tap {
+            for (r, d) in self.tz.iter_mut().zip([t.depth(2), t.depth(3)]) {
+                r.set(f64::from(d) / 32768.0, 4 * OS);
+            }
+        }
+        let tz_on: [bool; 2] = std::array::from_fn(|k| !self.tz[k].idle());
         let other = |k: usize| 1 - k;
         // Modulated oscillators keep their harmonics to 80 kHz; modulators feed 20 kHz.
         let modulated: [bool; 2] =
-            std::array::from_fn(|k| c.fm[k] != 0.0 || c.rm[k] != 0.0 || tz[k] != 0.0);
+            std::array::from_fn(|k| c.fm[k] != 0.0 || c.rm[k] != 0.0 || tz_on[k]);
         let modulating: [bool; 2] = std::array::from_fn(|k| modulated[other(k)]);
         let base = [0, 1].map(|k| Self::increment(mem, c.pitch[k]));
         // An unmodulated oscillator runs first, so that the other one sees its value of
@@ -369,6 +379,7 @@ impl MathOsc {
         for _ in 0..OS {
             let mut v = [0.0; 2];
             let mut out = [0.0; 2];
+            let tz = [self.tz[0].advance(), self.tz[1].advance()];
             for k in order {
                 let mo = self.modv[other(k)];
                 let mut inc = if c.fm[k] == 0.0 {
@@ -855,6 +866,29 @@ mod tests {
             rms(&neg),
             rms(&pos)
         );
+    }
+
+    /// Depths 71/72 ramp over the 12 kHz period after a change (16 sub-steps), as
+    /// the analog destinations do, instead of stepping.
+    #[test]
+    fn tz_depth_ramps_over_a_control_period() {
+        let m = mem([0, 0]);
+        let tap = TzTap::new();
+        let mut o = MathOsc::new(Some(Arc::clone(&tap)));
+        o.ctl.pitch = [pitch(60.0), pitch(50.0)];
+        o.run(&m);
+        assert_eq!(o.tz[0].value(), 0.0);
+        tap.set_depth(2, 16384);
+        tap.set_depth(3, -8192);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            o.run(&m);
+            seen.push((o.tz[0].value(), o.tz[1].value()));
+        }
+        assert!((seen[0].0 - 0.5 * 4.0 / 16.0).abs() < 1e-15, "{seen:?}");
+        assert!((seen[2].1 + 0.25 * 12.0 / 16.0).abs() < 1e-15, "{seen:?}");
+        assert_eq!(seen[3], (0.5, -0.25));
+        assert_eq!(seen[4], (0.5, -0.25));
     }
 
     /// Cost of the oscillators per 48 kHz sample with osc 3 and osc 4 frequency-

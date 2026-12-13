@@ -562,13 +562,67 @@ impl Interp {
     }
 }
 
+/// A depth's first-order hold: each new 12 kHz value is reached by a linear ramp over
+/// the following control period (one period late); a constant value stays exactly
+/// constant, 0 exactly 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DepthRamp {
+    /// Present value, step, steps left and target.
+    value: f64,
+    step: f64,
+    left: usize,
+    target: f64,
+}
+
+impl DepthRamp {
+    /// A new target: ramp to it over `span` steps from the present value (nothing
+    /// changes if it is the present target).
+    #[allow(clippy::float_cmp)]
+    pub fn set(&mut self, target: f64, span: usize) {
+        if target != self.target {
+            #[allow(clippy::cast_precision_loss)]
+            let step = (target - self.value) / span as f64;
+            *self = Self {
+                value: self.value,
+                step,
+                left: span,
+                target,
+            };
+        }
+    }
+
+    /// The value of the next step.
+    pub fn advance(&mut self) -> f64 {
+        if self.left > 0 {
+            self.left -= 1;
+            self.value = if self.left == 0 {
+                self.target
+            } else {
+                self.value + self.step
+            };
+        }
+        self.value
+    }
+
+    /// The value now (of the last step).
+    #[must_use]
+    pub const fn value(&self) -> f64 {
+        self.value
+    }
+
+    /// At 0 and staying there.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        self.value == 0.0 && self.left == 0 && self.target == 0.0
+    }
+}
+
 /// Frame records to analog samples (see the module documentation).
 #[derive(Debug, Clone)]
 pub struct TzUpsampler {
     l: usize,
     interp: [Interp; 2],
-    /// Per depth: present value, step and steps left of the running ramp, target.
-    ramp: [(f64, f64, usize, f64); DESTS],
+    ramp: [DepthRamp; DESTS],
     buf: Vec<[f64; 2]>,
 }
 
@@ -584,7 +638,7 @@ impl TzUpsampler {
         Self {
             l: os.factor(),
             interp: [Interp::new(os), Interp::new(os)],
-            ramp: [(0.0, 0.0, 0, 0.0); DESTS],
+            ramp: [DepthRamp::default(); DESTS],
             buf: vec![[0.0; 2]; os.factor()],
         }
     }
@@ -599,7 +653,7 @@ impl TzUpsampler {
     /// ramping).
     #[must_use]
     pub fn idle_with(&self, rec: &TzFrame) -> bool {
-        rec.idle() && self.ramp.iter().all(|r| r.0 == 0.0 && r.2 == 0)
+        rec.idle() && self.ramp.iter().all(DepthRamp::idle)
     }
 
     /// The analog samples of one frame, into `out` (cleared first). While every depth
@@ -623,13 +677,7 @@ impl TzUpsampler {
         // A 12 kHz period is four frames.
         let span = 4 * l;
         for (r, &d) in self.ramp.iter_mut().zip(&rec.depth) {
-            let target = f64::from(d) / 32768.0;
-            #[allow(clippy::float_cmp)]
-            if target != r.3 {
-                #[allow(clippy::cast_precision_loss)]
-                let step = (target - r.0) / span as f64;
-                *r = (r.0, step, span, target);
-            }
+            r.set(f64::from(d) / 32768.0, span);
         }
         out.clear();
         for b in &self.buf {
@@ -639,11 +687,7 @@ impl TzUpsampler {
                 f0: rec.f0,
             };
             for (r, d) in self.ramp.iter_mut().zip(&mut s.d) {
-                if r.2 > 0 {
-                    r.2 -= 1;
-                    r.0 = if r.2 == 0 { r.3 } else { r.0 + r.1 };
-                }
-                *d = r.0;
+                *d = r.advance();
             }
             out.push(s);
         }
