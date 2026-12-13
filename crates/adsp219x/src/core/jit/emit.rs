@@ -27,8 +27,8 @@ use super::super::fast::{NO_WATCH, POLL_NO};
 use super::super::regs::{DagRegs, DataRegs};
 use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, LoopEntry, cactl, icntl, term};
 use super::{
-    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, IcAlloc, IcSlot, JIT_WORDS, Key,
-    MAX_NODES, STEP_GONE,
+    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, HOOK_DONE_SHIFT, HOOK_LEAVE,
+    HOOK_SKIP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES, STEP_GONE, h_rti,
 };
 use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
 use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
@@ -297,7 +297,8 @@ fn fx() -> MemFlagsData {
 
 /// Whether `instr` at `addr` can be compiled in context `ds`.
 fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool {
-    if addr as usize >= JIT_WORDS || core.hooks.has(addr) {
+    // Hooks run through `h_hook` (never in delay slots).
+    if addr as usize >= JIT_WORDS || (ds != Ds::None && core.hooks.has(addr)) {
         return false;
     }
     let words = instr.words();
@@ -362,7 +363,10 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
             ..
         } => cond_ok(cond) && !(call && !delayed && loop_end),
         Instr::LongBranch { cond, call, .. } => cond_ok(cond) && !(call && loop_end),
-        Instr::Return { rti, cond, .. } => !rti && cond_ok(cond),
+        // A not-taken RTI goes on without the loop-end test (`Flow::Bubble`).
+        Instr::Return {
+            rti, cond, delayed, ..
+        } => cond_ok(cond) && !(rti && (delayed || loop_end)),
         Instr::Idle(_) | Instr::Do { .. } | Instr::Stack { .. } | Instr::IntCtl { .. } => false,
     }
 }
@@ -549,6 +553,7 @@ struct Sigs {
     shift: SigRef,
     step: SigRef,
     bus: SigRef,
+    rti: SigRef,
 }
 
 // ---- the emitter ----
@@ -590,6 +595,8 @@ struct Em<'a, 'c> {
     cur_addr: u32,
     /// Inline-cache slots for the exits.
     ic: &'c mut IcAlloc,
+    /// The "leave after it" flag of the hook run by the node being translated (I32).
+    hook_force: Option<Value>,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -635,6 +642,7 @@ pub(super) fn build(
         shift: b.import_signature(sig(&[I32, I32, I32, I64, I32, I32, I32, ptr], None)),
         step: b.import_signature(sig(&[ptr, ptr, I32, I32], Some(I32))),
         bus: b.import_signature(sig(&[ptr, ptr, I32, I64], Some(I32))),
+        rti: b.import_signature(sig(&[ptr, ptr, I64, I64], Some(I64))),
     };
     let shout = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
@@ -726,6 +734,7 @@ pub(super) fn build(
         bus_extra: None,
         cur_addr: key.pc,
         ic,
+        hook_force: None,
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -2298,7 +2307,24 @@ impl Em<'_, '_> {
             let t = self.b.ins().iadd_imm_s(t, 1);
             self.set(TWO_CYCLE, t);
         }
+        self.hook_force = None;
+        if self.core.hooks.has(addr) {
+            let r = self.hook(addr, ms);
+            let leave = self.b.ins().band_imm_s(r, i64::from(HOOK_LEAVE));
+            self.hook_force = Some(leave);
+            let skip = self.b.ins().band_imm_s(r, i64::from(HOOK_SKIP));
+            let skipped = self.b.create_block();
+            let go = self.b.create_block();
+            self.b.ins().brif(skip, skipped, &[], go, &[]);
+            self.b.switch_to_block(skipped);
+            // Skipped: a NOP of the same length.
+            self.sequence(node, now, words, Fl::Next, None, ms, None);
+            self.b.switch_to_block(go);
+        }
         match instr {
+            Instr::Return {
+                rti: true, cond, ..
+            } => self.rti(node, now, cond, words),
             Instr::BranchRel {
                 offset,
                 cond,
@@ -2403,6 +2429,128 @@ impl Em<'_, '_> {
                 self.sequence(node, now, words, Fl::Next, extra, ms2, force);
             }
         }
+    }
+
+    /// The hook at `addr` through `h_hook` (the instruction is counted, its cycle is
+    /// `CYCLE`): the [`HOOK_SKIP`]/[`HOOK_LEAVE`] bits (I32). If the interpreter had to
+    /// finish the instruction, the region returns from here.
+    fn hook(&mut self, addr: u32, ms: u16) -> Value {
+        // The hook and the interpreter see the whole state.
+        self.store_deferred();
+        let pcv = self.c32(i64::from(addr));
+        let fl = self.fco(PC);
+        let o = |off: usize| i32::try_from(off).expect("offset");
+        self.b.ins().store(fl, pcv, self.p_core, o(PC));
+        let f = self
+            .b
+            .ins()
+            .load(self.ptr, fx(), self.p_ctx, o(offset_of!(Ctx, hook)));
+        let core = self.p_core;
+        let ctx = self.p_ctx;
+        let m = self.c32(i64::from(ms));
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.sigs.step, f, &[core, ctx, pcv, m]);
+        let r = self.b.inst_results(call)[0];
+        self.reload_deferred();
+        let done =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, r, 1 << HOOK_DONE_SHIFT);
+        let bail = self.b.create_block();
+        let ok = self.b.create_block();
+        self.b.set_cold_block(bail);
+        self.b.ins().brif(done, bail, &[], ok, &[]);
+        self.b.switch_to_block(bail);
+        // The core holds the whole state.
+        let code = self.b.ins().ushr_imm_s(r, i64::from(HOOK_DONE_SHIFT));
+        let r64 = self.b.ins().uextend(I64, code);
+        let shifted = self.b.ins().ishl_imm_s(r64, 32);
+        let one = self.b.ins().icmp_imm_s(IntCC::Equal, code, 1);
+        let z = self.c64(0);
+        let ret = self.b.ins().select(one, z, shifted);
+        self.b.ins().return_(&[ret]);
+        self.b.switch_to_block(ok);
+        r
+    }
+
+    /// Reloads the slots kept in variables ([`DEFERRED`]) and the cycle limit from
+    /// the core and the context after a call into the interpreter.
+    fn reload_deferred(&mut self) {
+        for off in DEFERRED {
+            let (var, ty) = self.vars[&off];
+            let o = i32::try_from(off).expect("offset");
+            let f = self.fco(off);
+            let v = match ty {
+                SlotTy::U16 => self.b.ins().uload16(I32, f, self.p_core, o),
+                SlotTy::I64 => self.b.ins().load(I64, f, self.p_core, o),
+            };
+            self.b.def_var(var, v);
+        }
+        let l = self.b.ins().load(
+            I64,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
+        );
+        self.b.def_var(self.v_lim, l);
+    }
+
+    /// RTI (never delayed, never the last instruction of the innermost loop) through
+    /// `h_rti`; not taken, it costs one more cycle and goes on sequentially.
+    fn rti(&mut self, node: Node, now: Value, cond: Cond, words: u32) {
+        let addr = node.addr;
+        let after = EXIT_AFTER | u64::from(addr);
+        let c = self.cond(cond);
+        let taken = self.b.create_block();
+        let not = self.b.create_block();
+        self.b.ins().brif(c, taken, &[], not, &[]);
+        self.b.switch_to_block(not);
+        let n = self.b.ins().iadd_imm_s(now, i64::from(words) + 1);
+        self.set(CYCLE, n);
+        let seq = (addr + words) & 0xFF_FFFF;
+        self.finish(addr, Pc::S(seq), Ds::None, node.mstat, None);
+        self.b.switch_to_block(taken);
+        let next = self
+            .b
+            .ins()
+            .iadd_imm_s(now, i64::from(words) + i64::from(BRANCH_BUBBLES));
+        // `ASTAT` stays as it is if the status stack is empty.
+        self.store_deferred();
+        let core = self.p_core;
+        let ctx = self.p_ctx;
+        let r = self
+            .call(
+                self.sigs.rti,
+                h_rti as *const () as usize,
+                &[core, ctx, now, next],
+            )
+            .expect("result");
+        self.set(CYCLE, next);
+        // The status stack gave ASTAT (and its effective value) a new value.
+        let a = self.ld16(ASTAT);
+        self.set(ASTAT, a);
+        let t = self.b.ins().ireduce(I32, r);
+        let ok = self.b.ins().ushr_imm_s(r, 32);
+        let go = self.b.create_block();
+        let leave = self.b.create_block();
+        let force = self.hook_force.take();
+        let stay = match force {
+            Some(f) => {
+                let z = self.b.ins().icmp_imm_s(IntCC::Equal, f, 0);
+                let z = self.b.ins().uextend(I64, z);
+                self.b.ins().band(ok, z)
+            }
+            None => ok,
+        };
+        self.b.ins().brif(stay, go, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.exit(after, Pc::D(t), Ds::None);
+        self.b.switch_to_block(go);
+        let ms = self.ld16(eff_off(EffReg::Mstat));
+        self.chain(after, Pc::D(t), Ms::D(ms), Some(addr));
+        self.hook_force = force;
     }
 
     /// JUMP/CALL through `Core::branch` (the target is computed by the caller).
@@ -2855,6 +3003,10 @@ impl Em<'_, '_> {
     /// Continue at `next` (a node of this region) or leave.
     fn finish(&mut self, addr: u32, next: Pc, ds2: Ds, ms2: u16, force: Option<Value>) {
         let after = EXIT_AFTER | u64::from(addr);
+        let force = match (force, self.hook_force) {
+            (Some(a), Some(b)) => Some(self.b.ins().bor(a, b)),
+            (a, b) => a.or(b),
+        };
         if let Some(f) = force {
             let leave = self.b.create_block();
             let stay = self.b.create_block();
