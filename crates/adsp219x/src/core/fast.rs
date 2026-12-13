@@ -501,7 +501,8 @@ impl Core {
     /// The rest of [`Self::fast_step`] once the hook at `pc` (if any) has run: `instr`
     /// is what executes (a NOP if the hook skipped it), `in_slot` and `words` are as
     /// before the hook.
-    #[allow(clippy::too_many_arguments)]
+    // Inlined into `fast_step` as the body it was split from.
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
     #[inline(always)]
     pub(super) fn fast_finish<B: Bus>(
         &mut self,

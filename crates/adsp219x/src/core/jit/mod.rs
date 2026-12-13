@@ -388,19 +388,20 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
         && c.jit.stats.invalidated == discarded;
     if fine {
         let leave = c.irptl != 0 && c.irq_candidate().is_some();
-        return u32::from(matches!(run, Instr::Nop)) * HOOK_SKIP | u32::from(leave) * HOOK_LEAVE;
+        return (u32::from(matches!(run, Instr::Nop)) * HOOK_SKIP)
+            | (u32::from(leave) * HOOK_LEAVE);
     }
     // Compiled hook nodes are never in delay slots. Compiled code has counted the
     // two-word stall too.
     if instr.words() == 2 {
         c.stats.two_cycle_stalls -= 1;
     }
-    let code = match c.fast_finish(tap, now, &mut ctx.lim, pc, run, false, instr.words()) {
+    let done = match c.fast_finish(tap, now, &mut ctx.lim, pc, run, false, instr.words()) {
         Some(FastExit::Idle) => 2,
         Some(_) => 3,
         None => 1,
     };
-    code << HOOK_DONE_SHIFT
+    done << HOOK_DONE_SHIFT
 }
 
 /// RTI for compiled code, executed at cycle `now` (the instruction completes at
