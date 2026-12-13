@@ -22,6 +22,8 @@ pub struct JitStats {
     pub compile_ns: u64,
     /// Instructions translated (an instruction in several regions counts in each).
     pub translated: u64,
+    /// Calls made straight from an exit's inline cache (included in `calls`).
+    pub chained: u64,
 }
 
 /// How regions get compiled (no effect without the `jit` feature).
