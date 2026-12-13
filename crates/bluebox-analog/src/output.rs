@@ -19,6 +19,9 @@ use crate::physics::{logistic, sample_sigma, softplus, thermal_current_psd};
 use crate::rng::{FlickerNoise, Rng, Ziggurat};
 use crate::tolerance::Draw;
 
+/// Default θ of the nonlinear fallback (see [`OutputStage::set_theta`]).
+pub const THETA_DEFAULT: f64 = 0.55;
+
 const N: usize = 6;
 const M: usize = 6;
 // State indices.
@@ -213,6 +216,8 @@ pub struct OutputStage {
     k: Matrix,
     l: Matrix,
     nonlinear_steps: u64,
+    /// θ of the nonlinear fallback's sub-steps.
+    theta: f64,
 }
 
 impl OutputStage {
@@ -278,6 +283,7 @@ impl OutputStage {
             k,
             l,
             nonlinear_steps: 0,
+            theta: THETA_DEFAULT,
         };
         s.x = s.dc_state(0.0);
         s
@@ -287,6 +293,19 @@ impl OutputStage {
     #[must_use]
     pub const fn params(&self) -> &OutputParams {
         &self.p
+    }
+
+    /// Sets θ of the nonlinear fallback's four sub-steps per sample: 1 is backward Euler
+    /// (the earlier numerics, first order), [`THETA_DEFAULT`] the default.
+    ///
+    /// A slewing or clipping op-amp is a sharp nonlinearity; backward Euler's first-order
+    /// error on it, switched in and out sample by sample, folds into the audio band (a
+    /// saw driven 12 dB into the VCA's output limit: −66 dBc after the codec's
+    /// decimation, against −100 dBc with θ = 0.55). θ slightly above ½ is second order
+    /// to within 0.05·h and still damps the stiff op-amp poles (the trapezoidal rule,
+    /// θ = ½, would leave them ringing).
+    pub const fn set_theta(&mut self, theta: f64) {
+        self.theta = theta;
     }
 
     /// Number of samples that needed the nonlinear (slewing or clipping) solver.
@@ -493,25 +512,35 @@ impl OutputStage {
         (d, jd)
     }
 
-    /// Sub-stepped backward Euler with Newton on the analytic Jacobian.
+    /// Sub-stepped θ-method with Newton on the analytic Jacobian (see
+    /// [`OutputStage::set_theta`]).
     fn step_nonlinear(&self, u: &[f64; M], du: f64) -> [f64; N] {
         const SUB: usize = 4;
+        let th = self.theta;
         let hs = self.h / SUB as f64;
-        // Residual of the backward-Euler equation, in volts.
-        let residual = |x: &[f64; N], x0: &[f64; N], ic: f64| {
+        // Residual of the θ-method equation, in volts.
+        let residual = |x: &[f64; N], x0: &[f64; N], f0: &[f64; N], ic: f64| {
             let (f, jd) = self.deriv(x, u, ic);
-            let r: [f64; N] = std::array::from_fn(|i| hs.mul_add(f[i], x0[i]) - x[i]);
+            let r: [f64; N] = std::array::from_fn(|i| {
+                hs.mul_add(th.mul_add(f[i], (1.0 - th) * f0[i]), x0[i]) - x[i]
+            });
             (r, jd)
         };
         let norm = |r: &[f64; N]| r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let mut x = self.x;
         for s in 1..=SUB {
+            let ic0 = ((s - 1) as f64 / SUB as f64).mul_add(du, self.u_chip);
             let ic = (s as f64 / SUB as f64).mul_add(du, self.u_chip);
             let x0 = x;
-            let (mut r, mut jd) = residual(&x, &x0, ic);
+            let f0 = if th < 1.0 {
+                self.deriv(&x0, u, ic0).0
+            } else {
+                [0.0; N]
+            };
+            let (mut r, mut jd) = residual(&x, &x0, &f0, ic);
             for _ in 0..30 {
                 let j: [[f64; N]; N] = std::array::from_fn(|i| {
-                    std::array::from_fn(|c| f64::from(u8::from(i == c)) - hs * jd[i][c])
+                    std::array::from_fn(|c| f64::from(u8::from(i == c)) - th * hs * jd[i][c])
                 });
                 let Some(dx) = solve6(j, r) else { break };
                 // Backtracking line search: the saturating devices otherwise make
@@ -520,7 +549,7 @@ impl OutputStage {
                 let mut lambda: f64 = 1.0;
                 let (xn, rn, jn) = loop {
                     let xn: [f64; N] = std::array::from_fn(|i| lambda.mul_add(dx[i], x[i]));
-                    let (rn, jn) = residual(&xn, &x0, ic);
+                    let (rn, jn) = residual(&xn, &x0, &f0, ic);
                     if norm(&rn) < r0 || lambda < 1e-3 {
                         break (xn, rn, jn);
                     }

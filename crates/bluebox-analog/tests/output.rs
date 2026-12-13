@@ -14,7 +14,7 @@ use bluebox_analog::physics::kelvin;
 use bluebox_analog::rng::Rng;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::{Draw, Tolerances};
-use bluebox_analog::vca::{Vca, VcaParams};
+use bluebox_analog::vca::{LIMIT_DELAY, Vca, VcaParams};
 use bluebox_analog::voice::{Thermal, Voice, VoiceOutput, VoiceParams};
 
 fn vca() -> Vca {
@@ -56,7 +56,11 @@ fn vca_control_feedthrough_is_small() {
         v.step(q, 0.0, 0.0, 0.0);
     }
     let off = v.step(q, 0.0, 0.0, 0.0).left;
-    let on = v.step(q, 4.5, 0.0, 0.0).left;
+    // The default output staging is LIMIT_DELAY samples late.
+    let on = (0..=LIMIT_DELAY)
+        .map(|_| v.step(q, 4.5, 0.0, 0.0).left)
+        .last()
+        .unwrap();
     let ft = on - off;
     eprintln!(
         "gain-CV feedthrough {:.3} µA (drawn {:.3} µA)",
@@ -139,6 +143,9 @@ fn noise_floor() {
     let n_on = ac_rms(&base);
     let mut closed = inputs;
     closed.cv.gain = Signal::Const(0.0);
+    // Past the gain step's feedthrough (which the default output staging delays by
+    // LIMIT_DELAY samples).
+    v.process(64, &closed, &mut out, None);
     v.process(1 << 17, &closed, &mut out, None);
     let n_off = ac_rms(&decimate(&out.adc1, 8));
     // Full scale: a 0 → 1 waveform through the whole chain ≈ 2.85 V p-p at ADC1

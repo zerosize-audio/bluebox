@@ -10,6 +10,7 @@
 
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
+use bluebox_analog::vca::Headroom;
 use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams};
 
 const FS: f64 = 384_000.0;
@@ -184,6 +185,33 @@ fn reference_quiet_voice_run_is_bit_exact() {
     );
 }
 
+/// The stock output staging ([`Headroom::Stock`]) reproduces the output of the model
+/// before the soft analog limit existed, bit for bit.
+#[test]
+fn stock_headroom_reproduces_the_previous_output() {
+    let mut voice = Voice::new(VoiceParams {
+        seed: 0x5EED,
+        headroom: Headroom::Stock,
+        ..VoiceParams::default()
+    });
+    let hash = run(&mut voice, 0.5);
+    assert_eq!(
+        hash, GOLDEN_STOCK,
+        "stock voice output changed: {hash:#018x}"
+    );
+    let mut voice = Voice::new(VoiceParams {
+        seed: 0x00C0_FFEE,
+        noise: false,
+        headroom: Headroom::Stock,
+        ..VoiceParams::default()
+    });
+    let hash = run(&mut voice, 0.25);
+    assert_eq!(
+        hash, GOLDEN_STOCK_QUIET,
+        "stock voice output changed: {hash:#018x}"
+    );
+}
+
 /// Recorded after the oscillator-reset rework: the reset is integrated to convergence
 /// (Radau IIA tables with a fixed hand-off two microseconds after the falling timer
 /// edge, smoothed junction depletion law, exact free-run charge balance). The earlier
@@ -210,6 +238,15 @@ fn reference_quiet_voice_run_is_bit_exact() {
 /// ∫t²·w (the reset tables carry the matching `∫τ²·v` moments). The kernel's alias
 /// drops by ≈ 27 dB (saw at 997 Hz −98 → −125 dBc) and the converter's output is
 /// h/2 = 1.3 µs later.
-const GOLDEN: u64 = 0xb770_defc_67b1_76fa;
+///
+/// [`Headroom::Stock`] still gives exactly these: they are [`GOLDEN_STOCK`] and
+/// [`GOLDEN_STOCK_QUIET`]. The default staging since then ([`Headroom::Analog`], the
+/// soft output limit below the codec's full scale) changes only the samples whose VCA
+/// output passes the knee at −4 dBFS (the run's resonant segment does).
+const GOLDEN_STOCK: u64 = 0xb770_defc_67b1_76fa;
+/// Recorded with the same numerics as [`GOLDEN_STOCK`].
+const GOLDEN_STOCK_QUIET: u64 = 0xcc6d_db6b_62f1_d2ae;
+/// The default staging ([`Headroom::Analog`]); otherwise as [`GOLDEN_STOCK`].
+const GOLDEN: u64 = 0x9866_eaa1_a13e_5157;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xcc6d_db6b_62f1_d2ae;
+const GOLDEN_QUIET: u64 = 0xbea6_aab5_e2a8_038b;

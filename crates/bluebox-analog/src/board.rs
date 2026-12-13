@@ -7,6 +7,7 @@ use crate::rng::Rng;
 use crate::signal::VoiceInputs;
 use crate::tolerance::{Draw, Tolerances};
 use crate::tzfm::TzfmInputs;
+use crate::vca::Headroom;
 use crate::voice::{
     DEFAULT_SAMPLE_RATE, Probes, Supplies, Thermal, Voice, VoiceOutput, VoiceParams, process_pair,
 };
@@ -28,6 +29,9 @@ pub struct BoardParams {
     pub thermal: Thermal,
     /// Numerics of both voices (see [`Precision`]).
     pub precision: Precision,
+    /// Output staging of both voices (see [`Headroom`]): the soft analog limit below the
+    /// codec's full scale (default) or the stock staging.
+    pub headroom: Headroom,
 }
 
 impl Default for BoardParams {
@@ -40,6 +44,7 @@ impl Default for BoardParams {
             noise: true,
             thermal: Thermal::default(),
             precision: Precision::Reference,
+            headroom: Headroom::Analog,
         }
     }
 }
@@ -79,6 +84,7 @@ impl AnalogBoard {
                     noise: p.noise,
                     thermal: p.thermal,
                     precision: p.precision,
+                    headroom: p.headroom,
                 },
                 supplies,
             )

@@ -12,7 +12,7 @@ use crate::rng::Rng;
 use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
 use crate::tzfm::{Drive as TzDrive, Modulator, Tzfm, TzfmConfig, TzfmInputs};
-use crate::vca::{Vca, VcaParams};
+use crate::vca::{Headroom, Vca, VcaParams};
 
 /// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
 pub const DEFAULT_SAMPLE_RATE: f64 = 384_000.0;
@@ -109,6 +109,9 @@ pub struct VoiceParams {
     /// Numerics: the bit-reproducible reference (default) or the faster near-identical
     /// evaluation.
     pub precision: Precision,
+    /// Output staging: the soft analog limit below the codec's full scale (default) or
+    /// the stock staging, where the codec clips (see [`crate::vca`]).
+    pub headroom: Headroom,
 }
 
 impl Default for VoiceParams {
@@ -121,6 +124,7 @@ impl Default for VoiceParams {
             noise: true,
             thermal: Thermal::default(),
             precision: Precision::Reference,
+            headroom: Headroom::Analog,
         }
     }
 }
@@ -303,7 +307,9 @@ pub struct Probes {
     pub pin15: Vec<f64>,
     /// Filter-output pin voltage, V.
     pub vcf_out: Vec<f64>,
-    /// VCA output current (pin 26), A.
+    /// VCA output current (pin 26), A. With the default output staging
+    /// ([`Headroom::Analog`]) it is [`crate::vca::LIMIT_DELAY`] samples later than the
+    /// filter and VCA-input probes.
     pub vca_out: Vec<f64>,
     /// DAC2 reconstruction-filter output driving the 47 k into pin 15, V.
     pub dac2: Vec<f64>,
@@ -574,6 +580,12 @@ impl Voice {
         };
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
+        v.vca.set_headroom(params.headroom);
+        // The stock staging keeps the return path's earlier (backward Euler) fallback
+        // numerics too, so that it reproduces the earlier output exactly.
+        if params.headroom == Headroom::Stock {
+            v.out.set_theta(1.0);
+        }
         v.sigma_pin15 = if params.noise {
             sample_sigma(v.filter.pin15_noise_psd(), fs)
         } else {
