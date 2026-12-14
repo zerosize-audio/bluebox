@@ -26,9 +26,10 @@ folder is:
 
 ## Settings
 
-The OS folder, the extensions and the host clock are global to the machine: they are kept
-in `settings.json` in the data folder and shared by every instance and project. A change
-on SETUP is saved at once; instances that are already running pick it up when reloaded.
+The OS folder, the extensions, the host clock and the names you give programs are global to
+the machine: they are kept in `settings.json` in the data folder and shared by every
+instance and project. A change on SETUP, or a rename on PROGRAMS, is saved at once;
+instances that are already running pick it up when reloaded.
 Projects store only the program, the sequence and the window size.
 
 ## Building
