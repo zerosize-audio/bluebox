@@ -373,6 +373,7 @@ impl Worker {
             // the board as one edit-buffer dump instead of a parameter message each.
             let mut dirty = [false; 192];
             let mut load = false;
+            let mut seq_cmd: Option<Option<bool>> = None; // Some(None) = Restart, Some(Some(b)) = Set(b)
             while let Some(c) = self.shared.controls.pop() {
                 match c {
                     Control::Restart(s) => {
@@ -380,6 +381,7 @@ impl Worker {
                         self.boot(&settings, &program);
                         dirty = [false; 192];
                         load = false;
+                        seq_cmd = None;
                     }
                     Control::Load(p) => {
                         program = *p;
@@ -391,7 +393,19 @@ impl Worker {
                             dirty[usize::from(n)] = true;
                         }
                     }
+                    Control::SeqSet(want) => seq_cmd = Some(Some(want)),
+                    Control::SeqRestart => seq_cmd = Some(None),
+                    Control::Panic => {
+                        seq_cmd = None;
+                        self.apply(Control::Panic);
+                    }
                     c => self.apply(c),
+                }
+            }
+            if let Some(cmd) = seq_cmd {
+                match cmd {
+                    Some(want) => self.apply(Control::SeqSet(want)),
+                    None => self.apply(Control::SeqRestart),
                 }
             }
             let changed = dirty.iter().filter(|d| **d).count();
@@ -1019,6 +1033,27 @@ mod tests {
         assert!(
             !b.panel().start_stop && (combo1 - combo2).abs() < 0.05,
             "COMBO RESET stays stopped without 0xFA: {combo1} vs {combo2}"
+        );
+
+        // Loop boundary: back-to-back NoteOff + 0xFC + 0xFA + NoteOn + 0xF8 keeps
+        // the sequencer running and restarts step 1 cleanly.
+        seq_prog[54] = 0;
+        let end = b.midi_send(&program_message(&seq_prog));
+        b.run_until(end + Time::from_ms(120.0));
+        let end = b.midi_send(&[0xFA, 0x90, 60, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(40.0));
+        for _ in 0..6 {
+            let end = b.midi_send(&[0xF8]);
+            b.run_until(end + Time::from_ms(20.0));
+        }
+        assert!(cutoff_cv(&b) > 1.0, "at step 2 before loop wrap");
+        let end = b.midi_send(&[0x80, 60, 0, 0xFC, 0xFA, 0x90, 60, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(40.0));
+        assert!(
+            b.panel().start_stop && cutoff_cv(&b) < 0.0,
+            "loop wrap restarts step 1 cleanly: running={} cv={}",
+            b.panel().start_stop,
+            cutoff_cv(&b)
         );
     }
 
