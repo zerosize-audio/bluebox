@@ -28,7 +28,7 @@ use super::super::regs::{DagRegs, DataRegs};
 use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, LoopEntry, cactl, icntl, term};
 use super::{
     BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, HOOK_DONE_SHIFT, HOOK_LEAVE,
-    HOOK_SKIP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES, STEP_GONE, h_rti,
+    HOOK_SKIP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES, MAX_NODES_LEAN, STEP_GONE, h_rti,
 };
 use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
 use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
@@ -95,15 +95,20 @@ fn no_var() -> Variable {
     Variable::from_u32(u32::MAX - 1)
 }
 
-/// Pre-scans a region's static CFG in lean mode; for regions containing an internal loop
-/// (and no bus/hook calls), promotes the hottest `DataRegs`/`DagRegs` slots into
-/// Cranelift SSA variables so inner loops keep them in host registers.
-fn prescan_hot_slots(core: &mut Core, key: &Key, elsewhere: &dyn Fn(Key) -> bool) -> Vec<usize> {
+/// Pre-scans a region's static CFG in lean mode and promotes the hottest
+/// `DataRegs`/`DagRegs` slots into Cranelift SSA variables so loops and audio blocks
+/// keep them in host registers.
+fn prescan_hot_slots(
+    core: &mut Core,
+    key: &Key,
+    elsewhere: &dyn Fn(Key) -> bool,
+    max_nodes: usize,
+) -> Vec<usize> {
     let ms = key.mstat;
     let b = bank(ms);
     let db = dbank(ms);
-    let mut visited = std::collections::HashSet::with_capacity(MAX_NODES);
-    let mut queue = VecDeque::with_capacity(MAX_NODES);
+    let mut visited = std::collections::HashSet::with_capacity(max_nodes);
+    let mut queue = VecDeque::with_capacity(max_nodes);
     let mut counts: HashMap<usize, u32> = HashMap::new();
     let mut has_loop = false;
     let mut has_calls = 0u32;
@@ -317,7 +322,7 @@ fn prescan_hot_slots(core: &mut Core, key: &Key, elsewhere: &dyn Fn(Key) -> bool
                 }
                 return;
             }
-            if visited.len() >= MAX_NODES || target as usize >= JIT_WORDS {
+            if visited.len() >= max_nodes || target as usize >= JIT_WORDS {
                 return;
             }
             if elsewhere(Key {
@@ -369,12 +374,14 @@ fn prescan_hot_slots(core: &mut Core, key: &Key, elsewhere: &dyn Fn(Key) -> bool
         }
     }
 
-    if !has_loop || has_calls > 0 {
+    let _ = has_calls;
+    if !has_loop && visited.len() < 8 {
         return DEFERRED_LEAN.to_vec();
     }
+    let min_uses = if has_loop { 2 } else { 3 };
     let mut ranked: Vec<(usize, u32)> = counts
         .into_iter()
-        .filter(|&(off, c)| c >= 2 && !DEFERRED_LEAN.contains(&off))
+        .filter(|&(off, c)| c >= min_uses && !DEFERRED_LEAN.contains(&off))
         .collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(12);
@@ -896,8 +903,20 @@ struct Em<'a, 'c> {
     /// Real-time lean codegen (skips interlocks, conflicts, DM16 stale tracking, and
     /// straight-line cycle-limit checks).
     lean: bool,
+    /// Maximum nodes compiled into this region.
+    max_nodes: usize,
     /// Slots held in Cranelift SSA variables for the lifetime of this region.
     deferred: Vec<usize>,
+    /// Split `ASTAT` SSA variables so Cranelift dead-code-eliminates unused ALU/MAC/SHIFT
+    /// flag computations across consecutive arithmetic instructions:
+    /// - `v_af_alu`: `AZ | AN | AV | AC` (bits 0..=3)
+    /// - `v_af_mv`: `MV` (bit 6)
+    /// - `v_af_sv`: `SV` (bit 8)
+    /// - `v_af_rest`: all other bits (`AS | AQ | SS | ...`)
+    v_af_alu: Variable,
+    v_af_mv: Variable,
+    v_af_sv: Variable,
+    v_af_rest: Variable,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -983,13 +1002,18 @@ pub(super) fn build(
         p_ctx,
         i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
     );
+    let max_nodes = if lean { MAX_NODES_LEAN } else { MAX_NODES };
     let deferred: Vec<usize> = if lean {
-        prescan_hot_slots(core, &key, elsewhere)
+        prescan_hot_slots(core, &key, elsewhere, max_nodes)
     } else {
         DEFERRED.to_vec()
     };
     let mut vars = HashMap::new();
     let mut fields = Fields::default();
+    let v_af_alu = b.declare_var(I32);
+    let v_af_mv = b.declare_var(I32);
+    let v_af_sv = b.declare_var(I32);
+    let v_af_rest = b.declare_var(I32);
     for (off, ty) in slots() {
         if !deferred.contains(&off) {
             // Never used as a variable: slots outside deferred live in memory.
@@ -997,6 +1021,22 @@ pub(super) fn build(
             continue;
         }
         let o = i32::try_from(off).expect("offset");
+        if off == ASTAT {
+            let f = fields.flags(b.func, off);
+            let val = b.ins().uload16(I32, f, p_core, o);
+            let alu = b.ins().band_imm_s(val, 0xF);
+            let mv = b.ins().band_imm_s(val, i64::from(Astat::MV));
+            let sv = b.ins().band_imm_s(val, i64::from(Astat::SV));
+            let rest = b
+                .ins()
+                .band_imm_s(val, !i64::from(0xF | Astat::MV | Astat::SV) & 0xFFFF);
+            b.def_var(v_af_alu, alu);
+            b.def_var(v_af_mv, mv);
+            b.def_var(v_af_sv, sv);
+            b.def_var(v_af_rest, rest);
+            vars.insert(off, (v_af_alu, ty));
+            continue;
+        }
         let (var, val) = match ty {
             SlotTy::U16 => {
                 let f = fields.flags(b.func, off);
@@ -1048,7 +1088,12 @@ pub(super) fn build(
         ic,
         hook_force: None,
         lean,
+        max_nodes,
         deferred,
+        v_af_alu,
+        v_af_mv,
+        v_af_sv,
+        v_af_rest,
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -1108,8 +1153,36 @@ impl Em<'_, '_> {
         self.b.ins().iconst(I64, v)
     }
 
+    fn assemble_astat(&mut self) -> Value {
+        let a = self.b.use_var(self.v_af_alu);
+        let m = self.b.use_var(self.v_af_mv);
+        let s = self.b.use_var(self.v_af_sv);
+        let r = self.b.use_var(self.v_af_rest);
+        let t0 = self.b.ins().bor(a, m);
+        let t1 = self.b.ins().bor(s, r);
+        self.b.ins().bor(t0, t1)
+    }
+
+    fn split_astat(&mut self, v: Value) {
+        let alu = self.b.ins().band_imm_s(v, 0xF);
+        let mv = self.b.ins().band_imm_s(v, i64::from(Astat::MV));
+        let sv = self.b.ins().band_imm_s(v, i64::from(Astat::SV));
+        let rest = self
+            .b
+            .ins()
+            .band_imm_s(v, !i64::from(0xF | Astat::MV | Astat::SV) & 0xFFFF);
+        self.b.def_var(self.v_af_alu, alu);
+        self.b.def_var(self.v_af_mv, mv);
+        self.b.def_var(self.v_af_sv, sv);
+        self.b.def_var(self.v_af_rest, rest);
+        self.dirty.insert(ASTAT);
+    }
+
     fn get(&mut self, off: usize) -> Value {
         let off = if off == EFF_ASTAT { ASTAT } else { off };
+        if off == ASTAT {
+            return self.assemble_astat();
+        }
         let (var, ty) = self.vars[&off];
         if var != no_var() {
             return self.b.use_var(var);
@@ -1131,6 +1204,10 @@ impl Em<'_, '_> {
     /// helpers need no write-back); deferred slots are stored at exits and helper calls.
     fn set(&mut self, off: usize, v: Value) {
         let off = if off == EFF_ASTAT { ASTAT } else { off };
+        if off == ASTAT {
+            self.split_astat(v);
+            return;
+        }
         let (var, ty) = self.vars[&off];
         if var != no_var() {
             self.b.def_var(var, v);
@@ -1768,22 +1845,20 @@ impl Em<'_, '_> {
         (r, ac, av)
     }
 
-    /// `units::alu`; `sat_ar` = destination AR with `AR_SAT`.
-    fn alu(
-        &mut self,
-        amf: u8,
-        x: Value,
-        y: Value,
-        astat: Value,
-        ms: u16,
-        sat_ar: bool,
-    ) -> (Value, Value) {
-        let c = {
-            let t = self.b.ins().ushr_imm_s(astat, 3);
-            self.b.ins().band_imm_s(t, 1)
-        };
+    /// `units::alu`; `sat_ar` = destination AR with `AR_SAT`. Updates split `ASTAT`
+    /// variables (`v_af_alu`, and `v_af_rest` for `ABS`) directly so Cranelift can
+    /// dead-code-eliminate unused flag computations.
+    fn alu(&mut self, amf: u8, x: Value, y: Value, ms: u16, sat_ar: bool) -> Value {
         let zero = self.c32(0);
         let one = self.c32(1);
+        let need_c = matches!(amf, 0x12 | 0x16 | 0x1A);
+        let c = if need_c {
+            let a = self.b.use_var(self.v_af_alu);
+            let t = self.b.ins().ushr_imm_s(a, 3);
+            self.b.ins().band_imm_s(t, 1)
+        } else {
+            zero
+        };
         let (r, ac, av) = match amf {
             0x10 => (y, zero, zero),
             0x11 => self.add(y, one, zero),
@@ -1833,7 +1908,8 @@ impl Em<'_, '_> {
             _ => unreachable!("ALU function"),
         };
         let av_out = if ms & Mstat::AV_LATCH != 0 {
-            let t = self.b.ins().ushr_imm_s(astat, 2);
+            let a = self.b.use_var(self.v_af_alu);
+            let t = self.b.ins().ushr_imm_s(a, 2);
             let latched = self.b.ins().band_imm_s(t, 1);
             self.b.ins().bor(av, latched)
         } else {
@@ -1842,21 +1918,26 @@ impl Em<'_, '_> {
         let az = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
         let az = self.b32(az);
         let an = self.b.ins().ushr_imm_s(r, 15);
-        let mut out = self.b.ins().band_imm_s(astat, !0xF & 0xFFFF);
-        out = self.b.ins().bor(out, az);
-        let t = self.b.ins().ishl_imm_s(an, 1);
-        out = self.b.ins().bor(out, t);
-        let t = self.b.ins().ishl_imm_s(av_out, 2);
-        out = self.b.ins().bor(out, t);
-        let t = self.b.ins().ishl_imm_s(ac, 3);
-        out = self.b.ins().bor(out, t);
+        let t1 = self.b.ins().ishl_imm_s(an, 1);
+        let mut out = self.b.ins().bor(az, t1);
+        let t2 = self.b.ins().ishl_imm_s(av_out, 2);
+        out = self.b.ins().bor(out, t2);
+        let t3 = self.b.ins().ishl_imm_s(ac, 3);
+        out = self.b.ins().bor(out, t3);
+        self.b.def_var(self.v_af_alu, out);
         if amf == 0x1F {
-            out = self.b.ins().band_imm_s(out, !i64::from(Astat::AS) & 0xFFFF);
+            let rest = self.b.use_var(self.v_af_rest);
+            let cleared = self
+                .b
+                .ins()
+                .band_imm_s(rest, !i64::from(Astat::AS) & 0xFFFF);
             let s = self.b.ins().ushr_imm_s(x, 15);
             let s = self.b.ins().ishl_imm_s(s, 4);
-            out = self.b.ins().bor(out, s);
+            let next_rest = self.b.ins().bor(cleared, s);
+            self.b.def_var(self.v_af_rest, next_rest);
         }
-        let r = if sat_ar && ms & Mstat::AR_SAT != 0 {
+        self.dirty.insert(ASTAT);
+        if sat_ar && ms & Mstat::AR_SAT != 0 {
             let lim_neg = self.c32(0x8000);
             let lim_pos = self.c32(0x7FFF);
             let acb = self.b.ins().icmp_imm_s(IntCC::NotEqual, ac, 0);
@@ -1865,8 +1946,7 @@ impl Em<'_, '_> {
             self.b.ins().select(avb, s, r)
         } else {
             r
-        };
-        (r, out)
+        }
     }
 
     /// `units::mac`: the new 40-bit value and the overflow flag (I8).
@@ -1925,6 +2005,26 @@ impl Em<'_, '_> {
         self.b.ins().bor(cleared, bit)
     }
 
+    fn set_mv(&mut self, ov: Value) {
+        let bit = self.b32(ov);
+        let v = self
+            .b
+            .ins()
+            .ishl_imm_s(bit, i64::from(Astat::MV.trailing_zeros()));
+        self.b.def_var(self.v_af_mv, v);
+        self.dirty.insert(ASTAT);
+    }
+
+    fn set_sv(&mut self, ov: Value) {
+        let bit = self.b32(ov);
+        let v = self
+            .b
+            .ins()
+            .ishl_imm_s(bit, i64::from(Astat::SV.trailing_zeros()));
+        self.b.def_var(self.v_af_sv, v);
+        self.dirty.insert(ASTAT);
+    }
+
     /// `Core::compute`.
     fn compute(&mut self, ms: u16, c: Compute) {
         if c.amf == 0 {
@@ -1932,24 +2032,24 @@ impl Em<'_, '_> {
         }
         let x = self.xop(ms, c);
         let y = self.yop(ms, c, x);
-        let astat = self.get(eff_off(EffReg::Astat));
         if c.is_mac() {
             let dst = if c.z { Self::sr(ms) } else { Self::mr(ms) };
             let acc = self.get(dst);
             let (res, ov) = self.mac(c.amf, x, y, acc, ms);
             self.set(dst, res);
-            let flag = if c.z { Astat::SV } else { Astat::MV };
-            let st = self.with_flag(astat, flag, ov);
-            self.set_astat(st);
+            if c.z {
+                self.set_sv(ov);
+            } else {
+                self.set_mv(ov);
+            }
         } else {
-            let (r, st) = self.alu(c.amf, x, y, astat, ms, !c.z);
+            let r = self.alu(c.amf, x, y, ms, !c.z);
             let f = if c.z {
                 offset_of!(DataRegs, af)
             } else {
                 offset_of!(DataRegs, ar)
             };
             self.set(Self::dfield(ms, f), r);
-            self.set_astat(st);
         }
     }
 
@@ -1957,19 +2057,19 @@ impl Em<'_, '_> {
     fn compute_status(&mut self, ms: u16, c: Compute) {
         let x = self.xop(ms, c);
         let y = self.yop(ms, c, x);
-        let astat = self.get(eff_off(EffReg::Astat));
         if c.is_mac() {
             if c.amf != 0 {
                 let acc = if c.z { Self::sr(ms) } else { Self::mr(ms) };
                 let acc = self.get(acc);
                 let (_, ov) = self.mac(c.amf, x, y, acc, ms);
-                let flag = if c.z { Astat::SV } else { Astat::MV };
-                let st = self.with_flag(astat, flag, ov);
-                self.set_astat(st);
+                if c.z {
+                    self.set_sv(ov);
+                } else {
+                    self.set_mv(ov);
+                }
             }
         } else {
-            let (_, st) = self.alu(c.amf, x, y, astat, ms, false);
-            self.set_astat(st);
+            let _ = self.alu(c.amf, x, y, ms, false);
         }
     }
 
@@ -1987,37 +2087,56 @@ impl Em<'_, '_> {
         let se_off = Self::dfield(ms, offset_of!(DataRegs, se));
         let sb_off = Self::dfield(ms, offset_of!(DataRegs, sb));
         let sr = self.get(sr_off);
-        let se = self.get(se_off);
-        let sb = self.get(sb_off);
-        let astat = self.get(eff_off(EffReg::Astat));
-        if let Some(code) = imm
-            && s.sf < 8
-        {
-            // LSHIFT/ASHIFT by an immediate (no SE involved).
+        if s.sf < 8 {
+            // LSHIFT/ASHIFT by an immediate or by SE (inlined without calling `h_shift`).
             let hi = s.sf & 2 == 0;
             let or = s.sf & 1 != 0;
-            let pos = i32::from(code) + if hi { 16 } else { 0 };
             let xv = self.b.ins().uextend(I64, x);
             let v = if s.sf >> 2 == 1 {
-                let neg = self
-                    .b
-                    .ins()
-                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, x, 0x8000);
-                let ext = self.b.ins().bor_imm_s(xv, !0xFFFF);
-                self.b.ins().select(neg, ext, xv)
+                let t = self.b.ins().ishl_imm_s(xv, 48);
+                self.b.ins().sshr_imm_s(t, 48)
             } else {
                 xv
             };
-            let placed = match pos {
-                40.. => self.c64(0),
-                0.. => {
-                    let t = self.b.ins().ishl_imm_s(v, i64::from(pos));
-                    self.wrap40(t)
+            let placed = if let Some(code) = imm {
+                let pos = i32::from(code) + if hi { 16 } else { 0 };
+                match pos {
+                    40.. => self.c64(0),
+                    0.. => {
+                        let t = self.b.ins().ishl_imm_s(v, i64::from(pos));
+                        self.wrap40(t)
+                    }
+                    _ => {
+                        let t = self.b.ins().sshr_imm_s(v, i64::from((-pos).min(63)));
+                        self.wrap40(t)
+                    }
                 }
-                _ => {
-                    let t = self.b.ins().sshr_imm_s(v, i64::from((-pos).min(63)));
-                    self.wrap40(t)
-                }
+            } else {
+                let se = self.get(se_off);
+                let se_hi = self.b.ins().ishl_imm_s(se, 24);
+                let se8 = self.b.ins().sshr_imm_s(se_hi, 24);
+                let pos = if hi {
+                    self.b.ins().iadd_imm_s(se8, 16)
+                } else {
+                    se8
+                };
+                let ge40 = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, pos, 40);
+                let ge0 = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, pos, 0);
+                let shl_v = self.b.ins().ishl(v, pos);
+                let neg_pos = self.b.ins().ineg(pos);
+                let c63 = self.c32(63);
+                let clamp_r = self.b.ins().umin(neg_pos, c63);
+                let shr_v = self.b.ins().sshr(v, clamp_r);
+                let shifted = self.b.ins().select(ge0, shl_v, shr_v);
+                let zero = self.c64(0);
+                let raw = self.b.ins().select(ge40, zero, shifted);
+                self.wrap40(raw)
             };
             let res = if or {
                 let mask = (1i64 << 40) - 1;
@@ -2029,13 +2148,13 @@ impl Em<'_, '_> {
                 placed
             };
             let ov = self.overflows(res);
-            let st = self.with_flag(astat, Astat::SV, ov);
             self.set(sr_off, res);
-            self.set(se_off, se);
-            self.set(sb_off, sb);
-            self.set_astat(st);
+            self.set_sv(ov);
             return;
         }
+        let se = self.get(se_off);
+        let sb = self.get(sb_off);
+        let astat = self.get(eff_off(EffReg::Astat));
         let slot = self.shout;
         let out = self.b.ins().stack_addr(self.ptr, slot, 0);
         let sf = self.c32(i64::from(s.sf));
@@ -2090,7 +2209,16 @@ impl Em<'_, '_> {
             self.set(eff_off(EffReg::Cntr), next);
             return self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 1);
         }
-        let a = self.get(eff_off(EffReg::Astat));
+        if code == 0xC || code == 0xD {
+            let mv = self.b.use_var(self.v_af_mv);
+            let cc = if code == 0xC {
+                IntCC::NotEqual
+            } else {
+                IntCC::Equal
+            };
+            return self.b.ins().icmp_imm_s(cc, mv, 0);
+        }
+        let a = self.b.use_var(self.v_af_alu);
         let mut bit = |n: i64| {
             let t = self.b.ins().ushr_imm_s(a, n);
             self.b.ins().band_imm_s(t, 1)
@@ -2099,7 +2227,6 @@ impl Em<'_, '_> {
         let an = bit(1);
         let av = bit(2);
         let ac = bit(3);
-        let mv = bit(6);
         let lt = self.b.ins().bxor(an, av);
         let le = self.b.ins().bor(lt, az);
         let (v, neg) = match code {
@@ -2112,9 +2239,7 @@ impl Em<'_, '_> {
             0x6 => (av, false),
             0x7 => (av, true),
             0x8 => (ac, false),
-            0x9 => (ac, true),
-            0xC => (mv, false),
-            _ => (mv, true),
+            _ => (ac, true),
         };
         let cc = if neg { IntCC::Equal } else { IntCC::NotEqual };
         self.b.ins().icmp_imm_s(cc, v, 0)
@@ -2134,7 +2259,7 @@ impl Em<'_, '_> {
         if let Some(&b) = self.nodes.get(&node) {
             return Some(b);
         }
-        if self.nodes.len() >= MAX_NODES || addr as usize >= JIT_WORDS {
+        if self.nodes.len() >= self.max_nodes || addr as usize >= JIT_WORDS {
             return None;
         }
         if ds == Ds::None
@@ -2189,23 +2314,62 @@ impl Em<'_, '_> {
         self.b.ins().jump(self.exit_blk, &[pcv.into(), c.into()]);
     }
 
+    fn store_slot(&mut self, off: usize) {
+        let (var, ty) = self.vars[&off];
+        if var == no_var() {
+            return;
+        }
+        let v = if off == ASTAT {
+            self.assemble_astat()
+        } else {
+            self.b.use_var(var)
+        };
+        let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
+        for o in &to[..if off == ASTAT { 2 } else { 1 }] {
+            let f = self.fco(*o);
+            let o = i32::try_from(*o).expect("offset");
+            match ty {
+                SlotTy::U16 => self.b.ins().istore16(f, v, self.p_core, o),
+                SlotTy::I64 => self.b.ins().store(f, v, self.p_core, o),
+            };
+        }
+    }
+
+    fn reload_slot(&mut self, off: usize) {
+        let (var, ty) = self.vars[&off];
+        if var == no_var() {
+            return;
+        }
+        let o = i32::try_from(off).expect("offset");
+        let f = self.fco(off);
+        let v = match ty {
+            SlotTy::U16 => self.b.ins().uload16(I32, f, self.p_core, o),
+            SlotTy::I64 => self.b.ins().load(I64, f, self.p_core, o),
+        };
+        if off == ASTAT {
+            self.split_astat(v);
+        } else {
+            self.b.def_var(var, v);
+        }
+    }
+
+    fn dreg_slot(ms: u16, code: u8) -> usize {
+        match Self::data_field(code) {
+            Some(f) => Self::dfield(ms, f),
+            None => match code & 0xF {
+                8 | 12 | 14 => Self::mr(ms),
+                _ => Self::sr(ms),
+            },
+        }
+    }
+
     /// Leaves the region with a computed exit code and PC.
     /// Stores the slots kept in variables ([`DEFERRED`]) to the core (`ASTAT` to its
     /// effective value too).
     fn store_deferred(&mut self) {
         for i in 0..self.deferred.len() {
             let off = self.deferred[i];
-            let (var, ty) = self.vars[&off];
-            let v = self.b.use_var(var);
-            let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
-            for o in &to[..if off == ASTAT { 2 } else { 1 }] {
-                let f = self.fco(*o);
-                let o = i32::try_from(*o).expect("offset");
-                match ty {
-                    SlotTy::U16 => self.b.ins().istore16(f, v, self.p_core, o),
-                    SlotTy::I64 => self.b.ins().store(f, v, self.p_core, o),
-                };
-            }
+            self.store_slot(off);
         }
     }
 
@@ -2497,17 +2661,7 @@ impl Em<'_, '_> {
             if !self.dirty.contains(&off) {
                 continue;
             }
-            let (var, ty) = self.vars[&off];
-            let v = self.b.use_var(var);
-            let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
-            for o in &to[..if off == ASTAT { 2 } else { 1 }] {
-                let f = self.fco(*o);
-                let o = i32::try_from(*o).expect("offset");
-                match ty {
-                    SlotTy::U16 => self.b.ins().istore16(f, v, self.p_core, o),
-                    SlotTy::I64 => self.b.ins().store(f, v, self.p_core, o),
-                };
-            }
+            self.store_slot(off);
         }
         let fl = self.fco(PC);
         self.b
@@ -2822,14 +2976,7 @@ impl Em<'_, '_> {
     fn reload_deferred(&mut self) {
         for i in 0..self.deferred.len() {
             let off = self.deferred[i];
-            let (var, ty) = self.vars[&off];
-            let o = i32::try_from(off).expect("offset");
-            let f = self.fco(off);
-            let v = match ty {
-                SlotTy::U16 => self.b.ins().uload16(I32, f, self.p_core, o),
-                SlotTy::I64 => self.b.ins().load(I64, f, self.p_core, o),
-            };
-            self.b.def_var(var, v);
+            self.reload_slot(off);
         }
         let l = self.b.ins().load(
             I64,
@@ -3410,7 +3557,7 @@ impl Em<'_, '_> {
         let mut force = None;
         let mut ms2 = ms;
         if on_bus(&instr) {
-            return (ms2, Some(self.bus_access(now)));
+            return (ms2, Some(self.bus_access(ms, instr, now)));
         }
         match instr {
             Instr::Nop | Instr::Undefined(_) => {}
@@ -3682,8 +3829,44 @@ impl Em<'_, '_> {
     /// An I/O or system-register access through `h_bus` (the interpreter's code and
     /// bus path; the stall cycles it reports go into `bus_extra`). Returns the "leave
     /// after it" flag.
-    fn bus_access(&mut self, now: Value) -> Value {
-        // The interpreter's code reads the core: the deferred slots go to memory.
+    fn bus_access(&mut self, ms: u16, instr: Instr, now: Value) -> Value {
+        if let Instr::Io { dreg, write, .. } = instr {
+            // `Core::fast_bus_access` for `Instr::Io` only touches `dreg` (and `lim`/IRQs).
+            // Flush/reload only `dreg`'s slot if it is held in a deferred SSA variable.
+            let slot = Self::dreg_slot(ms, dreg);
+            let (_, ty) = self.vars[&slot];
+            if write || ty == SlotTy::I64 {
+                self.store_slot(slot);
+            }
+            let f = self.b.ins().load(
+                self.ptr,
+                fx(),
+                self.p_ctx,
+                i32::try_from(offset_of!(Ctx, bus)).expect("offset"),
+            );
+            let core = self.p_core;
+            let ctx = self.p_ctx;
+            let pc = self.c32(i64::from(self.cur_addr));
+            let call = self
+                .b
+                .ins()
+                .call_indirect(self.sigs.bus, f, &[core, ctx, pc, now]);
+            let r = self.b.inst_results(call)[0];
+            if !write {
+                self.reload_slot(slot);
+            }
+            let l = self.b.ins().load(
+                I64,
+                fx(),
+                self.p_ctx,
+                i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
+            );
+            self.b.def_var(self.v_lim, l);
+            let stall = self.b.ins().band_imm_s(r, i64::from(!BUS_LEAVE));
+            self.bus_extra = Some(self.b.ins().uextend(I64, stall));
+            return self.b.ins().ushr_imm_s(r, 31);
+        }
+        // System-register bus access: flush and reload all deferred slots.
         self.store_deferred();
         let f = self.b.ins().load(
             self.ptr,
@@ -3699,13 +3882,7 @@ impl Em<'_, '_> {
             .ins()
             .call_indirect(self.sigs.bus, f, &[core, ctx, pc, now]);
         let r = self.b.inst_results(call)[0];
-        let l = self.b.ins().load(
-            I64,
-            fx(),
-            self.p_ctx,
-            i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
-        );
-        self.b.def_var(self.v_lim, l);
+        self.reload_deferred();
         let stall = self.b.ins().band_imm_s(r, i64::from(!BUS_LEAVE));
         self.bus_extra = Some(self.b.ins().uextend(I64, stall));
         self.b.ins().ushr_imm_s(r, 31)

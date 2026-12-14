@@ -147,6 +147,7 @@ impl Machine {
             p.gates.comparator,
         );
         let mut codec = codec;
+        codec.codec.set_fast_dsp(p.dsp.lean_jit);
         codec.set_fast(p.engine == crate::params::Engine::Fast);
         let tz = p.extensions.tzfm.then(TzTap::new);
         if let Some(tap) = &tz {

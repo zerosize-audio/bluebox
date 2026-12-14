@@ -173,6 +173,9 @@ pub(super) struct FastDsp {
     /// Board time of the next SPORT0 moment or idle refill to apply (`Time::ZERO`:
     /// unknown).
     sport_due: Time,
+    /// First core cycle at or after [`Self::sport_due`] (`0` when unknown, `u64::MAX`
+    /// when `Time::MAX`).
+    sport_due_cycle: u64,
     /// The next cycle at which the core must stop (cached), and whether it must be
     /// recomputed.
     stop: u64,
@@ -197,6 +200,17 @@ pub(super) struct FastDsp {
 impl FastDsp {
     fn time_of(&self, cycle: u64) -> Time {
         self.origin + self.cclk.time_of(cycle.saturating_sub(self.base))
+    }
+
+    fn set_sport_due(&mut self, t: Time) {
+        self.sport_due = t;
+        self.sport_due_cycle = if t == Time::ZERO {
+            0
+        } else if t == Time::MAX {
+            u64::MAX
+        } else {
+            self.cycle_at(t)
+        };
     }
 
     fn cycle_at(&self, t: Time) -> u64 {
@@ -273,11 +287,13 @@ impl FastBus<'_> {
 
 impl Bus for FastBus<'_> {
     fn ext_read(&mut self, addr: u32, access: Access) -> ExtRead {
+        self.board.now = self.now();
         let div = self.periph.clock.hclk_div();
         self.periph.emi.read(self.board, addr, access, div)
     }
 
     fn ext_write(&mut self, addr: u32, value: u32, access: Access) -> u32 {
+        self.board.now = self.now();
         let div = self.periph.clock.hclk_div();
         let now = self.cycle;
         self.periph
@@ -290,7 +306,11 @@ impl Bus for FastBus<'_> {
             (2, 0x200..=0x21A) => {
                 // Reading a buffer changes nothing the stop depends on; the moments
                 // applied on the way do (and mark it stale).
+                if self.board.codec.epochs == self.f.epoch && self.cycle < self.f.sport_due_cycle {
+                    return self.f.sport.read(addr - 0x200);
+                }
                 let t = self.now();
+                self.board.now = t;
                 catch_up_sport(self.f, self.periph, self.board, t);
                 self.f.sport.read(addr - 0x200)
             }
@@ -300,13 +320,11 @@ impl Bus for FastBus<'_> {
                 self.f.timer_stop_dirty = true;
                 self.periph.io_read(page, addr, self.cycle)
             }
-            (8.., _) => {
-                self.f.src_dirty = true;
-                self.periph.emi.io_read(self.board, page, addr)
-            }
+            (8.., _) => self.periph.emi.io_read(self.board, page, addr),
             (4 | 6, _) => {
                 // SPI and flags see the slave select, applied lazily.
                 let t = self.now();
+                self.board.now = t;
                 apply_select(self.f, self.periph, self.board, t);
                 self.f.src_dirty = true;
                 self.periph.io_read(page, addr, self.cycle)
@@ -318,13 +336,74 @@ impl Bus for FastBus<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn io_write(&mut self, page: u8, addr: u16, value: u16) {
         let cycle = self.cycle;
         match (page, addr) {
             (2, 0x200..=0x21A) => {
+                if addr == 0x202
+                    && self.board.codec.epochs == self.f.epoch
+                    && self.cycle < self.f.sport_due_cycle
+                    && !self.f.stale
+                    && !self.f.heard_dirty
+                    && !self.f.timer_stop_dirty
+                    && self.f.idle_refill.is_none()
+                    && self.f.sport.tx_enabled()
+                    && self.f.sport.tx_busy()
+                {
+                    let f = &mut *self.f;
+                    let was_full = f.sport.tx_buf_full();
+                    f.sport.write(2, value, cycle);
+                    if !was_full
+                        && f.sport.tx_buf_full()
+                        && f.heard(Source::Sport0Tx)
+                        && let Some(g) = f.grid
+                        && let Some(i) = next_tx_refill(f, &g)
+                    {
+                        let c = f.cycle_at(g.edge_time(i));
+                        if c < f.stop {
+                            f.stop = c;
+                            f.cause = Cause::SportTx;
+                        }
+                    }
+                    return;
+                }
                 let t = self.now();
+                self.board.now = t;
                 catch_up_sport(self.f, self.periph, self.board, t);
                 let f = &mut *self.f;
+                if addr == 0x202
+                    && !f.stale
+                    && !f.heard_dirty
+                    && !f.timer_stop_dirty
+                    && f.idle_refill.is_none()
+                    && f.sport.tx_enabled()
+                {
+                    // Steady-state TX FIFO write: only `tx_buf_full` / `idle_refill` can
+                    // change, so update the SportTx deadline incrementally instead of
+                    // recomputing timers, flags, SPI and comparator in `refresh_stop`.
+                    let was_full = f.sport.tx_buf_full();
+                    f.sport.write(2, value, cycle);
+                    plan_idle_refill(f, t);
+                    if (!was_full || f.idle_refill.is_some())
+                        && f.sport.tx_buf_full()
+                        && f.heard(Source::Sport0Tx)
+                        && let Some(g) = f.grid
+                    {
+                        let edge = match (f.idle_refill, next_tx_refill(f, &g)) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        if let Some(i) = edge {
+                            let c = f.cycle_at(g.edge_time(i));
+                            if c < f.stop {
+                                f.stop = c;
+                                f.cause = Cause::SportTx;
+                            }
+                        }
+                    }
+                    return;
+                }
                 let (was_tx, was_rx) = (f.sport.tx_enabled(), f.sport.rx_enabled());
                 f.sport.write(addr - 0x200, value, cycle);
                 let grid_index = |g: &Option<FrameClock>| {
@@ -355,6 +434,7 @@ impl Bus for FastBus<'_> {
             }
             (6, 0x000..=0x00D) => {
                 let t = self.now();
+                self.board.now = t;
                 apply_select(self.f, self.periph, self.board, t);
                 self.periph.io_write(page, addr, value, cycle);
                 update_flags(self.periph, self.board, t);
@@ -364,6 +444,7 @@ impl Bus for FastBus<'_> {
             (4 | 6, _) => {
                 // Whether a select edge must stop the core depends on the SPI state.
                 let t = self.now();
+                self.board.now = t;
                 apply_select(self.f, self.periph, self.board, t);
                 self.periph.io_write(page, addr, value, cycle);
                 self.f.src_dirty = true;
@@ -386,7 +467,6 @@ impl Bus for FastBus<'_> {
                 }
             }
             (8.., _) => {
-                self.f.src_dirty = true;
                 self.periph.emi.io_write(self.board, page, addr, value);
             }
             _ => {
@@ -420,7 +500,6 @@ impl Bus for FastBus<'_> {
 
     fn fast_at(&mut self, cycle: u64) {
         self.cycle = cycle;
-        self.board.now = self.f.time_of(cycle);
     }
 
     fn fast_sync(&mut self) -> (u16, u64) {
@@ -493,9 +572,17 @@ impl Bus for FastBus<'_> {
         self.cycle = cycle;
         let t = f.time_of(cycle);
         self.board.now = t;
-        timers_to(f, self.periph, self.board, cycle);
+        if f.cause != Cause::SportTx
+            || f.timer_stop_dirty
+            || cycle >= f.timer_stop_cycle
+            || self.periph.timers.may_watch_input(2)
+        {
+            timers_to(f, self.periph, self.board, cycle);
+        }
         catch_up_sport(f, self.periph, self.board, t);
-        apply_select(f, self.periph, self.board, t);
+        if self.board.ss.pending_len() > 0 {
+            apply_select(f, self.periph, self.board, t);
+        }
         let bits = deliver(f, self.periph);
         if f.stale {
             refresh_stop(f, self.periph, self.board, cycle);
@@ -529,12 +616,17 @@ fn deliver(f: &mut FastDsp, periph: &mut Peripherals) -> u16 {
 /// After a write to the transmit buffer: if the shifter is idle, the word moves into it
 /// on the drive edge after the next one.
 fn plan_idle_refill(f: &mut FastDsp, t: Time) {
-    f.idle_refill = None;
-    f.sport_due = Time::ZERO;
-    let Some(g) = f.grid else { return };
+    let Some(g) = f.grid else {
+        f.idle_refill = None;
+        return;
+    };
     if f.sport.tx_busy() || !f.sport.tx_refill_waiting() {
+        if f.idle_refill.take().is_some() {
+            f.set_sport_due(Time::ZERO);
+        }
         return;
     }
+    f.set_sport_due(Time::ZERO);
     let i = g.half.first_cycle_at_or_after(t.saturating_sub(g.origin));
     // Drive edges sit at even phases of the grid.
     let d1 = i + ((i + g.e0) % 2);
@@ -552,7 +644,7 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
         return;
     }
     let Some(g) = f.grid else {
-        f.sport_due = Time::MAX;
+        f.set_sport_due(Time::MAX);
         return;
     };
     loop {
@@ -562,7 +654,7 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
         {
             let tr = g.edge_time(r);
             if tr > t {
-                f.sport_due = tr;
+                f.set_sport_due(tr);
                 return;
             }
             f.stale = true;
@@ -576,7 +668,7 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
         }
         let te = g.edge_time(i);
         if te > t {
-            f.sport_due = te;
+            f.set_sport_due(te);
             return;
         }
         f.stale = true;
@@ -651,7 +743,7 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
         None => f.grid = None,
     }
     f.idle_refill = None;
-    f.sport_due = Time::ZERO;
+    f.set_sport_due(Time::ZERO);
     f.stale = true;
 }
 
@@ -983,6 +1075,7 @@ impl DspRunner {
             timer_stop_cycle: u64::MAX,
             timer_stop_dirty: true,
             sport_due: Time::ZERO,
+            sport_due_cycle: 0,
             stop: cycle,
             stale: true,
             lock_end,
@@ -1023,6 +1116,7 @@ impl DspRunner {
         f.timer_stop_dirty = true;
         f.base = cycle;
         f.origin = t;
+        f.set_sport_due(f.sport_due);
         f.hc0 = f.hclk_cycle(f.th).max(cycle);
         f.h0 = f.th;
         f.div = u64::from(clock.hclk_div());

@@ -112,11 +112,30 @@ use crate::physics::{ELEMENTARY_CHARGE, T_REF_CURTIS, sample_sigma, softplus, th
 use crate::precision::Precision;
 use crate::tolerance::Draw;
 
+/// Branchless single-division rational `tanh(x)` (Padé `[7/6]` on `x/2` with one
+/// angle-doubling step). Max error `< 1.6e-8` everywhere (`< 1.8e-9` for `|x| <= 5`),
+/// well below 24-bit audio noise floors.
+#[inline]
+pub(crate) fn fast_tanh(x: f64) -> f64 {
+    let xc = x.clamp(-11.0, 11.0);
+    let u = xc * 0.5;
+    let u2 = u * u;
+    let num = u * u2.mul_add(u2.mul_add(u2 + 378.0, 17325.0), 135_135.0);
+    let den = u2.mul_add(u2.mul_add(u2.mul_add(28.0, 3150.0), 62370.0), 135_135.0);
+    (2.0 * num * den) / den.mul_add(den, num * num)
+}
+
 /// The transconductance cell law: output current for differential input `vd`, tail
 /// current `i_tail`, thermal voltage `vt`. Returns (current, ∂current/∂vd).
 pub trait Cell: std::fmt::Debug {
     /// Output current and incremental transconductance.
     fn current(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64);
+
+    /// Fast approximation of [`Cell::current`] used in [`Precision::Fast`].
+    #[inline]
+    fn current_fast(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64) {
+        self.current(vd, i_tail, vt)
+    }
 }
 
 /// A bare bipolar differential pair with mirror output: `I·tanh(v_d/2V_T)`.
@@ -128,6 +147,13 @@ impl Cell for BipolarPair {
     fn current(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64) {
         let k = 0.5 / vt;
         let t = (vd * k).tanh();
+        (i_tail * t, i_tail * k * t.mul_add(-t, 1.0))
+    }
+
+    #[inline]
+    fn current_fast(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64) {
+        let k = 0.5 / vt;
+        let t = fast_tanh(vd * k);
         (i_tail * t, i_tail * k * t.mul_add(-t, 1.0))
     }
 }
@@ -766,7 +792,11 @@ impl<C: Cell> Filter<C> {
                 } else {
                     (x - v[i], 1.0)
                 };
-                let (ic, g) = self.cell.current(vd, i_tail[i], vt);
+                let (ic, g) = if fast {
+                    self.cell.current_fast(vd, i_tail[i], vt)
+                } else {
+                    self.cell.current(vd, i_tail[i], vt)
+                };
                 lin[i] = (vd, ic, g);
                 let (icl, gcl) = if i == 3 {
                     self.clamp4(v[3], i_tail[3])
@@ -781,7 +811,11 @@ impl<C: Cell> Filter<C> {
                 bb[i] = ht * g / den;
             }
             let y = v[3] / k4;
-            let tf = ((y - x_ref) / vl).tanh();
+            let tf = if fast {
+                fast_tanh((y - x_ref) / vl)
+            } else {
+                ((y - x_ref) / vl).tanh()
+            };
             let dfb = tf.mul_add(-tf, 1.0);
             let u0 = x_in - k * vl.mul_add(tf, -(dfb * y));
             let kappa = k * dfb / k4;

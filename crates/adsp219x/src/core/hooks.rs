@@ -41,14 +41,31 @@ type Shared = Arc<Mutex<Box<HookFn>>>;
 /// Registered hooks. Cloning a core shares its hooks with the clone.
 #[derive(Clone, Default)]
 pub(super) struct Hooks {
+    /// Fallback map when `> 255` hooks are registered.
     map: HashMap<u32, Shared>,
     /// One bit per internal address: hooked.
     bits: Option<Box<[u64]>>,
+    /// Direct slot index (`0` = none, `k + 1` = `slots[k]`) for up to 255 hooks.
+    /// When active, `slots` is the sole owner of each `Arc` so uncloned cores run
+    /// hooks with zero atomic ops and zero `Mutex::lock`.
+    index: Option<Box<[u8]>>,
+    /// `(pc, hook)` entries owned directly by the fast table.
+    slots: Vec<(u32, Option<Shared>)>,
 }
 
 impl std::fmt::Debug for Hooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut pcs: Vec<_> = self.map.keys().copied().collect();
+        let mut pcs: Vec<_> = self
+            .map
+            .keys()
+            .copied()
+            .chain(
+                self.slots
+                    .iter()
+                    .filter(|(_, h)| h.is_some())
+                    .map(|(p, _)| *p),
+            )
+            .collect();
         pcs.sort_unstable();
         f.debug_struct("Hooks")
             .field("pcs", &pcs)
@@ -66,18 +83,92 @@ impl Hooks {
         }
     }
 
-    fn rebuild(&mut self) {
-        if self.map.is_empty() {
-            self.bits = None;
+    fn insert(&mut self, pc: u32, hook: Shared) {
+        if let Some(table) = self.index.as_deref_mut() {
+            let cur = table[pc as usize];
+            if cur != 0 {
+                self.slots[usize::from(cur - 1)].1 = Some(hook);
+                return;
+            }
+            if self.slots.len() < 255 {
+                self.slots.push((pc, Some(hook)));
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    table[pc as usize] = self.slots.len() as u8;
+                }
+                self.set_bit(pc, true);
+                return;
+            }
+            // Spill to fallback HashMap if > 255 hooks.
+            for (p, h) in self.slots.drain(..) {
+                if let Some(h) = h {
+                    self.map.insert(p, h);
+                }
+            }
+            self.index = None;
+        } else if self.map.is_empty() {
+            let mut table = vec![0u8; INTERNAL_WORDS].into_boxed_slice();
+            self.slots.push((pc, Some(hook)));
+            table[pc as usize] = 1;
+            self.index = Some(table);
+            self.set_bit(pc, true);
             return;
         }
-        let mut b = vec![0u64; INTERNAL_WORDS / 64].into_boxed_slice();
-        for &pc in self.map.keys() {
-            if (pc as usize) < INTERNAL_WORDS {
-                b[pc as usize >> 6] |= 1 << (pc & 63);
+        self.map.insert(pc, hook);
+        self.set_bit(pc, true);
+    }
+
+    fn remove(&mut self, pc: u32) -> bool {
+        if let Some(table) = self.index.as_deref_mut() {
+            let cur = table[pc as usize];
+            if cur == 0 {
+                return false;
+            }
+            table[pc as usize] = 0;
+            self.slots[usize::from(cur - 1)].1 = None;
+            self.set_bit(pc, false);
+            if self.slots.iter().all(|(_, h)| h.is_none()) {
+                self.slots.clear();
+                self.index = None;
+                self.bits = None;
+            }
+            return true;
+        }
+        let had = self.map.remove(&pc).is_some();
+        if had {
+            self.set_bit(pc, false);
+            if self.map.is_empty() {
+                self.bits = None;
             }
         }
-        self.bits = Some(b);
+        had
+    }
+
+    fn set_bit(&mut self, pc: u32, on: bool) {
+        if (pc as usize) >= INTERNAL_WORDS {
+            return;
+        }
+        let b = self
+            .bits
+            .get_or_insert_with(|| vec![0u64; INTERNAL_WORDS / 64].into_boxed_slice());
+        if on {
+            b[pc as usize >> 6] |= 1 << (pc & 63);
+        } else {
+            b[pc as usize >> 6] &= !(1 << (pc & 63));
+        }
+    }
+
+    fn all_pcs(&self) -> Vec<u32> {
+        self.map
+            .keys()
+            .copied()
+            .chain(
+                self.slots
+                    .iter()
+                    .filter(|(_, h)| h.is_some())
+                    .map(|(p, _)| *p),
+            )
+            .collect()
     }
 }
 
@@ -92,16 +183,14 @@ impl Core {
             (pc as usize) < INTERNAL_WORDS,
             "hook address {pc:#x} outside internal memory"
         );
-        self.hooks.map.insert(pc, Arc::new(Mutex::new(hook)));
-        self.hooks.rebuild();
+        self.hooks.insert(pc, Arc::new(Mutex::new(hook)));
         self.jit_invalidate(pc as usize);
     }
 
     /// Removes the hook at `pc`; returns whether there was one.
     pub fn remove_hook(&mut self, pc: u32) -> bool {
-        let had = self.hooks.map.remove(&pc).is_some();
+        let had = self.hooks.remove(pc);
         if had {
-            self.hooks.rebuild();
             self.jit_invalidate(pc as usize);
         }
         had
@@ -109,8 +198,7 @@ impl Core {
 
     /// Removes every hook.
     pub fn clear_hooks(&mut self) {
-        let pcs: Vec<u32> = self.hooks.map.keys().copied().collect();
-        for pc in pcs {
+        for pc in self.hooks.all_pcs() {
             self.remove_hook(pc);
         }
     }
@@ -127,6 +215,39 @@ impl Core {
     pub(super) fn hooked(&mut self, pc: u32, instr: Instr) -> Instr {
         if self.hooks.bits.is_none() || !self.hooks.has(pc) {
             return instr;
+        }
+        if let Some(slot_idx) = self
+            .hooks
+            .index
+            .as_deref()
+            .and_then(|t| t.get(pc as usize).copied())
+            .filter(|&k| k != 0)
+        {
+            let i = usize::from(slot_idx - 1);
+            if let Some(mut h) = self.hooks.slots.get_mut(i).and_then(|(_, s)| s.take()) {
+                let action = if let Some(m) = Arc::get_mut(&mut h) {
+                    m.get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)(self)
+                } else {
+                    let mut f = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    f(self)
+                };
+                if let Some((p, slot)) = self.hooks.slots.get_mut(i)
+                    && *p == pc
+                    && slot.is_none()
+                    && self
+                        .hooks
+                        .index
+                        .as_deref()
+                        .is_some_and(|t| t[pc as usize] == slot_idx)
+                {
+                    *slot = Some(h);
+                }
+                return match action {
+                    HookAction::Continue => instr,
+                    HookAction::Skip => Instr::Nop,
+                };
+            }
         }
         let Some(h) = self.hooks.map.get(&pc).cloned() else {
             return instr;
