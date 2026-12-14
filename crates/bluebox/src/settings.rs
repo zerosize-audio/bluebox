@@ -1,6 +1,7 @@
 //! Global settings: one file per machine (`settings.json` in the data folder), shared by
 //! every instance and project. They are not saved with projects or programs.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,9 @@ pub struct Settings {
     pub math_osc: bool,
     /// Follow the host's transport (MIDI clock into the emulator).
     pub host_sync: bool,
+    /// The user's own program names, keyed by [`program_key`] of the program's contents,
+    /// so a name follows the sound into any bank, slot or programs file.
+    pub program_names: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -45,6 +49,41 @@ impl Default for Settings {
             ideal_tz_core: false,
             math_osc: true,
             host_sync: false,
+            program_names: BTreeMap::new(),
+        }
+    }
+}
+
+/// Longest program name kept, in characters.
+pub const NAME_LEN: usize = 24;
+
+/// The key of a program's contents in [`Settings::program_names`]: its 64-bit FNV-1a
+/// hash, in hex.
+#[must_use]
+pub fn program_key(params: &[u8; 192]) -> String {
+    let hash = params.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+impl Settings {
+    /// The user's name for a program, if they gave it one.
+    #[must_use]
+    pub fn program_name(&self, params: &[u8; 192]) -> Option<&str> {
+        self.program_names
+            .get(&program_key(params))
+            .map(String::as_str)
+    }
+
+    /// Names a program; an empty (or all-blank) name removes the user's name.
+    pub fn rename_program(&mut self, params: &[u8; 192], name: &str) {
+        let name: String = name.trim().chars().take(NAME_LEN).collect();
+        let key = program_key(params);
+        if name.is_empty() {
+            self.program_names.remove(&key);
+        } else {
+            self.program_names.insert(key, name);
         }
     }
 }
@@ -243,6 +282,10 @@ pub(crate) mod tests {
                 host_sync: true,
                 ..base.clone()
             },
+            Settings {
+                program_names: [("0123456789abcdef".to_owned(), "PAD".to_owned())].into(),
+                ..base.clone()
+            },
         ];
         for s in &live {
             assert!(!base.needs_restart(s), "{s:?}");
@@ -259,15 +302,22 @@ pub(crate) mod tests {
             ideal_tz_core: true,
             math_osc: false,
             host_sync: true,
+            program_names: [("0123456789abcdef".to_owned(), "Big Pad".to_owned())].into(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false,"program_names":{}}"#
         );
+        // Files from before program names still load.
+        let old: Settings = serde_json::from_str(
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old, Settings::default());
         for (g, name) in [
             (GateMode::Off, "\"Off\""),
             (GateMode::ZeroCross, "\"ZeroCross\""),
@@ -276,6 +326,35 @@ pub(crate) mod tests {
             assert_eq!(serde_json::to_string(&g).unwrap(), name);
             assert_eq!(serde_json::from_str::<GateMode>(name).unwrap(), g);
         }
+    }
+
+    #[test]
+    fn program_keys_are_content_hashes() {
+        // Pinned: saved names are looked up by these keys.
+        assert_eq!(program_key(&[0; 192]), "ab0c262759a1d225");
+        let mut p = [0u8; 192];
+        p[191] = 1;
+        assert_ne!(program_key(&p), program_key(&[0; 192]));
+        assert_eq!(program_key(&p).len(), 16);
+    }
+
+    #[test]
+    fn renaming_trims_limits_and_clears() {
+        let mut s = Settings::default();
+        let p = [7u8; 192];
+        assert_eq!(s.program_name(&p), None);
+        s.rename_program(&p, "  Glass Bells  ");
+        assert_eq!(s.program_name(&p), Some("Glass Bells"));
+        s.rename_program(&p, &"x".repeat(40));
+        assert_eq!(s.program_name(&p).map(str::len), Some(NAME_LEN));
+        s.rename_program(&p, "   ");
+        assert_eq!(s.program_name(&p), None);
+        assert!(s.program_names.is_empty());
+        // Another program's contents keep their own name.
+        s.rename_program(&p, "A");
+        s.rename_program(&[8; 192], "B");
+        assert_eq!(s.program_name(&p), Some("A"));
+        assert_eq!(s.program_name(&[8; 192]), Some("B"));
     }
 
     #[test]

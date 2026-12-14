@@ -37,9 +37,9 @@ The files are peak-normalised and otherwise unprocessed.
 
 | | |
 |---|---|
-| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file; load, revert, export `.syx` | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file, named or described; load, rename, revert, export `.syx` | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
-| ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks with their own randomiser |
+| ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks, destinations picked from a list, with their own randomiser |
 | ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Setup](docs/screenshots/setup.png) **SETUP**: OS files, extensions, engine statistics |
 
 [`examples/screenshots.rs`](crates/bluebox/examples/screenshots.rs) renders these from the
@@ -57,8 +57,9 @@ Instruments) publishes it in two downloads:
 | `Evolver_Programs_All_3-0.syx` | Factory programs, optional (fills the PROGRAMS screen) | Same zip as the DSP OS |
 
 The other files in those zips are not needed: the schematic PDF, `Evolver_to1607_DSP_3.4.syx`
-(the DSP OS for early hardware), `Key_Programs_1.01.syx` and the readmes. Bluebox is
-developed and tested with DSP 3.5.
+(the DSP OS for early hardware) and the readmes. `Key_Programs_1.01.syx`, the keyboard
+model's program set, also works as the programs file, and it carries program names. Bluebox
+is developed and tested with DSP 3.5.
 
 ### Loading them into Bluebox
 
@@ -93,6 +94,10 @@ press APPLY.
 - **Settings:** the OS folder, extensions and host clock are global to the machine.
   They live in `settings.json` in the data folder, shared by every instance and project.
   Projects keep only the program, the sequence and the window size.
+- **Program names:** the desktop program dumps carry no names, so each row describes its
+  program (`ANALOG + DIGITAL · SEQ`). A programs file with name messages shows its names.
+  RENAME gives any program your own name: it is kept in the machine's settings and follows
+  the sound, whatever bank or file it is in.
 - **Randomising:** an amount slider (25% by default) for the whole program or one
   section, with undo. The sequencer has its own randomiser for values, rhythm or both.
 - **Host clock:** the host transport can drive the emulator as MIDI clock.
