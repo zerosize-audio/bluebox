@@ -40,8 +40,11 @@ pub struct Bluebox {
     /// Free-running 24 PPQN accumulator used for manual `SEQ START` / Note-mode audition
     /// while the DAW is stopped, or when a host reports tempo without a beat position.
     free_tick_phase: f64,
-    /// Bitmask of currently held MIDI notes (0..127), for `SeqMode::Note`.
-    held_notes: u128,
+    /// Per-note held counts (0..127) and total held notes, for `SeqMode::Note` (counts
+    /// instead of a bitmask so overlapping same-pitch notes across DAW loop wraps do not
+    /// prematurely stop the sequencer).
+    held_counts: [u8; 128],
+    held_total: u16,
     last_boot_gen: u32,
     last_host_sync: bool,
     last_seq_mode: SeqMode,
@@ -61,11 +64,52 @@ impl Default for Bluebox {
             was_playing: false,
             next_tick: 0.0,
             free_tick_phase: 0.0,
-            held_notes: 0,
+            held_counts: [0; 128],
+            held_total: 0,
             last_boot_gen: 0,
             last_host_sync: false,
             last_seq_mode: SeqMode::default(),
         }
+    }
+}
+
+/// Fixed-capacity stack buffer for MIDI events sharing one sample offset, so Note Off /
+/// All Notes Off are processed before Note On at the same timestamp (e.g. DAW loop wraps).
+struct SameTickMidi {
+    timing: u32,
+    events: [([u8; 3], u8); 32],
+    len: usize,
+}
+
+impl SameTickMidi {
+    const fn new() -> Self {
+        Self {
+            timing: 0,
+            events: [([0; 3], 0); 32],
+            len: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, timing: u32, bytes: &[u8]) {
+        if self.len == 0 {
+            self.timing = timing;
+        }
+        let mut data = [0u8; 3];
+        let n = bytes.len().min(3);
+        data[..n].copy_from_slice(&bytes[..n]);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.events[self.len] = (data, n as u8);
+        }
+        self.len += 1;
+    }
+
+    const fn clear(&mut self) {
+        self.len = 0;
     }
 }
 
@@ -136,9 +180,10 @@ impl Bluebox {
         }
         let samples_per_tick = self.host_rate * 60.0 / tempo / 24.0;
         let start_tick = beats * 24.0;
-        if self.next_tick < start_tick - 1.0 || self.next_tick > start_tick + 48.0 {
-            // The host jumped: pick up the clock from here.
-            self.next_tick = start_tick.ceil();
+        if self.next_tick < start_tick - 1.0 || self.next_tick > start_tick + 1.5 {
+            // The host jumped or wrapped a loop: pick up the clock from here (with a tiny
+            // epsilon so floating-point drift like 0.000001 at loop start keeps the downbeat).
+            self.next_tick = (start_tick - 1e-4).ceil();
         }
         Some((start_tick, samples_per_tick))
     }
@@ -195,7 +240,7 @@ impl Bluebox {
                 samples_per_tick,
             } => self.beat_clock_slice(start_tick, samples_per_tick, to),
             ClockPlan::Free { tempo, always } => {
-                if always || self.held_notes != 0 || self.shared.seq_running.load(Ordering::Relaxed)
+                if always || self.held_total > 0 || self.shared.seq_running.load(Ordering::Relaxed)
                 {
                     self.free_clock_slice(tempo, from, to);
                 } else {
@@ -205,62 +250,95 @@ impl Bluebox {
         }
     }
 
-    /// Handles one incoming MIDI message, updating `held_notes` and (in `SeqMode::Note`)
-    /// restarting the sequencer on each Note On and stopping it when all notes release.
-    fn handle_midi(&mut self, timing: u32, bytes: &[u8], host_sync: bool, seq_mode: SeqMode) {
-        let status = bytes[0] & 0xF0;
-        if status == 0xC0 {
-            // Program changes would switch away from the plugin's own edit buffer.
+    /// Clears all tracked held notes.
+    fn clear_held_notes(&mut self) {
+        self.held_counts = [0; 128];
+        self.held_total = 0;
+    }
+
+    /// Flushes a batch of MIDI events sharing one sample offset, ordering Note Off /
+    /// All Notes Off before Note On so loop-boundary collisions restart cleanly without
+    /// a spurious stop.
+    fn flush_midi_batch(&mut self, batch: &SameTickMidi, host_sync: bool, seq_mode: SeqMode) {
+        if batch.is_empty() {
             return;
         }
-        let len = match status {
-            0xC0 | 0xD0 => 2,
-            _ => 3,
-        };
-        let is_note_on = status == 0x90 && bytes.get(2).copied().unwrap_or(0) > 0;
-        let is_note_off =
-            status == 0x80 || (status == 0x90 && bytes.get(2).copied().unwrap_or(0) == 0);
-        let is_all_notes_off = status == 0xB0 && matches!(bytes.get(1).copied(), Some(120 | 123));
+        let timing = batch.timing;
+        let was_held = self.held_total > 0;
+        let mut any_release = false;
 
-        if is_note_on {
-            let note = bytes.get(1).copied().unwrap_or(0) & 0x7F;
-            self.held_notes |= 1u128 << note;
-            if seq_mode == SeqMode::Note {
-                if host_sync {
-                    self.queue_midi(timing, &[0xFA]);
-                    if !self.was_playing {
-                        self.free_tick_phase = 0.0;
+        // Pass 1: Note Off and CC 120/123 (All Sound/Notes Off).
+        for &(data, raw_len) in &batch.events[..batch.len] {
+            let status = data[0] & 0xF0;
+            let len = usize::from(raw_len).min(3);
+            if status == 0x80 || (status == 0x90 && data[2] == 0) {
+                let note = usize::from(data[1] & 0x7F);
+                if self.held_counts[note] > 0 {
+                    self.held_counts[note] -= 1;
+                    self.held_total -= 1;
+                    any_release = true;
+                    if self.held_counts[note] == 0 {
+                        self.queue_midi(timing, &data[..len]);
                     }
                 } else {
-                    self.shared.send(engine::Control::SeqRestart);
+                    self.queue_midi(timing, &data[..len]);
+                }
+            } else if status == 0xB0 && matches!(data[1], 120 | 123) {
+                self.queue_midi(timing, &data[..len]);
+                if self.held_total > 0 {
+                    any_release = true;
+                }
+                self.clear_held_notes();
+            }
+        }
+
+        // Pass 2: Start/restart sequencer once before any Note On(s) at this timestamp.
+        let any_note_on = batch.events[..batch.len]
+            .iter()
+            .any(|&(d, _)| (d[0] & 0xF0) == 0x90 && d[2] > 0);
+        if any_note_on && seq_mode == SeqMode::Note {
+            if host_sync {
+                self.queue_midi(timing, &[0xFA]);
+                if !self.was_playing {
+                    self.free_tick_phase = 0.0;
+                }
+            } else {
+                self.shared.send(engine::Control::SeqRestart);
+            }
+        }
+
+        // Pass 3: Note On and all remaining MIDI messages (program changes ignored).
+        for &(data, raw_len) in &batch.events[..batch.len] {
+            let status = data[0] & 0xF0;
+            if status == 0xC0
+                || status == 0x80
+                || (status == 0x90 && data[2] == 0)
+                || (status == 0xB0 && matches!(data[1], 120 | 123))
+            {
+                continue;
+            }
+            let len = match status {
+                0xD0 => 2,
+                _ => usize::from(raw_len).min(3),
+            };
+            if status == 0x90 && data[2] > 0 {
+                let note = usize::from(data[1] & 0x7F);
+                if self.held_counts[note] < u8::MAX {
+                    self.held_counts[note] += 1;
+                    self.held_total += 1;
                 }
             }
-            self.queue_midi(timing, &bytes[..len]);
-        } else if is_note_off {
-            let note = bytes.get(1).copied().unwrap_or(0) & 0x7F;
-            let was_held = self.held_notes != 0;
-            self.held_notes &= !(1u128 << note);
-            self.queue_midi(timing, &bytes[..len]);
-            if was_held && self.held_notes == 0 && seq_mode == SeqMode::Note {
-                if host_sync {
-                    self.queue_midi(timing, &[0xFC]);
-                } else {
-                    self.shared.send(engine::Control::SeqSet(false));
-                }
-            }
-        } else {
-            self.queue_midi(timing, &bytes[..len]);
-            if is_all_notes_off {
-                let was_held = self.held_notes != 0;
-                self.held_notes = 0;
-                if was_held && seq_mode == SeqMode::Note {
-                    if host_sync {
-                        self.queue_midi(timing, &[0xFC]);
-                    } else {
-                        self.shared.send(engine::Control::SeqSet(false));
-                    }
-                }
-            }
+            self.queue_midi(timing, &data[..len]);
+        }
+
+        // Pass 4: Stop sequencer only if all notes released and no Note On arrived here.
+        if was_held
+            && any_release
+            && self.held_total == 0
+            && !any_note_on
+            && seq_mode == SeqMode::Note
+        {
+            self.stop_sequencer(timing, host_sync);
         }
     }
 
@@ -323,7 +401,7 @@ impl Bluebox {
             self.last_seq_mode = seq_mode;
             match seq_mode {
                 SeqMode::Disabled => self.stop_sequencer(0, host_sync),
-                SeqMode::Note if self.held_notes == 0 => self.stop_sequencer(0, host_sync),
+                SeqMode::Note if self.held_total == 0 => self.stop_sequencer(0, host_sync),
                 SeqMode::Note => {}
                 SeqMode::Enabled => self.was_playing = false,
             }
@@ -368,7 +446,7 @@ impl Bluebox {
                 let started_now = !self.was_playing && playing;
                 self.was_playing = playing;
                 if stopped_now {
-                    self.held_notes = 0;
+                    self.clear_held_notes();
                     self.stop_sequencer(0, host_sync);
                 }
                 if !host_sync {
@@ -410,14 +488,23 @@ impl Bluebox {
         let (playing, tempo, beats) = transport;
         let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
         let mut cursor = 0usize;
+        let mut batch = SameTickMidi::new();
         for &(timing, bytes) in midi {
             let at = (timing as usize).min(frames);
-            if at > cursor {
+            #[allow(clippy::cast_possible_truncation)]
+            let at_u32 = at as u32;
+            if !batch.is_empty() && (at_u32 != batch.timing || batch.len == batch.events.len()) {
+                self.flush_midi_batch(&batch, host_sync, seq_mode);
+                batch.clear();
+            }
+            if batch.is_empty() && at > cursor {
                 self.advance_clock(&plan, cursor, at);
                 cursor = at;
             }
-            #[allow(clippy::cast_possible_truncation)]
-            self.handle_midi(at as u32, bytes, host_sync, seq_mode);
+            batch.push(at_u32, bytes);
+        }
+        if !batch.is_empty() {
+            self.flush_midi_batch(&batch, host_sync, seq_mode);
         }
         if cursor < frames {
             self.advance_clock(&plan, cursor, frames);
@@ -513,7 +600,7 @@ impl Plugin for Bluebox {
     fn reset(&mut self) {
         self.phase = 0.0;
         self.hist = [[0.0; 2]; 4];
-        self.held_notes = 0;
+        self.clear_held_notes();
         self.was_playing = false;
         self.free_tick_phase = 0.0;
     }
@@ -532,17 +619,27 @@ impl Plugin for Bluebox {
         let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
         let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
         let mut cursor = 0usize;
+        let mut batch = SameTickMidi::new();
         while let Some(event) = context.next_event() {
+            let Some(MidiResult::Basic(bytes)) = event.as_midi() else {
+                continue;
+            };
             let at = (event.timing() as usize).min(frames);
-            if at > cursor {
+            #[allow(clippy::cast_possible_truncation)]
+            let at_u32 = at as u32;
+            if !batch.is_empty() && (at_u32 != batch.timing || batch.len == batch.events.len()) {
+                self.flush_midi_batch(&batch, host_sync, seq_mode);
+                batch.clear();
+            }
+            if batch.is_empty() && at > cursor {
                 self.advance_clock(&plan, cursor, at);
                 cursor = at;
             }
-            if let Some(MidiResult::Basic(bytes)) = event.as_midi() {
-                #[allow(clippy::cast_possible_truncation)]
-                self.handle_midi(at as u32, &bytes, host_sync, seq_mode);
-                woke = true;
-            }
+            batch.push(at_u32, &bytes);
+            woke = true;
+        }
+        if !batch.is_empty() {
+            self.flush_midi_batch(&batch, host_sync, seq_mode);
         }
         if cursor < frames {
             self.advance_clock(&plan, cursor, frames);
@@ -1035,6 +1132,94 @@ mod tests {
         );
         let ev = drain(&mut midi);
         assert_eq!(ev[0].1, [0xFC]);
+    }
+
+    #[test]
+    fn daw_loop_wrap_keeps_clock_and_sequencer_running_in_all_event_orders() {
+        let (mut b, mut midi, _audio) = wired();
+        let note = (true, SeqMode::Note);
+        // Play a 2-beat (48-tick) loop with Note 60 held.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(0.0)),
+            1000,
+            &[(0, &[0x90, 60, 100])],
+        );
+        let _ = drain(&mut midi);
+        // Near end of 2-beat loop (tick 47.5 -> next_tick is 48.0, right at the old 48-tick boundary).
+        b.sync_block(note, (true, Some(120.0), Some(47.5 / 24.0)), 400, &[]);
+        let _ = drain(&mut midi);
+        assert!((b.next_tick - 48.0).abs() < 1e-6);
+
+        // Loop wraps back to beat 0.0 (with tiny float drift 1e-6), and DAW sends
+        // Note On BEFORE Note Off at offset 0: must emit NoteOff -> 0xFA -> NoteOn -> 0xF8
+        // with NO 0xFC and NO frozen clock!
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(1e-6)),
+            1500,
+            &[(0, &[0x90, 60, 100]), (0, &[0x80, 60, 0])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, vec![0x80, 60, 0]),
+                (0, vec![0xFA]),
+                (0, vec![0x90, 60, 100]),
+                (0, vec![0xF8]),
+                (999, vec![0xF8]),
+            ]
+        );
+
+        // Loop wrap with Note On + CC 123 at offset 0: CC 123 runs first, then 0xFA + Note On.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(0.0)),
+            500,
+            &[(0, &[0x90, 60, 100]), (0, &[0xB0, 123, 0])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, vec![0xB0, 123, 0]),
+                (0, vec![0xFA]),
+                (0, vec![0x90, 60, 100]),
+                (0, vec![0xF8]),
+            ]
+        );
+
+        // Cross-block overlapping loop wrap: Note On(60) at offset 0, stale Note Off(60) at offset 5.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(0.0)),
+            500,
+            &[(0, &[0x90, 60, 100]), (5, &[0x80, 60, 0])],
+        );
+        let ev = drain(&mut midi);
+        assert!(
+            ev.iter().all(|(_, d)| d[0] != 0xFC && d[0] != 0x80),
+            "overlapping loop Note Off must not stop sequencer or kill new note: {ev:?}"
+        );
+        // Final release stops cleanly.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(500.0 / 24_000.0)),
+            200,
+            &[(10, &[0x80, 60, 0])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(got, [(10, vec![0x80, 60, 0]), (10, vec![0xFC])]);
     }
 
     #[test]
