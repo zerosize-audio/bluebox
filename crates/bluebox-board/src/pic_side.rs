@@ -121,6 +121,9 @@ enum Glue {
     DacKnee(u64),
 }
 
+/// Key and cached result of [`Board::next_input_change`].
+type InputCache = ((u64, Option<Time>, Option<Time>, Option<Time>), Option<u64>);
+
 /// The PIC's board.
 pub struct PicSide {
     fosc: ClockDomain,
@@ -161,6 +164,8 @@ pub struct PicSide {
     pub usart_log: Vec<(Time, u8)>,
     /// The MSSP exchanges whole bytes (fast engine, see [`Board::spi_byte`]).
     byte_mode: bool,
+    /// Cached result of [`Board::next_input_change`], keyed by `(after, midi_front, panel_front, buf_front)`.
+    input_cache: Option<InputCache>,
 }
 
 impl std::fmt::Debug for PicSide {
@@ -202,6 +207,7 @@ impl PicSide {
             logic: Vec::new(),
             usart_log: Vec::new(),
             byte_mode: p.engine == crate::params::Engine::Fast,
+            input_cache: None,
         }
     }
 
@@ -247,7 +253,15 @@ impl PicSide {
     }
 
     /// Processes every glue event at or before `t`.
+    #[inline]
     pub fn drain(&mut self, t: Time) {
+        if self.heap.peek().is_none_or(|&Reverse((tg, _, _))| tg > t) {
+            return;
+        }
+        self.drain_slow(t);
+    }
+
+    fn drain_slow(&mut self, t: Time) {
         while let Some(&Reverse((tg, _, g))) = self.heap.peek() {
             if tg > t {
                 break;
@@ -365,7 +379,18 @@ impl PicSide {
         let inv = self.p.gates.lvc04;
         if ch & ra::CLATCH_N != 0 {
             let c = &mut self.dsp.side_mut().codec;
-            c.clatch.drive(t + inv, new & ra::CLATCH_N == 0);
+            let clatch_low = new & ra::CLATCH_N != 0;
+            if clatch_low {
+                let sck = self.pins[2] & rc::SCK != 0;
+                let sdo = self.pins[2] & rc::SDO != 0;
+                c.cclk.drive(t, !sck);
+                c.cdata.drive(t, !sdo);
+                if inv == Time::ZERO {
+                    c.refresh();
+                    c.advance_to(t);
+                }
+            }
+            c.clatch.drive(t + inv, !clatch_low);
             c.refresh();
         }
         if ch & ra::DSP_SS_N != 0 {
@@ -398,12 +423,18 @@ impl PicSide {
         if ch & (rc::SCK | rc::SDO) != 0 {
             let sck = new & rc::SCK != 0;
             let sdo = new & rc::SDO != 0;
+            let codec_sel = self.pins[0] & ra::CLATCH_N != 0;
+            let dsp_fast = self.dsp.is_fast();
             let side = self.dsp.side_mut();
-            side.sck.drive(t + inv, !sck);
-            side.mosi.drive(t + inv, !sdo);
-            side.codec.cclk.drive(t + inv, !sck);
-            side.codec.cdata.drive(t + inv, !sdo);
-            side.codec.refresh();
+            if !dsp_fast {
+                side.sck.drive(t + inv, !sck);
+                side.mosi.drive(t + inv, !sdo);
+            }
+            if codec_sel {
+                side.codec.cclk.drive(t + inv, !sck);
+                side.codec.cdata.drive(t + inv, !sdo);
+                side.codec.refresh();
+            }
             if ch & rc::SCK != 0 {
                 // A clock edge sees the data that was on the wire before it.
                 let din = old & rc::SDO != 0;
@@ -541,12 +572,17 @@ impl PicSide {
             }
         }
         // The nets end at the pins' final levels.
+        let dsp_fast = self.dsp.is_fast();
         let side = self.dsp.side_mut();
-        side.sck.drive(t_end + inv, !sck);
-        side.mosi.drive(t_end + inv, !sdo);
-        side.codec.cclk.drive(t_end + inv, !sck);
-        side.codec.cdata.drive(t_end + inv, !sdo);
-        side.codec.refresh();
+        if !dsp_fast {
+            side.sck.drive(t_end + inv, !sck);
+            side.mosi.drive(t_end + inv, !sdo);
+        }
+        if codec_sel {
+            side.codec.cclk.drive(t_end + inv, !sck);
+            side.codec.cdata.drive(t_end + inv, !sdo);
+            side.codec.refresh();
+        }
         let dsp_bits = if dsp_sel {
             self.feed_voices();
             self.dsp.spi_word(dsp_edge, !x.mosi, !sck).unwrap_or(0xFF)
@@ -622,6 +658,18 @@ impl Board for PicSide {
     }
 
     fn next_input_change(&mut self, after: u64) -> Option<u64> {
+        let m0 = self.midi_in.first_change();
+        let p0 = self.inputs.first_change();
+        let b0 = self.buffer_edges.front().copied();
+        if m0.is_none() && p0.is_none() && b0.is_none() {
+            return None;
+        }
+        let key = (after, m0, p0, b0);
+        if let Some((k, res)) = self.input_cache
+            && k == key
+        {
+            return res;
+        }
         // The PIC has sampled every input up to `after`; changes it may already have
         // seen through other reads must still be reported if they are later.
         let ta = self.time_of(after);
@@ -630,16 +678,16 @@ impl Board for PicSide {
         while self.buffer_edges.front().is_some_and(|&t| t <= ta) {
             self.buffer_edges.pop_front();
         }
-        let buffers = self.buffer_edges.front().copied();
-        [
-            self.midi_in.next_change_after(ta),
-            self.inputs.next_change_after(ta),
-            buffers,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .map(|t| self.fosc_at_or_after(t).max(after + 1))
+        let m = self.midi_in.first_change();
+        let p = self.inputs.first_change();
+        let b = self.buffer_edges.front().copied();
+        let res = [m, p, b]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|t| self.fosc_at_or_after(t).max(after + 1));
+        self.input_cache = Some(((after, m, p, b), res));
+        res
     }
 
     fn pin_event(&mut self, ev: &PinEvent) {

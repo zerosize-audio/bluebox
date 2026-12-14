@@ -87,6 +87,12 @@ impl MidiIn {
         }
     }
 
+    /// First queued change, if any.
+    #[must_use]
+    pub fn first_change(&self) -> Option<Time> {
+        self.changes.front().map(|&(tc, _)| tc)
+    }
+
     /// First change after `t`.
     #[must_use]
     pub fn next_change_after(&self, t: Time) -> Option<Time> {

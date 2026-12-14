@@ -436,7 +436,7 @@ impl Worker {
             let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
                 .map_err(|e| format!("{e:?}"))?;
             let os = bluebox_os::DspOs::parse(&syx).map_err(|e| format!("{e:?}"))?;
-            let params = BoardParams {
+            let mut params = BoardParams {
                 engine: BoardEngine::Fast,
                 extensions: Extensions {
                     tzfm: settings.tzfm,
@@ -446,7 +446,12 @@ impl Worker {
                 log_limit: 0,
                 ..BoardParams::default()
             };
+            params.dsp.lean_jit = true;
+            params.dsp.pc_sample_cycles = 0;
             let mut b = Machine::new(&fw, &os.image, params);
+            if let Some(m) = &b.codec().math_osc {
+                m.lock().expect("math osc").fast = true;
+            }
             let mut link = VoiceLinkParams::default();
             link.analog.precision = Precision::Fast;
             link.tz_core = if settings.ideal_tz_core {

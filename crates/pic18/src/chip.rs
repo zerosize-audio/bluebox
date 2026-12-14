@@ -172,6 +172,7 @@ pub struct Pic18<B: Board> {
     // --- memories ---
     pub(crate) ram: Box<[u8; 0x1000]>,
     pub(crate) flash: Box<[u8]>,
+    pub(crate) flash_words: Box<[u16]>,
     pub(crate) id: [u8; 8],
     pub(crate) eeprom: [u8; EEPROM_SIZE],
 
@@ -182,6 +183,7 @@ pub struct Pic18<B: Board> {
     pub(crate) irq_pending: bool,
     pub(crate) irq_hold: bool,
     pub(crate) events: [u64; N_EV],
+    pub(crate) active_events: u16,
     pub(crate) next_event: u64,
     pub(crate) board_t: u64,
     pub(crate) input_sampled_at: u64,
@@ -249,6 +251,7 @@ impl<B: Board> Pic18<B> {
             pcl_latch_inhibit: false,
             ram: Box::new([0; 0x1000]),
             flash: vec![0xFF; FLASH_SIZE].into_boxed_slice(),
+            flash_words: vec![0xFFFF; FLASH_SIZE / 2].into_boxed_slice(),
             id: [0xFF; 8],
             eeprom: [0xFF; EEPROM_SIZE],
             now: 0,
@@ -257,6 +260,7 @@ impl<B: Board> Pic18<B> {
             irq_pending: false,
             irq_hold: false,
             events: [u64::MAX; N_EV],
+            active_events: 0,
             next_event: u64::MAX,
             board_t: 0,
             input_sampled_at: 0,
@@ -617,7 +621,8 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Reads an effective address.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn read(&mut self, ea: u16) -> u8 {
         if ea < 0xF80 {
             self.ram[ea as usize]
@@ -627,7 +632,8 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Writes an effective address.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn write(&mut self, ea: u16, v: u8) {
         if ea < GPR_END {
             self.ram[ea as usize] = v;
@@ -638,6 +644,14 @@ impl<B: Board> Pic18<B> {
     }
 
     fn read_sfr(&mut self, addr: u16) -> u8 {
+        match addr {
+            STATUS => return self.status,
+            WREG => return self.w,
+            BSR => return self.bsr,
+            INTCON | PIR1 | PIR2 | SSPSTAT | PRODL | PRODH => return self.ram[addr as usize],
+            _ => {}
+        }
+        self.ctx_t = self.now;
         let c = self.now / 4;
         match addr {
             PCL => {
@@ -663,6 +677,7 @@ impl<B: Board> Pic18<B> {
 
     #[allow(clippy::too_many_lines)]
     fn write_sfr(&mut self, addr: u16, v: u8) {
+        self.ctx_t = self.now;
         let c = self.now / 4;
         match addr {
             TOSU => self.set_tos((self.tos() & 0x00_FFFF) | u32::from(v & 0x1F) << 16),
@@ -784,13 +799,20 @@ impl<B: Board> Pic18<B> {
     // ------------------------------------------------------------------ program memory
 
     /// Fetches the instruction word at byte address `addr` (0 above the flash).
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn fetch(&self, addr: u32) -> u16 {
-        let a = addr as usize;
-        if a + 1 < FLASH_SIZE {
-            u16::from_le_bytes([self.flash[a], self.flash[a + 1]])
+        let idx = (addr >> 1) as usize;
+        if idx < FLASH_SIZE / 2 {
+            self.flash_words[idx]
         } else {
             0
+        }
+    }
+
+    pub(crate) fn sync_flash_words(&mut self) {
+        for (dst, src) in self.flash_words.iter_mut().zip(self.flash.chunks_exact(2)) {
+            *dst = u16::from_le_bytes([src[0], src[1]]);
         }
     }
 
@@ -849,7 +871,9 @@ impl<B: Board> Pic18<B> {
 
     #[inline]
     pub(crate) fn schedule(&mut self, ev: Ev, t: u64) {
-        self.events[ev as usize] = t;
+        let i = ev as usize;
+        self.events[i] = t;
+        self.active_events |= 1u16 << i;
         if t < self.next_event {
             self.next_event = t;
         }
@@ -857,7 +881,9 @@ impl<B: Board> Pic18<B> {
 
     #[inline]
     pub(crate) fn cancel(&mut self, ev: Ev) {
-        self.events[ev as usize] = u64::MAX;
+        let i = ev as usize;
+        self.events[i] = u64::MAX;
+        self.active_events &= !(1u16 << i);
     }
 
     /// Runs every event due at or before `upto`, in time order.
@@ -867,7 +893,11 @@ impl<B: Board> Pic18<B> {
         loop {
             let mut best = 0;
             let mut bt = u64::MAX;
-            for (i, &t) in self.events.iter().enumerate() {
+            let mut m = self.active_events;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let t = self.events[i];
                 if t < bt {
                     bt = t;
                     best = i;
@@ -878,6 +908,7 @@ impl<B: Board> Pic18<B> {
                 break;
             }
             self.events[best] = u64::MAX;
+            self.active_events &= !(1u16 << best);
             self.ctx_t = bt;
             self.dispatch(EVS[best], bt);
         }
@@ -934,7 +965,29 @@ impl<B: Board> Pic18<B> {
             self.ff_end = t_end;
         }
         while self.now < t_end {
-            if !self.tick(t_end) {
+            if self.next_event <= self.now {
+                self.service(self.now);
+                if self.now >= t_end {
+                    break;
+                }
+            }
+            if self.state == CpuState::Running && !self.irq_pending && !self.irq_hold {
+                let mut stop = t_end.min(self.next_event);
+                while self.now < stop {
+                    self.execute();
+                    if self.back_branch {
+                        self.back_branch = false;
+                        let i = (self.pc >> 1) as usize;
+                        if i < FLASH_SIZE / 2 && self.loops[i] != Loop::None {
+                            self.fast_forward();
+                        }
+                    }
+                    if self.irq_pending || self.state != CpuState::Running {
+                        break;
+                    }
+                    stop = t_end.min(self.next_event);
+                }
+            } else if !self.tick(t_end) {
                 break;
             }
         }
@@ -1021,7 +1074,10 @@ impl<B: Board> Pic18<B> {
                     self.execute();
                     if self.back_branch {
                         self.back_branch = false;
-                        self.fast_forward();
+                        let i = (self.pc >> 1) as usize;
+                        if i < FLASH_SIZE / 2 && self.loops[i] != Loop::None {
+                            self.fast_forward();
+                        }
                     }
                 }
                 true
@@ -1342,6 +1398,7 @@ impl<B: Board> Pic18<B> {
         self.ports.tris = [0x7F, 0xFF, 0xFF, 0xFF, 0x07];
         self.ports.trise_hi = 0;
         self.events = [u64::MAX; N_EV];
+        self.active_events = 0;
         self.next_event = u64::MAX;
         self.int_sync_mask = [0; 2];
         self.wdt_base = self.now;

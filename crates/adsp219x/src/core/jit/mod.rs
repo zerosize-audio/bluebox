@@ -834,6 +834,7 @@ impl Drop for State {
 /// The translator attached to a core.
 pub(super) struct Jit {
     on: bool,
+    lean: bool,
     cfg: JitConfig,
     st: Option<Box<State>>,
     stats: JitStats,
@@ -843,6 +844,7 @@ impl Default for Jit {
     fn default() -> Self {
         Self {
             on: true,
+            lean: false,
             cfg: JitConfig::default(),
             st: None,
             stats: JitStats::default(),
@@ -855,6 +857,7 @@ impl Clone for Jit {
     fn clone(&self) -> Self {
         Self {
             on: self.on,
+            lean: self.lean,
             cfg: self.cfg,
             st: None,
             stats: JitStats::default(),
@@ -892,6 +895,22 @@ impl Core {
     pub fn set_jit_config(&mut self, cfg: JitConfig) {
         self.jit.cfg = cfg;
         self.jit.st = None;
+    }
+
+    /// Enables or disables real-time lean JIT codegen (omits pipeline interlocks,
+    /// instruction-cache fetch-conflict stalls, per-instruction limit checks inside
+    /// straight-line blocks, and 16-bit DM stale/write tracking; drops compiled code).
+    pub fn set_jit_lean(&mut self, lean: bool) {
+        if self.jit.lean != lean {
+            self.jit.lean = lean;
+            self.jit.st = None;
+        }
+    }
+
+    /// Whether real-time lean JIT codegen is enabled.
+    #[must_use]
+    pub const fn jit_lean(&self) -> bool {
+        self.jit.lean
     }
 
     /// Whether the fast engine uses native-code translation.
@@ -1047,6 +1066,8 @@ impl Core {
         run
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn jit_lookup(&mut self, key: Key) -> Option<(RegionFn, u32)> {
         let pc = key.pc as usize;
         if let Some(st) = self.jit.st.as_deref() {
@@ -1113,6 +1134,7 @@ impl Core {
 
     /// Builds the region for `key` and compiles it (or hands it to the worker).
     fn request(&mut self, st: &mut State, key: Key) {
+        let lean = self.jit.lean;
         let mut func = ir::Function::with_name_signature(
             ir::UserFuncName::default(),
             region_signature(&*st.module),
@@ -1128,6 +1150,7 @@ impl Core {
             cfg,
             &elsewhere,
             &mut st.ic_alloc,
+            lean,
         ) else {
             st.nojit[key.pc as usize] = true;
             return;

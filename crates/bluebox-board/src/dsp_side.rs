@@ -476,6 +476,7 @@ impl DspRunner {
         let mut chip = Chip::new(side, Self::config(clkin, Straps::default()));
         chip.io.periph.timers.record = false;
         chip.core.set_jit(params.dsp.jit);
+        chip.core.set_jit_lean(params.dsp.lean_jit);
         Self {
             chip,
             state: DspState::Reset,
@@ -649,6 +650,7 @@ impl DspRunner {
         board.now = t;
         self.chip = Chip::new(board, Self::config(self.clkin, straps));
         self.chip.core.set_jit(self.params.dsp.jit);
+        self.chip.core.set_jit_lean(self.params.dsp.lean_jit);
         if let Some(f) = &self.core_setup {
             f(&mut self.chip.core);
         }

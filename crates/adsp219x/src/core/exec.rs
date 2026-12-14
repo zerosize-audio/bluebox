@@ -427,12 +427,12 @@ impl Core {
         self.set_astat(out.astat.0);
     }
 
-    fn dreg(&self, code: u8) -> u16 {
+    pub(super) fn dreg(&self, code: u8) -> u16 {
         self.r().dreg(code)
     }
 
     #[inline]
-    fn set_dreg(&mut self, code: u8, v: u16) {
+    pub(super) fn set_dreg(&mut self, code: u8, v: u16) {
         // (What `write_reg` does for a REG0 register.)
         self.r_mut().set_dreg(code, v);
     }

@@ -170,8 +170,9 @@ impl<B: Board> Pic18<B> {
         Loop::None
     }
 
-    /// Forgets the decoded loops (the flash changed).
+    /// Forgets the decoded loops and refreshes the word cache (the flash changed).
     pub(crate) fn forget_loops(&mut self) {
+        self.sync_flash_words();
         self.loops.fill(Loop::Unknown);
     }
 

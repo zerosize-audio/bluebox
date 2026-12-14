@@ -127,6 +127,7 @@ enum Cause {
 
 /// The fast engine's state beside the chip.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct FastDsp {
     pub(super) sport: WordPort,
     /// Core cycle `base` starts at `origin`; cycles run at `cclk`.
@@ -165,6 +166,10 @@ pub(super) struct FastDsp {
     heard_mask: u16,
     /// Whether `heard_mask` must be recomputed from `periph.sic` and `mask`.
     heard_dirty: bool,
+    /// Cached next core cycle at which a heard timer may raise an IRQ (`u64::MAX`: none).
+    timer_stop_cycle: u64,
+    /// Whether `timer_stop_cycle` must be recomputed.
+    timer_stop_dirty: bool,
     /// Board time of the next SPORT0 moment or idle refill to apply (`Time::ZERO`:
     /// unknown).
     sport_due: Time,
@@ -207,6 +212,7 @@ impl FastDsp {
             return;
         }
         self.heard_dirty = false;
+        self.timer_stop_dirty = true;
         let mut h = 0u16;
         for s in Source::ALL {
             if sic
@@ -291,6 +297,7 @@ impl Bus for FastBus<'_> {
             (5, 0x200..=0x217) => {
                 timers_to(self.f, self.periph, self.board, self.cycle);
                 self.f.src_dirty = true;
+                self.f.timer_stop_dirty = true;
                 self.periph.io_read(page, addr, self.cycle)
             }
             (8.., _) => {
@@ -344,6 +351,7 @@ impl Bus for FastBus<'_> {
                 self.periph.io_write(page, addr, value, cycle);
                 self.f.stale = true;
                 self.f.src_dirty = true;
+                self.f.timer_stop_dirty = true;
             }
             (6, 0x000..=0x00D) => {
                 let t = self.now();
@@ -536,6 +544,9 @@ fn plan_idle_refill(f: &mut FastDsp, t: Time) {
 /// Applies every SPORT0 moment up to board time `t` (frames of the codec included).
 #[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
 fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
+    if board.codec.epochs == f.epoch && t < f.sport_due {
+        return;
+    }
     sync_grid(f, board);
     if t < f.sport_due {
         return;
@@ -681,9 +692,17 @@ fn timers_to(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, cyc
         let t = f.time_of(c);
         let comp = board.codec.comp_out.at(t);
         periph.timers.tick([false, false, comp], false, c);
-        board.pending_timer_pins.push((t, periph.timers.pins()));
+        let pins = periph.timers.pins();
+        let last_tmr = board
+            .pending_timer_pins
+            .last()
+            .map_or(board.voice_tmr, |&(_, p)| [p[0], p[1]]);
+        if [pins[0], pins[1]] != last_tmr {
+            board.pending_timer_pins.push((t, pins));
+        }
         f.stale = true;
         f.src_dirty = true;
+        f.timer_stop_dirty = true;
     }
     if !periph.timers.watches_input(2) {
         // Nothing samples the pin: let its past changes go (once they are known).
@@ -714,6 +733,9 @@ impl DspSide {
     /// been computed would be applied late.
     fn forward_voice_pins(&mut self) {
         let (ft, fp) = self.voice_fwd;
+        if ft == self.pending_timer_pins.len() && fp == self.pending_pf.len() {
+            return;
+        }
         for k in ft..self.pending_timer_pins.len() {
             let (t, pins) = self.pending_timer_pins[k];
             for timer in 0..2u8 {
@@ -750,13 +772,16 @@ fn update_flags(periph: &mut Peripherals, board: &mut DspSide, t: Time) {
     let dir = periph.flags.dir();
     periph.pins.pf_dir = dir;
     periph.pins.pf_out = periph.flags.out() & dir;
-    board
-        .pending_pf
-        .push((t, (dir & periph.flags.out() & 0xC0) as u8));
+    let pf_val = (dir & periph.flags.out() & 0xC0) as u8;
+    let last_pf = board.pending_pf.last().map_or(board.voice_pf, |&(_, v)| v);
+    if pf_val != last_pf {
+        board.pending_pf.push((t, pf_val));
+    }
 }
 
 /// Recomputes the next cycle at which the core must stop.
 fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64) {
+    const TIMERS_MASK: u16 = Source::Timer0.bit() | Source::Timer1.bit() | Source::Timer2.bit();
     f.stale = false;
     f.sync_heard(&periph.sic);
     let mut stop = u64::MAX;
@@ -772,10 +797,11 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
         // if the request it raises reaches the core (the refill itself is applied
         // whenever the core next touches the port).
         if f.sport.tx_buf_full() && f.heard(Source::Sport0Tx) {
-            if let Some(r) = f.idle_refill {
-                at(f.cycle_at(g.edge_time(r)), Cause::SportTx);
-            }
-            if let Some(i) = next_tx_refill(f, &g) {
+            let edge = match (f.idle_refill, next_tx_refill(f, &g)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(i) = edge {
                 at(f.cycle_at(g.edge_time(i)), Cause::SportTx);
             }
         }
@@ -789,12 +815,25 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
     }
     // The timers' next possible interrupt request (their pin changes before it are
     // applied when the codec starts the frame that holds them, or earlier).
-    let want = [Source::Timer0, Source::Timer1, Source::Timer2].map(|s| f.heard(s));
-    // (A timer whose request is already up cannot raise another.)
-    let want = [0, 1, 2].map(|n| want[n] && periph.timers.irq_enabled(n) && !periph.timers.irq(n));
-    let q = periph.timers.quiet_edges_of(want);
-    if q != u64::MAX {
-        at(f.hclk_cycle(f.th + q), Cause::Timer);
+    if f.timer_stop_dirty {
+        f.timer_stop_dirty = false;
+        f.timer_stop_cycle = if f.heard_mask & TIMERS_MASK != 0 {
+            let want = [Source::Timer0, Source::Timer1, Source::Timer2].map(|s| f.heard(s));
+            // (A timer whose request is already up cannot raise another.)
+            let want =
+                [0, 1, 2].map(|n| want[n] && periph.timers.irq_enabled(n) && !periph.timers.irq(n));
+            let q = periph.timers.quiet_edges_of(want);
+            if q == u64::MAX {
+                u64::MAX
+            } else {
+                f.hclk_cycle(f.th + q)
+            }
+        } else {
+            u64::MAX
+        };
+    }
+    if f.timer_stop_cycle != u64::MAX {
+        at(f.timer_stop_cycle, Cause::Timer);
     }
     // A slave-select edge that may raise a request the core hears: any edge if the flag
     // interrupts can be taken, else the next falling one if it would make SPI0 request
@@ -941,6 +980,8 @@ impl DspRunner {
             src_dirty: true,
             heard_mask: 0,
             heard_dirty: true,
+            timer_stop_cycle: u64::MAX,
+            timer_stop_dirty: true,
             sport_due: Time::ZERO,
             stop: cycle,
             stale: true,
@@ -979,6 +1020,7 @@ impl DspRunner {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let cclk = self.clkin.scaled(rq as u64, 4);
         f.cclk = cclk;
+        f.timer_stop_dirty = true;
         f.base = cycle;
         f.origin = t;
         f.hc0 = f.hclk_cycle(f.th).max(cycle);
@@ -1000,7 +1042,7 @@ impl DspRunner {
 
     /// Runs the program up to board time `until` in the fast engine.
     pub(super) fn run_fast(&mut self, until: Time) {
-        let pc_every = u64::from(self.params.dsp.pc_sample_cycles.max(1));
+        let pc_every = u64::from(self.params.dsp.pc_sample_cycles);
         if let Some(f) = self.fast_dsp.as_deref_mut() {
             // The PIC may have driven the slave select, and the comparator stream may
             // have grown, since the last run (the interrupt sources only change through
@@ -1087,7 +1129,8 @@ impl DspRunner {
                     f.src_dirty = true;
                 }
             }
-            if let Some(f) = self.fast_dsp.as_deref_mut()
+            if pc_every != 0
+                && let Some(f) = self.fast_dsp.as_deref_mut()
                 && chip.core.cycles() - f.sampled_at >= pc_every
             {
                 f.sampled_at = chip.core.cycles();

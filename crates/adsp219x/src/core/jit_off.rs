@@ -61,6 +61,15 @@ impl Core {
     /// Sets how regions get compiled (no effect without the `jit` feature).
     pub const fn set_jit_config(&mut self, _cfg: JitConfig) {}
 
+    /// Enables or disables real-time lean JIT codegen (no effect without the `jit` feature).
+    pub const fn set_jit_lean(&mut self, _lean: bool) {}
+
+    /// Whether real-time lean JIT codegen is enabled.
+    #[must_use]
+    pub const fn jit_lean(&self) -> bool {
+        false
+    }
+
     /// Whether the fast engine uses native-code translation.
     #[must_use]
     pub const fn jit_enabled(&self) -> bool {

@@ -62,6 +62,7 @@ use std::time::Instant;
 
 use ad1836::dsp::{Decimator, Oversampling};
 use bluebox_analog::phase_reset::PhaseReset;
+use bluebox_analog::precision::Precision;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
@@ -85,6 +86,7 @@ struct Args {
     velocity: u8,
     engine: Engine,
     jit: bool,
+    fast: bool,
     set: Vec<(u8, u8)>,
     sweep: Option<(u8, u8, u8)>,
     sine_wave: Option<usize>,
@@ -101,7 +103,7 @@ struct Args {
 
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
-     [--velocity <1-127>] [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
+     [--velocity <1-127>] [--exact] [--no-jit] [--fast] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
      [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
      [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
      [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--x-gate]"
@@ -178,6 +180,7 @@ fn parse_args() -> Result<Args, String> {
     let mut velocity = 100;
     let mut engine = Engine::Fast;
     let mut jit = true;
+    let mut fast = false;
     let mut set = Vec::new();
     let mut sweep = None;
     let mut sine_wave = None;
@@ -206,6 +209,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-voices" => voices = false,
             "--exact" => engine = Engine::Exact,
             "--no-jit" => jit = false,
+            "--fast" => fast = true,
             "--set" => set.push(parse_set(&it.next().ok_or_else(usage)?)?),
             "--sweep" => sweep = Some(parse_sweep(&it.next().ok_or_else(usage)?)?),
             "--sine-wave" => {
@@ -245,6 +249,7 @@ fn parse_args() -> Result<Args, String> {
         velocity,
         engine,
         jit,
+        fast,
         set,
         sweep,
         sine_wave,
@@ -378,6 +383,10 @@ fn run(a: &Args) -> Result<(), String> {
         ..BoardParams::default()
     };
     board_params.dsp.jit = a.jit;
+    board_params.dsp.lean_jit = a.fast;
+    if a.fast {
+        board_params.dsp.pc_sample_cycles = 0;
+    }
     let mut b = build_board(board_params, a.sine_wave)?;
     if a.voices {
         let link = VoiceLinkParams::default();
@@ -386,6 +395,11 @@ fn run(a: &Args) -> Result<(), String> {
             analog: AnalogParams {
                 headroom: a.headroom,
                 noise: a.noise,
+                precision: if a.fast {
+                    Precision::Fast
+                } else {
+                    link.analog.precision
+                },
                 ..link.analog
             },
             ..link
@@ -394,7 +408,9 @@ fn run(a: &Args) -> Result<(), String> {
     // The VCA gate is a global setting, switched at run time like a UI toggle.
     b.set_vca_gate(a.vca_gate);
     if let Some(m) = &b.codec().math_osc {
-        m.lock().expect("math osc").timing = true;
+        let mut m = m.lock().expect("math osc");
+        m.timing = true;
+        m.fast = a.fast;
     }
     let wall = Instant::now();
     b.run_until(Time::from_ms(1500.0));
