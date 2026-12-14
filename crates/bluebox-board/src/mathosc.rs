@@ -57,6 +57,7 @@
 //! linear-phase design it replaces had 85.5 sub-steps, 21.4 samples, at every
 //! frequency).
 
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use adsp219x::core::{Core, HookAction};
@@ -103,10 +104,15 @@ pub const LATENCY: f64 = 10.37 / 4.0;
 /// Highest semitone the firmware's pitch split allows.
 const MAX_SEMI: f64 = 126.0;
 
-/// Band limits at 192 kHz.
+/// Band limits at 192 kHz (4×) and 48 kHz (1× unmodulated fast path).
 const NARROW: BandLimit = BandLimit {
     pass: 18_000.0 / 192_000.0,
     stop: 20_000.0 / 192_000.0,
+    max_harmonic: MAX_HARMONIC,
+};
+const NARROW_1X: BandLimit = BandLimit {
+    pass: 18_000.0 / 48_000.0,
+    stop: 20_000.0 / 48_000.0,
     max_harmonic: MAX_HARMONIC,
 };
 const WIDE: BandLimit = BandLimit {
@@ -117,6 +123,116 @@ const WIDE: BandLimit = BandLimit {
 /// Harmonic cap of the wide band (bounds the cost at low pitch: full 80 kHz above
 /// 156 Hz, 448 harmonics in full below; the cap fades smoothly).
 const WIDE_HARMONICS: usize = 512;
+
+/// Mip-mapped band-limited wavetable parameters for [`MathOsc::fast`].
+///
+/// 4 mips per octave (`2^(1/4) ≈ 1.1892`) keeps the 20 kHz stop-band strictly below
+/// 24 kHz Nyquist (`20 * 1.1892 = 23.78 kHz`) across every interpolation interval.
+/// `WT_LEN = 4096` holds up to 2,047 harmonics (full 20 kHz down to 9.8 Hz, and 16.7 kHz
+/// at MIDI note 0 = 8.17 Hz) with zero fallback to the per-sample Fourier sum.
+const WT_LEN: usize = 4096;
+const WT_PER_OCT: f64 = 4.0;
+const WT_BASE_INC: f64 = 8.0 / 48_000.0;
+const WT_MIPS: usize = 48;
+const WT_WAVES: usize = 128;
+
+/// Lazy mip-mapped wavetable cache built from the exact Fourier [`Spectrum`] coefficients.
+#[derive(Debug)]
+struct WavetableBank {
+    tables: Box<[Option<Box<[f32]>>]>,
+}
+
+impl WavetableBank {
+    fn new() -> Self {
+        Self {
+            tables: (0..WT_WAVES * WT_MIPS).map(|_| None).collect(),
+        }
+    }
+
+    #[inline]
+    fn sample_table(tab: &[f32], phase: f64) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let x = phase * (WT_LEN as f64);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = (x as usize) & (WT_LEN - 1);
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let f = (x - (i as f64)) as f32;
+        let y0 = tab[i];
+        let y1 = tab[i + 1];
+        let y2 = tab[i + 2];
+        let y3 = tab[i + 3];
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        f64::from(((c3 * f + c2) * f + c1) * f + c0)
+    }
+
+    fn build_mip(wave: u8, mip: usize) -> Box<[f32]> {
+        #[allow(clippy::cast_precision_loss)]
+        let inc_m = WT_BASE_INC * 2.0_f64.powf(mip as f64 / WT_PER_OCT);
+        let sp = spectrum(wave);
+        let mut re = vec![0.0f64; WT_LEN];
+        let mut im = vec![0.0f64; WT_LEN];
+        re[0] = sp.dc();
+        let top = sp.top_harmonic().min(WT_LEN / 2 - 1);
+        for k in 1..=top {
+            let g = NARROW_1X.gain(k, inc_m);
+            if g == 0.0 {
+                break;
+            }
+            let (a, b) = sp.harmonic(k);
+            re[k] = a * g;
+            im[k] = -b * g;
+        }
+        if top > 0 {
+            fft(&mut re, &mut im, true);
+        } else {
+            re.fill(sp.dc());
+        }
+        let mut tab = vec![0.0f32; WT_LEN + 4].into_boxed_slice();
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            tab[0] = re[WT_LEN - 1] as f32;
+            for n in 0..WT_LEN {
+                tab[n + 1] = re[n] as f32;
+            }
+            tab[WT_LEN + 1] = re[0] as f32;
+            tab[WT_LEN + 2] = re[1] as f32;
+            tab[WT_LEN + 3] = re[2] as f32;
+        }
+        tab
+    }
+
+    fn table(&mut self, wave: u8, mip: usize) -> &[f32] {
+        let idx = usize::from(wave & 0x7F) * WT_MIPS + mip;
+        self.tables[idx].get_or_insert_with(|| Self::build_mip(wave, mip))
+    }
+
+    /// Evaluates `wave` at `phase` (`0..1`) band-limited to `NARROW_1X` at fundamental
+    /// `abs_inc` cycles/sample (pass `4 * |inc|` for `NARROW` at 4× oversampling).
+    #[inline]
+    fn eval(&mut self, wave: u8, phase: f64, abs_inc: f64) -> f64 {
+        if abs_inc >= NARROW_1X.stop {
+            return spectrum(wave).dc();
+        }
+        if abs_inc <= WT_BASE_INC {
+            return Self::sample_table(self.table(wave, 0), phase);
+        }
+        let pos = (abs_inc / WT_BASE_INC).log2() * WT_PER_OCT;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let m0 = (pos as usize).min(WT_MIPS - 1);
+        let m1 = (m0 + 1).min(WT_MIPS - 1);
+        #[allow(clippy::cast_precision_loss)]
+        let frac = (pos - m0 as f64).clamp(0.0, 1.0);
+        let v0 = Self::sample_table(self.table(wave, m0), phase);
+        if frac == 0.0 || m0 == m1 {
+            return v0;
+        }
+        let v1 = Self::sample_table(self.table(wave, m1), phase);
+        (v1 - v0).mul_add(frac, v0)
+    }
+}
 
 /// Polyphase 4:1 decimator on four streams.
 #[derive(Debug, Clone)]
@@ -303,6 +419,14 @@ pub struct MathOsc {
     pub busy_ns: u64,
     /// Measure the synthesis hook's wall time.
     pub timing: bool,
+    /// Fast real-time mode: evaluate unmodulated oscillators directly at 48 kHz (1×),
+    /// since a signal band-limited to 20 kHz is already alias-free at 48 kHz. Falls back
+    /// automatically to 4× (192 kHz) whenever FM, RM, or TZFM is active.
+    pub fast: bool,
+    /// Remaining 48 kHz samples to drain the 4× decimator after modulation turns off.
+    dec_warm: usize,
+    /// Lazy mip-mapped wavetable cache used when `fast` is enabled.
+    wt: WavetableBank,
     /// x-gate VCA onsets: both oscillators restart at phase 0 where the VCA word opens
     /// ([`crate::xgate`]).
     pub xgate: Option<Arc<crate::xgate::XGateTap>>,
@@ -326,6 +450,9 @@ impl MathOsc {
             samples: 0,
             busy_ns: 0,
             timing: false,
+            fast: false,
+            dec_warm: 0,
+            wt: WavetableBank::new(),
             xgate: None,
         }
     }
@@ -359,7 +486,7 @@ impl MathOsc {
     #[allow(clippy::cast_possible_truncation)]
     fn run(&mut self, mem: &[u32]) -> [f64; 4] {
         let c = self.ctl;
-        let sp = addr::WAVE.map(|a| spectrum((mem[a] & 0x7F) as u8));
+        let waves = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
         // Depths 71/72: a 12 kHz period is four samples of four sub-steps.
         if let Some(t) = &self.tap {
             for (r, d) in self.tz.iter_mut().zip([t.depth(2), t.depth(3)]) {
@@ -373,6 +500,27 @@ impl MathOsc {
             std::array::from_fn(|k| c.fm[k] != 0.0 || c.rm[k] != 0.0 || tz_on[k]);
         let modulating: [bool; 2] = std::array::from_fn(|k| modulated[other(k)]);
         let base = [0, 1].map(|k| Self::increment(mem, c.pitch[k]));
+        if self.fast && !modulated[0] && !modulated[1] {
+            if self.dec_warm == 0 {
+                let mut v = [0.0; 2];
+                let mut out = [0.0; 2];
+                for k in 0..2 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let inc = base[k] * OS as f64;
+                    let ph = self.phase[k] + inc;
+                    self.phase[k] = ph - ph.floor();
+                    v[k] = self.wt.eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
+                    self.modv[k] = v[k];
+                    out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
+                }
+                self.samples += 1;
+                return [v[0], v[1], out[0], out[1]];
+            }
+            self.dec_warm -= 1;
+        } else if self.fast {
+            self.dec_warm = TAPS / OS;
+        }
+        let sp = waves.map(spectrum);
         // An unmodulated oscillator runs first, so that the other one sees its value of
         // the same sub-step; two oscillators modulating each other see each other's
         // value of the previous sub-step.
@@ -398,7 +546,19 @@ impl MathOsc {
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();
-                let (wide, narrow) = if modulating[k] && modulated[k] {
+                let (wide, narrow) = if self.fast {
+                    let ai = inc.abs();
+                    if modulating[k] && modulated[k] {
+                        (
+                            self.wt.eval(waves[k], self.phase[k], ai),
+                            self.wt.eval(waves[k], self.phase[k], ai * 4.0),
+                        )
+                    } else {
+                        let eff = if modulated[k] { ai } else { ai * 4.0 };
+                        let x = self.wt.eval(waves[k], self.phase[k], eff);
+                        (x, x)
+                    }
+                } else if modulating[k] && modulated[k] {
                     sp[k].eval_pair(self.phase[k], inc, &WIDE, &NARROW)
                 } else {
                     let limit = if modulated[k] { &WIDE } else { &NARROW };
@@ -478,63 +638,116 @@ fn inject(core: &mut Core, term: f64) {
 ///
 /// # Panics
 /// A hook finds the shared state poisoned (another hook panicked).
+#[allow(clippy::too_many_lines)]
 pub fn install(core: &mut Core, osc: &Arc<Mutex<MathOsc>>) {
+    /// Lock-free mirror of the per-sample hook handoff between the 9 PC hooks on the DSP
+    /// thread, reducing `Mutex::lock` traffic from 9×/sample to 1×/sample.
+    #[derive(Default)]
+    struct HookMirror {
+        /// 0 = unknown, 1 = mismatch, 2 = DSP 3.5 ok.
+        ok: AtomicU8,
+        fm: [AtomicU64; 2],
+        pitch: [AtomicU64; 2],
+        rm0: AtomicU64,
+        level0: AtomicU64,
+        dac: [AtomicU64; 2],
+    }
+
+    impl HookMirror {
+        fn is_ok(&self, osc: &Arc<Mutex<MathOsc>>, core: &Core) -> bool {
+            match self.ok.load(Ordering::Relaxed) {
+                2 => true,
+                1 => false,
+                _ => {
+                    let ok = osc.lock().expect("math osc").firmware_ok(core);
+                    self.ok.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                    ok
+                }
+            }
+        }
+    }
+
     bluebox_mathosc::prepare();
+    let mirror = Arc::new(HookMirror::default());
     let lock = |o: &Arc<Mutex<MathOsc>>| Arc::clone(o);
     for (k, pc) in [addr::OSC3_FM, addr::OSC4_FM].into_iter().enumerate() {
         let o = lock(osc);
+        let m = Arc::clone(&mirror);
         core.add_hook(
             pc,
             Box::new(move |c: &mut Core| {
-                let mut s = o.lock().expect("math osc");
-                if s.firmware_ok(c) {
-                    s.ctl.fm[k] = signed(c.regs().mx0).max(0.0);
+                if m.is_ok(&o, c) {
+                    m.fm[k].store(signed(c.regs().mx0).max(0.0).to_bits(), Ordering::Relaxed);
                     c.regs_mut().mr = Acc40::ZERO;
                 }
                 HookAction::Continue
             }),
         );
     }
-    let o = lock(osc);
-    core.add_hook(
-        addr::PITCH,
-        Box::new(move |c: &mut Core| {
-            let top = c.pc_stack().last().copied();
-            if let Some(k) = addr::PITCH_RETURNS.iter().position(|&r| Some(r) == top) {
-                let mut s = o.lock().expect("math osc");
-                s.ctl.pitch[k] = f64::from(c.regs().ar);
-            }
-            HookAction::Continue
-        }),
-    );
-    for (k, pc) in [addr::OSC3_RM, addr::OSC4_RM].into_iter().enumerate() {
-        let o = lock(osc);
+    {
+        let m = Arc::clone(&mirror);
         core.add_hook(
-            pc,
+            addr::PITCH,
+            Box::new(move |c: &mut Core| {
+                let top = c.pc_stack().last().copied();
+                if let Some(k) = addr::PITCH_RETURNS.iter().position(|&r| Some(r) == top) {
+                    m.pitch[k].store(f64::from(c.regs().ar).to_bits(), Ordering::Relaxed);
+                }
+                HookAction::Continue
+            }),
+        );
+    }
+    {
+        let o = lock(osc);
+        let m = Arc::clone(&mirror);
+        core.add_hook(
+            addr::OSC3_RM,
+            Box::new(move |c: &mut Core| {
+                if m.is_ok(&o, c) {
+                    m.rm0
+                        .store(signed(c.regs().ar).max(0.0).to_bits(), Ordering::Relaxed);
+                    let lvl = f64::from(c.mem()[addr::LEVEL[0]] & 0xFFFF).min(32767.0);
+                    m.level0.store(lvl.to_bits(), Ordering::Relaxed);
+                }
+                HookAction::Continue
+            }),
+        );
+    }
+    {
+        let o = lock(osc);
+        let m = Arc::clone(&mirror);
+        core.add_hook(
+            addr::OSC4_RM,
             Box::new(move |c: &mut Core| {
                 let mut s = o.lock().expect("math osc");
-                if !s.firmware_ok(c) {
+                let ok = s.firmware_ok(c);
+                m.ok.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                if !ok {
                     return HookAction::Continue;
                 }
-                s.ctl.rm[k] = signed(c.regs().ar).max(0.0);
-                s.ctl.level[k] = f64::from(c.mem()[addr::LEVEL[k]] & 0xFFFF).min(32767.0);
-                if k == 1 {
-                    s.synthesize(c);
-                }
+                s.ctl.fm[0] = f64::from_bits(m.fm[0].load(Ordering::Relaxed));
+                s.ctl.fm[1] = f64::from_bits(m.fm[1].load(Ordering::Relaxed));
+                s.ctl.pitch[0] = f64::from_bits(m.pitch[0].load(Ordering::Relaxed));
+                s.ctl.pitch[1] = f64::from_bits(m.pitch[1].load(Ordering::Relaxed));
+                s.ctl.rm[0] = f64::from_bits(m.rm0.load(Ordering::Relaxed));
+                s.ctl.level[0] = f64::from_bits(m.level0.load(Ordering::Relaxed));
+                s.ctl.rm[1] = signed(c.regs().ar).max(0.0);
+                s.ctl.level[1] = f64::from(c.mem()[addr::LEVEL[1]] & 0xFFFF).min(32767.0);
+                s.synthesize(c);
+                m.dac[0].store(s.dac[0].to_bits(), Ordering::Relaxed);
+                m.dac[1].store(s.dac[1].to_bits(), Ordering::Relaxed);
                 HookAction::Continue
             }),
         );
     }
     for (k, pcs) in addr::MAC.into_iter().enumerate() {
         for pc in pcs {
-            let o = lock(osc);
+            let m = Arc::clone(&mirror);
             core.add_hook(
                 pc,
                 Box::new(move |c: &mut Core| {
-                    let s = o.lock().expect("math osc");
-                    if s.ok == Some(true) {
-                        let term = s.dac[k];
-                        drop(s);
+                    if m.ok.load(Ordering::Relaxed) == 2 {
+                        let term = f64::from_bits(m.dac[k].load(Ordering::Relaxed));
                         inject(c, term);
                     }
                     HookAction::Continue

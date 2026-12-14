@@ -120,6 +120,9 @@ pub struct DspParams {
     /// Fast engine: translate the DSP program to native code (results are identical
     /// with and without; off is for diagnostics and as the translator's oracle).
     pub jit: bool,
+    /// Real-time lean JIT codegen (skips pipeline interlocks, I-cache fetch-conflict
+    /// stalls, straight-line cycle-limit checks, and DM16 stale tracking).
+    pub lean_jit: bool,
 }
 
 impl Default for DspParams {
@@ -129,6 +132,7 @@ impl Default for DspParams {
             pll_lock_clkin: 512,
             pc_sample_cycles: 4096,
             jit: true,
+            lean_jit: false,
         }
     }
 }

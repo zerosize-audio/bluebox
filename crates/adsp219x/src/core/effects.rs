@@ -82,10 +82,12 @@ impl Effects {
     /// load instruction executes").
     pub fn write(&mut self, r: EffReg, cycle: u64, latency: u32, mask: u16, value: u16) {
         let at = cycle + 1 + u64::from(latency);
-        // The newest write wins: strip these bits from older writes that would land later.
-        for p in &mut self.q[..self.len] {
-            if p.reg == r as u8 && p.at >= at {
-                p.mask &= !mask;
+        if self.len != 0 {
+            // The newest write wins: strip these bits from older writes that would land later.
+            for p in &mut self.q[..self.len] {
+                if p.reg == r as u8 && p.at >= at {
+                    p.mask &= !mask;
+                }
             }
         }
         if latency == 0 {
@@ -103,7 +105,9 @@ impl Effects {
             value,
         };
         self.len += 1;
-        self.next = self.next.min(at);
+        if at < self.next {
+            self.next = at;
+        }
     }
 
     /// Whether no write is pending.
@@ -132,13 +136,26 @@ impl Effects {
     #[inline]
     pub fn tick(&mut self, cycle: u64) {
         if cycle >= self.next {
-            while self.apply_one(cycle) {}
-            self.next = self.q[..self.len]
-                .iter()
-                .map(|p| p.at)
-                .min()
-                .unwrap_or(u64::MAX);
+            if self.len == 1 {
+                let p = self.q[0];
+                let v = &mut self.now[usize::from(p.reg)];
+                *v = (*v & !p.mask) | (p.value & p.mask);
+                self.len = 0;
+                self.next = u64::MAX;
+                return;
+            }
+            self.tick_slow(cycle);
         }
+    }
+
+    #[cold]
+    fn tick_slow(&mut self, cycle: u64) {
+        while self.apply_one(cycle) {}
+        self.next = self.q[..self.len]
+            .iter()
+            .map(|p| p.at)
+            .min()
+            .unwrap_or(u64::MAX);
     }
 
     /// Applies the earliest pending write due by `cycle`; `false` if there is none.

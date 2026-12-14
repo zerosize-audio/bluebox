@@ -67,6 +67,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Output level and output-enable of each pin of `p`.
+    #[inline]
     pub(crate) fn port_drive(&self, p: Port) -> (u8, u8) {
         let i = p.index();
         let mask = self.port_mask(p);
@@ -133,6 +134,7 @@ impl<B: Board> Pic18<B> {
         }
     }
 
+    #[inline]
     fn recompute_pins(&mut self, p: Port, t: u64) {
         let i = p.index();
         let (level, oe) = self.ports.out[i];

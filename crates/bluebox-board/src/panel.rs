@@ -376,6 +376,12 @@ impl PanelInputs {
         }
     }
 
+    /// First queued edge, if any.
+    #[must_use]
+    pub fn first_change(&self) -> Option<Time> {
+        self.edges.front().copied()
+    }
+
     /// Time of the next change after `t` (including changes already applied by
     /// [`Self::advance`] but not yet pruned).
     #[must_use]

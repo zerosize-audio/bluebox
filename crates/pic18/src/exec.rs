@@ -28,6 +28,8 @@ pub const fn is_invalid(op: u16) -> bool {
 
 impl<B: Board> Pic18<B> {
     /// Executes the instruction at PC (the CPU must be running).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn execute(&mut self) {
         let pc = self.pc;
         let op = self.fetch(pc);
@@ -55,15 +57,11 @@ impl<B: Board> Pic18<B> {
         let carry_in = u8::from(cin);
         let sum = u16::from(lhs) + u16::from(rhs) + u16::from(carry_in);
         let res = sum as u8;
-        let flags = [
-            (sum > 0xFF, STATUS_C),
-            ((lhs & 0xF) + (rhs & 0xF) + carry_in > 0xF, STATUS_DC),
-            (!(lhs ^ rhs) & (lhs ^ res) & 0x80 != 0, STATUS_OV),
-            (res == 0, STATUS_Z),
-            (res & 0x80 != 0, STATUS_N),
-        ]
-        .iter()
-        .fold(0, |acc, &(on, bit)| if on { acc | bit } else { acc });
+        let flags = u8::from(sum > 0xFF)
+            | (u8::from((lhs & 0xF) + (rhs & 0xF) + carry_in > 0xF) << 1)
+            | (u8::from(res == 0) << 2)
+            | (u8::from(!(lhs ^ rhs) & (lhs ^ res) & 0x80 != 0) << 3)
+            | ((res >> 3) & STATUS_N);
         self.set_status_bits(ALL, flags);
         res
     }
@@ -88,9 +86,20 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Resolves and reads the file operand; returns `(effective address, value)`.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn fetch_f(&mut self, op: u16) -> (u16, u8) {
-        let ea = self.ea(op as u8, op & 0x100 != 0);
+        let f = op as u8;
+        if op & 0x100 == 0 {
+            if f < 0x80 {
+                let ea = u16::from(f);
+                return (ea, self.ram[ea as usize]);
+            }
+        } else if self.bsr < 6 {
+            let ea = u16::from(self.bsr) << 8 | u16::from(f);
+            return (ea, self.ram[ea as usize]);
+        }
+        let ea = self.ea(f, op & 0x100 != 0);
         self.pcl_latch_inhibit = op & 0x200 != 0 && ea == PCL;
         let v = self.read(ea);
         self.pcl_latch_inhibit = false;
@@ -99,19 +108,31 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Resolves the file operand of a write-only instruction.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn dest_f(&mut self, op: u16) -> u16 {
-        let ea = self.ea(op as u8, op & 0x100 != 0);
+        let f = op as u8;
+        if op & 0x100 == 0 {
+            if f < 0x80 {
+                return u16::from(f);
+            }
+        } else if self.bsr < 6 {
+            return u16::from(self.bsr) << 8 | u16::from(f);
+        }
+        let ea = self.ea(f, op & 0x100 != 0);
         self.commit_fsr();
         ea
     }
 
     /// Stores an ALU result to W (d = 0) or f (d = 1). A flag-affecting result written to
     /// STATUS only updates the flags (§4.11).
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn store(&mut self, op: u16, ea: u16, v: u8, flags: u8) {
         if op & 0x200 == 0 {
             self.w = v;
+        } else if ea < 0x600 {
+            self.ram[ea as usize] = v;
         } else if !(ea == STATUS && flags != 0) {
             self.write(ea, v);
         }
@@ -130,7 +151,8 @@ impl<B: Board> Pic18<B> {
         }
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn skip_if(&mut self, cond: bool) -> u64 {
         if cond { self.skip() } else { 1 }
     }
@@ -440,14 +462,18 @@ impl<B: Board> Pic18<B> {
         }
     }
 
-    fn logic(&mut self, op: u16, f: fn(u8, u8) -> u8) -> u64 {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn logic(&mut self, op: u16, f: impl FnOnce(u8, u8) -> u8) -> u64 {
         let (ea, v) = self.fetch_f(op);
         let r = self.zn(f(v, self.w));
         self.store(op, ea, r, ZN);
         1
     }
 
-    fn bit_op(&mut self, op: u16, f: fn(u8, u8) -> u8) -> u64 {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn bit_op(&mut self, op: u16, f: impl FnOnce(u8, u8) -> u8) -> u64 {
         let mask = 1 << (op >> 9 & 7);
         // Bit operations always write f back (d is part of the bit number).
         let (ea, v) = self.fetch_f(op | 0x200);

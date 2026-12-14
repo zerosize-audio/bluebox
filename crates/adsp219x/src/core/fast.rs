@@ -285,6 +285,29 @@ impl Core {
         self.irq_candidate().is_some()
     }
 
+    fn poll_matches(&self, s: &PollSnap) -> bool {
+        self.mem_writes == s.writes
+            && self.d == s.d
+            && self.dag == s.dag
+            && self.px == s.sys[0]
+            && self.dmpg1 == s.sys[1]
+            && self.dmpg2 == s.sys[2]
+            && self.iopg == s.sys[3]
+            && self.ijpg == s.sys[4]
+            && self.astat == s.sys[5]
+            && self.mstat == s.sys[6]
+            && self.ccode == s.sys[7]
+            && self.cntr == s.sys[8]
+            && self.icntl == s.sys[9]
+            && self.imask == s.sys[10]
+            && self.irptl == s.sys[11]
+            && self.in_service == s.sys[12]
+            && self.eff.current() == s.eff
+            && self.loop_sp == s.loops.0
+            && self.loop_sp.checked_sub(1).map(|k| self.loops[k]) == s.loops.1
+            && (self.pc_sp, self.sts_sp) == s.stacks
+    }
+
     fn poll_snap(&self) -> Option<PollSnap> {
         if !self.eff.is_empty() || self.ds_left != 0 {
             return None;
@@ -605,6 +628,24 @@ impl Core {
         now: u64,
         lim: &mut u64,
     ) -> u32 {
+        if let Instr::Io { dreg, addr, write } = instr {
+            let page = self.iopg as u8;
+            tap.bus.fast_at(now);
+            if write {
+                let v = self.dreg(dreg);
+                tap.bus.io_write(page, addr, v);
+            } else {
+                let v = tap.bus.io_read(page, addr);
+                self.set_dreg(dreg, v);
+            }
+            let (bits, l) = tap.bus.fast_sync();
+            if bits != 0 {
+                self.raise_irq(bits);
+            }
+            *lim = (*lim).min(l);
+            self.fast.watch_head = NO_WATCH;
+            return 0;
+        }
         self.acc_n = 0;
         tap.cycle = now;
         let _ = self.execute(instr, pc, tap);
@@ -612,7 +653,9 @@ impl Core {
         if tap.touched {
             tap.touched = false;
             let (bits, l) = tap.bus.fast_sync();
-            self.raise_irq(bits);
+            if bits != 0 {
+                self.raise_irq(bits);
+            }
             *lim = (*lim).min(l);
             self.fast.watch_head = NO_WATCH;
         }
@@ -629,24 +672,49 @@ impl Core {
             && self.ds_left == 0
             && (pc as usize) < INTERNAL_WORDS
         {
-            let snap = if self.classify_poll(next, pc) {
-                self.poll_snap()
-            } else {
-                None
-            };
             let prev = std::mem::replace(&mut self.fast.watch_head, NO_WATCH);
-            match snap {
-                Some(new) if prev == next && self.fast.watch_snap.as_ref() == Some(&new) => {
-                    if lim != u64::MAX {
-                        self.idle_until(lim);
-                        return true;
-                    }
+            if !self.classify_poll(next, pc) || !self.eff.is_empty() {
+                return false;
+            }
+            if prev == next
+                && let Some(snap) = self.fast.watch_snap.as_ref()
+                && self.poll_matches(snap)
+            {
+                if lim != u64::MAX {
+                    self.idle_until(lim);
+                    return true;
                 }
-                Some(new) => {
-                    self.fast.watch_head = next;
-                    self.fast.watch_snap = Some(new);
-                }
-                None => {}
+                self.fast.watch_head = next;
+                return false;
+            }
+            self.fast.watch_head = next;
+            if let Some(dst) = self.fast.watch_snap.as_mut() {
+                dst.d = self.d;
+                dst.dag = self.dag;
+                dst.sys = [
+                    self.px,
+                    self.dmpg1,
+                    self.dmpg2,
+                    self.iopg,
+                    self.ijpg,
+                    self.astat,
+                    self.mstat,
+                    self.ccode,
+                    self.cntr,
+                    self.icntl,
+                    self.imask,
+                    self.irptl,
+                    self.in_service,
+                ];
+                dst.eff = self.eff.current();
+                dst.loops = (
+                    self.loop_sp,
+                    self.loop_sp.checked_sub(1).map(|k| self.loops[k]),
+                );
+                dst.stacks = (self.pc_sp, self.sts_sp);
+                dst.writes = self.mem_writes;
+            } else {
+                self.fast.watch_snap = self.poll_snap();
             }
         }
         false

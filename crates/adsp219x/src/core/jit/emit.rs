@@ -86,7 +86,303 @@ fn ready_pg(n: usize) -> usize {
 /// effective value too: compiled code runs only while the two are equal (see
 /// `Core::jit_ready`), and writes both.
 const DEFERRED: [usize; 4] = [CYCLE, INSTRUCTIONS, ASTAT, READY_MAX];
+/// Deferred slots in real-time lean mode (no per-instruction count or interlocks).
+const DEFERRED_LEAN: [usize; 2] = [CYCLE, ASTAT];
 const EFF_ASTAT: usize = offset_of!(Core, eff) + Effects::now_offset(EffReg::Astat);
+
+#[inline]
+fn no_var() -> Variable {
+    Variable::from_u32(u32::MAX - 1)
+}
+
+/// Pre-scans a region's static CFG in lean mode; for regions containing an internal loop
+/// (and no bus/hook calls), promotes the hottest `DataRegs`/`DagRegs` slots into
+/// Cranelift SSA variables so inner loops keep them in host registers.
+fn prescan_hot_slots(core: &mut Core, key: &Key, elsewhere: &dyn Fn(Key) -> bool) -> Vec<usize> {
+    let ms = key.mstat;
+    let b = bank(ms);
+    let db = dbank(ms);
+    let mut visited = std::collections::HashSet::with_capacity(MAX_NODES);
+    let mut queue = VecDeque::with_capacity(MAX_NODES);
+    let mut counts: HashMap<usize, u32> = HashMap::new();
+    let mut has_loop = false;
+    let mut has_calls = 0u32;
+
+    let mut add = |off: usize, w: u32| {
+        *counts.entry(off).or_insert(0) += w;
+    };
+    let dreg_off = |code: u8| -> usize {
+        match Em::data_field(code) {
+            Some(f) => d_off(b, f),
+            None => match code & 0xF {
+                8 | 12 | 14 => d_off(b, offset_of!(DataRegs, mr)),
+                _ => d_off(b, offset_of!(DataRegs, sr)),
+            },
+        }
+    };
+    let dag_i = |i: u8| dag_off(db, offset_of!(DagRegs, i), usize::from(i & 7));
+    let dag_m = |m: u8| dag_off(db, offset_of!(DagRegs, m), usize::from(m & 7));
+    let dag_l = |i: u8| dag_off(db, offset_of!(DagRegs, l), usize::from(i & 7));
+
+    visited.insert(key.pc);
+    queue.push_back(key.pc);
+
+    while let Some(addr) = queue.pop_front() {
+        if addr as usize >= JIT_WORDS {
+            continue;
+        }
+        if core.hooks.has(addr) {
+            has_calls += 1;
+        }
+        let instr = core.instr_at(addr as usize);
+        let words = instr.words();
+        let is_loop_end = key.loop_end.wrapping_sub(addr) < words;
+        if is_loop_end {
+            has_loop = true;
+        }
+        let tally_compute = |c: Compute, add: &mut dyn FnMut(usize, u32)| {
+            if c.is_mac() {
+                add(d_off(b, offset_of!(DataRegs, mr)), 3);
+            } else {
+                let dst = if c.z {
+                    offset_of!(DataRegs, af)
+                } else {
+                    offset_of!(DataRegs, ar)
+                };
+                add(d_off(b, dst), 3);
+            }
+            match c.x {
+                XOperand::Reg(r) => add(dreg_off(r), 1),
+                XOperand::Xop(x) => {
+                    let off = if c.is_mac() {
+                        match x & 7 {
+                            0 => d_off(b, offset_of!(DataRegs, mx0)),
+                            1 => d_off(b, offset_of!(DataRegs, mx1)),
+                            2 => d_off(b, offset_of!(DataRegs, ar)),
+                            3 | 5 => d_off(b, offset_of!(DataRegs, mr)),
+                            4 | 6 => d_off(b, offset_of!(DataRegs, sr)),
+                            _ => d_off(b, offset_of!(DataRegs, ax0)),
+                        }
+                    } else {
+                        match x & 7 {
+                            0 => d_off(b, offset_of!(DataRegs, ax0)),
+                            1 => d_off(b, offset_of!(DataRegs, ax1)),
+                            2 => d_off(b, offset_of!(DataRegs, ar)),
+                            3 | 5 => d_off(b, offset_of!(DataRegs, mr)),
+                            4 | 6 => d_off(b, offset_of!(DataRegs, sr)),
+                            _ => d_off(b, offset_of!(DataRegs, ax0)),
+                        }
+                    };
+                    add(off, 1);
+                }
+            }
+            match c.y {
+                YOperand::Reg(r) => add(dreg_off(r), 1),
+                YOperand::Yop(y) => {
+                    let off = if c.is_mac() {
+                        match y & 3 {
+                            0 => d_off(b, offset_of!(DataRegs, my0)),
+                            1 => d_off(b, offset_of!(DataRegs, my1)),
+                            _ => d_off(b, offset_of!(DataRegs, mr)),
+                        }
+                    } else {
+                        match y & 3 {
+                            0 => d_off(b, offset_of!(DataRegs, ay0)),
+                            1 => d_off(b, offset_of!(DataRegs, ay1)),
+                            _ => d_off(b, offset_of!(DataRegs, af)),
+                        }
+                    };
+                    add(off, 1);
+                }
+                YOperand::Const(_) | YOperand::Zero | YOperand::Square => {}
+            }
+        };
+        let tally_dag = |d: Dag, add: &mut dyn FnMut(usize, u32)| {
+            add(dag_i(d.i), 3);
+            add(dag_m(d.m), 2);
+            add(dag_l(d.i), 2);
+        };
+
+        match instr {
+            Instr::DualRead {
+                compute,
+                dm_dst,
+                pm_dst,
+                dm,
+                pm,
+            } => {
+                if let Some(c) = compute {
+                    tally_compute(c, &mut add);
+                }
+                add(dreg_off(dm_dst), 2);
+                add(dreg_off(pm_dst), 2);
+                tally_dag(dm, &mut add);
+                tally_dag(pm, &mut add);
+            }
+            Instr::ComputeDm {
+                compute, dreg, dag, ..
+            } => {
+                if let Some(c) = compute {
+                    tally_compute(c, &mut add);
+                }
+                add(dreg_off(dreg), 2);
+                tally_dag(dag, &mut add);
+            }
+            Instr::ComputeMove { compute, dst, src } => {
+                if let Some(c) = compute {
+                    tally_compute(c, &mut add);
+                }
+                add(dreg_off(dst), 2);
+                add(dreg_off(src), 1);
+            }
+            Instr::AluStatus(c) | Instr::CondCompute { compute: c, .. } => {
+                tally_compute(c, &mut add);
+            }
+            Instr::ShiftDm { dreg, dag, .. } => {
+                add(d_off(b, offset_of!(DataRegs, sr)), 2);
+                add(dreg_off(dreg), 2);
+                tally_dag(dag, &mut add);
+            }
+            Instr::ShiftMove { dst, src, .. } => {
+                add(d_off(b, offset_of!(DataRegs, sr)), 2);
+                add(dreg_off(dst), 2);
+                add(dreg_off(src), 1);
+            }
+            Instr::ShiftImm { .. } | Instr::CondShift { .. } => {
+                add(d_off(b, offset_of!(DataRegs, sr)), 2);
+            }
+            Instr::DirectDm { reg, .. } | Instr::LoadImm { reg, .. } => {
+                if reg.group == 0 {
+                    add(dreg_off(reg.code), 2);
+                }
+            }
+            Instr::Move { dst, src } => {
+                if dst.group == 0 {
+                    add(dreg_off(dst.code), 2);
+                }
+                if src.group == 0 {
+                    add(dreg_off(src.code), 1);
+                }
+            }
+            Instr::DmImmOffset {
+                dreg, i, update, ..
+            } => {
+                add(dreg_off(dreg), 2);
+                add(dag_i(i), if update { 3 } else { 1 });
+                if update {
+                    add(dag_l(i), 2);
+                }
+            }
+            Instr::RegMem {
+                reg, dag, update, ..
+            } => {
+                if reg.group == 0 {
+                    add(dreg_off(reg.code), 2);
+                }
+                if update {
+                    tally_dag(dag, &mut add);
+                } else {
+                    add(dag_i(dag.i), 1);
+                    add(dag_m(dag.m), 1);
+                }
+            }
+            Instr::Modify { dag }
+            | Instr::StoreDm16 { dag, .. }
+            | Instr::StorePm24 { dag, .. }
+            | Instr::DagStore { dag, .. } => {
+                tally_dag(dag, &mut add);
+            }
+            Instr::ModifyImm { i, .. } => {
+                add(dag_i(i), 3);
+                add(dag_l(i), 2);
+            }
+            Instr::Sat { sr } => {
+                let f = if sr {
+                    offset_of!(DataRegs, sr)
+                } else {
+                    offset_of!(DataRegs, mr)
+                };
+                add(d_off(b, f), 2);
+            }
+            Instr::Io { .. } | Instr::SysReg { .. } => {
+                has_calls += 1;
+            }
+            _ => {}
+        }
+
+        let mut push_next = |target: u32| {
+            if visited.contains(&target) {
+                if target <= addr {
+                    has_loop = true;
+                }
+                return;
+            }
+            if visited.len() >= MAX_NODES || target as usize >= JIT_WORDS {
+                return;
+            }
+            if elsewhere(Key {
+                pc: target,
+                mstat: ms,
+                ..*key
+            }) {
+                return;
+            }
+            visited.insert(target);
+            queue.push_back(target);
+        };
+
+        let seq = (addr + words) & 0xFF_FFFF;
+        match instr {
+            Instr::BranchRel {
+                offset,
+                cond,
+                call,
+                delayed: false,
+            } => {
+                let target = addr.wrapping_add_signed(offset) & 0xFF_FFFF;
+                push_next(target);
+                if !cond.is_always() || call {
+                    push_next(seq);
+                }
+            }
+            Instr::LongBranch {
+                addr: target,
+                cond,
+                call,
+            } => {
+                push_next(target);
+                if !cond.is_always() || call {
+                    push_next(seq);
+                }
+            }
+            Instr::Return { cond, .. } | Instr::BranchInd { cond, .. } => {
+                if !cond.is_always() {
+                    push_next(seq);
+                }
+            }
+            _ => {
+                if is_loop_end {
+                    push_next(key.loop_begin);
+                }
+                push_next(seq);
+            }
+        }
+    }
+
+    if !has_loop || has_calls > 0 {
+        return DEFERRED_LEAN.to_vec();
+    }
+    let mut ranked: Vec<(usize, u32)> = counts
+        .into_iter()
+        .filter(|&(off, c)| c >= 2 && !DEFERRED_LEAN.contains(&off))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(12);
+    let mut out = Vec::with_capacity(DEFERRED_LEAN.len() + ranked.len());
+    out.extend_from_slice(&DEFERRED_LEAN);
+    out.extend(ranked.into_iter().map(|(off, _)| off));
+    out
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotTy {
@@ -597,11 +893,17 @@ struct Em<'a, 'c> {
     ic: &'c mut IcAlloc,
     /// The "leave after it" flag of the hook run by the node being translated (I32).
     hook_force: Option<Value>,
+    /// Real-time lean codegen (skips interlocks, conflicts, DM16 stale tracking, and
+    /// straight-line cycle-limit checks).
+    lean: bool,
+    /// Slots held in Cranelift SSA variables for the lifetime of this region.
+    deferred: Vec<usize>,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
 /// convention and no parameters yet). Returns the addresses it was built from, or
 /// `None` if the entry instruction can't be compiled.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     core: &mut Core,
     func: &mut ir::Function,
@@ -610,6 +912,7 @@ pub(super) fn build(
     cfg: cranelift_codegen::isa::TargetFrontendConfig,
     elsewhere: &dyn Fn(Key) -> bool,
     ic: &mut IcAlloc,
+    lean: bool,
 ) -> Option<Built> {
     let ptr = cfg.pointer_type();
     let entry_instr = core.instr_at(key.pc as usize);
@@ -664,24 +967,33 @@ pub(super) fn build(
         p_ctx,
         i32::try_from(offset_of!(Ctx, mem)).expect("offset"),
     );
-    let stale = b.ins().load(
-        ptr,
-        fx(),
-        p_ctx,
-        i32::try_from(offset_of!(Ctx, stale)).expect("offset"),
-    );
+    let stale = if lean {
+        b.ins().iconst(ptr, 0)
+    } else {
+        b.ins().load(
+            ptr,
+            fx(),
+            p_ctx,
+            i32::try_from(offset_of!(Ctx, stale)).expect("offset"),
+        )
+    };
     let poll = b.ins().load(
         ptr,
         fx(),
         p_ctx,
         i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
     );
+    let deferred: Vec<usize> = if lean {
+        prescan_hot_slots(core, &key, elsewhere)
+    } else {
+        DEFERRED.to_vec()
+    };
     let mut vars = HashMap::new();
     let mut fields = Fields::default();
     for (off, ty) in slots() {
-        if !DEFERRED.contains(&off) {
-            // Never used as a variable: slots outside DEFERRED live in memory.
-            vars.insert(off, (Variable::from_u32(u32::MAX - 1), ty));
+        if !deferred.contains(&off) {
+            // Never used as a variable: slots outside deferred live in memory.
+            vars.insert(off, (no_var(), ty));
             continue;
         }
         let o = i32::try_from(off).expect("offset");
@@ -735,6 +1047,8 @@ pub(super) fn build(
         cur_addr: key.pc,
         ic,
         hook_force: None,
+        lean,
+        deferred,
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
@@ -797,7 +1111,7 @@ impl Em<'_, '_> {
     fn get(&mut self, off: usize) -> Value {
         let off = if off == EFF_ASTAT { ASTAT } else { off };
         let (var, ty) = self.vars[&off];
-        if DEFERRED.contains(&off) {
+        if var != no_var() {
             return self.b.use_var(var);
         }
         let o = i32::try_from(off).expect("offset");
@@ -814,12 +1128,11 @@ impl Em<'_, '_> {
     }
 
     /// Writes a slot. Most are written through to memory at once (so exits and
-    /// helpers need no write-back); the few written by nearly every instruction are
-    /// stored at the exits only.
+    /// helpers need no write-back); deferred slots are stored at exits and helper calls.
     fn set(&mut self, off: usize, v: Value) {
         let off = if off == EFF_ASTAT { ASTAT } else { off };
         let (var, ty) = self.vars[&off];
-        if DEFERRED.contains(&off) {
+        if var != no_var() {
             self.b.def_var(var, v);
             self.dirty.insert(off);
             return;
@@ -1059,18 +1372,25 @@ impl Em<'_, '_> {
             g @ (1 | 2) => {
                 let base = if g == 2 { 4 } else { 0 };
                 let n = base + usize::from(r.code & 3);
-                let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
                 match r.code {
                     0..=3 | 8..=11 => {
                         let kind = if r.code < 4 { 0 } else { 2 };
                         self.set(Self::dag_reg(ms, kind, n), v);
-                        self.set(ready_i(n), ready);
-                        self.set(READY_MAX, ready);
+                        if !self.lean {
+                            let ready =
+                                self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                            self.set(ready_i(n), ready);
+                            self.set(READY_MAX, ready);
+                        }
                     }
                     4..=7 => {
                         self.set(Self::dag_reg(ms, 1, n), v);
-                        self.set(ready_m(n), ready);
-                        self.set(READY_MAX, ready);
+                        if !self.lean {
+                            let ready =
+                                self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                            self.set(ready_m(n), ready);
+                            self.set(READY_MAX, ready);
+                        }
                     }
                     c => match (g, c) {
                         (1, 15) => self.st16(offset_of!(Core, stacka), v),
@@ -1099,9 +1419,11 @@ impl Em<'_, '_> {
                         offset_of!(Core, ijpg)
                     };
                     self.st16(f, m);
-                    let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
-                    self.set(ready_pg(usize::from(c - 8)), ready);
-                    self.set(READY_MAX, ready);
+                    if !self.lean {
+                        let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                        self.set(ready_pg(usize::from(c - 8)), ready);
+                        self.set(READY_MAX, ready);
+                    }
                 }
                 15 => {
                     let m = self.b.ins().band_imm_s(v, 0xFF);
@@ -1309,6 +1631,10 @@ impl Em<'_, '_> {
     /// The part of `store_internal` for addresses in the 16-bit blocks.
     fn store16(&mut self, a: Addr, w: Value) {
         let (p, o) = self.mem_ptr(a);
+        if self.lean {
+            self.b.ins().store(fm(), w, p, o);
+            return;
+        }
         let old = self.b.ins().load(I32, fm(), p, o);
         let ne = self.b.ins().icmp(IntCC::NotEqual, old, w);
         let wr = self.b.create_block();
@@ -1867,7 +2193,8 @@ impl Em<'_, '_> {
     /// Stores the slots kept in variables ([`DEFERRED`]) to the core (`ASTAT` to its
     /// effective value too).
     fn store_deferred(&mut self) {
-        for off in DEFERRED {
+        for i in 0..self.deferred.len() {
+            let off = self.deferred[i];
             let (var, ty) = self.vars[&off];
             let v = self.b.use_var(var);
             let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
@@ -1926,28 +2253,7 @@ impl Em<'_, '_> {
             .ins()
             .call_indirect(self.sigs.step, f, &[core, ctx, e, m]);
         let r = self.b.inst_results(call)[0];
-        for off in DEFERRED {
-            let (var, ty) = self.vars[&off];
-            let o = i32::try_from(off).expect("offset");
-            let v = match ty {
-                SlotTy::U16 => {
-                    let f = self.fco(off);
-                    self.b.ins().uload16(I32, f, self.p_core, o)
-                }
-                SlotTy::I64 => {
-                    let f = self.fco(off);
-                    self.b.ins().load(I64, f, self.p_core, o)
-                }
-            };
-            self.b.def_var(var, v);
-        }
-        let l = self.b.ins().load(
-            I64,
-            fx(),
-            self.p_ctx,
-            i32::try_from(offset_of!(Ctx, lim)).expect("offset"),
-        );
-        self.b.def_var(self.v_lim, l);
+        self.reload_deferred();
         let other = self.b.create_block();
         let leave = self.b.create_block();
         let gone = self.b.create_block();
@@ -2181,12 +2487,28 @@ impl Em<'_, '_> {
         self.b.ins().jump(go, &[gf.into(), gidx.into()]);
     }
 
-    /// The shared exit: stores the deferred slots and the PC, returns the code.
+    /// The shared exit: stores the dirty deferred slots and the PC, returns the code.
     fn emit_exit(&mut self) {
         self.b.switch_to_block(self.exit_blk);
         let pcv = self.b.block_params(self.exit_blk)[0];
         let c = self.b.block_params(self.exit_blk)[1];
-        self.store_deferred();
+        for i in 0..self.deferred.len() {
+            let off = self.deferred[i];
+            if !self.dirty.contains(&off) {
+                continue;
+            }
+            let (var, ty) = self.vars[&off];
+            let v = self.b.use_var(var);
+            let to = [off, if off == ASTAT { EFF_ASTAT } else { off }];
+            for o in &to[..if off == ASTAT { 2 } else { 1 }] {
+                let f = self.fco(*o);
+                let o = i32::try_from(*o).expect("offset");
+                match ty {
+                    SlotTy::U16 => self.b.ins().istore16(f, v, self.p_core, o),
+                    SlotTy::I64 => self.b.ins().store(f, v, self.p_core, o),
+                };
+            }
+        }
         let fl = self.fco(PC);
         self.b
             .ins()
@@ -2265,15 +2587,33 @@ impl Em<'_, '_> {
         let words = instr.words();
         let now0 = self.get(CYCLE);
         let lim = self.b.use_var(self.v_lim);
-        let stop = self.stop_block(addr, ds);
-        let body = self.b.create_block();
-        let over = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, lim);
-        self.b.ins().brif(over, stop, &[], body, &[]);
-        self.b.switch_to_block(body);
-        if interlocked(&instr) {
+        let needs_lim = !self.lean
+            || on_bus(&instr)
+            || self.core.hooks.has(addr)
+            || self.key.loop_end.wrapping_sub(addr) < words
+            || matches!(
+                instr,
+                Instr::BranchRel { .. }
+                    | Instr::BranchInd { .. }
+                    | Instr::LongBranch { .. }
+                    | Instr::Return { .. }
+            );
+        let stop = if needs_lim {
+            let stop = self.stop_block(addr, ds);
+            self.b.set_cold_block(stop);
+            let body = self.b.create_block();
+            let over = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, now0, lim);
+            self.b.ins().brif(over, stop, &[], body, &[]);
+            self.b.switch_to_block(body);
+            Some(stop)
+        } else {
+            None
+        };
+        if !self.lean && interlocked(&instr) {
+            let stop = stop.expect("exact mode always builds stop block");
             // Most of the time no register load is in flight (READY_MAX is behind):
             // one compare, the rest out of line.
             let rm = self.get(READY_MAX);
@@ -2299,13 +2639,15 @@ impl Em<'_, '_> {
             self.b.switch_to_block(go);
         }
         let now = self.get(CYCLE);
-        let n = self.get(INSTRUCTIONS);
-        let n = self.b.ins().iadd_imm_s(n, 1);
-        self.set(INSTRUCTIONS, n);
-        if words == 2 {
-            let t = self.get(TWO_CYCLE);
-            let t = self.b.ins().iadd_imm_s(t, 1);
-            self.set(TWO_CYCLE, t);
+        if !self.lean {
+            let n = self.get(INSTRUCTIONS);
+            let n = self.b.ins().iadd_imm_s(n, 1);
+            self.set(INSTRUCTIONS, n);
+            if words == 2 {
+                let t = self.get(TWO_CYCLE);
+                let t = self.b.ins().iadd_imm_s(t, 1);
+                self.set(TWO_CYCLE, t);
+            }
         }
         self.hook_force = None;
         if self.core.hooks.has(addr) {
@@ -2475,10 +2817,11 @@ impl Em<'_, '_> {
         r
     }
 
-    /// Reloads the slots kept in variables ([`DEFERRED`]) and the cycle limit from
+    /// Reloads the slots kept in variables and the cycle limit from
     /// the core and the context after a call into the interpreter.
     fn reload_deferred(&mut self) {
-        for off in DEFERRED {
+        for i in 0..self.deferred.len() {
+            let off = self.deferred[i];
             let (var, ty) = self.vars[&off];
             let o = i32::try_from(off).expect("offset");
             let f = self.fco(off);
@@ -2754,7 +3097,7 @@ impl Em<'_, '_> {
 
     /// Memory-block and fetch conflicts (`Core::conflicts`): the extra cycles (I64).
     fn conflicts(&mut self, addr: u32, acc: &[Access]) -> Option<Value> {
-        if acc.is_empty() {
+        if self.lean || acc.is_empty() {
             return None;
         }
         let mut a = addr;
@@ -3317,9 +3660,11 @@ impl Em<'_, '_> {
                 if write {
                     let v = self.dreg(ms, dreg);
                     self.set(Self::dag_reg(ms, 3, n), v);
-                    let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
-                    self.set(ready_i(n), ready);
-                    self.set(READY_MAX, ready);
+                    if !self.lean {
+                        let ready = self.b.ins().iadd_imm_s(now, super::super::INTERLOCK as i64);
+                        self.set(ready_i(n), ready);
+                        self.set(READY_MAX, ready);
+                    }
                 } else {
                     let v = if addr < 8 {
                         self.get(Self::dag_reg(ms, 3, n))

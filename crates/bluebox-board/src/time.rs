@@ -275,8 +275,21 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
-        if self.den == 1 && self.num <= u64::MAX as u128 {
-            return t.0 / (self.num as u64) + 1;
+        if self.den == 1 {
+            return match self.num {
+                48 => t.0 / 48 + 1,
+                192 => t.0 / 192 + 1,
+                n if n <= u64::MAX as u128 => t.0 / (n as u64) + 1,
+                _ => mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64,
+            };
+        }
+        if self.den == 2 && t.0 < u64::MAX / 2 {
+            let num2 = (t.0 + 1) * 2;
+            return match self.num {
+                625 => num2.div_ceil(625),
+                n if n <= u64::MAX as u128 => num2.div_ceil(n as u64),
+                _ => mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64,
+            };
         }
         // floor(n·num/den) ≥ t+1  ⟺  n ≥ ceil((t+1)·den / num)
         mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64
@@ -286,8 +299,21 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
-        if self.den == 1 && self.num <= u64::MAX as u128 {
-            return t.0.div_ceil(self.num as u64);
+        if self.den == 1 {
+            return match self.num {
+                48 => t.0.div_ceil(48),
+                192 => t.0.div_ceil(192),
+                n if n <= u64::MAX as u128 => t.0.div_ceil(n as u64),
+                _ => mul_div_ceil(t.0 as u128, self.den, self.num) as u64,
+            };
+        }
+        if self.den == 2 && t.0 <= u64::MAX / 2 {
+            let num2 = t.0 * 2;
+            return match self.num {
+                625 => num2.div_ceil(625),
+                n if n <= u64::MAX as u128 => num2.div_ceil(n as u64),
+                _ => mul_div_ceil(t.0 as u128, self.den, self.num) as u64,
+            };
         }
         mul_div_ceil(t.0 as u128, self.den, self.num) as u64
     }
