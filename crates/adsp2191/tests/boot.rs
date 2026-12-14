@@ -147,7 +147,13 @@ fn reserved_flag_is_reported_with_its_offset() {
     let at = s.len() as u32;
     header(&mut s, 8, 0, 0);
     let mut c = chip(s, false, 0b001);
-    assert_eq!(c.boot(), Err(BootError::BadFlag { flag: 8, offset: at }));
+    assert_eq!(
+        c.boot(),
+        Err(BootError::BadFlag {
+            flag: 8,
+            offset: at
+        })
+    );
 }
 
 #[test]

@@ -87,7 +87,9 @@ fn register_map_and_control_lock() {
     let reset: Vec<u16> = (0x201..=0x20A).map(|a| emi.reg_read(a)).collect();
     assert_eq!(
         reset,
-        [0x0070, 0x0DFF, 0x0DFF, 0x0DFF, 0x0DFF, 0, 0, 0, 0x4001, 0xC080]
+        [
+            0x0070, 0x0DFF, 0x0DFF, 0x0DFF, 0x0DFF, 0, 0, 0, 0x4001, 0xC080
+        ]
     );
     for a in 0x202..=0x207 {
         emi.reg_write(a, a);
@@ -219,7 +221,13 @@ fn dma_word_packing_round_trips() {
     for (bus16, want) in [
         (
             false,
-            &[(0x41, 0xEF), (0x42, 0xCD), (0x43, 0xAB), (0x80, 0x78), (0x81, 0x56)][..],
+            &[
+                (0x41, 0xEF),
+                (0x42, 0xCD),
+                (0x43, 0xAB),
+                (0x80, 0x78),
+                (0x81, 0x56),
+            ][..],
         ),
         (true, &[(0x20, 0xEF00), (0x21, 0xABCD), (0x40, 0x5678)][..]),
     ] {

@@ -55,7 +55,10 @@ fn straps_latch_into_pllctl() {
 #[test]
 fn default_straps_are_eprom_boot_in_bypass() {
     let s = Straps::default();
-    assert_eq!((s.msel, s.df, s.bypass, s.boot_mode), (1, false, true, 0b001));
+    assert_eq!(
+        (s.msel, s.df, s.bypass, s.boot_mode),
+        (1, false, true, 0b001)
+    );
     let c = Clock::new(16e6, s);
     assert_eq!(c.ratio(), 1.0);
     assert_eq!(c.cclk_hz(), 16e6);
