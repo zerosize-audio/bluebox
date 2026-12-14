@@ -273,13 +273,217 @@ nih_export_clap!(Bluebox);
 nih_export_vst3!(Bluebox);
 
 #[cfg(test)]
+// Samples pass through the queues unchanged, so they compare exactly.
+#[allow(clippy::float_cmp)]
 mod tests {
-    use super::hermite;
+    use super::*;
 
     #[test]
     fn hermite_passes_through_samples() {
         let y = [0.1, 0.4, -0.3, 0.8];
         assert!((hermite(y, 0.0) - 0.4).abs() < 1e-6);
         assert!((hermite(y, 1.0) + 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hermite_reproduces_lines_and_constants() {
+        for t in [0.0, 0.25, 0.5, 0.75, 0.99] {
+            assert!((hermite([0.3; 4], t) - 0.3).abs() < 1e-6);
+            // y = 2x − 1 sampled at x = −1, 0, 1, 2.
+            let line = hermite([-3.0, -1.0, 1.0, 3.0], t);
+            assert!((line - (2.0 * t - 1.0)).abs() < 1e-5, "{t} {line}");
+        }
+    }
+
+    #[test]
+    fn hermite_midpoint_is_unchanged() {
+        let y = [0.1, 0.4, -0.3, 0.8];
+        // c1 = −0.2, c2 = 0.1 − 1.0 − 0.6 − 0.4 = −1.9, c3 = 0.35 + 1.05 = 1.4.
+        let want = ((1.4 * 0.5 - 1.9) * 0.5 - 0.2) * 0.5 + 0.4;
+        assert!((hermite(y, 0.5) - want).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plugin_identity_is_unchanged() {
+        // Hosts identify the plugin (and find saved projects' instances) by these.
+        assert_eq!(Bluebox::NAME, "Bluebox");
+        assert_eq!(Bluebox::VENDOR, "Bluebox");
+        assert_eq!(Bluebox::VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(Bluebox::CLAP_ID, "audio.bluebox.synth");
+        assert_eq!(
+            Bluebox::CLAP_DESCRIPTION,
+            Some("Hybrid analog/digital synthesizer emulator")
+        );
+        assert_eq!(&Bluebox::VST3_CLASS_ID, b"BlueboxSynthEmu1");
+        assert_eq!(
+            Bluebox::CLAP_FEATURES,
+            [
+                ClapFeature::Instrument,
+                ClapFeature::Synthesizer,
+                ClapFeature::Stereo
+            ]
+        );
+        assert_eq!(
+            Bluebox::VST3_SUBCATEGORIES,
+            [
+                Vst3SubCategory::Instrument,
+                Vst3SubCategory::Synth,
+                Vst3SubCategory::Stereo
+            ]
+        );
+    }
+
+    #[test]
+    fn the_only_layout_is_stereo_out_with_no_input() {
+        assert_eq!(Bluebox::AUDIO_IO_LAYOUTS.len(), 1);
+        let l = &Bluebox::AUDIO_IO_LAYOUTS[0];
+        assert_eq!(l.main_input_channels, None);
+        assert_eq!(l.main_output_channels, NonZeroU32::new(2));
+        assert!(l.aux_input_ports.is_empty() && l.aux_output_ports.is_empty());
+        assert_eq!(Bluebox::MIDI_INPUT, MidiConfig::MidiCCs);
+        const { assert!(!Bluebox::SAMPLE_ACCURATE_AUTOMATION) };
+    }
+
+    #[test]
+    fn a_new_instance_has_no_engine_and_the_init_program() {
+        let b = Bluebox::default();
+        assert!(b.engine.is_none());
+        assert!((b.host_rate - CODEC_RATE).abs() < f64::EPSILON);
+        assert!((b.step - 1.0).abs() < f64::EPSILON);
+        assert_eq!(b.params.program(), table::init_program());
+        assert_eq!(b.params.param_map().len(), 192);
+    }
+
+    /// A plugin with a detached engine whose ends of the queues the test holds.
+    fn wired() -> (Bluebox, rtrb::Consumer<MidiEvent>, rtrb::Producer<[f32; 2]>) {
+        let mut b = Bluebox::default();
+        let (e, midi, audio) = Engine::detached(b.shared.clone());
+        b.engine = Some(e);
+        (b, midi, audio)
+    }
+
+    fn drain(midi: &mut rtrb::Consumer<MidiEvent>) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(ev) = midi.pop() {
+            out.push((ev.stamp, ev.data[..usize::from(ev.len)].to_vec()));
+        }
+        out
+    }
+
+    #[test]
+    fn midi_without_an_engine_is_dropped() {
+        let mut b = Bluebox::default();
+        b.queue_midi(0, &[0x90, 60, 100]);
+        b.host_clock(true, Some(120.0), Some(0.0), 512);
+        assert_eq!(b.pull(), [0.0; 2]);
+        assert_eq!(b.shared.dropouts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn midi_is_stamped_a_latency_ahead_of_the_samples_consumed() {
+        let (mut b, mut midi, _audio) = wired();
+        b.shared.consumed.store(1000, Ordering::Relaxed);
+        b.queue_midi(0, &[0x90, 60, 100]);
+        b.queue_midi(10, &[0xC0, 5]);
+        // Longer messages keep their first three bytes.
+        b.queue_midi(20, &[0xB0, 1, 2, 3, 4]);
+        // Host samples convert to codec samples.
+        b.step = 0.5;
+        b.queue_midi(11, &[0x80, 60, 0]);
+        assert_eq!(
+            drain(&mut midi),
+            [
+                (1000 + LATENCY, vec![0x90, 60, 100]),
+                (1010 + LATENCY, vec![0xC0, 5]),
+                (1020 + LATENCY, vec![0xB0, 1, 2]),
+                (1005 + LATENCY, vec![0x80, 60, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn pulling_counts_samples_and_dropouts() {
+        let (mut b, _midi, mut audio) = wired();
+        audio.push([0.25, -0.5]).unwrap();
+        audio.push([0.5, 0.75]).unwrap();
+        assert_eq!(b.pull(), [0.25, -0.5]);
+        assert_eq!(b.pull(), [0.5, 0.75]);
+        assert_eq!(b.shared.consumed.load(Ordering::Relaxed), 2);
+        assert_eq!(b.pull(), [0.0; 2]);
+        assert_eq!(b.pull(), [0.0; 2]);
+        assert_eq!(b.shared.consumed.load(Ordering::Relaxed), 2);
+        assert_eq!(b.shared.dropouts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn host_transport_becomes_start_clock_and_stop() {
+        let (mut b, mut midi, _audio) = wired();
+        // 120 BPM at 48 kHz: 1000 host samples per tick.
+        b.host_clock(true, Some(120.0), Some(0.0), 2500);
+        let ev = drain(&mut midi);
+        let bytes: Vec<u8> = ev.iter().map(|(_, d)| d[0]).collect();
+        assert_eq!(bytes, [0xFA, 0xF8, 0xF8, 0xF8]);
+        let stamps: Vec<u64> = ev.iter().map(|(s, _)| *s - LATENCY).collect();
+        assert_eq!(stamps, [0, 0, 1000, 2000]);
+        // The next block continues the count.
+        b.host_clock(true, Some(120.0), Some(2500.0 / 24_000.0), 1000);
+        let ev = drain(&mut midi);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].1, [0xF8]);
+        assert_eq!(ev[0].0 - LATENCY, 500);
+        // Stopping sends a stop and no clock.
+        b.host_clock(false, Some(120.0), Some(0.15), 1000);
+        assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFC])]);
+        // Staying stopped sends nothing.
+        b.host_clock(false, Some(120.0), Some(0.15), 1000);
+        assert!(drain(&mut midi).is_empty());
+    }
+
+    #[test]
+    fn starting_mid_song_picks_up_at_the_next_tick() {
+        let (mut b, mut midi, _audio) = wired();
+        // Beat 1.01: tick 24.24, the next is 25, 0.76 ticks (760 samples) away; the offset
+        // is truncated, and 0.76 in binary falls just short.
+        b.host_clock(true, Some(120.0), Some(1.01), 1000);
+        let ev = drain(&mut midi);
+        let got: Vec<(u64, u8)> = ev.iter().map(|(s, d)| (*s - LATENCY, d[0])).collect();
+        assert_eq!(got, [(0, 0xFA), (759, 0xF8)]);
+        assert!((b.next_tick - 26.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_transport_jump_restarts_the_clock_there() {
+        let (mut b, mut midi, _audio) = wired();
+        b.host_clock(true, Some(120.0), Some(0.0), 100);
+        let _ = drain(&mut midi);
+        // Jump to beat 10 (tick 240): no burst of the skipped ticks.
+        b.host_clock(true, Some(120.0), Some(10.0), 1500);
+        let ev = drain(&mut midi);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!((b.next_tick - 242.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_clock_without_tempo_or_position() {
+        let (mut b, mut midi, _audio) = wired();
+        b.host_clock(true, None, Some(0.0), 5000);
+        assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFA])]);
+        b.host_clock(true, Some(120.0), None, 5000);
+        b.host_clock(true, Some(0.0), Some(0.0), 5000);
+        b.host_clock(true, Some(-5.0), Some(0.0), 5000);
+        assert!(drain(&mut midi).is_empty());
+        assert!(b.was_playing);
+    }
+
+    #[test]
+    fn reset_clears_the_interpolator() {
+        let mut b = Bluebox {
+            phase: 0.7,
+            hist: [[1.0; 2]; 4],
+            ..Bluebox::default()
+        };
+        b.reset();
+        assert!(b.phase.abs() < f64::EPSILON);
+        assert_eq!(b.hist, [[0.0; 2]; 4]);
     }
 }

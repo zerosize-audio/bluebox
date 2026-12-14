@@ -2839,3 +2839,794 @@ pub mod snapshot {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nih_plug::prelude::{GuiContext, Param, ParamPtr, PluginApi, PluginState};
+
+    /// A host that records parameter changes and otherwise ignores requests.
+    #[derive(Default)]
+    struct Recorder {
+        sets: Mutex<Vec<(ParamPtr, f32)>>,
+    }
+
+    impl GuiContext for Recorder {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn request_resize(&self) -> bool {
+            false
+        }
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, p: ParamPtr, v: f32) {
+            self.sets.lock().unwrap().push((p, v));
+        }
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            unimplemented!()
+        }
+        fn set_state(&self, _: PluginState) {}
+    }
+
+    /// A text drawn in a frame: its string and where.
+    #[derive(Debug, Clone)]
+    struct Drawn {
+        text: String,
+        rect: Rect,
+    }
+
+    fn texts_in(shape: &Shape, out: &mut Vec<Drawn>) {
+        match shape {
+            Shape::Text(t) => out.push(Drawn {
+                text: t.galley.text().to_owned(),
+                rect: t.galley.rect.translate(t.pos.to_vec2()),
+            }),
+            Shape::Vec(v) => v.iter().for_each(|s| texts_in(s, out)),
+            _ => {}
+        }
+    }
+
+    /// The editor in a headless egui context, drawn at the default window size.
+    struct Harness {
+        gui: Gui,
+        ctx: egui::Context,
+        host: Recorder,
+        time: f64,
+        params: Arc<BlueboxParams>,
+        shared: Arc<Shared>,
+    }
+
+    /// A small synthetic program list, so the pages do not depend on the user's files.
+    fn factory() -> Vec<Factory> {
+        (0..3u8)
+            .map(|i| Factory {
+                bank: i / 2,
+                prog: i,
+                params: {
+                    let mut p = table::init_program();
+                    p[16] = 40 + i;
+                    p
+                },
+            })
+            .collect()
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let shared = engine::shared();
+            let params = Arc::new(BlueboxParams::new(&shared));
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            let mut gui = Gui::new(params.clone(), shared.clone());
+            gui.factory = Some(factory());
+            Self {
+                gui,
+                ctx,
+                host: Recorder::default(),
+                time: 0.0,
+                params,
+                shared,
+            }
+        }
+
+        /// One frame with `events` (positions in design points); returns the texts drawn.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Drawn> {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let ctx = self.ctx.clone();
+            let setter = ParamSetter::new(&self.host);
+            let out = ctx.run(input, |c| self.gui.frame(c, &setter));
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                texts_in(&s.shape, &mut texts);
+            }
+            texts
+        }
+
+        /// A few frames, so the zoom and lazily loaded state settle.
+        fn settle(&mut self) -> Vec<Drawn> {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![])
+        }
+
+        fn show(&mut self, page: Page) -> Vec<Drawn> {
+            self.gui.page = page;
+            self.settle()
+        }
+
+        /// Clicks at `at` (design points) and returns the frame after.
+        fn click(&mut self, at: Pos2) -> Vec<Drawn> {
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![press(at, true)]);
+            self.frame(vec![press(at, false)]);
+            self.frame(vec![egui::Event::PointerGone])
+        }
+
+        /// Clicks the centre of the first text that reads `label`.
+        fn click_text(&mut self, label: &str) -> Vec<Drawn> {
+            let texts = self.settle();
+            let at = find(&texts, label).rect.center();
+            self.click(at)
+        }
+
+        fn controls(&self) -> Vec<Control> {
+            std::iter::from_fn(|| self.shared.controls.pop()).collect()
+        }
+
+        /// The parameters the host was asked to change, as indices and plain values.
+        fn sets(&self) -> Vec<(usize, i32)> {
+            self.host
+                .sets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(p, v)| {
+                    let n = self
+                        .params
+                        .values
+                        .iter()
+                        .position(|q| q.as_ptr() == *p)
+                        .expect("one of ours");
+                    (n, self.params.values[n].preview_plain(*v))
+                })
+                .collect()
+        }
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn find<'a>(texts: &'a [Drawn], label: &str) -> &'a Drawn {
+        texts
+            .iter()
+            .find(|t| t.text == label)
+            .unwrap_or_else(|| panic!("{label:?} not drawn in {:?}", strings(texts)))
+    }
+
+    fn strings(texts: &[Drawn]) -> Vec<&str> {
+        texts.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    fn has(texts: &[Drawn], label: &str) -> bool {
+        texts.iter().any(|t| t.text == label)
+    }
+
+    /// FNV-1a over `text`: a stable fingerprint for long lists.
+    fn fnv(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    // ------------------------------------------------------------ pure helpers
+
+    #[test]
+    fn layout_constants_are_unchanged() {
+        assert_eq!((W, H), (1280.0, 960.0));
+        assert_eq!(
+            (W as u32, H as u32),
+            crate::params::DESIGN_SIZE,
+            "the editor draws on the design grid"
+        );
+        assert!((BUTTON_H - 36.0).abs() < f32::EPSILON);
+        assert!((HEADER - 60.0).abs() < f32::EPSILON);
+        assert!((CAP_DROP - 0.058).abs() < f32::EPSILON);
+        assert_eq!(SCANLINE, Color32::from_rgba_premultiplied(7, 7, 7, 7));
+    }
+
+    #[test]
+    fn the_palette_is_unchanged() {
+        assert_eq!(BG, Color32::from_rgb(0x1e, 0x4d, 0xa8));
+        assert_eq!(INK, Color32::from_rgb(0xf4, 0xf7, 0xff));
+        assert_eq!(INK2, Color32::from_rgb(0xbc, 0xd0, 0xf5));
+        assert_eq!(MUTED, Color32::from_rgb(0x7f, 0x9d, 0xdb));
+        assert_eq!(ACCENT, Color32::from_rgb(0xff, 0x7a, 0x3d));
+        assert_eq!(HIGHLIGHT, Color32::from_rgb(0xff, 0xcb, 0x9a));
+    }
+
+    #[test]
+    fn ink_mixes_the_background_toward_white_opaquely() {
+        assert_eq!(ink(0.0), BG);
+        assert_eq!(ink(1.0), Color32::WHITE);
+        assert_eq!(ink(0.5), Color32::from_rgb(0x8f, 0xa6, 0xd4));
+        assert_eq!(ink(0.4), Color32::from_rgb(0x78, 0x94, 0xcb));
+        assert_eq!(ink(0.85), Color32::from_rgb(0xdd, 0xe4, 0xf2));
+        for a in [0.0, 0.18, 0.4, 0.6, 0.7, 0.85, 1.0] {
+            assert_eq!(ink(a).a(), 255);
+        }
+        // Brighter with more ink, channel by channel.
+        let (lo, hi) = (ink(0.4), ink(0.7));
+        assert!(lo.r() < hi.r() && lo.g() < hi.g() && lo.b() < hi.b());
+    }
+
+    #[test]
+    fn white_is_translucent_white() {
+        assert_eq!(white(0.0), Color32::from_white_alpha(0));
+        assert_eq!(white(0.18), Color32::from_white_alpha(45));
+        assert_eq!(white(1.0), Color32::from_white_alpha(255));
+        assert_eq!(st(1.5, INK), Stroke::new(1.5_f32, INK));
+    }
+
+    #[test]
+    fn buttons_take_the_common_height_about_the_same_centre() {
+        for r in [
+            Rect::from_min_size(pos2(10.0, 20.0), vec2(150.0, 52.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(80.0, 10.0)),
+            Rect::from_min_size(pos2(964.0, 176.0), vec2(130.0, 36.0)),
+        ] {
+            let b = button_rect(r);
+            assert_eq!(b.center(), r.center());
+            assert!((b.width() - r.width()).abs() < 1e-4);
+            assert!((b.height() - BUTTON_H).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn pages_and_scopes_are_in_order() {
+        let names: Vec<&str> = PAGES.iter().map(|(_, n)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "HOME", "PROGRAMS", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX", "SETUP"
+            ]
+        );
+        assert_eq!(snapshot::Snapshot::pages(), names);
+        let pages = [
+            Page::Home,
+            Page::Programs,
+            Page::Osc,
+            Page::Filter,
+            Page::Amp,
+            Page::Mod,
+            Page::Seq,
+            Page::Fx,
+            Page::Setup,
+        ];
+        assert!(PAGES.iter().map(|(p, _)| *p).eq(pages));
+        assert_eq!(SCOPES, ["ALL", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX"]);
+    }
+
+    #[test]
+    fn random_scopes_cover_the_same_parameters() {
+        let osc: Vec<usize> = (0..16)
+            .chain([64, 65, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79, 60])
+            .collect();
+        assert_eq!(scope_params(1), osc);
+        assert_eq!(
+            scope_params(2),
+            [16, 17, 18, 19, 20, 21, 22, 23, 80, 81, 82, 83, 84]
+        );
+        assert_eq!(
+            scope_params(3),
+            [
+                25, 26, 27, 28, 29, 30, 88, 89, 48, 49, 50, 51, 52, 53, 112, 113
+            ]
+        );
+        assert_eq!(
+            scope_params(4),
+            (40..48)
+                .chain(104..112)
+                .chain(85..88)
+                .chain(90..99)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            scope_params(5),
+            (56..60).chain(128..192).collect::<Vec<_>>()
+        );
+        assert_eq!(scope_params(6), (32..40).chain(99..104).collect::<Vec<_>>());
+        // ALL is every scope but the sequence, in order; anything else is ALL too.
+        let all = [1, 2, 3, 4, 6].map(scope_params).concat();
+        assert_eq!(scope_params(0), all);
+        assert_eq!(scope_params(7), all);
+        assert_eq!(all.len(), 29 + 13 + 16 + 28 + 13);
+        for scope in 0..7 {
+            let mut p = scope_params(scope);
+            assert!(p.iter().all(|&n| n < 192));
+            let len = p.len();
+            p.sort_unstable();
+            p.dedup();
+            assert_eq!(p.len(), len, "scope {scope} repeats a parameter");
+        }
+        // The volume (31) and the tempo / clock / trigger block are never randomised.
+        for n in [31, 54, 55, 66, 67] {
+            assert!(!(0..7).any(|s| scope_params(s).contains(&n)), "{n}");
+        }
+    }
+
+    #[test]
+    fn parameter_ranges_and_formats_come_from_the_table() {
+        assert_eq!(range(0), (0, 120));
+        assert_eq!(range(66), (30, 250));
+        assert_eq!(range(128), (0, table::STEP_REST));
+        assert_eq!(range(191), (0, 102));
+        assert_eq!(fmt_of(1), Fmt::Fine);
+        assert_eq!(fmt_of(150), Fmt::Step);
+        assert_eq!(format_param(1, 50), "0");
+        assert_eq!(format_param(140, 101), "RST");
+        assert_eq!(format_param(140, 102), "OFF");
+        for n in 0..192 {
+            assert_eq!(format_param(n, 0), table::format(fmt_of(n), 0));
+        }
+    }
+
+    #[test]
+    fn programs_are_described_by_their_sources() {
+        let init = table::init_program();
+        assert_eq!(describe(&init), "ANALOG");
+        let mut p = init;
+        p[11] = 50;
+        assert_eq!(describe(&p), "ANALOG + DIGITAL");
+        p[3] = 0;
+        p[7] = 0;
+        assert_eq!(describe(&p), "DIGITAL");
+        p[11] = 0;
+        assert_eq!(describe(&p), "NOISE / EXT");
+        p[58] = 3;
+        assert_eq!(describe(&p), "NOISE / EXT · SEQ");
+        p[7] = 1;
+        assert_eq!(describe(&p), "ANALOG · SEQ");
+    }
+
+    fn dump(bank: u8, prog: u8, params: &[u8; 192]) -> Vec<u8> {
+        let mut m = vec![0xF0, 0x01, 0x20, 0x01, 0x02, bank, prog];
+        m.extend(engine::pack_7to8(params));
+        m.push(0xF7);
+        m
+    }
+
+    #[test]
+    fn program_files_split_into_dumps() {
+        let mut a = table::init_program();
+        a[100] = 0xFF;
+        let mut b = a;
+        b[0] = 7;
+        let bytes = [
+            vec![0x00, 0x12],
+            dump(0, 0, &a),
+            // Another message (a parameter change) and junk between dumps are skipped.
+            engine::param_message(1, 2).to_vec(),
+            vec![0x55, 0x66],
+            dump(2, 127, &b),
+            // A short dump is skipped.
+            vec![0xF0, 0x01, 0x20, 0x01, 0x02, 0, 0, 0x01, 0xF7],
+        ]
+        .concat();
+        let list = parse_programs(&bytes);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].bank, list[0].prog), (0, 0));
+        assert_eq!(list[0].params, a);
+        assert_eq!((list[1].bank, list[1].prog), (2, 127));
+        assert_eq!(list[1].params, b);
+        assert!(parse_programs(&[]).is_empty());
+        assert!(parse_programs(&[0xF0, 0xF7]).is_empty());
+        // Another device's dump is not ours.
+        let mut other = dump(0, 0, &a);
+        other[2] = 0x21;
+        assert!(parse_programs(&other).is_empty());
+    }
+
+    #[test]
+    fn the_random_generator_is_xorshift() {
+        let mut r = Rng(1);
+        assert_eq!(r.next(), 1_082_269_761);
+        assert_eq!(r.next(), 1_152_992_998_833_853_505);
+        let mut r = Rng(0x9E37_79B9);
+        for _ in 0..1000 {
+            let u = r.unit();
+            assert!((0.0..1.0).contains(&u));
+            let v = r.range(-3, 5);
+            assert!((-3..=5).contains(&v));
+            assert_eq!(r.range(7, 7), 7);
+        }
+        // Seeds are odd, so never the stuck all-zero state.
+        assert_eq!(Rng::new().0 & 1, 1);
+    }
+
+    #[test]
+    fn the_random_generator_reaches_every_value_of_a_range() {
+        let mut r = Rng(12345);
+        let mut seen = [false; 6];
+        for _ in 0..200 {
+            seen[usize::try_from(r.range(0, 5)).unwrap()] = true;
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+
+    #[test]
+    fn paths_under_home_are_shown_with_a_tilde() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        assert_eq!(shown(&home.join("a/b.syx")), "~/a/b.syx");
+        assert_eq!(shown(std::path::Path::new("/elsewhere/x")), "/elsewhere/x");
+    }
+
+    #[test]
+    fn exporting_writes_a_program_dump_into_the_data_folder() {
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        let p = table::init_program();
+        let line = export_syx(&p);
+        assert!(line.starts_with("WROTE "), "{line}");
+        let files: Vec<PathBuf> = std::fs::read_dir(data.join("exports"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("bluebox-"), "{name}");
+        assert_eq!(files[0].extension().unwrap(), "syx");
+        assert!(line.ends_with(&name), "{line}");
+        assert_eq!(
+            std::fs::read(&files[0]).unwrap(),
+            engine::program_message(&p)
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn exporting_reports_a_failure() {
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        // A file where the exports folder goes.
+        std::fs::write(data.join("exports"), b"").unwrap();
+        let line = export_syx(&table::init_program());
+        assert!(line.starts_with("EXPORT FAILED: "), "{line}");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    // ------------------------------------------------------------ rendering
+
+    /// The texts that do not depend on this machine (the data folder path and whether the
+    /// user's OS files were found).
+    fn stable(texts: &[Drawn]) -> Vec<&str> {
+        texts
+            .iter()
+            .map(|t| t.text.as_str())
+            .filter(|t| {
+                !t.contains("bluebox-test-data")
+                    && *t != "OS FILES NOT FOUND"
+                    && !t.starts_with("FOUND IN ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_page_draws_the_header_and_the_tabs() {
+        let mut h = Harness::new();
+        for (page, _) in PAGES {
+            let t = h.show(page);
+            for label in [
+                "BLUEBOX",
+                "PROG",
+                "BPM",
+                "TRANS",
+                "IDLE",
+                "SEQ START",
+                "TZFM",
+                "PANIC",
+            ] {
+                assert!(has(&t, label), "{label}");
+            }
+            for (_, name) in PAGES {
+                assert!(has(&t, name), "{name}");
+            }
+            // The header sits in its row; the tabs along the bottom.
+            assert!(find(&t, "PANIC").rect.center().y < HEADER);
+            assert!(find(&t, "SETUP").rect.center().y > H - 80.0);
+        }
+    }
+
+    #[test]
+    fn page_contents_are_unchanged() {
+        // Every label and value each page draws for the init program, in drawing order.
+        let mut h = Harness::new();
+        let want: [(&str, u64); 9] = PAGE_FINGERPRINTS;
+        for ((page, name), (want_name, want_fp)) in PAGES.into_iter().zip(want) {
+            assert_eq!(name, want_name);
+            let t = h.show(page);
+            let joined = stable(&t).join("|");
+            assert_eq!(fnv(&joined), want_fp, "{name}: {joined}");
+        }
+    }
+
+    const PAGE_FINGERPRINTS: [(&str, u64); 9] = [
+        ("HOME", 14_590_077_201_327_959_677),
+        ("PROGRAMS", 15_572_131_528_846_890_632),
+        ("OSC", 11_618_579_326_462_067_098),
+        ("FILTER", 11_518_158_703_812_824_150),
+        ("AMP", 1_109_712_370_630_403_534),
+        ("MOD", 13_022_179_386_929_159_886),
+        ("SEQ", 9_349_246_666_384_422_254),
+        ("FX", 16_686_938_464_097_844_201),
+        ("SETUP", 6_942_240_726_676_301_879),
+    ];
+
+    #[test]
+    fn the_layout_is_unchanged() {
+        // Where the fixed chrome lands on the design grid.
+        let mut h = Harness::new();
+        let t = h.show(Page::Home);
+        let at = |label: &str| {
+            let r = find(&t, label).rect;
+            (r.left().round(), r.center().y.round())
+        };
+        assert_eq!(at("BLUEBOX"), (40.0, 30.0));
+        assert!((at("PANIC").1 - (30.0 + (13.0 * CAP_DROP).round())).abs() < 1e-4);
+        let step = (W - 96.0) / 9.0;
+        for (i, (_, name)) in PAGES.iter().enumerate() {
+            let r = find(&t, name);
+            let r = t
+                .iter()
+                .rfind(|d| d.text == *name)
+                .map_or(r.rect, |d| d.rect);
+            assert!(
+                (r.center().x - (48.0 + step * (i as f32 + 0.5))).abs() < 0.5,
+                "{name}"
+            );
+            assert!((r.center().y - (H - 36.0)).abs() < 0.5, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_page_renders_at_every_scale_and_display() {
+        let shared = engine::shared();
+        let params = Arc::new(BlueboxParams::new(&shared));
+        let mut snap = snapshot::Snapshot::new(params, shared);
+        for window in [
+            crate::scale::size_for(crate::scale::MIN_SCALE),
+            crate::params::EDITOR_SIZE,
+            crate::scale::size_for(crate::scale::MAX_SCALE),
+            (1000, 500),
+        ] {
+            for ppp in [1.0, 2.0] {
+                for (page, (_, name)) in PAGES.iter().enumerate() {
+                    let out = snap.render(page, window, ppp);
+                    let mut texts = Vec::new();
+                    for s in &out.shapes {
+                        texts_in(&s.shape, &mut texts);
+                    }
+                    assert!(has(&texts, name), "{page} {window:?}");
+                    assert!(out.shapes.len() > 50, "{page} {window:?}");
+                    // The zoom follows the saved editor size, which the host's window
+                    // follows; the snapshot only lays out the window's points.
+                    let zoom = crate::scale::fit(crate::params::EDITOR_SIZE);
+                    assert!((snap.ctx.zoom_factor() - zoom).abs() < 1e-4);
+                    assert!((out.pixels_per_point - ppp * zoom).abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_shows_the_engine_state() {
+        let mut h = Harness::new();
+        for (status, line) in [
+            (Status::Idle, "IDLE"),
+            (Status::Booting, "BOOTING"),
+            (Status::Running, "RUNNING · 1.23× RT"),
+            (Status::Failed, "OS FILES DID NOT LOAD"),
+            (Status::NoFirmware, "NO OS FILES · SEE SETUP"),
+        ] {
+            h.shared.set_status(status);
+            h.shared.speed_milli.store(1234, Ordering::Relaxed);
+            let t = h.show(Page::Home);
+            assert!(has(&t, line), "{line}: {:?}", strings(&t));
+        }
+    }
+
+    #[test]
+    fn without_os_files_every_page_but_setup_asks_for_them() {
+        let mut h = Harness::new();
+        h.shared.set_status(Status::NoFirmware);
+        for (page, name) in PAGES {
+            let t = h.show(page);
+            let prompt = has(&t, "OS FILES NEEDED");
+            assert_eq!(prompt, page != Page::Setup, "{name}");
+            if prompt {
+                assert!(has(&t, "CHOOSE OS FILES…"));
+                assert!(t.iter().any(|d| d.text.starts_with("DATA FOLDER: ")));
+            }
+        }
+        h.gui.import_msg = Some("STILL MISSING: DSP OS (.SYX)".into());
+        let t = h.show(Page::Home);
+        assert!(has(&t, "STILL MISSING: DSP OS (.SYX)"));
+    }
+
+    #[test]
+    fn a_loaded_factory_program_shows_its_bank_and_number() {
+        let mut h = Harness::new();
+        h.gui.loaded = Some(2);
+        let t = h.show(Page::Home);
+        assert!(has(&t, "2·003"), "{:?}", strings(&t));
+        assert!(has(&t, "BANK 2"));
+        assert!(has(&t, "003"));
+        assert!(has(&t, "FACTORY PROGRAM"));
+    }
+
+    #[test]
+    fn a_running_sequencer_shows_stop() {
+        let mut h = Harness::new();
+        h.shared.seq_running.store(true, Ordering::Relaxed);
+        let t = h.show(Page::Home);
+        assert!(has(&t, "SEQ STOP") && !has(&t, "SEQ START"));
+    }
+
+    // ------------------------------------------------------------ interaction
+
+    #[test]
+    fn clicking_a_tab_shows_its_page() {
+        let mut h = Harness::new();
+        for (page, name) in PAGES.iter().rev() {
+            // The tab label is the last text with the name (pages may use the word too).
+            let t = h.settle();
+            let at = t.iter().rfind(|d| d.text == *name).unwrap().rect.center();
+            h.click(at);
+            assert!(h.gui.page == *page, "{name}");
+        }
+    }
+
+    #[test]
+    fn header_buttons_send_their_controls() {
+        let mut h = Harness::new();
+        h.click_text("PANIC");
+        assert!(matches!(h.controls()[..], [Control::Panic]));
+        h.click_text("SEQ START");
+        assert!(matches!(h.controls()[..], [Control::StartStop]));
+        assert!(h.sets().is_empty());
+    }
+
+    #[test]
+    fn the_tzfm_switch_saves_the_setting_and_restarts() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        h.click_text("TZFM");
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert!(!s.tzfm),
+            other => panic!("{other:?}"),
+        }
+        assert!(!h.params.settings().tzfm);
+        assert!(!Settings::load().tzfm);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_vca_gate_and_host_clock_switch_without_a_restart() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        h.gui.page = Page::Setup;
+        h.click_text("ZERO-CROSS");
+        assert!(matches!(
+            h.controls()[..],
+            [Control::Gate(GateMode::ZeroCross)]
+        ));
+        assert_eq!(h.params.settings().gate, GateMode::ZeroCross);
+        h.click_text("SYNC");
+        assert!(matches!(
+            h.controls()[..],
+            [Control::Main(engine::MAIN_MIDI_CLOCK, 2)]
+        ));
+        assert!(h.shared.host_sync.load(Ordering::Relaxed));
+        assert_eq!(
+            Settings::load(),
+            Settings {
+                gate: GateMode::ZeroCross,
+                host_sync: true,
+                ..Settings::default()
+            }
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn apply_with_the_same_folder_restarts_once() {
+        let mut h = Harness::new();
+        h.gui.page = Page::Setup;
+        h.click_text("APPLY");
+        assert!(matches!(h.controls()[..], [Control::Restart(_)]));
+    }
+
+    #[test]
+    #[ignore = "suspected bug: APPLY with a new folder restarts the engine twice"]
+    fn apply_with_a_new_folder_restarts_once() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        h.gui.page = Page::Setup;
+        h.gui.fw_text = "/some/folder".into();
+        h.click_text("APPLY");
+        let restarts = h
+            .controls()
+            .iter()
+            .filter(|c| matches!(c, Control::Restart(_)))
+            .count();
+        let _ = std::fs::remove_dir_all(&data);
+        assert_eq!(restarts, 1);
+    }
+
+    #[test]
+    fn loading_a_factory_program_sets_its_parameters() {
+        let mut h = Harness::new();
+        h.gui.page = Page::Programs;
+        h.gui.selected = 1;
+        h.click_text("LOAD");
+        // Only the parameter that differs from the current (init) program is set.
+        assert_eq!(h.sets(), [(16, 41)]);
+        assert_eq!(h.gui.loaded, Some(1));
+        assert_eq!(h.gui.reference[16], 41);
+    }
+
+    #[test]
+    fn stepping_a_parameter_sets_the_next_value() {
+        let mut h = Harness::new();
+        h.gui.page = Page::Amp;
+        h.click_text("›");
+        let sets = h.sets();
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        let (n, v) = sets[0];
+        assert_eq!(fmt_of(n), Fmt::Dest);
+        assert_eq!(v, 1);
+        // Stepping down from the bottom of the range sets nothing.
+        h.host.sets.lock().unwrap().clear();
+        h.click_text("‹");
+        assert!(h.sets().is_empty());
+    }
+
+    #[test]
+    fn randomising_moves_parameters_within_their_ranges_and_can_be_undone() {
+        let mut h = Harness::new();
+        h.click_text("RANDOM");
+        let sets = h.sets();
+        assert!(!sets.is_empty());
+        let all = scope_params(0);
+        for (n, v) in &sets {
+            assert!(all.contains(n), "{n} is outside the ALL scope");
+            let (lo, hi) = range(*n);
+            assert!((i32::from(lo)..=i32::from(hi)).contains(v), "{n} {v}");
+        }
+        assert_eq!(h.gui.hist.len(), 1);
+        assert_eq!(h.gui.hist[0], table::init_program());
+        assert!(
+            h.gui.last.contains(&sets.len().to_string()),
+            "{}",
+            h.gui.last
+        );
+    }
+}

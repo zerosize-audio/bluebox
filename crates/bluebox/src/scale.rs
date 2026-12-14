@@ -132,4 +132,159 @@ mod tests {
         let z = fit((1600, 600));
         assert!(DESIGN_SIZE.1 as f32 * z <= 600.5 && DESIGN_SIZE.0 as f32 * z <= 1600.5);
     }
+
+    #[test]
+    fn scale_limits_are_unchanged() {
+        assert!((MIN_SCALE - 0.5).abs() < f32::EPSILON);
+        assert!((MAX_SCALE - 1.6).abs() < f32::EPSILON);
+        assert!((DEFAULT_SCALE - 0.625).abs() < f32::EPSILON);
+        assert!((GRIP - 22.0).abs() < f32::EPSILON);
+        assert_eq!(size_for(MIN_SCALE), (640, 480));
+        assert_eq!(size_for(1.0), (1280, 960));
+        assert_eq!(size_for(MAX_SCALE), (2048, 1536));
+    }
+
+    #[test]
+    fn sizes_are_clamped_to_the_scale_limits() {
+        assert_eq!(size_for(0.0), size_for(MIN_SCALE));
+        assert_eq!(size_for(-3.0), size_for(MIN_SCALE));
+        assert_eq!(size_for(10.0), size_for(MAX_SCALE));
+        // Rounded to whole points.
+        assert_eq!(size_for(0.7), (896, 672));
+        assert_eq!(size_for(0.6667), (853, 640));
+    }
+
+    #[test]
+    fn sizes_grow_with_the_scale_and_keep_the_shape() {
+        let mut last = (0, 0);
+        for i in 0..=110 {
+            let s = MIN_SCALE + i as f32 * 0.01;
+            let size = size_for(s);
+            assert!(size.0 >= last.0 && size.1 >= last.1);
+            let ratio = size.0 as f32 / size.1 as f32;
+            assert!((ratio - 4.0 / 3.0).abs() < 0.003, "{s} {size:?}");
+            last = size;
+        }
+    }
+
+    #[test]
+    fn the_zoom_fits_the_narrower_side_and_never_vanishes() {
+        assert!((fit((1280, 960)) - 1.0).abs() < 1e-6);
+        assert!((fit((2560, 960)) - 1.0).abs() < 1e-6);
+        assert!((fit((1280, 1920)) - 1.0).abs() < 1e-6);
+        assert!((fit((640, 960)) - 0.5).abs() < 1e-6);
+        assert!((fit((0, 0)) - 0.1).abs() < 1e-6);
+        assert!((fit((10, 10)) - 0.1).abs() < 1e-6);
+    }
+
+    fn input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 960.0))),
+            time: Some(time),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+
+    #[test]
+    fn the_zoom_follows_the_window_the_host_gave() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        assert!(!ctx.options(|o| o.zoom_with_keyboard));
+        let state = EguiState::from_size(800, 600);
+        let _ = ctx.run(input(0.0, vec![]), |c| apply_zoom(c, &state));
+        assert!((ctx.zoom_factor() - 0.625).abs() < 1e-6);
+        let state = EguiState::from_size(2048, 1536);
+        let _ = ctx.run(input(0.1, vec![]), |c| apply_zoom(c, &state));
+        assert!((ctx.zoom_factor() - 1.6).abs() < 1e-6);
+        // An unchanged size changes nothing.
+        let _ = ctx.run(input(0.2, vec![]), |c| apply_zoom(c, &state));
+        assert!((ctx.zoom_factor() - 1.6).abs() < 1e-6);
+    }
+
+    /// The size the grip asked the host for, read from the state's debug form (the
+    /// request has no getter).
+    fn requested(state: &EguiState) -> String {
+        let s = format!("{state:?}");
+        let at = s.find("requested_size").expect("field");
+        s[at..].split('}').next().unwrap_or_default().to_owned()
+    }
+
+    fn run_grip(
+        ctx: &egui::Context,
+        state: &EguiState,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(input(time, events), |c| {
+            egui::CentralPanel::default().show(c, |ui| grip(ui, state));
+        })
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_grip_draws_three_lines_in_the_corner() {
+        let ctx = egui::Context::default();
+        let state = EguiState::from_size(1280, 960);
+        let out = run_grip(&ctx, &state, 0.0, vec![]);
+        let lines: Vec<[Pos2; 2]> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => Some(*points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [4.0_f32, 8.0, 12.0]
+                .map(|d| [Pos2::new(1266.0 - d, 946.0), Pos2::new(1266.0, 946.0 - d)])
+        );
+        assert!(requested(&state).contains("None"), "{}", requested(&state));
+    }
+
+    #[test]
+    fn double_clicking_the_grip_asks_for_the_default_size() {
+        let ctx = egui::Context::default();
+        let state = EguiState::from_size(1280, 960);
+        let at = Pos2::new(1270.0, 950.0);
+        let _ = run_grip(&ctx, &state, 0.0, vec![egui::Event::PointerMoved(at)]);
+        let _ = run_grip(&ctx, &state, 0.01, vec![press(at, true), press(at, false)]);
+        let _ = run_grip(&ctx, &state, 0.02, vec![press(at, true), press(at, false)]);
+        let _ = run_grip(&ctx, &state, 0.03, vec![]);
+        assert!(
+            requested(&state).contains("Some((800, 600))"),
+            "{}",
+            requested(&state)
+        );
+    }
+
+    #[test]
+    fn dragging_the_grip_asks_for_the_size_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let state = EguiState::from_size(1280, 960);
+        let from = Pos2::new(1270.0, 950.0);
+        let _ = run_grip(&ctx, &state, 0.0, vec![egui::Event::PointerMoved(from)]);
+        let _ = run_grip(&ctx, &state, 0.1, vec![press(from, true)]);
+        let mut t = 0.2;
+        // To 0.75 of the design in both directions.
+        for p in [Pos2::new(1100.0, 800.0), Pos2::new(960.0, 720.0)] {
+            let _ = run_grip(&ctx, &state, t, vec![egui::Event::PointerMoved(p)]);
+            t += 0.1;
+        }
+        assert!(
+            requested(&state).contains("Some((960, 720))"),
+            "{}",
+            requested(&state)
+        );
+        let _ = run_grip(&ctx, &state, t, vec![press(Pos2::new(960.0, 720.0), false)]);
+    }
 }

@@ -61,15 +61,30 @@ impl Settings {
 }
 
 /// Bluebox's own data folder: where the OS files go by default.
+///
+/// The crate's own unit tests get a scratch folder per test thread instead (see
+/// `tests::scratch_data_dir`), so they never touch the user's real one.
 #[must_use]
 pub fn data_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(test)]
+    {
+        Some(tests::scratch_data_dir())
+    }
+    #[cfg(not(test))]
+    {
+        data_dir_from(|k| std::env::var_os(k))
+    }
+}
+
+/// The data folder for the environment that `var` reads.
+fn data_dir_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let home = var("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
         home.map(|h| h.join("Library/Application Support/Bluebox"))
     } else if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Bluebox"))
+        var("APPDATA").map(|a| PathBuf::from(a).join("Bluebox"))
     } else {
-        std::env::var_os("XDG_DATA_HOME")
+        var("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| home.map(|h| h.join(".local/share")))
             .map(|d| d.join("bluebox"))
@@ -133,12 +148,35 @@ pub fn default_dirs() -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::ffi::OsString;
+
+    /// The data folder the crate's unit tests see: a scratch folder per process and test
+    /// thread (each test runs on its own thread), so tests neither share it nor touch the
+    /// user's real one.
+    pub(crate) fn scratch_data_dir() -> PathBuf {
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+        std::env::temp_dir().join(format!("bluebox-test-data-{}-{thread}", std::process::id()))
+    }
+
+    /// A unique scratch folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("bluebox-settings-{name}-{}", std::process::id()))
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        move |k| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    }
 
     #[test]
     fn settings_round_trip_through_the_file() {
-        let dir = std::env::temp_dir().join(format!("bluebox-settings-{}", std::process::id()));
+        let dir = scratch("round-trip");
         let path = dir.join("settings.json");
         assert_eq!(Settings::load_from(&path), Settings::default());
         let s = Settings {
@@ -152,5 +190,239 @@ mod tests {
         std::fs::write(&path, b"not json").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn defaults_have_the_extensions_on_and_the_gate_off() {
+        let s = Settings::default();
+        assert_eq!(s.firmware_dir, None);
+        assert_eq!(s.gate, GateMode::Off);
+        assert_eq!(GateMode::default(), GateMode::Off);
+        assert!(s.tzfm);
+        assert!(!s.ideal_tz_core);
+        assert!(s.math_osc);
+        assert!(!s.host_sync);
+    }
+
+    #[test]
+    fn only_board_settings_need_a_restart() {
+        let base = Settings::default();
+        assert!(!base.needs_restart(&base.clone()));
+        let restart = [
+            Settings {
+                firmware_dir: Some(PathBuf::from("/elsewhere")),
+                ..base.clone()
+            },
+            Settings {
+                tzfm: false,
+                ..base.clone()
+            },
+            Settings {
+                ideal_tz_core: true,
+                ..base.clone()
+            },
+            Settings {
+                math_osc: false,
+                ..base.clone()
+            },
+        ];
+        for s in &restart {
+            assert!(base.needs_restart(s), "{s:?}");
+            assert!(s.needs_restart(&base), "{s:?}");
+        }
+        let live = [
+            Settings {
+                gate: GateMode::ZeroCross,
+                ..base.clone()
+            },
+            Settings {
+                gate: GateMode::XGate,
+                ..base.clone()
+            },
+            Settings {
+                host_sync: true,
+                ..base.clone()
+            },
+        ];
+        for s in &live {
+            assert!(!base.needs_restart(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_file_format_is_stable() {
+        // Saved files must keep loading: pin the field names and the enum spellings.
+        let s = Settings {
+            firmware_dir: Some(PathBuf::from("/os")),
+            gate: GateMode::ZeroCross,
+            tzfm: false,
+            ideal_tz_core: true,
+            math_osc: false,
+            host_sync: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Settings::default()).unwrap(),
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#
+        );
+        for (g, name) in [
+            (GateMode::Off, "\"Off\""),
+            (GateMode::ZeroCross, "\"ZeroCross\""),
+            (GateMode::XGate, "\"XGate\""),
+        ] {
+            assert_eq!(serde_json::to_string(&g).unwrap(), name);
+            assert_eq!(serde_json::from_str::<GateMode>(name).unwrap(), g);
+        }
+    }
+
+    #[test]
+    fn missing_fields_take_their_defaults_and_unknown_ones_are_ignored() {
+        let s: Settings = serde_json::from_str(r#"{"gate":"XGate","future":42}"#).unwrap();
+        assert_eq!(
+            s,
+            Settings {
+                gate: GateMode::XGate,
+                ..Settings::default()
+            }
+        );
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn a_malformed_file_loads_the_defaults() {
+        let dir = scratch("malformed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for bad in [
+            &b""[..],
+            b"{",
+            b"[]",
+            br#"{"tzfm":"yes"}"#,
+            br#"{"gate":"Loud"}"#,
+            b"\xff\xfe",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(Settings::load_from(&path), Settings::default());
+        }
+        // A folder where the file should be reads as defaults too.
+        let folder = dir.join("folder.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(Settings::load_from(&folder), Settings::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_creates_folders_replaces_the_file_and_leaves_no_temporary() {
+        let dir = scratch("save");
+        let path = dir.join("a/b/settings.json");
+        let first = Settings {
+            math_osc: false,
+            ..Settings::default()
+        };
+        first.save_to(&path).unwrap();
+        let second = Settings {
+            firmware_dir: Some(PathBuf::from("/x/y")),
+            ..Settings::default()
+        };
+        second.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), second);
+        assert!(!path.with_extension("json.tmp").exists());
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [OsString::from("settings.json")]);
+        // Pretty-printed, one field per line.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("{\n  \"firmware_dir\": \"/x/y\",\n"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_under_a_file_fails() {
+        let dir = scratch("save-fails");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(
+            Settings::default()
+                .save_to(&blocker.join("settings.json"))
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_and_load_use_the_settings_file_in_the_data_folder() {
+        let data = data_dir().unwrap();
+        assert_eq!(data, scratch_data_dir());
+        assert_eq!(file().unwrap(), data.join("settings.json"));
+        let _ = std::fs::remove_dir_all(&data);
+        assert_eq!(Settings::load(), Settings::default());
+        let s = Settings {
+            gate: GateMode::ZeroCross,
+            ideal_tz_core: true,
+            ..Settings::default()
+        };
+        s.save().unwrap();
+        assert!(data.join("settings.json").is_file());
+        assert_eq!(Settings::load(), s);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn each_test_thread_has_its_own_data_folder() {
+        let here = data_dir().unwrap();
+        let there = std::thread::spawn(|| data_dir().unwrap()).join().unwrap();
+        assert_ne!(here, there);
+        assert!(here.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn the_data_folder_follows_the_platform_convention() {
+        let all = env(&[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("XDG_DATA_HOME", "/xdg"),
+        ]);
+        let only_home = env(&[("HOME", "/home/u")]);
+        let none = env(&[]);
+        if cfg!(target_os = "macos") {
+            let want = PathBuf::from("/home/u/Library/Application Support/Bluebox");
+            assert_eq!(data_dir_from(&all), Some(want.clone()));
+            assert_eq!(data_dir_from(&only_home), Some(want));
+            assert_eq!(data_dir_from(&none), None);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(
+                data_dir_from(&all),
+                Some(PathBuf::from("C:/Users/u/AppData/Roaming").join("Bluebox"))
+            );
+            assert_eq!(data_dir_from(&only_home), None);
+        } else {
+            assert_eq!(data_dir_from(&all), Some(PathBuf::from("/xdg/bluebox")));
+            assert_eq!(
+                data_dir_from(&only_home),
+                Some(PathBuf::from("/home/u/.local/share/bluebox"))
+            );
+            assert_eq!(data_dir_from(&none), None);
+        }
+    }
+
+    #[test]
+    fn the_os_files_are_looked_for_in_the_data_folder_first() {
+        let dirs: Vec<PathBuf> = default_dirs().collect();
+        assert_eq!(dirs.first(), data_dir().as_ref());
+        match std::env::var_os(bluebox_os::locate::ENV) {
+            Some(d) => assert_eq!(dirs, [data_dir().unwrap(), PathBuf::from(d)]),
+            None => assert_eq!(dirs.len(), 1),
+        }
     }
 }
