@@ -228,8 +228,14 @@ fn immediate_stores_reach_both_buses() {
     c.set_reg(M0, 1);
     // DM(I0 += M0) = 0x1234 ; PM(I4 += M4) = 0xabcdef
     let prog = [0x07_8340, 0x1_2000, 0x07_ECD0, 0xA_B0EF];
-    assert_eq!(decode(prog[0], prog[1]).to_string(), "DM(I0 += M0) = 0x1234");
-    assert_eq!(decode(prog[2], prog[3]).to_string(), "PM(I4 += M4) = 0xabcdef");
+    assert_eq!(
+        decode(prog[0], prog[1]).to_string(),
+        "DM(I0 += M0) = 0x1234"
+    );
+    assert_eq!(
+        decode(prog[2], prog[3]).to_string(),
+        "PM(I4 += M4) = 0xabcdef"
+    );
     c.set_reg(I4, 0x20);
     run(&mut c, &mut bus, &prog);
     assert_eq!(bus.calls, [Call::Write(0x02_0010, 0x1234, Access::Dm)]);
@@ -249,7 +255,10 @@ fn io_accesses_carry_iopg() {
     run(&mut c, &mut bus, &[0x06_8120, 0x06_FFFA]);
     assert_eq!(
         bus.calls,
-        [Call::IoRead(0xC3, 0x012), Call::IoWrite(0xC3, 0x3FF, 0x7777)]
+        [
+            Call::IoRead(0xC3, 0x012),
+            Call::IoWrite(0xC3, 0x3FF, 0x7777)
+        ]
     );
     assert_eq!(c.reg(AX0), 0x5A5A);
 }
@@ -269,7 +278,10 @@ fn base_registers_and_cactl_live_in_the_core() {
     assert_eq!(c.reg(AX0), 0x1234);
     assert_eq!(c.reg(AX1), 0x00A0, "CACTL reset value");
     assert_eq!(c.reg(MX0), 0x0BAD);
-    assert_eq!(bus.calls, [Call::SysWrite(0x20, 0x1234), Call::SysRead(0x20)]);
+    assert_eq!(
+        bus.calls,
+        [Call::SysWrite(0x20, 0x1234), Call::SysRead(0x20)]
+    );
 }
 
 #[test]

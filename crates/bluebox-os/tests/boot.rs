@@ -59,10 +59,7 @@ fn replays_pm24_dm16_and_final_blocks() {
     let img = BootImage::parse(s.bytes()).unwrap();
     assert_eq!(img.control, [0x2F, 0x00]);
     assert_eq!(&img.memory[..3], &[0x12_3456, 0xAB_CDEF, 0]);
-    assert_eq!(
-        &img.memory[DM16_BASE as usize..][..2],
-        &[0xBEEF, 0x0001]
-    );
+    assert_eq!(&img.memory[DM16_BASE as usize..][..2], &[0xBEEF, 0x0001]);
     assert_eq!(img.memory[0xFEF0], 0x7777);
     assert_eq!(img.end, s.bytes().len());
     let kinds: Vec<(BlockKind, bool, bool, u32, u16)> = img
@@ -114,7 +111,10 @@ fn zero_init_blocks_clear_without_payload() {
 fn final_pm24_block_does_not_end_the_stream() {
     let mut s = Stream::new();
     s.pm24(FINAL, 0x20, &[5]);
-    assert_eq!(BootImage::parse(s.bytes()).unwrap_err(), BootError::Unterminated);
+    assert_eq!(
+        BootImage::parse(s.bytes()).unwrap_err(),
+        BootError::Unterminated
+    );
     // A zero-init final DM block: header only.
     s.dm16(FINAL | ZERO, 0xFF00, &[]);
     let img = BootImage::parse(s.bytes()).unwrap();
@@ -147,7 +147,10 @@ fn address_high_word_uses_only_its_low_byte() {
 #[test]
 fn truncated_streams() {
     assert_eq!(BootImage::parse(&[]).unwrap_err(), BootError::Truncated(0));
-    assert_eq!(BootImage::parse(&[0x2F]).unwrap_err(), BootError::Truncated(0));
+    assert_eq!(
+        BootImage::parse(&[0x2F]).unwrap_err(),
+        BootError::Truncated(0)
+    );
     // Control bytes only: the first header read fails at byte 2.
     assert_eq!(
         BootImage::parse(&[0x2F, 0]).unwrap_err(),
@@ -202,15 +205,24 @@ fn blocks_past_internal_memory_are_rejected() {
 fn stream_without_a_final_block_is_unterminated() {
     let mut s = Stream::new();
     s.dm16(0, 0x100, &[1, 2]);
-    assert_eq!(BootImage::parse(s.bytes()).unwrap_err(), BootError::Unterminated);
+    assert_eq!(
+        BootImage::parse(s.bytes()).unwrap_err(),
+        BootError::Unterminated
+    );
     // Fewer than 8 bytes left after a block also counts as unterminated.
     s.0.extend([0; 7]);
-    assert_eq!(BootImage::parse(s.bytes()).unwrap_err(), BootError::Unterminated);
+    assert_eq!(
+        BootImage::parse(s.bytes()).unwrap_err(),
+        BootError::Unterminated
+    );
 }
 
 #[test]
 fn error_messages() {
-    assert_eq!(BootError::Truncated(7).to_string(), "stream truncated at byte 7");
+    assert_eq!(
+        BootError::Truncated(7).to_string(),
+        "stream truncated at byte 7"
+    );
     assert_eq!(
         BootError::BadFlag {
             flag: 8,
@@ -227,5 +239,8 @@ fn error_messages() {
         .to_string(),
         "block at 0x00fff0+17 lies outside internal memory"
     );
-    assert_eq!(BootError::Unterminated.to_string(), "stream has no final block");
+    assert_eq!(
+        BootError::Unterminated.to_string(),
+        "stream has no final block"
+    );
 }

@@ -214,7 +214,10 @@ fn push_and_pop_loop_go_through_the_loop_registers() {
     c.set_reg(CNTR, 9);
     run(&mut c, &[is(0x04_0018, "PUSH LOOP")]);
     let e = c.loop_stack()[0];
-    assert_eq!((e.begin, e.end, e.count, e.term), (0x5000, 0x5010, 9, term::FOREVER));
+    assert_eq!(
+        (e.begin, e.end, e.count, e.term),
+        (0x5000, 0x5010, 9, term::FOREVER)
+    );
     assert!(!e.short_setup);
     c.set_reg(LPSTACKA, 0);
     c.set_reg(LPSTACKP, 0);
@@ -283,7 +286,9 @@ fn flush_cache_empties_the_instruction_cache() {
     // A PM read from block 0 that conflicts with the fetch fills the cache.
     c.set_reg(I4, 0x0100);
     run(&mut c, &[0x15_E000]);
-    let filled = (0..=u32::from(u16::MAX)).filter(|&a| c.cache().contains(a)).count();
+    let filled = (0..=u32::from(u16::MAX))
+        .filter(|&a| c.cache().contains(a))
+        .count();
     assert!(filled > 0);
     run(&mut c, &[is(0x04_0080, "FLUSH CACHE")]);
     assert!((0..=u32::from(u16::MAX)).all(|a| !c.cache().contains(a)));

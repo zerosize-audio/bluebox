@@ -48,8 +48,22 @@ fn condition_names_follow_the_isr_table() {
     assert_eq!(
         names,
         [
-            "EQ", "NE", "GT", "LE", "LT", "GE", "AV", "NOT AV", "AC", "NOT AC", "SWCOND",
-            "NOT SWCOND", "MV", "NOT MV", "NOT CE", "TRUE"
+            "EQ",
+            "NE",
+            "GT",
+            "LE",
+            "LT",
+            "GE",
+            "AV",
+            "NOT AV",
+            "AC",
+            "NOT AC",
+            "SWCOND",
+            "NOT SWCOND",
+            "MV",
+            "NOT MV",
+            "NOT CE",
+            "TRUE"
         ]
     );
     // Only the low nibble counts.
@@ -109,7 +123,11 @@ fn every_alu_and_mac_function_has_its_own_text() {
     ];
     for (amf, want) in alus {
         assert_eq!(alu(amf, false), want, "amf {amf:#x}");
-        assert_eq!(alu(amf, true), want.replacen("AR", "AF", 1), "amf {amf:#x} z");
+        assert_eq!(
+            alu(amf, true),
+            want.replacen("AR", "AF", 1),
+            "amf {amf:#x} z"
+        );
     }
     assert_eq!(alu(0, false), "MR = ?amf0x0");
     assert_eq!(alu(0x20, false), "AR = ?amf0x20");
@@ -153,7 +171,12 @@ fn operand_tables_differ_between_alu_and_mac() {
         .collect();
     assert_eq!(
         alu_y,
-        ["AR = AX0 + AY0", "AR = AX0 + AY1", "AR = AX0 + AF", "AR = AX0 + 0"]
+        [
+            "AR = AX0 + AY0",
+            "AR = AX0 + AY1",
+            "AR = AX0 + AF",
+            "AR = AX0 + 0"
+        ]
     );
     let mac_y: Vec<String> = (0..4)
         .map(|c| op(0x04, XOperand::Xop(0), YOperand::Yop(c)))

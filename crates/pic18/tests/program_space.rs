@@ -170,10 +170,7 @@ fn eeprom_registers_are_locked_during_a_write() {
     pic.write_data(EEADR, 0x06);
     pic.write_data(EEDATA, 0x00);
     pic.write_data(EECON1, 0);
-    assert_eq!(
-        (pic.peek_data(EEADR), pic.peek_data(EEDATA)),
-        (0x05, 0xC3)
-    );
+    assert_eq!((pic.peek_data(EEADR), pic.peek_data(EEDATA)), (0x05, 0xC3));
     assert_eq!(pic.peek_data(EECON1), EECON1_WREN | EECON1_WR);
     // TDEW = 4 ms = 160 000 Fosc after the next instruction cycle.
     pic.run_until(4 + 160_000 - 4);
@@ -186,7 +183,12 @@ fn eeprom_registers_are_locked_during_a_write() {
 
 #[test]
 fn unlock_sequence_must_be_55_then_aa() {
-    for seq in [&[0x55, 0x12, 0xAA][..], &[0xAA, 0x55][..], &[0x55, 0xAA, 0x55][..], &[][..]] {
+    for seq in [
+        &[0x55, 0x12, 0xAA][..],
+        &[0xAA, 0x55][..],
+        &[0x55, 0xAA, 0x55][..],
+        &[][..],
+    ] {
         let mut pic = chip(&[]);
         pic.write_data(EECON1, EECON1_WREN);
         for &v in seq {

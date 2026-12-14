@@ -108,11 +108,7 @@ fn character_time_is_16_divisor_bit_times() {
             let mut u = uart(div, lcr);
             u.write(THR, 0x41);
             let n = ticks_until_sent(&mut u, 1);
-            assert_eq!(
-                n,
-                16 * u32::from(div) * bits,
-                "div {div} LCR {lcr:#x}"
-            );
+            assert_eq!(n, 16 * u32::from(div) * bits, "div {div} LCR {lcr:#x}");
         }
     }
 }
@@ -190,7 +186,11 @@ fn overrun_and_line_status_priority() {
     assert!(u.rx_irq());
     assert_eq!(u.read(0), 2, "newest character kept");
     assert_eq!(u.read(LSR) & lsr::OE, lsr::OE);
-    assert_eq!(u.peek(LSR) & lsr::OE, 0, "reading LSR clears the error bits");
+    assert_eq!(
+        u.peek(LSR) & lsr::OE,
+        0,
+        "reading LSR clears the error bits"
+    );
     assert_eq!(u.iir(), 2, "THRE is next");
 }
 
@@ -205,7 +205,10 @@ fn held_low_rxd_frames_one_break() {
     assert_eq!(u.peek(LSR) & lsr::DR, 0);
     u.tick(false);
     let s = u.peek(LSR);
-    assert_eq!(s & (lsr::DR | lsr::FE | lsr::BI), lsr::DR | lsr::FE | lsr::BI);
+    assert_eq!(
+        s & (lsr::DR | lsr::FE | lsr::BI),
+        lsr::DR | lsr::FE | lsr::BI
+    );
     assert_eq!(u.iir(), 6);
     assert_eq!(u.read(0), 0);
     u.read(LSR);

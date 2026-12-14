@@ -896,7 +896,10 @@ fn background_compilation_matches_the_interpreter() {
         let (fa, fb) = (a.state_fingerprint(), b.state_fingerprint());
         assert!(fa == fb, "seed {seed}: {}", first_difference(&fa, &fb));
         let st = b.jit_stats();
-        assert!(st.compiled > 0 && st.instructions > 0, "seed {seed}: {st:?}");
+        assert!(
+            st.compiled > 0 && st.instructions > 0,
+            "seed {seed}: {st:?}"
+        );
     }
 }
 

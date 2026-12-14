@@ -37,7 +37,11 @@ fn block(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
     let mut code = Vec::new();
     // DAG set-up: I in the 16-bit blocks, small modifiers, linear buffers.
     for k in 0..8u32 {
-        let (g, c) = if k < 4 { (0x50_0000, k) } else { (0x30_0000, k - 4) };
+        let (g, c) = if k < 4 {
+            (0x50_0000, k)
+        } else {
+            (0x30_0000, k - 4)
+        };
         code.push(g | (0x9000 + 0x400 * k) << 4 | c); // Ik
         code.push(g | ((rng.next() as u32 % 5).wrapping_sub(2) & 0xFFFF) << 4 | (c + 4)); // Mk
     }
@@ -45,15 +49,17 @@ fn block(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
         let r = rng.next() as u32;
         code.push(match rng.next() % 12 {
             0 | 1 => 0x40_0000 | (r & 0xFFFF) << 4 | (r >> 16) & 0xF, // dreg = imm
-            2..=4 => 0x20_0000 | (r & 0x0F_FFFF),                  // type 8/9 compute
-            5 => 0x14_0000 | (r & 0xFFFF),                          // shift, dreg = dreg
-            6 => 0x0F_0000 | (r & 0x7FFF),                          // immediate shift
-            7 => 0x0E_0000 | (r & 0xFFFF),                          // conditional shift
-            8 => 0x60_0000 | (r & 0x1F_FFFF),                       // compute, DM via DAG
-            9 => 0xC0_0000 | (r & 0x3F_FFFF),                       // dual read
-            10 => [0x03_D000, 0x03_8000, 0x03_0000, 0x03_4000][(r & 3) as usize]
-                | (r >> 8 & 0x1F) << 8,                             // DIVQ/DIVS/SAT
-            _ => 0x12_0000 | (r & 0x1_FFFF),                        // shift, DM via DAG
+            2..=4 => 0x20_0000 | (r & 0x0F_FFFF),                     // type 8/9 compute
+            5 => 0x14_0000 | (r & 0xFFFF),                            // shift, dreg = dreg
+            6 => 0x0F_0000 | (r & 0x7FFF),                            // immediate shift
+            7 => 0x0E_0000 | (r & 0xFFFF),                            // conditional shift
+            8 => 0x60_0000 | (r & 0x1F_FFFF),                         // compute, DM via DAG
+            9 => 0xC0_0000 | (r & 0x3F_FFFF),                         // dual read
+            10 => {
+                [0x03_D000, 0x03_8000, 0x03_0000, 0x03_4000][(r & 3) as usize]
+                    | (r >> 8 & 0x1F) << 8
+            } // DIVQ/DIVS/SAT
+            _ => 0x12_0000 | (r & 0x1_FFFF),                          // shift, DM via DAG
         });
     }
     code.push(IDLE);

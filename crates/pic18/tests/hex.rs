@@ -1,6 +1,5 @@
 //! Intel HEX and flat-binary loading: record types, address spaces, error paths.
 
-
 use std::fmt::Write as _;
 
 use pic18::{ConfigWords, FirmwareImage, HexError, NullBoard, Oscillator, Pic18};
@@ -29,7 +28,10 @@ const EOF: &str = ":00000001FF\n";
 
 #[test]
 fn record_builder_matches_a_known_record() {
-    assert_eq!(rec(0, 0, &[0x0C, 0xEF, 0x00, 0xF0]), ":040000000CEF00F011\n");
+    assert_eq!(
+        rec(0, 0, &[0x0C, 0xEF, 0x00, 0xF0]),
+        ":040000000CEF00F011\n"
+    );
     assert_eq!(rec(0, 1, &[]), EOF);
 }
 
@@ -39,7 +41,10 @@ fn erased_image_defaults() {
     assert_eq!(img.flash.len(), 0x8000);
     assert!(img.flash.iter().all(|&b| b == 0xFF));
     assert_eq!(img.id, [0xFF; 8]);
-    assert_eq!((img.config, img.eeprom.as_ref(), img.flash_end), (None, None, 0));
+    assert_eq!(
+        (img.config, img.eeprom.as_ref(), img.flash_end),
+        (None, None, 0)
+    );
     assert_eq!(FirmwareImage::from_hex("").unwrap(), img);
 }
 
@@ -239,5 +244,9 @@ fn load_image_applies_ids_and_config_and_keeps_config_when_absent() {
     pic.load_image(&FirmwareImage::from_bin(&[0xAA]).unwrap());
     assert_eq!(*pic.config(), cfg);
     assert_eq!(pic.flash()[0], 0xAA);
-    assert_eq!(pic.eeprom()[7], 0x31, "no EEPROM in the image: contents kept");
+    assert_eq!(
+        pic.eeprom()[7],
+        0x31,
+        "no EEPROM in the image: contents kept"
+    );
 }

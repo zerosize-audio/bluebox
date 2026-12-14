@@ -187,7 +187,11 @@ fn implausible_values_committed_mid_run_stop_the_pwm() {
 #[test]
 fn rxd_can_be_the_capture_input() {
     let mut t = Timers::new();
-    t.write(reg(1, CFGR), cfg::WDTH_CAP | cfg::PULSE_HI | cfg::TIN_SEL, 0);
+    t.write(
+        reg(1, CFGR),
+        cfg::WDTH_CAP | cfg::PULSE_HI | cfg::TIN_SEL,
+        0,
+    );
     t.write(GSR, timen(1), 0);
     for c in 1..=3 {
         t.tick([false; 3], false, c);
