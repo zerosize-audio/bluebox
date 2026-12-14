@@ -1016,6 +1016,8 @@ impl Plan {
 }
 
 #[cfg(test)]
+// Exact comparisons check values that are copied, not computed.
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
     use crate::dco::ConverterParams;
@@ -1187,5 +1189,132 @@ mod tests {
         // Accepted current steps are below 1e-3 relative: 1e-9 s keeps them below
         // 1e-12 s of ramp time.
         assert!(worst[4] < 1e-9, "current-step response");
+    }
+
+    /// Coefficients of a polynomial given as a function, from `NC` Chebyshev nodes.
+    fn series(f: impl Fn(f64) -> f64) -> [f64; NC] {
+        let vals: Vec<f64> = (0..NC).map(|k| f(cheb_node(k, NC))).collect();
+        let mut c = [0.0; NC];
+        cheb_coeffs(&vals, &mut c);
+        c
+    }
+
+    #[test]
+    fn chebyshev_series_round_trip_polynomials() {
+        let p = |x: f64| 0.3 - 1.2 * x + 0.7 * x * x * x - 0.05 * x.powi(9);
+        let c = series(p);
+        for i in 0..=20 {
+            let x = -1.0 + 0.1 * f64::from(i);
+            assert!((clenshaw(&c, x) - p(x)).abs() < 1e-14, "{x}");
+        }
+        // T_0..T_7 by the recurrence agree with cos(k·acos x).
+        for x in [-1.0, -0.3, 0.0, 0.71, 1.0] {
+            let t = cheb_t(x);
+            for (k, tk) in t.iter().enumerate() {
+                let want = (k as f64 * f64::acos(x)).cos();
+                assert!((tk - want).abs() < 1e-13, "T{k}({x})");
+            }
+        }
+    }
+
+    #[test]
+    fn series_calculus_matches_the_polynomial() {
+        let p = |x: f64| 2.0 + x - 3.0 * x * x + 0.5 * x.powi(5);
+        let dp = |x: f64| 1.0 - 6.0 * x + 2.5 * x.powi(4);
+        // ∫₋₁ˣ of p, x·p and x²·p.
+        let ip = |x: f64| {
+            let f = |x: f64| 2.0 * x + 0.5 * x * x - x.powi(3) + x.powi(6) / 12.0;
+            f(x) - f(-1.0)
+        };
+        let ixp = |x: f64| {
+            let f = |x: f64| x * x + x.powi(3) / 3.0 - 0.75 * x.powi(4) + x.powi(7) / 14.0;
+            f(x) - f(-1.0)
+        };
+        let ix2p = |x: f64| {
+            let f = |x: f64| {
+                2.0 * x.powi(3) / 3.0 + 0.25 * x.powi(4) - 0.6 * x.powi(5) + x.powi(8) / 16.0
+            };
+            f(x) - f(-1.0)
+        };
+        let c = series(p);
+        let d = derivative(&c);
+        let (a0, a1, a2) = antiderivatives(&c);
+        for i in 0..=16 {
+            let x = -1.0 + 0.125 * f64::from(i);
+            assert!((clenshaw(&d, x) - dp(x)).abs() < 1e-12, "d {x}");
+            assert!((clenshaw(&a0, x) - ip(x)).abs() < 1e-13, "∫p {x}");
+            assert!((clenshaw(&a1, x) - ixp(x)).abs() < 1e-13, "∫xp {x}");
+            assert!((clenshaw(&a2, x) - ix2p(x)).abs() < 1e-13, "∫x²p {x}");
+        }
+        let xc: [f64; NC + 1] = times_x(&c);
+        assert!((clenshaw(&xc, 0.4) - 0.4 * p(0.4)).abs() < 1e-14);
+        // Moments over a segment [a, b] mapped onto [−1, 1].
+        let (a, b) = (1e-6, 3e-6);
+        let ad = antiderivatives(&c);
+        let (m0, m1, m2) = segment_moments(&ad, a, b, 1.0);
+        let (mid, h) = (0.5 * (a + b), 0.5 * (b - a));
+        let (mut q0, mut q1, mut q2) = (0.0, 0.0, 0.0);
+        for (x, w) in crate::dco::GAUSS5 {
+            let tau = h.mul_add(x, mid);
+            let v = p(x) * w * h;
+            q0 += v;
+            q1 += v * tau;
+            q2 += v * tau * tau;
+        }
+        assert!((m0 - q0).abs() < 1e-12 * q0.abs());
+        assert!((m1 - q1).abs() < 1e-12 * q1.abs());
+        assert!((m2 - q2).abs() < 1e-12 * q2.abs());
+        // Nothing accumulated at the segment start (up to rounding of the series).
+        let (z0, z1, z2) = segment_moments(&ad, a, b, -1.0);
+        assert!(
+            z0.abs() < 1e-20 && z1.abs() < 1e-26 && z2.abs() < 1e-32,
+            "{z0} {z1} {z2}"
+        );
+    }
+
+    #[test]
+    fn contraction_is_a_dot_product() {
+        let full: Vec<f64> = (0..3 * NN).map(|i| (i as f64 * 0.37).sin()).collect();
+        let p: [f64; NN] = std::array::from_fn(|i| 1.0 / (1.0 + i as f64));
+        for q in 0..3 {
+            let want: f64 = (0..NN).map(|i| full[q * NN + i] * p[i]).sum();
+            assert!((contract(&full, &p, q) - want).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn breakpoints_are_ordered_and_end_at_the_hand_off() {
+        let (ta, tb, tr, w) = (50e-9, 400e-9, 2.3e-6, 2e-6);
+        let bp = breakpoints(ta, tb, tr, w);
+        assert_eq!(bp[0], 0.0);
+        assert_eq!(bp[NB - 1], w + T_HOLD);
+        for pair in bp[..NB - 1].windows(2) {
+            assert!(pair[1] > pair[0], "{bp:?}");
+        }
+        assert!(bp.contains(&ta) && bp.contains(&tb) && bp.contains(&w) && bp.contains(&tr));
+        // The fast-discharge mark: a fraction of v0, saturating at 0.2 V.
+        assert!((discharge_mark(0.4) - 0.1).abs() < 1e-15);
+        assert!(discharge_mark(1e6) < 0.2 && discharge_mark(1e6) > 0.199_99);
+        assert_eq!(discharge_mark(0.0), 0.0);
+    }
+
+    #[test]
+    fn trajectory_crossings_and_extrema() {
+        // A discharge from 2.5 V and its recovery, integrated by the oracle.
+        let (net, _) = unit(4, 12.0);
+        let tr = direct(&net, 2.5, 1e-4, 2e-6);
+        let end = tr.steps.last().unwrap().t.1;
+        assert!((end - (2e-6 + T_HOLD)).abs() < 1e-15);
+        let t1 = tr.first_crossing(0.0, end, |x| x.v - 1.0).unwrap();
+        assert!(t1 > 0.0 && t1 < 2e-6, "{t1}");
+        assert!((tr.at(t1).v - 1.0).abs() < 1e-9);
+        // No crossing of a level the trajectory never reaches.
+        assert!(tr.first_crossing(0.0, end, |x| x.v - 10.0).is_none());
+        let (t_min, v_min) = tr.extremum(0.0, end, false);
+        let (t_max, v_max) = tr.extremum(0.0, end, true);
+        assert!(v_min < 0.2 && t_min > t1, "{t_min} {v_min}");
+        assert!((v_max - 2.5).abs() < 1e-3 && t_max < t1, "{t_max} {v_max}");
+        assert_eq!(tr.index(-1.0), 0);
+        assert_eq!(tr.index(1.0), tr.steps.len() - 1);
     }
 }

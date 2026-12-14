@@ -458,6 +458,8 @@ impl BjtModel {
 }
 
 #[cfg(test)]
+// Exact comparisons check values that are copied, not computed.
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
     use crate::physics::{kelvin, thermal_voltage};
@@ -538,5 +540,191 @@ mod tests {
         let hot = Q2N3904.at_temperature(kelvin(50.0));
         assert!(hot.is > 5.0 * Q2N3904.is);
         assert!(hot.bf > Q2N3904.bf);
+    }
+
+    /// A card that takes the general [`BjtModel::eval`] path (finite IKR and VAR, some
+    /// base–collector leakage).
+    fn general() -> BjtModel {
+        BjtModel {
+            ikr: 0.05,
+            var: 20.0,
+            isc: 1e-14,
+            ..Q2N3904
+        }
+    }
+
+    #[test]
+    fn general_path_agrees_with_the_fast_path_for_a_plain_card() {
+        // Reverse knee, reverse Early voltage and leakage pushed to no effect: the general
+        // expression then reduces to the fast one up to rounding.
+        let m = BjtModel {
+            ikr: 1e300,
+            var: 1e300,
+            isc: 0.0,
+            ..Q2N3904
+        };
+        for (vbe, vbc) in [
+            (0.65, -4.0),
+            (0.7, 0.3),
+            (0.2, 0.6),
+            (-1.0, -1.0),
+            (0.75, 0.65),
+        ] {
+            let a = m.eval(vbe, vbc, vt());
+            let b = Q2N3904.eval(vbe, vbc, vt());
+            let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1e-30);
+            assert!(close(a.ic, b.ic) && close(a.ib, b.ib), "{vbe} {vbc}");
+            for (x, y) in a.gcc.iter().zip(b.gcc) {
+                assert!(close(*x, y), "{vbe} {vbc}: {x} vs {y}");
+            }
+            assert!(close(a.if_qb, b.if_qb) && close(a.ir, b.ir) && close(a.dir, b.dir));
+            assert!(close(a.dif_qb, b.dif_qb));
+        }
+    }
+
+    #[test]
+    fn general_path_jacobian_matches_finite_differences() {
+        let m = general();
+        for (vbe, vbc) in [(0.68, 0.3), (0.7, -2.0), (0.4, 0.62)] {
+            let op = m.eval(vbe, vbc, vt());
+            let h = 1e-7;
+            let p = m.eval(vbe + h, vbc, vt());
+            let q = m.eval(vbe, vbc + h, vt());
+            let fd = [
+                (p.ic - op.ic) / h,
+                (q.ic - op.ic) / h,
+                (p.ib - op.ib) / h,
+                (q.ib - op.ib) / h,
+            ];
+            for (a, b) in op.gcc.iter().zip(fd) {
+                assert!((a - b).abs() <= 1e-4 * b.abs().max(1e-9), "{a} vs {b}");
+            }
+            assert!(
+                (op.dif_qb - (p.if_qb - op.if_qb) / h).abs() <= 1e-4 * op.dif_qb.abs().max(1e-9)
+            );
+            assert!((op.dir - (q.ir - op.ir) / h).abs() <= 1e-4 * op.dir.abs().max(1e-12));
+        }
+        // Leakage adds base current in reverse saturation.
+        let (a, b) = (m.eval(0.0, 0.5, vt()), Q2N3904.eval(0.0, 0.5, vt()));
+        assert!(a.ib > b.ib);
+    }
+
+    #[test]
+    fn junction_exponential_is_continued_linearly() {
+        // exp_lim is exp up to 40 and its tangent above, so currents stay finite and
+        // monotonic even at absurd junction voltages.
+        let (e, de) = exp_lim(40.0);
+        assert!((e - 40f64.exp()).abs() < 1e-3 * e && (de - e).abs() < f64::EPSILON * e);
+        let (e2, de2) = exp_lim(41.0);
+        assert!((e2 - 2.0 * 40f64.exp()).abs() < 1e-3 * e2);
+        assert!((de2 - 40f64.exp()).abs() < f64::EPSILON * de2);
+        let lo = Q2N3904.eval(1.5, 0.0, vt());
+        let hi = Q2N3904.eval(3.0, 0.0, vt());
+        assert!(lo.ic.is_finite() && hi.ic.is_finite() && hi.ic > lo.ic);
+        assert!(hi.gcc.iter().all(|g| g.is_finite()));
+    }
+
+    #[test]
+    fn depletion_charge_is_smooth_and_its_derivative_is_the_capacitance() {
+        let j = Junction::new(Q2N3904.cjc, Q2N3904.vjc, Q2N3904.mjc, Q2N3904.fc);
+        let (q0, c0) = j.depletion(0.0);
+        // Zero bias: charge ~0, capacitance the zero-bias value (to the smoothing's 1e-7).
+        assert!(q0.abs() < 1e-18, "{q0}");
+        assert!((c0 / Q2N3904.cjc - 1.0).abs() < 1e-6, "{c0}");
+        // Reverse bias: exactly the SPICE law.
+        let v = -5.0;
+        let (q, c) = j.depletion(v);
+        let a: f64 = 1.0 - v / Q2N3904.vjc;
+        assert!((c - Q2N3904.cjc * a.powf(-Q2N3904.mjc)).abs() < 1e-24);
+        let q_law =
+            Q2N3904.cjc * Q2N3904.vjc / (1.0 - Q2N3904.mjc) * (1.0 - a.powf(1.0 - Q2N3904.mjc));
+        assert!((q - q_law).abs() < 1e-24);
+        // dQ/dV = C everywhere, through the forward-bias continuation.
+        let mut prev_c = 0.0;
+        for i in 0..=120 {
+            let v = -3.0 + 0.035 * f64::from(i);
+            let h = 1e-6;
+            let (qp, _) = j.depletion(v + h);
+            let (qm, _) = j.depletion(v - h);
+            let (_, c) = j.depletion(v);
+            assert!(((qp - qm) / (2.0 * h) - c).abs() <= 1e-6 * c, "v {v}");
+            assert!(c >= prev_c, "capacitance rises with forward bias at {v}");
+            prev_c = c;
+        }
+        // A junction without capacitance has neither charge nor capacitance.
+        assert_eq!(
+            Junction::new(0.0, 0.75, 0.3, 0.5).depletion(0.4),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn precomputed_junctions_give_identical_charges() {
+        let m = Q2N3904;
+        let j = m.junctions();
+        for (vbe, vbc) in [(0.7, -3.0), (0.65, 0.55), (-2.0, -7.0), (0.8, 0.8)] {
+            let op = m.eval(vbe, vbc, vt());
+            let a = m.charges(vbe, vbc, &op);
+            let b = m.charges_with(&j, vbe, vbc, &op);
+            assert_eq!(a.qbe.to_bits(), b.qbe.to_bits());
+            assert_eq!(a.qbc.to_bits(), b.qbc.to_bits());
+            assert_eq!(a.cbe.to_bits(), b.cbe.to_bits());
+            assert_eq!(a.cbc.to_bits(), b.cbc.to_bits());
+            // Diffusion charge on top of depletion: tf·if/qb and tr·ir.
+            assert!(
+                (a.qbe - j.be.depletion(vbe).0 - m.tf * op.if_qb).abs()
+                    <= 1e-30_f64.max(1e-15 * a.qbe.abs())
+            );
+            assert!(
+                (a.qbc - j.bc.depletion(vbc).0 - m.tr * op.ir).abs()
+                    <= 1e-30_f64.max(1e-15 * a.qbc.abs())
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_scaling_is_identity_at_tnom() {
+        let m = Q2N3904.at_temperature(crate::physics::T_NOM_SPICE);
+        assert!((m.is / Q2N3904.is - 1.0).abs() < 1e-15);
+        assert!((m.ise / Q2N3904.ise - 1.0).abs() < 1e-15);
+        assert!((m.bf / Q2N3904.bf - 1.0).abs() < 1e-15);
+        let cold = Q2N3904.at_temperature(kelvin(0.0));
+        assert!(cold.is < Q2N3904.is && cold.bf < Q2N3904.bf);
+        // Leakage scales too when present.
+        let g = general().at_temperature(kelvin(60.0));
+        assert!(g.isc > general().isc);
+    }
+
+    #[test]
+    fn drawn_units_spread_around_the_card_and_are_seeded() {
+        use crate::rng::Rng;
+        use crate::tolerance::{Draw, Tolerances};
+        let draw = |seed| Q2N3904.draw(&mut Draw::new(Rng::new(seed), Tolerances::typical()));
+        assert_eq!(draw(5), draw(5));
+        assert_ne!(draw(5), draw(6));
+        let units: Vec<BjtModel> = (0..200).map(draw).collect();
+        let mean_ln_is = units.iter().map(|u| (u.is / Q2N3904.is).ln()).sum::<f64>() / 200.0;
+        assert!(mean_ln_is.abs() < 0.15, "{mean_ln_is}");
+        for u in &units {
+            assert!(
+                u.bf > 0.4 * Q2N3904.bf && u.bf < 1.6 * Q2N3904.bf,
+                "{}",
+                u.bf
+            );
+            assert_eq!(u.vje, Q2N3904.vje, "not drawn");
+            assert_eq!(u.ikf, Q2N3904.ikf, "not drawn");
+        }
+    }
+
+    #[test]
+    fn inverted_switch_emitter_follows_the_load() {
+        let m = Q2N3904;
+        let v0 = m.inverted_switch_ve(5.0, 1500.0, 0.0, vt()).unwrap();
+        let vp = m.inverted_switch_ve(5.0, 1500.0, 1e-4, vt()).unwrap();
+        let vm = m.inverted_switch_ve(5.0, 1500.0, -1e-4, vt()).unwrap();
+        assert!(vm < v0 && v0 < vp, "{vm} {v0} {vp}");
+        // An undriven base: the switch is off and Newton still converges or gives up.
+        let off = m.inverted_switch_ve(0.0, 1500.0, 0.0, vt());
+        assert!(off.is_none_or(f64::is_finite));
     }
 }

@@ -205,4 +205,85 @@ mod tests {
         }
         assert_eq!(r.resets(), 1);
     }
+
+    #[test]
+    fn at_rest_edges_pass_unchanged() {
+        let mut r = PhaseReset::default();
+        assert_eq!(r.resets(), 0);
+        assert!(r.delay().abs() < f64::EPSILON);
+        let edges = train(1e-3, 2e-3, 9e-3);
+        let (mut out, mut os) = (Vec::new(), Vec::new());
+        r.block(1e-2, &edges, &[2e-3, 4e-3], &[], &mut out, &mut os);
+        assert_eq!(out, edges);
+        assert_eq!(os, vec![2e-3, 4e-3]);
+    }
+
+    #[test]
+    fn onset_delays_later_pulses_and_sync_instants() {
+        let mut r = PhaseReset::new();
+        let (mut out, mut os) = (Vec::new(), Vec::new());
+        // A 3 µs DSP pulse at 1 ms sets the width; the onset at 1.5 ms restarts the ramp.
+        let edges = [LogicEdge::new(1e-3, true), LogicEdge::new(1.003e-3, false)];
+        r.block(1.2e-3, &edges, &[1.1e-3], &[], &mut out, &mut os);
+        assert_eq!(out, edges.to_vec());
+        assert_eq!(os, vec![1.1e-3]);
+        // In the next block: a sync instant before the onset (old delay 0), the onset,
+        // then a DSP pulse and a sync instant after it (new delay 0.5 ms).
+        let edges = [LogicEdge::new(3e-3, true), LogicEdge::new(3.002e-3, false)];
+        r.block(
+            4e-3,
+            &edges,
+            &[1.4e-3, 3.1e-3],
+            &[1.5e-3],
+            &mut out,
+            &mut os,
+        );
+        assert_eq!(r.resets(), 1);
+        assert!((r.delay() - 0.5e-3).abs() < 1e-15);
+        // The restart pulse carries the DSP's last width (3 µs); the delayed pulse is due
+        // at 3.5 ms; its width is learned as 2 µs.
+        assert_eq!(out.len(), 4);
+        assert!(out[0].high && (out[0].time - 1.5e-3).abs() < 1e-15);
+        assert!(!out[1].high && (out[1].time - 1.503e-3).abs() < 1e-15);
+        assert!(out[2].high && (out[2].time - 3.5e-3).abs() < 1e-15);
+        assert!(!out[3].high && (out[3].time - 3.502e-3).abs() < 1e-15);
+        assert_eq!(os.len(), 2);
+        assert!((os[0] - 1.4e-3).abs() < 1e-15 && (os[1] - 3.6e-3).abs() < 1e-15);
+        // Edges not yet due stay pending to the next block.
+        let edges = [
+            LogicEdge::new(4.9e-3, true),
+            LogicEdge::new(4.902e-3, false),
+        ];
+        r.block(5e-3, &edges, &[], &[], &mut out, &mut os);
+        assert!(out.is_empty() && os.is_empty());
+        r.block(5.5e-3, &[], &[], &[], &mut out, &mut os);
+        assert_eq!(out.len(), 2);
+        assert!((out[0].time - 5.4e-3).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_new_onset_drops_pending_edges_after_it() {
+        let mut r = PhaseReset::new();
+        let (mut out, mut os) = (Vec::new(), Vec::new());
+        r.block(
+            1e-3,
+            &[LogicEdge::new(0.5e-3, true)],
+            &[],
+            &[],
+            &mut out,
+            &mut os,
+        );
+        // Onset at 2 ms: delay 1.5 ms; the 3 ms pulse is pending for 4.5 ms.
+        let late = [LogicEdge::new(3e-3, true), LogicEdge::new(3.002e-3, false)];
+        r.block(3.5e-3, &late, &[3.1e-3], &[2e-3], &mut out, &mut os);
+        assert_eq!(out.len(), 2, "only the restart pulse is due");
+        // A second onset at 4 ms cancels the pending 4.5 ms pulse and sync instant.
+        r.block(10e-3, &[], &[], &[4e-3], &mut out, &mut os);
+        assert_eq!(r.resets(), 2);
+        assert_eq!(out.len(), 2);
+        assert!((out[0].time - 4e-3).abs() < 1e-15 && out[0].high);
+        assert!(os.is_empty());
+        // The default width is used when no falling edge was seen.
+        assert!((out[1].time - out[0].time - DEFAULT_WIDTH).abs() < 1e-15);
+    }
 }
