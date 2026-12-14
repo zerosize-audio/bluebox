@@ -8,11 +8,11 @@
 
 mod common;
 
-use common::{FS, db, tone};
 use bluebox_analog::filter::{Filter, FilterParams};
 use bluebox_analog::physics::{T_REF_CURTIS, kelvin};
 use bluebox_analog::rng::Rng;
 use bluebox_analog::tolerance::{Draw, Tolerances};
+use common::{FS, db, tone};
 
 fn filter_at(t_k: f64) -> Filter {
     let mut d = Draw::new(Rng::new(11), Tolerances::nominal());

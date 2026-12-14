@@ -66,7 +66,7 @@ use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_board::{
-    AnalogParams, AudioFrame, BoardParams, Engine, Machine, Extensions, Time, VoiceLinkParams,
+    AnalogParams, AudioFrame, BoardParams, Engine, Extensions, Machine, Time, VoiceLinkParams,
     files,
 };
 

@@ -43,10 +43,7 @@ fn decay_table_is_monotonic() {
 #[test]
 fn boot_stream_replays_into_internal_memory() {
     use bluebox_os::boot::{BlockKind, BootImage};
-    for (name, end) in [
-        ("dsp.syx", 0x9814),
-        ("dsp-3.4.syx", 0x981C),
-    ] {
+    for (name, end) in [("dsp.syx", 0x9814), ("dsp-3.4.syx", 0x981C)] {
         let Some(os) = load(name) else {
             return;
         };

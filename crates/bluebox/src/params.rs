@@ -1,5 +1,6 @@
 //! The plugin's parameters: the 128 program parameters and 64 sequencer steps as host
-//! parameters, plus the editor size and the global settings as persisted state.
+//! parameters, plus the editor size as persisted state. The settings are global, kept per
+//! machine (see [`crate::settings`]), and only mirrored here.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -23,7 +24,7 @@ pub struct BlueboxParams {
     pub editor_state: Arc<EguiState>,
     /// Parameters 0–191 in `SysEx` order.
     pub values: Vec<IntParam>,
-    /// Global settings.
+    /// The machine's global settings, loaded at start and saved whenever they change.
     pub settings: RwLock<Settings>,
     ids: Vec<String>,
 }
@@ -75,7 +76,7 @@ impl BlueboxParams {
         Self {
             editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
             values,
-            settings: RwLock::new(Settings::default()),
+            settings: RwLock::new(Settings::load()),
             ids,
         }
     }
@@ -127,9 +128,6 @@ unsafe impl Params for BlueboxParams {
         if let Ok(s) = serde_json::to_string(&*self.editor_state) {
             m.insert("editor-state".into(), s);
         }
-        if let Ok(s) = serde_json::to_string(&self.settings()) {
-            m.insert("settings".into(), s);
-        }
         m
     }
 
@@ -139,13 +137,6 @@ unsafe impl Params for BlueboxParams {
             .and_then(|s| serde_json::from_str::<EguiState>(s).ok())
         {
             PersistentField::set(&self.editor_state, state);
-        }
-        if let Some(s) = serialized
-            .get("settings")
-            .and_then(|s| serde_json::from_str::<Settings>(s).ok())
-            && let Ok(mut cur) = self.settings.write()
-        {
-            *cur = s;
         }
     }
 }

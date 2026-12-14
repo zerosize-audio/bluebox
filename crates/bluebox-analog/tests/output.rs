@@ -8,7 +8,6 @@
 
 mod common;
 
-use common::{FS, ac_rms, db, decimate, mean, tone};
 use bluebox_analog::output::{OutputParams, OutputStage};
 use bluebox_analog::physics::kelvin;
 use bluebox_analog::rng::Rng;
@@ -16,6 +15,7 @@ use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::{Draw, Tolerances};
 use bluebox_analog::vca::{LIMIT_DELAY, Vca, VcaParams};
 use bluebox_analog::voice::{Thermal, Voice, VoiceOutput, VoiceParams};
+use common::{FS, ac_rms, db, decimate, mean, tone};
 
 fn vca() -> Vca {
     let mut d = Draw::new(Rng::new(21), Tolerances::nominal());

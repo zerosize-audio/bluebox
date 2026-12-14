@@ -249,7 +249,8 @@ impl Plugin for Bluebox {
 
 impl ClapPlugin for Bluebox {
     const CLAP_ID: &'static str = "audio.bluebox.synth";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("Hybrid analog/digital synthesizer emulator");
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Hybrid analog/digital synthesizer emulator");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[

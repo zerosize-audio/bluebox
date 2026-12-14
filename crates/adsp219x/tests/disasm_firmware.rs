@@ -61,10 +61,7 @@ fn reachable_code_has_no_undefined_opcodes() {
 #[test]
 #[ignore = "writes listing files"]
 fn write_listings() {
-    for (name, out) in [
-        ("dsp.syx", "dsp35.lst"),
-        ("dsp-3.4.syx", "dsp34.lst"),
-    ] {
+    for (name, out) in [("dsp.syx", "dsp35.lst"), ("dsp-3.4.syx", "dsp34.lst")] {
         let Some((b, map)) = walk(name) else {
             return;
         };
@@ -81,9 +78,11 @@ fn write_listings() {
             map.calls.len(),
             map.indirect.len()
         );
-        for blk in b.blocks.iter().filter(|k| {
-            k.kind == bluebox_os::boot::BlockKind::Pm24 && !k.zero_init && k.count > 8
-        }) {
+        for blk in b
+            .blocks
+            .iter()
+            .filter(|k| k.kind == bluebox_os::boot::BlockKind::Pm24 && !k.zero_init && k.count > 8)
+        {
             let range = blk.addr..blk.addr + u32::from(blk.count);
             let hit = range.clone().filter(|a| map.insns.contains_key(a)).count();
             let undef = range

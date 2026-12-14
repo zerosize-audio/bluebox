@@ -52,12 +52,12 @@ dependencies = [
 name = "adsp219x"
 version = "0.1.0"
 dependencies = [
+ "bluebox-os",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
- "bluebox-os",
 ]
 
 [[package]]
@@ -434,11 +434,11 @@ name = "bluebox"
 version = "0.1.0"
 dependencies = [
  "ad1836",
- "crossbeam-queue",
- "dispatch2",
  "bluebox-analog",
  "bluebox-board",
  "bluebox-os",
+ "crossbeam-queue",
+ "dispatch2",
  "nih_plug",
  "nih_plug_egui",
  "pic18",
@@ -447,6 +447,38 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bluebox-analog"
+version = "0.1.0"
+dependencies = [
+ "ad1836",
+ "bluebox-mathosc",
+]
+
+[[package]]
+name = "bluebox-board"
+version = "0.1.0"
+dependencies = [
+ "ad1836",
+ "adsp2191",
+ "adsp219x",
+ "bluebox-analog",
+ "bluebox-mathosc",
+ "bluebox-os",
+ "pic18",
+]
+
+[[package]]
+name = "bluebox-mathosc"
+version = "0.1.0"
+
+[[package]]
+name = "bluebox-os"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1138,38 +1170,6 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "bluebox-analog"
-version = "0.1.0"
-dependencies = [
- "ad1836",
- "bluebox-mathosc",
-]
-
-[[package]]
-name = "bluebox-board"
-version = "0.1.0"
-dependencies = [
- "ad1836",
- "adsp2191",
- "adsp219x",
- "bluebox-analog",
- "bluebox-os",
- "bluebox-mathosc",
- "pic18",
-]
-
-[[package]]
-name = "bluebox-os"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "bluebox-mathosc"
-version = "0.1.0"
 
 [[package]]
 name = "fastrand"

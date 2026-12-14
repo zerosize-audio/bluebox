@@ -9,7 +9,6 @@
 
 mod common;
 
-use common::{FS, db, reset_train, tone};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::dco::{ConverterEvent, ConverterParams, WaveConverter};
 use bluebox_analog::physics::{ZERO_CELSIUS, kelvin};
@@ -17,6 +16,7 @@ use bluebox_analog::rng::Rng;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::{Draw, Tolerances};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
+use common::{FS, db, reset_train, tone};
 
 const H: f64 = 1.0 / FS;
 
