@@ -1,0 +1,2838 @@
+//! The editor: nine screens on Bluebox blue, laid out on a 1280 × 960 design grid that
+//! scales with the window.
+
+// Layout is pixel arithmetic on small numbers: the float/int casts cannot lose anything
+// that matters, and short coordinate names read better than long ones here.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use nih_plug::prelude::{Editor, ParamSetter};
+use nih_plug_egui::egui::{
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
+    Sense, Shape, Stroke, StrokeKind, Vec2, pos2, text::LayoutJob, vec2,
+};
+use nih_plug_egui::{EguiState, create_egui_editor};
+
+use crate::engine::{self, Control, Shared, Status};
+use crate::params::BlueboxParams;
+use crate::scale;
+use crate::settings::{GateMode, Settings};
+use crate::table::{self, Fmt};
+
+// Palette.
+const BG: Color32 = Color32::from_rgb(0x1e, 0x4d, 0xa8);
+const INK: Color32 = Color32::from_rgb(0xf4, 0xf7, 0xff);
+const INK2: Color32 = Color32::from_rgb(0xbc, 0xd0, 0xf5);
+const MUTED: Color32 = Color32::from_rgb(0x7f, 0x9d, 0xdb);
+const ACCENT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x3d);
+const HIGHLIGHT: Color32 = Color32::from_rgb(0xff, 0xcb, 0x9a);
+
+/// A path for display, with the home folder shown as `~`.
+fn shown(p: &std::path::Path) -> String {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|h| {
+            p.strip_prefix(&h)
+                .ok()
+                .map(|r| format!("~/{}", r.display()))
+        })
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// An opaque colour `a` of the way from the background to white, mixed in display terms.
+/// Outlines use it: a translucent white premultiplies in linear light, so anti-aliased
+/// curves come out much fainter than pixel-aligned straight edges.
+fn ink(a: f32) -> Color32 {
+    let m = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * a).round() as u8;
+    Color32::from_rgb(m(BG.r()), m(BG.g()), m(BG.b()))
+}
+
+fn white(a: f32) -> Color32 {
+    Color32::from_white_alpha((a * 255.0) as u8)
+}
+
+fn st(width: f32, color: Color32) -> Stroke {
+    Stroke::new(width, color)
+}
+
+const W: f32 = 1280.0;
+const H: f32 = 960.0;
+/// Every button and capsule is this tall, centred on the rect its caller lays out.
+const BUTTON_H: f32 = 36.0;
+
+/// `rect` at the common button height, about the same centre.
+/// How far below the line's middle the middle of capital letters falls, per point of
+/// font size: the line box leaves room for descenders that all-caps labels don't use.
+/// Measured on the monospace font.
+const CAP_DROP: f32 = 0.058;
+
+fn button_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(rect.center(), vec2(rect.width(), BUTTON_H))
+}
+/// The scanlines' colour, premultiplied in display terms (`white` premultiplies in linear
+/// light, several times brighter at low alpha).
+const SCANLINE: Color32 = Color32::from_rgba_premultiplied(7, 7, 7, 7);
+/// The header row's height; the faceplate starts below it.
+const HEADER: f32 = 60.0;
+
+/// The screens, in tab order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Programs,
+    Osc,
+    Filter,
+    Amp,
+    Mod,
+    Seq,
+    Fx,
+    Setup,
+}
+
+const PAGES: [(Page, &str); 9] = [
+    (Page::Home, "HOME"),
+    (Page::Programs, "PROGRAMS"),
+    (Page::Osc, "OSC"),
+    (Page::Filter, "FILTER"),
+    (Page::Amp, "AMP"),
+    (Page::Mod, "MOD"),
+    (Page::Seq, "SEQ"),
+    (Page::Fx, "FX"),
+    (Page::Setup, "SETUP"),
+];
+
+/// Random scopes on the home screen and the parameters each one covers.
+const SCOPES: [&str; 7] = ["ALL", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX"];
+
+fn scope_params(scope: usize) -> Vec<usize> {
+    let osc: Vec<usize> = (0..16)
+        .chain([64, 65, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79, 60])
+        .collect();
+    let filter: Vec<usize> = (16..24).chain(80..85).collect();
+    let amp: Vec<usize> = [25, 26, 27, 28, 29, 30, 88, 89]
+        .into_iter()
+        .chain(48..54)
+        .chain([112, 113])
+        .collect();
+    let modu: Vec<usize> = (40..48)
+        .chain(104..112)
+        .chain(85..88)
+        .chain(90..99)
+        .collect();
+    let fx: Vec<usize> = (32..40).chain(99..104).collect();
+    let seq: Vec<usize> = (56..60).chain(128..192).collect();
+    match scope {
+        1 => osc,
+        2 => filter,
+        3 => amp,
+        4 => modu,
+        5 => seq,
+        6 => fx,
+        _ => [osc, filter, amp, modu, fx].concat(),
+    }
+}
+
+/// A small xorshift generator: randomising needs no quality, only variety.
+struct Rng(u64);
+
+impl Rng {
+    fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9, |d| d.as_nanos() as u64);
+        Self(seed | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn range(&mut self, lo: i32, hi: i32) -> i32 {
+        lo + (self.next() % u64::from((hi - lo + 1).unsigned_abs())) as i32
+    }
+}
+
+/// A factory program read from the user's programs file.
+pub(crate) struct Factory {
+    bank: u8,
+    prog: u8,
+    params: [u8; 192],
+}
+
+struct Gui {
+    params: Arc<BlueboxParams>,
+    shared: Arc<Shared>,
+    page: Page,
+    osc: usize,
+    lfo: usize,
+    track: usize,
+    // Home random.
+    amt: f32,
+    scope: usize,
+    hist: Vec<[u8; 192]>,
+    last: String,
+    // Sequencer random.
+    seq_amt: f32,
+    seq_all: bool,
+    seq_mode: usize,
+    seq_hist: Vec<[u8; 192]>,
+    /// The program the knobs compare against (changed knobs show orange).
+    reference: [u8; 192],
+    factory: Option<Vec<Factory>>,
+    bank: usize,
+    list_page: usize,
+    selected: usize,
+    loaded: Option<usize>,
+    fw_text: String,
+    /// The open OS file dialog, polled once per frame.
+    pick: Arc<Mutex<Option<PickFuture>>>,
+    /// The outcome of the last OS file import.
+    import_msg: Option<String>,
+    drag: Option<(usize, f32)>,
+    rng: Rng,
+}
+
+/// Builds the editor.
+impl Gui {
+    fn new(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Self {
+        let fw_text = params
+            .settings()
+            .firmware_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let reference = params.program();
+        Gui {
+            params,
+            shared,
+            page: Page::Home,
+            osc: 0,
+            lfo: 0,
+            track: 0,
+            amt: 0.25,
+            scope: 0,
+            hist: Vec::new(),
+            last: String::new(),
+            seq_amt: 0.25,
+            seq_all: false,
+            seq_mode: 0,
+            seq_hist: Vec::new(),
+            reference,
+            factory: None,
+            bank: 0,
+            list_page: 0,
+            selected: 0,
+            loaded: None,
+            fw_text,
+            pick: Arc::default(),
+            import_msg: None,
+            drag: None,
+            rng: Rng::new(),
+        }
+    }
+}
+
+pub fn create(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
+    let state: Arc<EguiState> = params.editor_state.clone();
+    let gui = Gui::new(params, shared);
+    create_egui_editor(
+        state,
+        gui,
+        |ctx, _| setup(ctx),
+        |ctx, setter, gui| gui.frame(ctx, setter),
+    )
+}
+
+fn setup(ctx: &egui::Context) {
+    scale::configure(ctx);
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "geist".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Geist-VariableFont_wght.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "geist-mono".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/GeistMono-VariableFont_wght.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "geist".into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "geist-mono".into());
+    ctx.set_fonts(fonts);
+    ctx.style_mut(|s| {
+        s.visuals.panel_fill = BG;
+        s.visuals.window_fill = BG;
+        s.visuals.override_text_color = Some(INK);
+        s.visuals.extreme_bg_color = Color32::from_rgb(0x17, 0x3f, 0x8f);
+        s.visuals.selection.bg_fill = ACCENT.linear_multiply(0.5);
+        s.visuals.text_cursor.stroke = st(1.5, INK);
+    });
+}
+
+/// Drawing context for one frame.
+struct Cx<'a> {
+    ui: &'a mut egui::Ui,
+    setter: &'a ParamSetter<'a>,
+    params: &'a BlueboxParams,
+}
+
+impl Cx<'_> {
+    fn painter(&self) -> &egui::Painter {
+        self.ui.painter()
+    }
+
+    fn text(
+        &self,
+        pos: Pos2,
+        align: Align2,
+        s: &str,
+        size: f32,
+        color: Color32,
+        mono: bool,
+        spacing: f32,
+    ) -> Rect {
+        let mut job = LayoutJob::default();
+        job.append(
+            s,
+            0.0,
+            egui::TextFormat {
+                font_id: if mono {
+                    FontId::monospace(size)
+                } else {
+                    FontId::proportional(size)
+                },
+                color,
+                extra_letter_spacing: spacing,
+                ..Default::default()
+            },
+        );
+        let galley = self.ui.fonts(|f| f.layout_job(job));
+        let rect = align.anchor_size(pos, galley.size());
+        self.painter().galley(rect.min, galley, color);
+        rect
+    }
+
+    /// The width of `s` as `text` would lay it out.
+    fn text_width(&self, s: &str, size: f32, mono: bool, spacing: f32) -> f32 {
+        let mut job = LayoutJob::default();
+        job.append(
+            s,
+            0.0,
+            egui::TextFormat {
+                font_id: if mono {
+                    FontId::monospace(size)
+                } else {
+                    FontId::proportional(size)
+                },
+                extra_letter_spacing: spacing,
+                ..Default::default()
+            },
+        );
+        self.ui.fonts(|f| f.layout_job(job)).size().x
+    }
+
+    fn caption(&self, pos: Pos2, s: &str, color: Color32) -> Rect {
+        self.text(pos, Align2::LEFT_TOP, s, 13.0, color, true, 3.0)
+    }
+
+    fn hline(&self, y: f32) {
+        self.painter()
+            .line_segment([pos2(48.0, y), pos2(W - 48.0, y)], st(1.0, white(0.18)));
+    }
+
+    fn value(&self, n: usize) -> i32 {
+        self.params.values[n].value()
+    }
+
+    fn set(&self, n: usize, v: i32) {
+        let p = &self.params.values[n];
+        let spec = range(n);
+        let v = v.clamp(i32::from(spec.0), i32::from(spec.1));
+        if p.value() != v {
+            self.setter.begin_set_parameter(p);
+            self.setter.set_parameter(p, v);
+            self.setter.end_set_parameter(p);
+        }
+    }
+
+    /// A clickable text button; true when clicked.
+    fn button(&mut self, rect: Rect, label: &str, strong: bool, id: &str) -> bool {
+        let rect = button_rect(rect);
+        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
+        let border = if r.hovered() {
+            ink(0.85)
+        } else if strong {
+            ink(0.7)
+        } else {
+            ink(0.4)
+        };
+        self.painter().rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            st(1.0, border),
+            StrokeKind::Inside,
+        );
+        if r.is_pointer_button_down_on() {
+            self.painter()
+                .rect_filled(rect, CornerRadius::same(3), white(0.08));
+        }
+        let color = if strong { INK } else { INK2 };
+        // A leading icon character is drawn as a shape (the fonts have no such glyphs, and a
+        // fallback font's metrics would shift the label), centred with the label as a group.
+        let icon = label
+            .split_once(' ')
+            .filter(|(i, _)| matches!(*i, "⚄" | "■" | "▶"));
+        if let Some((icon, text)) = icon {
+            const ICON: f32 = 9.0;
+            const GAP: f32 = 12.0;
+            let w = ICON + GAP + self.text_width(text, 13.0, true, 3.0);
+            let left = rect.center().x - w / 2.0;
+            let c = pos2(left + ICON / 2.0, rect.center().y + 13.0 * CAP_DROP);
+            let sq = Rect::from_center_size(c, vec2(ICON, ICON));
+            match icon {
+                "⚄" => {
+                    self.painter().rect_stroke(
+                        sq,
+                        CornerRadius::same(2),
+                        st(1.0, color),
+                        StrokeKind::Inside,
+                    );
+                    self.painter().circle_filled(c, 1.3, color);
+                }
+                "■" => {
+                    self.painter().rect_filled(sq.shrink(1.0), 0.0, color);
+                }
+                _ => {
+                    let pts = vec![
+                        pos2(sq.min.x + 1.0, sq.min.y),
+                        pos2(sq.max.x, c.y),
+                        pos2(sq.min.x + 1.0, sq.max.y),
+                    ];
+                    self.painter()
+                        .add(Shape::convex_polygon(pts, color, Stroke::NONE));
+                }
+            }
+            self.text(
+                pos2(left + ICON + GAP, rect.center().y + 13.0 * CAP_DROP),
+                Align2::LEFT_CENTER,
+                text,
+                13.0,
+                color,
+                true,
+                3.0,
+            );
+        } else {
+            self.text(
+                rect.center() + vec2(0.0, 13.0 * CAP_DROP),
+                Align2::CENTER_CENTER,
+                label,
+                13.0,
+                color,
+                true,
+                3.0,
+            );
+        }
+        r.clicked()
+    }
+
+    /// A row of options; returns the one clicked.
+    fn selector(
+        &mut self,
+        pos: Pos2,
+        options: &[&str],
+        selected: usize,
+        size: f32,
+        id: &str,
+    ) -> Option<usize> {
+        let mut x = pos.x;
+        let mut out = None;
+        for (i, o) in options.iter().enumerate() {
+            let color = if i == selected { INK } else { MUTED };
+            let r = self.text(
+                pos2(x, pos.y),
+                Align2::LEFT_CENTER,
+                o,
+                size,
+                color,
+                true,
+                2.0,
+            );
+            let hit = self
+                .ui
+                .interact(r.expand(6.0), egui::Id::new((id, i)), Sense::click());
+            if i == selected {
+                self.painter().line_segment(
+                    [pos2(r.min.x, r.max.y + 5.0), pos2(r.max.x, r.max.y + 5.0)],
+                    st(2.0, ACCENT),
+                );
+            } else if hit.hovered() {
+                self.text(
+                    pos2(x, pos.y),
+                    Align2::LEFT_CENTER,
+                    o,
+                    size,
+                    INK2,
+                    true,
+                    2.0,
+                );
+            }
+            if hit.clicked() {
+                out = Some(i);
+            }
+            x = r.max.x + size * 1.8;
+        }
+        out
+    }
+
+    /// A rounded on/off capsule; returns true when clicked.
+    fn capsule(&mut self, rect: Rect, label: &str, on: bool, id: &str) -> bool {
+        const DOT_R: f32 = 4.0;
+        const GAP: f32 = 10.0;
+        let rect = button_rect(rect);
+        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
+        let border = if r.hovered() {
+            ink(0.85)
+        } else if on {
+            ink(0.6)
+        } else {
+            ink(0.4)
+        };
+        // Fully round ends: the radius is half the height.
+        self.painter().rect_stroke(
+            rect,
+            CornerRadius::same((BUTTON_H / 2.0) as u8),
+            st(1.0, border),
+            StrokeKind::Inside,
+        );
+        // The dot and the label are centred together, with equal space at both ends.
+        let label_w = self.text_width(label, 12.0, true, 2.0);
+        let left = rect.center().x - (2.0 * DOT_R + GAP + label_w) / 2.0;
+        let dot = pos2(left + DOT_R, rect.center().y + 12.0 * CAP_DROP);
+        if on {
+            self.painter().circle_filled(dot, DOT_R, ACCENT);
+        } else {
+            self.painter().circle_stroke(dot, DOT_R, st(1.0, MUTED));
+        }
+        self.text(
+            pos2(left + 2.0 * DOT_R + GAP, rect.center().y + 12.0 * CAP_DROP),
+            Align2::LEFT_CENTER,
+            label,
+            12.0,
+            if on { INK } else { INK2 },
+            true,
+            2.0,
+        );
+        r.clicked()
+    }
+
+    /// `‹ value ›` stepping through a parameter's range.
+    fn stepper(&mut self, pos: Pos2, n: usize, size: f32) {
+        let v = self.value(n);
+        let left = self.text(pos, Align2::LEFT_CENTER, "‹", size * 1.3, INK2, false, 0.0);
+        let label = format_param(n, v);
+        let mid = self.text(
+            pos2(left.max.x + 12.0, pos.y),
+            Align2::LEFT_CENTER,
+            &label,
+            size,
+            INK,
+            true,
+            1.5,
+        );
+        let right = self.text(
+            pos2(mid.max.x + 12.0, pos.y),
+            Align2::LEFT_CENTER,
+            "›",
+            size * 1.3,
+            INK2,
+            false,
+            0.0,
+        );
+        if self
+            .ui
+            .interact(
+                left.expand(6.0),
+                egui::Id::new(("stepl", n)),
+                Sense::click(),
+            )
+            .clicked()
+        {
+            self.set(n, v - 1);
+        }
+        if self
+            .ui
+            .interact(
+                right.expand(6.0),
+                egui::Id::new(("stepr", n)),
+                Sense::click(),
+            )
+            .clicked()
+        {
+            self.set(n, v + 1);
+        }
+        let mid_r = self
+            .ui
+            .interact(mid, egui::Id::new(("stepm", n)), Sense::click());
+        let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
+        if mid_r.hovered() && scroll.abs() > 0.5 {
+            self.set(n, v + scroll.signum() as i32);
+        }
+    }
+}
+
+fn range(n: usize) -> (u8, u8) {
+    table::PROGRAM
+        .get(n)
+        .map_or((0, table::STEP_REST), |s| (s.min, s.max))
+}
+
+fn fmt_of(n: usize) -> Fmt {
+    table::PROGRAM.get(n).map_or(Fmt::Step, |s| s.fmt)
+}
+
+fn format_param(n: usize, v: i32) -> String {
+    table::format(fmt_of(n), v)
+}
+
+impl Gui {
+    fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let state = self.params.editor_state.clone();
+        // Zoom the design grid to the window the host gave (see `scale`).
+        scale::apply_zoom(ctx, &state);
+        let params = self.params.clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                let mut cx = Cx {
+                    ui,
+                    setter,
+                    params: &params,
+                };
+                background(&cx);
+                self.header(&mut cx);
+                self.poll_pick(&cx);
+                let needs_os = self.shared.status() == Status::NoFirmware;
+                match self.page {
+                    _ if needs_os && self.page != Page::Setup => self.firmware_prompt(&mut cx),
+                    Page::Home => self.home(&mut cx),
+                    Page::Programs => self.programs(&mut cx),
+                    Page::Osc => self.osc(&mut cx),
+                    Page::Filter => self.filter(&mut cx),
+                    Page::Amp => self.amp(&mut cx),
+                    Page::Mod => self.modulation(&mut cx),
+                    Page::Seq => self.seq(&mut cx),
+                    Page::Fx => self.fx(&mut cx),
+                    Page::Setup => self.setup_page(&mut cx),
+                }
+                self.tabs(&mut cx);
+                scale::grip(cx.ui, &state);
+            });
+    }
+
+    // ------------------------------------------------------------------ chrome
+
+    fn header(&mut self, cx: &mut Cx) {
+        // The header sits above the faceplate, whose top edge (see `background`) is its rule;
+        // everything in it is centred on the row.
+        let y = HEADER / 2.0;
+        let top = y - BUTTON_H / 2.0;
+        cx.text(
+            pos2(40.0, y),
+            Align2::LEFT_CENTER,
+            "BLUEBOX",
+            15.0,
+            INK,
+            true,
+            5.0,
+        );
+        let prog = self
+            .loaded
+            .and_then(|i| self.factory.as_ref()?.get(i))
+            .map_or_else(
+                || "EDIT".to_owned(),
+                |f| format!("{}·{:03}", f.bank + 1, f.prog + 1),
+            );
+        let r = cx.caption(pos2(190.0, y - 8.0), "PROG", INK2);
+        cx.text(
+            pos2(r.max.x + 12.0, y),
+            Align2::LEFT_CENTER,
+            &prog,
+            18.0,
+            HIGHLIGHT,
+            true,
+            1.0,
+        );
+        let r = cx.caption(pos2(360.0, y - 8.0), "BPM", INK2);
+        cx.text(
+            pos2(r.max.x + 12.0, y),
+            Align2::LEFT_CENTER,
+            &cx.value(66).to_string(),
+            18.0,
+            INK,
+            true,
+            1.0,
+        );
+        let r = cx.caption(pos2(480.0, y - 8.0), "TRANS", INK2);
+        cx.text(
+            pos2(r.max.x + 12.0, y),
+            Align2::LEFT_CENTER,
+            &format_param(55, cx.value(55)),
+            18.0,
+            INK,
+            true,
+            1.0,
+        );
+
+        let (status, color) = match self.shared.status() {
+            Status::Idle => ("IDLE".to_owned(), MUTED),
+            Status::Booting => ("BOOTING".to_owned(), HIGHLIGHT),
+            Status::Running => {
+                let speed = f64::from(self.shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
+                (format!("RUNNING · {speed:.2}× RT"), INK2)
+            }
+            Status::NoFirmware => ("NO OS FILES · SEE SETUP".to_owned(), ACCENT),
+            Status::Failed => ("OS FILES DID NOT LOAD".to_owned(), ACCENT),
+        };
+        cx.text(
+            pos2(640.0, y),
+            Align2::LEFT_CENTER,
+            &status,
+            12.0,
+            color,
+            true,
+            2.0,
+        );
+
+        let running = self.shared.seq_running.load(Ordering::Relaxed);
+        let rect = Rect::from_min_size(pos2(940.0, top), vec2(124.0, BUTTON_H));
+        if cx.capsule(
+            rect,
+            if running { "SEQ STOP" } else { "SEQ START" },
+            running,
+            "hdr-seq",
+        ) {
+            self.shared.send(Control::StartStop);
+        }
+        let rect = Rect::from_min_size(pos2(1076.0, top), vec2(80.0, BUTTON_H));
+        let mut settings = self.params.settings();
+        if cx.capsule(rect, "TZFM", settings.tzfm, "hdr-tzfm") {
+            settings.tzfm = !settings.tzfm;
+            self.apply_settings(settings);
+        }
+        let rect = Rect::from_min_size(pos2(1168.0, top), vec2(72.0, BUTTON_H));
+        if cx.button(rect, "PANIC", false, "hdr-panic") {
+            self.shared.send(Control::Panic);
+        }
+    }
+
+    fn tabs(&mut self, cx: &mut Cx) {
+        cx.painter().line_segment(
+            [pos2(10.0, H - 80.0), pos2(W - 10.0, H - 80.0)],
+            st(1.0, white(0.18)),
+        );
+        let step = (W - 96.0) / 9.0;
+        for (i, (page, name)) in PAGES.iter().enumerate() {
+            let c = pos2(48.0 + step * (i as f32 + 0.5), H - 36.0);
+            let on = *page == self.page;
+            let r = cx.text(
+                c,
+                Align2::CENTER_CENTER,
+                name,
+                15.0,
+                if on { INK } else { INK2 },
+                true,
+                3.5,
+            );
+            if on {
+                cx.painter().circle_filled(pos2(c.x, H - 62.0), 4.0, ACCENT);
+            }
+            if cx
+                .ui
+                .interact(
+                    r.expand2(vec2(14.0, 18.0)),
+                    egui::Id::new(("tab", i)),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                self.page = *page;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ widgets
+
+    /// A ring knob for parameter `n`, centred at `c` with radius `r`.
+    fn knob(&mut self, cx: &mut Cx, c: Pos2, r: f32, n: usize, label: &str) {
+        let (lo, hi) = range(n);
+        let v = cx.value(n);
+        let f = (v - i32::from(lo)) as f32 / f32::from((hi - lo).max(1));
+        let changed = self.reference[n] != u8::try_from(v).unwrap_or(0);
+        let p = cx.painter();
+        p.circle_stroke(c, r, st(1.2, white(0.42)));
+        let angle = |f: f32| (135.0 + 270.0 * f).to_radians();
+        let at = |f: f32| c + vec2(angle(f).cos(), angle(f).sin()) * r;
+        let steps = 48;
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| at(f * i as f32 / steps as f32))
+            .collect();
+        if f > 0.0 {
+            p.add(Shape::line(
+                pts,
+                st(2.4, if changed { ACCENT } else { white(0.85) }),
+            ));
+        }
+        p.circle_filled(
+            at(f),
+            (r * 0.08).max(3.5),
+            if changed { ACCENT } else { INK },
+        );
+        let text = format_param(n, v);
+        let size = (r * 0.42).clamp(12.0, 34.0) * if text.len() > 5 { 0.62 } else { 1.0 };
+        cx.text(c, Align2::CENTER_CENTER, &text, size, INK, true, 0.0);
+        cx.text(
+            pos2(c.x, c.y + r + 18.0),
+            Align2::CENTER_CENTER,
+            label,
+            (r * 0.2).clamp(11.0, 14.0),
+            INK2,
+            true,
+            2.5,
+        );
+
+        let rect = Rect::from_center_size(c, Vec2::splat(r * 2.0 + 8.0));
+        let resp = cx
+            .ui
+            .interact(rect, egui::Id::new(("knob", n)), Sense::click_and_drag());
+        let param = &cx.params.values[n];
+        if resp.drag_started() {
+            cx.setter.begin_set_parameter(param);
+            self.drag = Some((n, v as f32));
+        }
+        if resp.dragged()
+            && let Some((dn, acc)) = self.drag.as_mut()
+            && *dn == n
+        {
+            {
+                let fine = cx.ui.input(|i| i.modifiers.shift);
+                let span = f32::from(hi - lo).max(1.0);
+                let per_px = span / if fine { 900.0 } else { 220.0 };
+                *acc = (*acc - resp.drag_delta().y * per_px + resp.drag_delta().x * per_px * 0.5)
+                    .clamp(f32::from(lo), f32::from(hi));
+                let nv = acc.round() as i32;
+                if nv != param.value() {
+                    cx.setter.set_parameter(param, nv);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            cx.setter.end_set_parameter(param);
+            self.drag = None;
+        }
+        if resp.double_clicked() {
+            cx.set(n, i32::from(self.reference[n]));
+        }
+        if resp.hovered() {
+            let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                cx.set(n, v + scroll.signum() as i32);
+            }
+            resp.on_hover_text(table::PROGRAM.get(n).map_or("", |s| s.name));
+        }
+    }
+
+    /// A row of knobs spread over `[x0, x1]`.
+    fn knob_row(&mut self, cx: &mut Cx, x0: f32, x1: f32, y: f32, r: f32, items: &[(usize, &str)]) {
+        if items.is_empty() {
+            return;
+        }
+        let step = (x1 - x0) / items.len() as f32;
+        for (i, (n, label)) in items.iter().enumerate() {
+            self.knob(cx, pos2(x0 + step * (i as f32 + 0.5), y + r), r, *n, label);
+        }
+    }
+
+    /// An ADSR picture (with an optional delay stage).
+    fn envelope(cx: &Cx, rect: Rect, delay: Option<i32>, a: i32, d: i32, s: i32, r: i32) {
+        let p = cx.painter();
+        p.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            st(1.0, white(0.28)),
+        );
+        let total = delay.unwrap_or(0) as f32 + a as f32 + d as f32 + r as f32 + 60.0;
+        let sx = rect.width() / total.max(1.0);
+        let top = rect.top() + 6.0;
+        let bottom = rect.bottom();
+        let sus = bottom - (bottom - top) * s as f32 / 100.0;
+        let mut x = rect.left();
+        let mut pts = vec![pos2(x, bottom)];
+        if let Some(dl) = delay {
+            x += dl as f32 * sx;
+            pts.push(pos2(x, bottom));
+        }
+        x += a as f32 * sx;
+        pts.push(pos2(x, top));
+        x += d as f32 * sx;
+        pts.push(pos2(x, sus));
+        x += 60.0 * sx;
+        pts.push(pos2(x, sus));
+        x += r as f32 * sx;
+        pts.push(pos2(x, bottom));
+        for q in &pts[1..pts.len() - 1] {
+            p.circle_filled(*q, 3.0, INK);
+        }
+        p.add(Shape::line(pts, st(2.0, INK)));
+    }
+
+    /// The random row: amount slider, RANDOM, UNDO. Returns (randomise, undo) clicks.
+    fn random_row(cx: &mut Cx, pos: Pos2, amt: &mut f32, can_undo: bool, id: &str) -> (bool, bool) {
+        let r = cx.caption(pos2(pos.x, pos.y - 8.0), "AMOUNT", INK2);
+        let track = Rect::from_min_size(pos2(r.max.x + 18.0, pos.y - 1.0), vec2(150.0, 2.0));
+        let p = cx.painter();
+        p.rect_filled(track, 0.0, white(0.25));
+        let fill = Rect::from_min_size(track.min, vec2(track.width() * *amt, 2.0));
+        p.rect_filled(fill, 0.0, ACCENT);
+        let resp = cx.ui.interact(
+            track.expand2(vec2(8.0, 10.0)),
+            egui::Id::new((id, "amt")),
+            Sense::click_and_drag(),
+        );
+        if let Some(ptr) = resp.interact_pointer_pos() {
+            *amt = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+        }
+        let thumb = pos2(track.min.x + track.width() * *amt, pos.y);
+        cx.painter()
+            .circle_filled(thumb, 6.0, if resp.dragged() { ACCENT } else { INK });
+        cx.text(
+            pos2(track.max.x + 18.0, pos.y),
+            Align2::LEFT_CENTER,
+            &format!("{:.0}%", *amt * 100.0),
+            17.0,
+            INK,
+            true,
+            0.0,
+        );
+        let rnd = Rect::from_min_size(pos2(track.max.x + 84.0, pos.y - 18.0), vec2(150.0, 36.0));
+        let undo = Rect::from_min_size(pos2(rnd.max.x + 12.0, pos.y - 18.0), vec2(86.0, 36.0));
+        let a = cx.button(rnd, "⚄ RANDOM", true, &format!("{id}-rnd"));
+        let b = cx.button(undo, "UNDO", can_undo, &format!("{id}-undo")) && can_undo;
+        (a, b)
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn set_program(cx: &Cx, program: &[u8; 192]) {
+        for (n, v) in program.iter().enumerate() {
+            cx.set(n, i32::from(*v));
+        }
+    }
+
+    fn randomise(&mut self, cx: &Cx, indices: &[usize], amt: f32) -> usize {
+        let mut count = 0;
+        for &n in indices {
+            let (lo, hi) = range(n);
+            let v = cx.value(n);
+            let discrete = matches!(
+                fmt_of(n),
+                Fmt::Dest
+                    | Fmt::Source
+                    | Fmt::LfoShape
+                    | Fmt::AnalogShape
+                    | Fmt::Switch
+                    | Fmt::ShapeMod
+                    | Fmt::Poles
+                    | Fmt::EnvCurve
+                    | Fmt::ClockDiv
+                    | Fmt::Wave
+            );
+            let nv = if discrete {
+                if self.rng.unit() < amt {
+                    self.rng.range(i32::from(lo), i32::from(hi))
+                } else {
+                    v
+                }
+            } else {
+                let target = self.rng.range(i32::from(lo), i32::from(hi)) as f32;
+                (v as f32 + amt * (target - v as f32)).round() as i32
+            };
+            if nv != v {
+                cx.set(n, nv);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn apply_settings(&mut self, new: Settings) {
+        let old = self.params.settings();
+        if new == old {
+            return;
+        }
+        if let Ok(mut s) = self.params.settings.write() {
+            *s = new.clone();
+        }
+        self.shared
+            .host_sync
+            .store(new.host_sync, Ordering::Relaxed);
+        if old.needs_restart(&new) {
+            self.shared.send(Control::Restart(Box::new(new)));
+            return;
+        }
+        if old.gate != new.gate {
+            self.shared.send(Control::Gate(new.gate));
+        }
+        if old.host_sync != new.host_sync {
+            self.shared.send(Control::Main(
+                engine::MAIN_MIDI_CLOCK,
+                if new.host_sync { 2 } else { 0 },
+            ));
+        }
+    }
+
+    /// Opens the dialog for the user's OS files.
+    fn choose_os(&self) {
+        open_dialog(&self.pick, || {
+            Box::pin(
+                rfd::AsyncFileDialog::new()
+                    .set_title("Choose the OS files")
+                    .add_filter("OS files", &["hex", "syx"])
+                    .pick_files(),
+            )
+        });
+    }
+
+    /// Polls the open file dialog without blocking; a finished choice is imported into the
+    /// data folder (so every instance finds it and the user is asked once) and the engine
+    /// restarted on it.
+    fn poll_pick(&mut self, cx: &Cx) {
+        let mut slot = self.pick.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(future) = slot.as_mut() else {
+            return;
+        };
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => cx
+                .ui
+                .ctx()
+                .request_repaint_after(Duration::from_millis(100)),
+            Poll::Ready(picked) => {
+                *slot = None;
+                drop(slot);
+                let Some(handles) = picked else { return };
+                let Some(dest) = crate::settings::data_dir() else {
+                    self.import_msg = Some("NO DATA FOLDER ON THIS SYSTEM".to_owned());
+                    return;
+                };
+                let paths: Vec<PathBuf> = handles.iter().map(|h| h.path().to_path_buf()).collect();
+                let report = crate::os_files::import(&paths, &dest);
+                self.import_msg = Some(report.summary(&dest));
+                if engine::firmware_in(&dest) {
+                    // The data folder is now the place to load from.
+                    let mut settings = self.params.settings();
+                    settings.firmware_dir = None;
+                    self.fw_text.clear();
+                    self.apply_settings(settings.clone());
+                    self.factory = None;
+                    self.shared.send(Control::Restart(Box::new(settings)));
+                }
+            }
+        }
+    }
+
+    /// Shown in place of the page while no OS files are found.
+    fn firmware_prompt(&mut self, cx: &mut Cx) {
+        let x = 160.0;
+        cx.text(
+            pos2(x, 200.0),
+            Align2::LEFT_TOP,
+            "OS FILES NEEDED",
+            30.0,
+            INK,
+            true,
+            4.0,
+        );
+        let body = "Bluebox runs the Machine's own operating system, which is not included.\n\
+            Choose the official update files from your computer: the main firmware (.hex)\n\
+            and the DSP OS (.syx). Add the factory programs (.syx) for the program list.\n\n\
+            The files are copied into Bluebox's data folder, so this is asked only once.";
+        cx.text(
+            pos2(x, 270.0),
+            Align2::LEFT_TOP,
+            body,
+            17.0,
+            INK2,
+            false,
+            0.0,
+        );
+        let busy = self
+            .pick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if cx.button(
+            Rect::from_min_size(pos2(x, 440.0), vec2(300.0, 52.0)),
+            "CHOOSE OS FILES…",
+            true,
+            "os-choose",
+        ) && !busy
+        {
+            self.choose_os();
+        }
+        let folder = crate::settings::data_dir().map_or_else(String::new, |d| shown(&d));
+        cx.text(
+            pos2(x, 520.0),
+            Align2::LEFT_TOP,
+            &format!("DATA FOLDER: {folder}"),
+            12.0,
+            MUTED,
+            true,
+            1.0,
+        );
+        if let Some(msg) = &self.import_msg {
+            cx.text(
+                pos2(x, 550.0),
+                Align2::LEFT_TOP,
+                msg,
+                13.0,
+                ACCENT,
+                true,
+                1.5,
+            );
+        }
+    }
+
+    fn load_factory(&mut self) {
+        if self.factory.is_some() {
+            return;
+        }
+        let settings = self.params.settings();
+        let list = engine::firmware_dir(&settings)
+            .map(|d| d.join(bluebox_board::files::PROGRAMS_SYX))
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|bytes| parse_programs(&bytes))
+            .unwrap_or_default();
+        self.factory = Some(list);
+    }
+
+    // ------------------------------------------------------------------ screens
+
+    fn home(&mut self, cx: &mut Cx) {
+        self.load_factory();
+        let (bank_line, number) = self
+            .loaded
+            .and_then(|i| self.factory.as_ref()?.get(i))
+            .map_or_else(
+                || ("EDIT BUFFER".to_owned(), "---".to_owned()),
+                |f| (format!("BANK {}", f.bank + 1), format!("{:03}", f.prog + 1)),
+            );
+        // The program number, centred in its block, with previous / next arrows level with
+        // the digits (whose middle sits above the middle of the text row).
+        let (cxm, cym) = (250.0, 226.0);
+        cx.text(
+            pos2(cxm, 112.0),
+            Align2::CENTER_TOP,
+            &bank_line,
+            13.0,
+            INK2,
+            true,
+            3.0,
+        );
+        // The edit buffer's "---" sits on the dash line, below the digits' middle: raise it
+        // so it is level with the arrows as the digits are.
+        let raise = if self.loaded.is_some() { 0.0 } else { 22.0 };
+        cx.text(
+            pos2(cxm, cym - raise),
+            Align2::CENTER_CENTER,
+            &number,
+            150.0,
+            INK,
+            true,
+            -6.0,
+        );
+        let arrow_y = cym - 14.0;
+        let prev = cx.text(
+            pos2(64.0, arrow_y),
+            Align2::CENTER_CENTER,
+            "‹",
+            44.0,
+            INK2,
+            false,
+            0.0,
+        );
+        let next = cx.text(
+            pos2(436.0, arrow_y),
+            Align2::CENTER_CENTER,
+            "›",
+            44.0,
+            INK2,
+            false,
+            0.0,
+        );
+        let count = self.factory.as_ref().map_or(0, Vec::len);
+        if count > 0 {
+            let step = |d: isize, s: &mut Self| {
+                let i = s
+                    .loaded
+                    .map_or(0, |i| (i as isize + d).rem_euclid(count as isize) as usize);
+                s.loaded = Some(i);
+                s.selected = i;
+            };
+            if cx
+                .ui
+                .interact(prev.expand(8.0), egui::Id::new("home-prev"), Sense::click())
+                .clicked()
+            {
+                step(-1, self);
+                self.load_selected(cx);
+            }
+            if cx
+                .ui
+                .interact(next.expand(8.0), egui::Id::new("home-next"), Sense::click())
+                .clicked()
+            {
+                step(1, self);
+                self.load_selected(cx);
+            }
+        }
+
+        let x = 500.0;
+        let title = if self.loaded.is_some() {
+            "FACTORY PROGRAM"
+        } else {
+            "BLUEBOX"
+        };
+        cx.text(
+            pos2(x, 120.0),
+            Align2::LEFT_TOP,
+            title,
+            52.0,
+            INK,
+            false,
+            -1.0,
+        );
+        let changed = (0..192)
+            .filter(|&n| self.reference[n] != u8::try_from(cx.value(n)).unwrap_or(0))
+            .count();
+        let sub = if changed == 0 {
+            "UNCHANGED".to_owned()
+        } else {
+            format!("{changed} PARAMETERS CHANGED")
+        };
+        cx.caption(pos2(x, 186.0), &sub, INK2);
+        let (rnd, undo) = Self::random_row(
+            cx,
+            pos2(x, 236.0),
+            &mut self.amt,
+            !self.hist.is_empty(),
+            "home",
+        );
+        cx.caption(pos2(x, 272.0), "SCOPE", INK2);
+        if let Some(s) = cx.selector(pos2(x + 84.0, 280.0), &SCOPES, self.scope, 13.0, "scope") {
+            self.scope = s;
+        }
+        cx.text(
+            pos2(x, 310.0),
+            Align2::LEFT_TOP,
+            &self.last,
+            12.0,
+            HIGHLIGHT,
+            true,
+            1.0,
+        );
+        if rnd {
+            let before = cx.params.program();
+            let n = self.randomise(cx, &scope_params(self.scope), self.amt);
+            self.hist.push(before);
+            if self.hist.len() > 20 {
+                self.hist.remove(0);
+            }
+            self.last = format!(
+                "{} · {} PARAMETERS · {:.0}%",
+                SCOPES[self.scope],
+                n,
+                self.amt * 100.0
+            );
+        }
+        if undo && let Some(p) = self.hist.pop() {
+            Self::set_program(cx, &p);
+            self.last = "UNDONE".into();
+        }
+
+        // Signal chain.
+        let y = 430.0;
+        let p = cx.painter();
+        p.line_segment([pos2(92.0, y), pos2(1170.0, y)], st(1.0, white(0.28)));
+        let oscs = [(0, "OSC 1"), (4, "OSC 2"), (8, "OSC 3"), (12, "OSC 4")];
+        for (i, (base, name)) in oscs.iter().enumerate() {
+            let c = pos2(
+                92.0 + (i % 2) as f32 * 250.0,
+                y - 50.0 + (i / 2) as f32 * 100.0,
+            );
+            let level = cx.value(base + 3);
+            node(cx, c, level > 0);
+            cx.text(
+                pos2(c.x + 44.0, c.y - 9.0),
+                Align2::LEFT_CENTER,
+                name,
+                15.0,
+                INK,
+                true,
+                3.0,
+            );
+            let sub = format!("{} · {}", format_param(base + 2, cx.value(base + 2)), level);
+            cx.text(
+                pos2(c.x + 44.0, c.y + 12.0),
+                Align2::LEFT_CENTER,
+                &sub,
+                11.0,
+                INK2,
+                true,
+                1.0,
+            );
+        }
+        let chain = [
+            (
+                "FILTER",
+                format!("{} · {}", format_param(80, cx.value(80)), cx.value(16)),
+                true,
+            ),
+            ("VCA", format!("ENV {}", cx.value(25)), true),
+            (
+                "DELAY",
+                format!("{} / {} / {}", cx.value(36), cx.value(100), cx.value(102)),
+                cx.value(36) + cx.value(100) + cx.value(102) > 0,
+            ),
+            ("DIST", format_param(103, cx.value(103)), cx.value(103) > 0),
+            ("OUT", format_param(30, cx.value(30)), true),
+        ];
+        for (i, (name, sub, on)) in chain.iter().enumerate() {
+            let c = pos2(640.0 + i as f32 * 130.0, y);
+            node(cx, c, *on);
+            cx.text(
+                pos2(c.x, c.y + 46.0),
+                Align2::CENTER_CENTER,
+                name,
+                15.0,
+                INK,
+                true,
+                3.0,
+            );
+            cx.text(
+                pos2(c.x, c.y + 68.0),
+                Align2::CENTER_CENTER,
+                sub,
+                11.0,
+                INK2,
+                true,
+                1.0,
+            );
+        }
+
+        cx.hline(604.0);
+        let knobs = [
+            (16, "CUTOFF"),
+            (17, "ENV AMT"),
+            (22, "RESO"),
+            (26, "ATTACK"),
+            (27, "DECAY"),
+            (29, "RELEASE"),
+            (36, "DELAY"),
+            (31, "VOLUME"),
+        ];
+        let step = (W - 96.0) / 8.0;
+        for (i, _) in knobs.iter().enumerate() {
+            cx.text(
+                pos2(48.0 + step * (i as f32 + 0.5), 640.0),
+                Align2::CENTER_CENTER,
+                &format!("E{}", i + 1),
+                13.0,
+                INK2,
+                true,
+                2.0,
+            );
+        }
+        self.knob_row(cx, 48.0, W - 48.0, 662.0, 56.0, &knobs);
+    }
+
+    fn load_selected(&mut self, cx: &Cx) {
+        let Some(p) = self
+            .factory
+            .as_ref()
+            .and_then(|f| f.get(self.selected))
+            .map(|f| f.params)
+        else {
+            return;
+        };
+        Self::set_program(cx, &p);
+        self.reference = p;
+        self.loaded = Some(self.selected);
+        self.hist.clear();
+        self.seq_hist.clear();
+    }
+
+    fn programs(&mut self, cx: &mut Cx) {
+        self.load_factory();
+        cx.caption(pos2(48.0, 90.0), "BANK", INK2);
+        if let Some(b) = cx.selector(
+            pos2(120.0, 98.0),
+            &["1", "2", "3", "4"],
+            self.bank,
+            15.0,
+            "bank",
+        ) {
+            self.bank = b;
+            self.list_page = 0;
+        }
+        let list: Vec<usize> = self
+            .factory
+            .as_ref()
+            .map(|f| {
+                f.iter()
+                    .enumerate()
+                    .filter(|(_, p)| usize::from(p.bank) == self.bank)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if list.is_empty() {
+            cx.text(
+                pos2(48.0, 200.0),
+                Align2::LEFT_TOP,
+                &format!(
+                    "No factory programs found. Put {} in the OS folder (see Setup).",
+                    bluebox_board::files::PROGRAMS_SYX
+                ),
+                16.0,
+                INK2,
+                false,
+                0.0,
+            );
+        }
+        let pages = list.len().div_ceil(28).max(1);
+        self.list_page = self.list_page.min(pages - 1);
+        let label = format!("PAGE {} OF {}", self.list_page + 1, pages);
+        let r = cx.text(
+            pos2(808.0, 150.0),
+            Align2::RIGHT_CENTER,
+            &label,
+            12.0,
+            INK2,
+            true,
+            2.0,
+        );
+        let prev = cx.text(
+            pos2(r.min.x - 16.0, 150.0),
+            Align2::RIGHT_CENTER,
+            "‹",
+            22.0,
+            INK2,
+            false,
+            0.0,
+        );
+        let next = cx.text(
+            pos2(812.0 + 10.0, 150.0),
+            Align2::LEFT_CENTER,
+            "›",
+            22.0,
+            INK2,
+            false,
+            0.0,
+        );
+        if cx
+            .ui
+            .interact(prev.expand(8.0), egui::Id::new("pg-prev"), Sense::click())
+            .clicked()
+        {
+            self.list_page = self.list_page.saturating_sub(1);
+        }
+        if cx
+            .ui
+            .interact(next.expand(8.0), egui::Id::new("pg-next"), Sense::click())
+            .clicked()
+        {
+            self.list_page = (self.list_page + 1).min(pages - 1);
+        }
+        for (slot, &i) in list.iter().skip(self.list_page * 28).take(28).enumerate() {
+            let col = slot / 14;
+            let row = slot % 14;
+            let rect = Rect::from_min_size(
+                pos2(48.0 + col as f32 * 396.0, 184.0 + row as f32 * 46.0),
+                vec2(364.0, 46.0),
+            );
+            let resp = cx
+                .ui
+                .interact(rect, egui::Id::new(("prog", i)), Sense::click());
+            let sel = i == self.selected;
+            if sel {
+                cx.painter().rect_filled(rect, 0.0, white(0.10));
+            } else if resp.hovered() {
+                cx.painter().rect_filled(rect, 0.0, white(0.05));
+            }
+            cx.painter()
+                .line_segment([rect.left_top(), rect.right_top()], st(1.0, white(0.14)));
+            let f = &self.factory.as_ref().expect("loaded")[i];
+            cx.text(
+                pos2(rect.min.x + 10.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &format!("{:03}", f.prog + 1),
+                15.0,
+                if sel { ACCENT } else { INK2 },
+                true,
+                0.0,
+            );
+            let desc = describe(&f.params);
+            cx.text(
+                pos2(rect.min.x + 66.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &desc,
+                14.0,
+                INK,
+                false,
+                0.0,
+            );
+            if resp.clicked() {
+                self.selected = i;
+            }
+            if resp.double_clicked() {
+                self.selected = i;
+                self.load_selected(cx);
+            }
+        }
+        cx.painter().line_segment(
+            [pos2(840.0, 76.0), pos2(840.0, H - 100.0)],
+            st(1.0, white(0.18)),
+        );
+        let x = 880.0;
+        if let Some(f) = self.factory.as_ref().and_then(|l| l.get(self.selected)) {
+            let (bank, prog, desc) = (f.bank, f.prog, describe(&f.params));
+            cx.caption(pos2(x, 96.0), &format!("BANK {} · PROGRAM", bank + 1), INK2);
+            cx.text(
+                pos2(x - 6.0, 120.0),
+                Align2::LEFT_TOP,
+                &format!("{:03}", prog + 1),
+                128.0,
+                INK,
+                true,
+                -4.0,
+            );
+            cx.text(
+                pos2(x, 270.0),
+                Align2::LEFT_TOP,
+                &desc,
+                22.0,
+                INK,
+                false,
+                0.0,
+            );
+        }
+        let b = |i: f32, j: f32| {
+            Rect::from_min_size(pos2(x + j * 182.0, 330.0 + i * 54.0), vec2(170.0, 42.0))
+        };
+        if cx.button(b(0.0, 0.0), "LOAD", true, "p-load") {
+            self.load_selected(cx);
+        }
+        if cx.button(b(0.0, 1.0), "INIT", false, "p-init") {
+            let init = table::init_program();
+            Self::set_program(cx, &init);
+            self.reference = init;
+            self.loaded = None;
+        }
+        if cx.button(b(1.0, 0.0), "REVERT", false, "p-revert") {
+            let r = self.reference;
+            Self::set_program(cx, &r);
+        }
+        if cx.button(b(1.0, 1.0), "EXPORT .SYX", false, "p-export") {
+            self.last = export_syx(&cx.params.program());
+        }
+        cx.text(
+            pos2(x, 460.0),
+            Align2::LEFT_TOP,
+            "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nwrites the edit buffer to the data folder.",
+            14.0,
+            INK2,
+            false,
+            0.0,
+        );
+        cx.text(
+            pos2(x, 540.0),
+            Align2::LEFT_TOP,
+            &self.last,
+            12.0,
+            HIGHLIGHT,
+            true,
+            0.0,
+        );
+    }
+
+    fn osc(&mut self, cx: &mut Cx) {
+        cx.caption(pos2(48.0, 90.0), "SOURCE", INK2);
+        if let Some(o) = cx.selector(
+            pos2(150.0, 98.0),
+            &["1", "2", "3", "4"],
+            self.osc,
+            15.0,
+            "osc",
+        ) {
+            self.osc = o;
+        }
+        let analog = self.osc < 2;
+        cx.text(
+            pos2(330.0, 98.0),
+            Align2::LEFT_CENTER,
+            "ANALOG",
+            13.0,
+            if analog { ACCENT } else { MUTED },
+            true,
+            3.0,
+        );
+        cx.text(
+            pos2(440.0, 98.0),
+            Align2::LEFT_CENTER,
+            "DIGITAL",
+            13.0,
+            if analog { MUTED } else { ACCENT },
+            true,
+            3.0,
+        );
+        let base = self.osc * 4;
+        if cx.capsule(
+            Rect::from_min_size(pos2(940.0, 83.0), vec2(140.0, 30.0)),
+            "SYNC 2→1",
+            cx.value(65) != 0,
+            "sync",
+        ) {
+            cx.set(65, 1 - cx.value(65));
+        }
+        let mut settings = self.params.settings();
+        if cx.capsule(
+            Rect::from_min_size(pos2(1092.0, 83.0), vec2(140.0, 30.0)),
+            "MATH OSC",
+            settings.math_osc,
+            "mathosc",
+        ) {
+            settings.math_osc = !settings.math_osc;
+            self.apply_settings(settings);
+        }
+        let shape = cx.value(base + 2);
+        let name = format_param(base + 2, shape);
+        cx.text(
+            pos2(48.0, 140.0),
+            Align2::LEFT_TOP,
+            &name,
+            52.0,
+            INK,
+            false,
+            -1.0,
+        );
+        let sub = if analog {
+            format!(
+                "OSC {} · ANALOG CORE · FREQ {}",
+                self.osc + 1,
+                cx.value(base)
+            )
+        } else {
+            format!(
+                "OSC {} · DIGITAL WAVESHAPE · FREQ {}",
+                self.osc + 1,
+                cx.value(base)
+            )
+        };
+        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        // Waveform (analog shapes only; the digital shapes are the firmware's tables).
+        let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
+        for gx in (0..=32).map(|i| rect.min.x + i as f32 * 37.0) {
+            for gy in [8.0, 41.0, 109.0, 142.0] {
+                cx.painter()
+                    .circle_filled(pos2(gx, rect.min.y + gy), 1.2, white(0.28));
+            }
+        }
+        if analog {
+            let f: Box<dyn Fn(f32) -> f32> = match shape {
+                0 => Box::new(|t| 1.0 - 2.0 * t),
+                1 => Box::new(|t| 1.0 - 4.0 * (t - 0.5).abs()),
+                2 => Box::new(|t| 0.5 * (1.0 - 2.0 * t) + 0.5 * (1.0 - 4.0 * (t - 0.5).abs())),
+                w => {
+                    let duty = (w - 3) as f32 / 100.0;
+                    Box::new(move |t| if t < duty.max(0.01) { 1.0 } else { -1.0 })
+                }
+            };
+            let pts: Vec<Pos2> = (0..=592)
+                .map(|i| {
+                    let t = (i % 148) as f32 / 148.0;
+                    pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 58.0 * f(t))
+                })
+                .collect();
+            cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        } else {
+            cx.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &format!("WAVESHAPE {}", shape + 1),
+                18.0,
+                INK2,
+                true,
+                4.0,
+            );
+        }
+        let glide = [64, 68, 72, 76][self.osc];
+        let mut items: Vec<(usize, &str)> = vec![
+            (base, "FREQ"),
+            (base + 1, "FINE"),
+            (base + 2, "SHAPE"),
+            (base + 3, "LEVEL"),
+            (glide, "GLIDE"),
+        ];
+        if self.osc == 2 {
+            items.extend([(73, "FM 4>3"), (75, "RING 4>3"), (74, "SHAPE MOD")]);
+        } else if self.osc == 3 {
+            items.extend([(77, "FM 3>4"), (79, "RING 3>4"), (78, "SHAPE MOD")]);
+        }
+        let x1 = 48.0 + 148.0 * 8.0;
+        self.knob_row(cx, 48.0, x1, 430.0, 43.0, &items[..]);
+        cx.hline(584.0);
+        cx.caption(pos2(48.0, 604.0), "MIX + PITCH", INK);
+        let mix = [
+            (60, "NOISE"),
+            (61, "EXT IN"),
+            (62, "EXT MODE"),
+            (63, "IN HACK"),
+            (69, "SLOP"),
+            (70, "BEND"),
+            (71, "KEY MODE"),
+        ];
+        self.knob_row(cx, 48.0, W - 48.0, 648.0, 31.0, &mix);
+        let summary: Vec<String> = (0..4)
+            .map(|o| {
+                format!(
+                    "OSC {} · {} · {}",
+                    o + 1,
+                    format_param(o * 4 + 2, cx.value(o * 4 + 2)),
+                    cx.value(o * 4 + 3)
+                )
+            })
+            .collect();
+        cx.text(
+            pos2(48.0, 800.0),
+            Align2::LEFT_TOP,
+            &summary.join("     "),
+            12.0,
+            INK2,
+            true,
+            2.0,
+        );
+    }
+
+    fn filter(&mut self, cx: &mut Cx) {
+        let four = cx.value(80) != 0;
+        if let Some(i) = cx.selector(
+            pos2(48.0, 100.0),
+            &["2-POLE", "4-POLE"],
+            usize::from(four),
+            14.0,
+            "poles",
+        ) {
+            cx.set(80, i as i32);
+        }
+        let cut = cx.value(16);
+        let reso = cx.value(22);
+        cx.text(
+            pos2(48.0, 140.0),
+            Align2::LEFT_TOP,
+            if four { "LOW-PASS 24" } else { "LOW-PASS 12" },
+            52.0,
+            INK,
+            false,
+            -1.0,
+        );
+        let sub = format!(
+            "{} · CUTOFF {} · RESO {}",
+            if four {
+                "4-POLE · 24 DB/OCT"
+            } else {
+                "2-POLE · 12 DB/OCT"
+            },
+            cut,
+            reso
+        );
+        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
+        for gx in (0..=32).map(|i| rect.min.x + i as f32 * 37.0) {
+            for gy in [8.0, 75.0, 142.0] {
+                cx.painter()
+                    .circle_filled(pos2(gx, rect.min.y + gy), 1.2, white(0.28));
+            }
+        }
+        let fc = 20.0 * 1000f32.powf(cut as f32 / 164.0);
+        let pts: Vec<Pos2> = (0..=296)
+            .map(|i| {
+                let f = 20.0 * 1000f32.powf(i as f32 / 296.0);
+                let x = f / fc;
+                let (re, im) = if four {
+                    let k = 3.8 * reso as f32 / 100.0;
+                    let r = (1.0 + x * x).powi(2);
+                    let th = 4.0 * x.atan();
+                    ((r * th.cos() + k) / (1.0 + k), r * th.sin() / (1.0 + k))
+                } else {
+                    let q = 0.6 + reso as f32 / 12.0;
+                    (1.0 - x * x, x / q)
+                };
+                let db = -10.0 * (re * re + im * im).log10();
+                pos2(
+                    rect.min.x + i as f32 * 4.0,
+                    (rect.min.y + 40.0 - db * 1.6).clamp(rect.min.y + 4.0, rect.max.y - 4.0),
+                )
+            })
+            .collect();
+        let cx_x = rect.min.x + rect.width() * cut as f32 / 164.0;
+        cx.painter().add(Shape::dashed_line(
+            &[pos2(cx_x, rect.min.y), pos2(cx_x, rect.max.y)],
+            st(1.0, ACCENT.linear_multiply(0.6)),
+            3.0,
+            5.0,
+        ));
+        cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        let labels = ["20 HZ", "200", "2K", "20K"];
+        for (i, l) in labels.iter().enumerate() {
+            let x = rect.min.x + rect.width() * i as f32 / 3.0;
+            let align = if i == 0 {
+                Align2::LEFT_TOP
+            } else if i == 3 {
+                Align2::RIGHT_TOP
+            } else {
+                Align2::CENTER_TOP
+            };
+            cx.text(pos2(x, 404.0), align, l, 11.0, INK2, true, 2.0);
+        }
+        let knobs = [
+            (16, "CUTOFF"),
+            (22, "RESO"),
+            (17, "ENV AMT"),
+            (81, "VELO"),
+            (23, "KEY AMT"),
+            (82, "AUDIO MOD"),
+            (83, "L/R SPLIT"),
+            (84, "HIGHPASS"),
+        ];
+        self.knob_row(cx, 48.0, W - 48.0, 440.0, 43.0, &knobs);
+        cx.hline(600.0);
+        cx.caption(pos2(48.0, 620.0), "FILTER ENVELOPE", INK);
+        Self::envelope(
+            cx,
+            Rect::from_min_size(pos2(48.0, 660.0), vec2(700.0, 150.0)),
+            None,
+            cx.value(18),
+            cx.value(19),
+            cx.value(20),
+            cx.value(21),
+        );
+        self.knob_row(
+            cx,
+            790.0,
+            W - 48.0,
+            640.0,
+            31.0,
+            &[(18, "ATTACK"), (19, "DECAY")],
+        );
+        self.knob_row(
+            cx,
+            790.0,
+            W - 48.0,
+            740.0,
+            31.0,
+            &[(20, "SUSTAIN"), (21, "RELEASE")],
+        );
+    }
+
+    fn amp(&mut self, cx: &mut Cx) {
+        cx.caption(pos2(48.0, 80.0), "AMP ENVELOPE", INK);
+        Self::envelope(
+            cx,
+            Rect::from_min_size(pos2(48.0, 116.0), vec2(680.0, 160.0)),
+            None,
+            cx.value(26),
+            cx.value(27),
+            cx.value(28),
+            cx.value(29),
+        );
+        self.knob_row(
+            cx,
+            48.0,
+            728.0,
+            300.0,
+            31.0,
+            &[
+                (26, "ATTACK"),
+                (27, "DECAY"),
+                (28, "SUSTAIN"),
+                (29, "RELEASE"),
+            ],
+        );
+        self.knob_row(
+            cx,
+            790.0,
+            W - 48.0,
+            90.0,
+            38.0,
+            &[(24, "VCA LEVEL"), (25, "ENV AMT"), (89, "VELO")],
+        );
+        self.knob_row(
+            cx,
+            790.0,
+            W - 48.0,
+            222.0,
+            38.0,
+            &[(31, "VOLUME"), (30, "PAN"), (88, "CURVE")],
+        );
+        cx.caption(pos2(790.0, 380.0), "VCA GATE · GLOBAL", INK2);
+        let mut settings = self.params.settings();
+        let cur = settings.gate as usize;
+        if let Some(i) = cx.selector(
+            pos2(790.0, 420.0),
+            &["OFF", "ZERO-CROSS", "X-GATE"],
+            cur,
+            13.0,
+            "gate",
+        ) {
+            settings.gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
+            self.apply_settings(settings);
+        }
+        cx.hline(452.0);
+        cx.caption(pos2(48.0, 474.0), "ENVELOPE 3", INK);
+        cx.caption(pos2(220.0, 474.0), "DEST", INK2);
+        cx.stepper(pos2(290.0, 482.0), 49, 16.0);
+        Self::envelope(
+            cx,
+            Rect::from_min_size(pos2(48.0, 528.0), vec2(680.0, 150.0)),
+            Some(cx.value(112)),
+            cx.value(50),
+            cx.value(51),
+            cx.value(52),
+            cx.value(53),
+        );
+        self.knob_row(
+            cx,
+            48.0,
+            728.0,
+            700.0,
+            31.0,
+            &[
+                (112, "DELAY"),
+                (50, "ATTACK"),
+                (51, "DECAY"),
+                (52, "SUSTAIN"),
+                (53, "RELEASE"),
+            ],
+        );
+        self.knob_row(
+            cx,
+            790.0,
+            W - 48.0,
+            540.0,
+            43.0,
+            &[(48, "AMOUNT"), (113, "VELO")],
+        );
+    }
+
+    fn modulation(&mut self, cx: &mut Cx) {
+        cx.caption(pos2(48.0, 90.0), "LFO", INK2);
+        if let Some(l) = cx.selector(
+            pos2(110.0, 98.0),
+            &["1", "2", "3", "4"],
+            self.lfo,
+            15.0,
+            "lfo",
+        ) {
+            self.lfo = l;
+        }
+        let base = [40, 44, 104, 108][self.lfo];
+        let shape = cx.value(base + 1).clamp(0, 4) as usize;
+        cx.text(
+            pos2(48.0, 140.0),
+            Align2::LEFT_TOP,
+            table::LFO_SHAPE_NAMES[shape],
+            52.0,
+            INK,
+            false,
+            -1.0,
+        );
+        let sub = format!(
+            "LFO {} → {} · FREQ {}",
+            self.lfo + 1,
+            format_param(base + 3, cx.value(base + 3)),
+            format_param(base, cx.value(base))
+        );
+        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        if let Some(s) = cx.selector(
+            pos2(760.0, 186.0),
+            &table::LFO_SHAPES,
+            shape,
+            14.0,
+            "lfoshape",
+        ) {
+            cx.set(base + 1, s as i32);
+        }
+        let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 110.0));
+        cx.painter().line_segment(
+            [
+                pos2(rect.min.x, rect.center().y),
+                pos2(rect.max.x, rect.center().y),
+            ],
+            st(1.0, white(0.16)),
+        );
+        let rnd = [
+            0.4, -0.8, 0.9, -0.1, 0.6, -0.5, 0.2, -0.9, 0.7, 0.0, -0.3, 0.8,
+        ];
+        let pts: Vec<Pos2> = (0..=592)
+            .map(|i| {
+                let t = (i % 148) as f32 / 148.0;
+                let v = match shape {
+                    0 => 1.0 - 4.0 * (t - 0.5).abs(),
+                    1 => 2.0 * t - 1.0,
+                    2 => 1.0 - 2.0 * t,
+                    3 => {
+                        if t < 0.5 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    _ => rnd[(i / 50) % 12],
+                };
+                pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 46.0 * v)
+            })
+            .collect();
+        cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        self.knob_row(
+            cx,
+            48.0,
+            348.0,
+            384.0,
+            31.0,
+            &[(base, "FREQ"), (base + 2, "AMOUNT")],
+        );
+        cx.caption(pos2(420.0, 392.0), "DESTINATION", INK2);
+        cx.stepper(pos2(420.0, 440.0), base + 3, 24.0);
+        cx.hline(520.0);
+        cx.caption(pos2(48.0, 540.0), "MOD SLOTS", INK);
+        for (i, b) in [85usize, 90, 93, 96].iter().enumerate() {
+            let y = 590.0 + i as f32 * 44.0;
+            mod_row(cx, 48.0, y, &format!("{}", i + 1), Some(*b), b + 1, b + 2);
+        }
+        cx.caption(pos2(672.0, 540.0), "CONTROLLERS", INK);
+        let ctrls = [
+            ("PK", 114),
+            ("EF", 116),
+            ("VE", 118),
+            ("MW", 120),
+            ("PR", 122),
+            ("BR", 124),
+            ("FT", 126),
+        ];
+        for (i, (label, b)) in ctrls.iter().enumerate() {
+            let y = 590.0 + i as f32 * 40.0;
+            mod_row(cx, 672.0, y, label, None, *b, b + 1);
+        }
+    }
+
+    fn seq(&mut self, cx: &mut Cx) {
+        cx.caption(pos2(48.0, 90.0), "TRACK", INK2);
+        if let Some(t) = cx.selector(
+            pos2(130.0, 98.0),
+            &["1", "2", "3", "4"],
+            self.track,
+            15.0,
+            "track",
+        ) {
+            self.track = t;
+        }
+        cx.caption(pos2(330.0, 90.0), "DEST", INK2);
+        cx.stepper(pos2(400.0, 98.0), 56 + self.track, 15.0);
+        let running = self.shared.seq_running.load(Ordering::Relaxed);
+        if cx.button(
+            Rect::from_min_size(pos2(1052.0, 80.0), vec2(180.0, 36.0)),
+            if running { "■ STOP" } else { "▶ START" },
+            true,
+            "seq-start",
+        ) {
+            self.shared.send(Control::StartStop);
+        }
+        cx.text(
+            pos2(48.0, 140.0),
+            Align2::LEFT_TOP,
+            "Drag a step to set it. Right-click: rest (track 1) · Alt-click: reset.",
+            13.0,
+            INK2,
+            false,
+            0.0,
+        );
+        // Steps.
+        let top = 200.0;
+        let height = 300.0;
+        let w = (W - 96.0) / 16.0;
+        for s in 0..16 {
+            let n = 128 + self.track * 16 + s;
+            let v = cx.value(n);
+            let rect =
+                Rect::from_min_size(pos2(48.0 + s as f32 * w + 4.0, top), vec2(w - 8.0, height));
+            let resp = cx
+                .ui
+                .interact(rect, egui::Id::new(("step", n)), Sense::click_and_drag());
+            let p = cx.painter();
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                st(
+                    1.0,
+                    if resp.hovered() {
+                        white(0.4)
+                    } else {
+                        white(0.16)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            match u8::try_from(v).unwrap_or(0) {
+                table::STEP_RESET => {
+                    cx.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "RST",
+                        13.0,
+                        HIGHLIGHT,
+                        true,
+                        2.0,
+                    );
+                }
+                table::STEP_REST => {
+                    cx.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "OFF",
+                        13.0,
+                        MUTED,
+                        true,
+                        2.0,
+                    );
+                }
+                v => {
+                    let hgt = height * f32::from(v) / 100.0;
+                    let bar = Rect::from_min_max(
+                        pos2(rect.min.x + 6.0, rect.max.y - hgt),
+                        pos2(rect.max.x - 6.0, rect.max.y - 2.0),
+                    );
+                    let changed = self.reference[n] != v;
+                    p.rect_filled(
+                        bar,
+                        CornerRadius::same(1),
+                        if changed { ACCENT } else { white(0.7) },
+                    );
+                    cx.text(
+                        pos2(rect.center().x, rect.min.y - 14.0),
+                        Align2::CENTER_CENTER,
+                        &v.to_string(),
+                        13.0,
+                        INK,
+                        true,
+                        0.0,
+                    );
+                }
+            }
+            cx.text(
+                pos2(rect.center().x, rect.max.y + 16.0),
+                Align2::CENTER_CENTER,
+                &format!("{}", s + 1),
+                12.0,
+                INK2,
+                true,
+                0.0,
+            );
+            if let Some(ptr) = resp.interact_pointer_pos()
+                && (resp.dragged() || resp.clicked())
+                && !cx.ui.input(|i| i.modifiers.alt)
+            {
+                let nv = ((rect.max.y - ptr.y) / height * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as i32;
+                cx.set(n, nv);
+            }
+            if resp.clicked() && cx.ui.input(|i| i.modifiers.alt) {
+                cx.set(n, i32::from(table::STEP_RESET));
+            }
+            if resp.secondary_clicked() {
+                let rest = i32::from(table::STEP_REST);
+                cx.set(n, if v == rest { 50 } else { rest });
+            }
+        }
+        // Random.
+        let y = 600.0;
+        cx.caption(pos2(48.0, y - 8.0), "RANDOM", INK);
+        if let Some(i) = cx.selector(
+            pos2(160.0, y),
+            &["THIS TRACK", "ALL 4"],
+            usize::from(self.seq_all),
+            13.0,
+            "seq-scope",
+        ) {
+            self.seq_all = i == 1;
+        }
+        if let Some(i) = cx.selector(
+            pos2(420.0, y),
+            &["VALUES", "RHYTHM", "BOTH"],
+            self.seq_mode,
+            13.0,
+            "seq-mode",
+        ) {
+            self.seq_mode = i;
+        }
+        let (rnd, undo) = Self::random_row(
+            cx,
+            pos2(48.0, y + 56.0),
+            &mut self.seq_amt,
+            !self.seq_hist.is_empty(),
+            "seq",
+        );
+        if rnd {
+            self.seq_hist.push(cx.params.program());
+            if self.seq_hist.len() > 20 {
+                self.seq_hist.remove(0);
+            }
+            let tracks: Vec<usize> = if self.seq_all {
+                (0..4).collect()
+            } else {
+                vec![self.track]
+            };
+            for t in tracks {
+                for s in 0..16 {
+                    let n = 128 + t * 16 + s;
+                    let v = cx.value(n);
+                    let mut nv = v;
+                    if self.seq_mode != 1 && v <= 100 {
+                        let target = self.rng.range(0, 100) as f32;
+                        nv = (v as f32 + self.seq_amt * (target - v as f32)).round() as i32;
+                    }
+                    if self.seq_mode != 0 && t == 0 && self.rng.unit() < self.seq_amt * 0.5 {
+                        let rest = i32::from(table::STEP_REST);
+                        nv = if v == rest {
+                            self.rng.range(0, 100)
+                        } else {
+                            rest
+                        };
+                    }
+                    if nv != v {
+                        cx.set(n, nv);
+                    }
+                }
+            }
+        }
+        if undo && let Some(p) = self.seq_hist.pop() {
+            Self::set_program(cx, &p);
+        }
+        cx.hline(700.0);
+        self.knob_row(
+            cx,
+            48.0,
+            W - 48.0,
+            720.0,
+            31.0,
+            &[
+                (67, "CLOCK DIV"),
+                (54, "TRIGGER"),
+                (55, "TRANSPOSE"),
+                (66, "TEMPO"),
+            ],
+        );
+    }
+
+    fn fx(&mut self, cx: &mut Cx) {
+        let chain = [
+            ("FEEDBK", format!("{}", cx.value(33)), cx.value(33) > 0),
+            (
+                "DELAY",
+                "3 TAPS".to_owned(),
+                cx.value(36) + cx.value(100) + cx.value(102) > 0,
+            ),
+            ("DIST", format_param(103, cx.value(103)), cx.value(103) > 0),
+            ("HACK", cx.value(39).to_string(), cx.value(39) > 0),
+            ("OUT", format_param(30, cx.value(30)), true),
+        ];
+        let y = 120.0;
+        cx.painter()
+            .line_segment([pos2(160.0, y), pos2(1120.0, y)], st(1.0, white(0.28)));
+        for (i, (name, sub, on)) in chain.iter().enumerate() {
+            let c = pos2(160.0 + i as f32 * 240.0, y);
+            node(cx, c, *on);
+            cx.text(
+                pos2(c.x, c.y + 44.0),
+                Align2::CENTER_CENTER,
+                name,
+                14.0,
+                INK,
+                true,
+                3.0,
+            );
+            cx.text(
+                pos2(c.x, c.y + 64.0),
+                Align2::CENTER_CENTER,
+                sub,
+                11.0,
+                INK2,
+                true,
+                1.0,
+            );
+        }
+        cx.hline(224.0);
+        cx.caption(pos2(48.0, 244.0), "DELAY", INK);
+        // Taps.
+        let rect = Rect::from_min_size(pos2(48.0, 296.0), vec2(700.0, 130.0));
+        let p = cx.painter();
+        p.line_segment(
+            [
+                pos2(rect.min.x, rect.max.y - 6.0),
+                pos2(rect.max.x, rect.max.y - 6.0),
+            ],
+            st(1.0, white(0.28)),
+        );
+        p.line_segment(
+            [
+                pos2(rect.min.x + 4.0, rect.max.y - 6.0),
+                pos2(rect.min.x + 4.0, rect.min.y + 8.0),
+            ],
+            st(3.0, INK),
+        );
+        for (t, l) in [(35, 36), (99, 100), (101, 102)] {
+            let x = rect.min.x + 4.0 + cx.value(t) as f32 / 166.0 * 690.0;
+            let h = cx.value(l) as f32 * 1.1;
+            p.line_segment(
+                [pos2(x, rect.max.y - 6.0), pos2(x, rect.max.y - 6.0 - h)],
+                st(3.0, ACCENT),
+            );
+        }
+        let delay = [
+            (35, "TIME 1"),
+            (36, "TAP 1"),
+            (99, "TIME 2"),
+            (100, "TAP 2"),
+            (101, "TIME 3"),
+            (102, "TAP 3"),
+            (37, "FB DELAY"),
+            (38, "FB FILTER"),
+        ];
+        self.knob_row(cx, 48.0, 748.0, 448.0, 26.0, &delay);
+        cx.painter().line_segment(
+            [pos2(790.0, 244.0), pos2(790.0, 544.0)],
+            st(1.0, white(0.18)),
+        );
+        cx.caption(pos2(830.0, 244.0), "FEEDBACK", INK);
+        if cx.capsule(
+            Rect::from_min_size(pos2(1100.0, 238.0), vec2(132.0, 30.0)),
+            "GRUNGE",
+            cx.value(34) != 0,
+            "grunge",
+        ) {
+            cx.set(34, 1 - cx.value(34));
+        }
+        self.knob_row(
+            cx,
+            830.0,
+            W - 48.0,
+            316.0,
+            43.0,
+            &[(32, "FREQ"), (33, "LEVEL")],
+        );
+        cx.hline(576.0);
+        cx.caption(pos2(48.0, 596.0), "OUTPUT", INK);
+        self.knob_row(
+            cx,
+            48.0,
+            W - 48.0,
+            640.0,
+            43.0,
+            &[(103, "DISTORT"), (39, "HACK"), (31, "VOLUME"), (30, "PAN")],
+        );
+    }
+
+    fn setup_page(&mut self, cx: &mut Cx) {
+        let mut settings = self.params.settings();
+        cx.caption(pos2(48.0, 90.0), "OS FILES", INK);
+        cx.text(
+            pos2(48.0, 120.0),
+            Align2::LEFT_TOP,
+            &format!(
+                "Bluebox runs the Machine's own OS: {} and {} (and, for the program list, {}).\nCHOOSE FILES… copies them into the data folder, {}. Or enter a folder below.",
+                bluebox_board::files::PIC_HEX,
+                bluebox_board::files::DSP_SYX,
+                bluebox_board::files::PROGRAMS_SYX,
+                crate::settings::data_dir().map_or_else(String::new, |d| shown(&d))
+            ),
+            14.0,
+            INK2,
+            false,
+            0.0,
+        );
+        let field = Rect::from_min_size(pos2(48.0, 176.0), vec2(900.0, 36.0));
+        cx.ui.put(
+            field,
+            egui::TextEdit::singleline(&mut self.fw_text)
+                .font(FontId::monospace(14.0))
+                .hint_text("FOLDER WITH THE OS FILES")
+                .margin(vec2(10.0, 9.0)),
+        );
+        if cx.button(
+            Rect::from_min_size(pos2(964.0, 176.0), vec2(130.0, 36.0)),
+            "APPLY",
+            true,
+            "fw-apply",
+        ) {
+            let t = self.fw_text.trim();
+            settings.firmware_dir = if t.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(t))
+            };
+            self.factory = None;
+            self.apply_settings(settings.clone());
+            if !settings.needs_restart(&self.params.settings()) {
+                self.shared
+                    .send(Control::Restart(Box::new(settings.clone())));
+            }
+        }
+        if cx.button(
+            Rect::from_min_size(pos2(1106.0, 176.0), vec2(126.0, 36.0)),
+            "RELOAD",
+            false,
+            "fw-reload",
+        ) {
+            self.factory = None;
+            self.shared
+                .send(Control::Restart(Box::new(settings.clone())));
+        }
+        if cx.button(
+            Rect::from_min_size(pos2(1020.0, 224.0), vec2(212.0, 32.0)),
+            "CHOOSE FILES…",
+            false,
+            "fw-choose",
+        ) {
+            self.choose_os();
+        }
+        let found = engine::firmware_dir(&settings);
+        let line = match (&found, self.shared.status()) {
+            (Some(d), Status::Running) => format!("RUNNING FROM {}", shown(d)),
+            (Some(d), Status::Booting) => format!("BOOTING FROM {}", shown(d)),
+            (Some(d), Status::Failed) => format!("COULD NOT LOAD THE FILES IN {}", shown(d)),
+            (Some(d), _) => format!("FOUND IN {}", shown(d)),
+            (None, _) => "OS FILES NOT FOUND".to_owned(),
+        };
+        cx.text(
+            pos2(48.0, 230.0),
+            Align2::LEFT_TOP,
+            &line,
+            12.0,
+            if found.is_some() { HIGHLIGHT } else { ACCENT },
+            true,
+            1.5,
+        );
+
+        cx.hline(280.0);
+        cx.caption(pos2(48.0, 300.0), "EXTENSIONS", INK);
+        let row = |i: f32| 350.0 + i * 64.0;
+        cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(0.0)),
+            &["OFF", "ZERO-CROSS", "X-GATE"],
+            settings.gate as usize,
+            13.0,
+            "s-gate",
+        ) {
+            settings.gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
+        }
+        cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(1.0)),
+            &["OFF", "ON"],
+            usize::from(settings.tzfm),
+            13.0,
+            "s-tz",
+        ) {
+            settings.tzfm = i == 1;
+        }
+        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(2.0)),
+            &["CIRCUIT", "IDEAL"],
+            usize::from(settings.ideal_tz_core),
+            13.0,
+            "s-core",
+        ) {
+            settings.ideal_tz_core = i == 1;
+        }
+        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(3.0)),
+            &["STOCK", "MATH"],
+            usize::from(settings.math_osc),
+            13.0,
+            "s-math",
+        ) {
+            settings.math_osc = i == 1;
+        }
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "HOST CLOCK", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(4.0)),
+            &["OFF", "SYNC"],
+            usize::from(settings.host_sync),
+            13.0,
+            "s-sync",
+        ) {
+            settings.host_sync = i == 1;
+        }
+        cx.text(
+            pos2(700.0, 330.0),
+            Align2::LEFT_TOP,
+            "Thru-zero FM, the core and the osc 3/4 mode restart the\nemulator (a second or two of silence). The VCA gate and\nthe host clock switch at once.",
+            14.0,
+            INK2,
+            false,
+            0.0,
+        );
+        self.apply_settings(settings);
+
+        cx.hline(690.0);
+        cx.caption(pos2(48.0, 710.0), "ENGINE", INK);
+        let speed = f64::from(self.shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
+        let lines = [
+            format!("SPEED         {speed:.2}× REAL TIME"),
+            format!(
+                "LATENCY       {:.1} MS",
+                engine::LATENCY as f64 / engine::CODEC_RATE * 1000.0
+            ),
+            format!(
+                "UNDERRUNS     {}",
+                self.shared.dropouts.load(Ordering::Relaxed)
+            ),
+            "ENGINE        FAST (CYCLE-EXACT DSP, BLOCKED ANALOG)".to_owned(),
+        ];
+        for (i, l) in lines.iter().enumerate() {
+            cx.text(
+                pos2(48.0, 750.0 + i as f32 * 26.0),
+                Align2::LEFT_TOP,
+                l,
+                13.0,
+                INK2,
+                true,
+                1.5,
+            );
+        }
+    }
+}
+
+/// A node of the signal chain.
+fn node(cx: &Cx, c: Pos2, on: bool) {
+    let p = cx.painter();
+    p.circle_filled(c, 28.0, BG);
+    p.circle_stroke(c, 28.0, st(1.5, INK));
+    p.circle_filled(c, 6.0, if on { ACCENT } else { white(0.25) });
+}
+
+/// A modulation row: source (optional), amount bar, destination.
+fn mod_row(
+    cx: &mut Cx,
+    x: f32,
+    y: f32,
+    label: &str,
+    source: Option<usize>,
+    amount: usize,
+    dest: usize,
+) {
+    cx.painter().line_segment(
+        [pos2(x, y - 20.0), pos2(x + 560.0, y - 20.0)],
+        st(1.0, white(0.14)),
+    );
+    cx.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        label,
+        13.0,
+        INK2,
+        true,
+        1.5,
+    );
+    let mut bx = x + 40.0;
+    if let Some(s) = source {
+        cx.stepper(pos2(bx, y), s, 12.0);
+        bx = x + 210.0;
+    } else {
+        bx += 0.0;
+    }
+    let v = cx.value(amount);
+    let bar = Rect::from_min_size(pos2(bx, y - 1.0), vec2(110.0, 2.0));
+    cx.painter().rect_filled(bar, 0.0, white(0.22));
+    let mid = bar.center().x;
+    let frac = (v - 99) as f32 / 99.0;
+    let end = mid + frac * bar.width() / 2.0;
+    cx.painter().rect_filled(
+        Rect::from_x_y_ranges(mid.min(end)..=mid.max(end), bar.min.y..=bar.max.y),
+        0.0,
+        ACCENT,
+    );
+    let resp = cx.ui.interact(
+        bar.expand2(vec2(4.0, 10.0)),
+        egui::Id::new(("modamt", amount)),
+        Sense::click_and_drag(),
+    );
+    if let Some(ptr) = resp.interact_pointer_pos()
+        && (resp.dragged() || resp.clicked())
+    {
+        let f = ((ptr.x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
+        cx.set(amount, (f * 198.0).round() as i32);
+    }
+    if resp.double_clicked() {
+        cx.set(amount, 99);
+    }
+    cx.text(
+        pos2(bx + 170.0, y),
+        Align2::RIGHT_CENTER,
+        &format_param(amount, v),
+        13.0,
+        INK,
+        true,
+        0.0,
+    );
+    cx.text(
+        pos2(bx + 184.0, y),
+        Align2::LEFT_CENTER,
+        "→",
+        13.0,
+        INK2,
+        false,
+        0.0,
+    );
+    cx.stepper(pos2(bx + 204.0, y), dest, 12.0);
+}
+
+/// The scanlines and faceplate edge behind every screen.
+fn background(cx: &Cx) {
+    let p = cx.painter();
+    let full = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
+    p.rect_filled(full, 0.0, BG);
+    // Scanlines on the display's pixel grid: one pixel thick, every third pixel, at any
+    // zoom. Spaced in design points instead, they fall on fractional pixels and the
+    // antialiasing bunches them into visible groups.
+    let ppp = cx.ui.ctx().pixels_per_point();
+    let px = 1.0 / ppp;
+    let mut row = 0.0_f32;
+    while row * px < H {
+        let y = (row + 0.5) * px;
+        p.line_segment([pos2(0.0, y), pos2(W, y)], st(px, SCANLINE));
+        row += 3.0;
+    }
+    // The faceplate starts under the header row, so its edge crosses no control.
+    let plate = Rect::from_min_max(pos2(10.0, HEADER), pos2(W - 10.0, H - 10.0));
+    p.rect_stroke(
+        plate,
+        CornerRadius::same(6),
+        st(1.0, white(0.18)),
+        StrokeKind::Inside,
+    );
+}
+
+/// A short description of a program from its parameters (the dumps carry no names).
+fn describe(p: &[u8; 192]) -> String {
+    let seq = p[56..60].iter().any(|&d| d != 0);
+    let osc = |o: usize| p[o * 4 + 3] > 0;
+    let analog = osc(0) || osc(1);
+    let digital = osc(2) || osc(3);
+    let src = match (analog, digital) {
+        (true, true) => "ANALOG + DIGITAL",
+        (true, false) => "ANALOG",
+        (false, true) => "DIGITAL",
+        _ => "NOISE / EXT",
+    };
+    format!("{src}{}", if seq { " · SEQ" } else { "" })
+}
+
+type PickFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
+
+/// Opens a file dialog and puts its future in `slot`, to be polled once per frame.
+/// On macOS the dialog is made on the main queue after the current frame: a modal panel
+/// opened inside baseview's draw callback would re-enter the view.
+#[cfg(target_os = "macos")]
+fn open_dialog(
+    slot: &Arc<Mutex<Option<PickFuture>>>,
+    make: impl FnOnce() -> PickFuture + Send + 'static,
+) {
+    let slot = Arc::clone(slot);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let future = make();
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(future);
+    });
+}
+
+/// Opens a file dialog and puts its future in `slot`. Elsewhere the dialog does not run a
+/// modal loop on this thread (Windows shows it from its own thread, Linux talks to the
+/// desktop portal over D-Bus), so it can be made at once.
+#[cfg(not(target_os = "macos"))]
+fn open_dialog(
+    slot: &Arc<Mutex<Option<PickFuture>>>,
+    make: impl FnOnce() -> PickFuture + Send + 'static,
+) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(make());
+}
+
+/// Splits the user's programs file into program dumps.
+pub(crate) fn parse_programs(bytes: &[u8]) -> Vec<Factory> {
+    bytes
+        .split_inclusive(|&b| b == 0xF7)
+        .filter_map(|m| {
+            let start = m.iter().position(|&b| b == 0xF0)?;
+            let m = &m[start..];
+            if m.len() < 8 || m[1..5] != [0x01, 0x20, 0x01, 0x02] {
+                return None;
+            }
+            let data = bluebox_os::unpack_8to7(&m[7..m.len() - 1]);
+            let params: [u8; 192] = data.get(..192)?.try_into().ok()?;
+            Some(Factory {
+                bank: m[5],
+                prog: m[6],
+                params,
+            })
+        })
+        .collect()
+}
+
+/// Writes the edit buffer as a `.syx` into the data folder; returns a status line.
+fn export_syx(program: &[u8; 192]) -> String {
+    let Some(dir) = crate::settings::data_dir() else {
+        return "NO DATA FOLDER".into();
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = dir.join("exports").join(format!("bluebox-{stamp}.syx"));
+    let result = std::fs::create_dir_all(path.parent().unwrap_or(&dir))
+        .and_then(|()| std::fs::write(&path, engine::program_message(program)));
+    match result {
+        Ok(()) => format!("WROTE {}", shown(&path)),
+        Err(e) => format!("EXPORT FAILED: {e}"),
+    }
+}
+
+/// Headless rendering of the editor, for the documentation screenshots
+/// (`examples/screenshots.rs`). Not part of the plugin.
+#[doc(hidden)]
+pub mod snapshot {
+    use super::{Arc, BlueboxParams, Gui, PAGES, ParamSetter, Shared, egui, setup};
+    use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
+
+    /// A host that ignores every request: the screenshots change no parameters.
+    struct NoHost;
+
+    impl GuiContext for NoHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn request_resize(&self) -> bool {
+            false
+        }
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, _: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            unimplemented!("the screenshots never save state")
+        }
+        fn set_state(&self, _: PluginState) {}
+    }
+
+    /// The editor with its own egui context.
+    pub struct Snapshot {
+        gui: Gui,
+        /// The egui context the editor draws into.
+        pub ctx: egui::Context,
+    }
+
+    impl Snapshot {
+        /// An editor for `params`, showing the engine state in `shared`.
+        #[must_use]
+        pub fn new(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Self {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            Self {
+                gui: Gui::new(params, shared),
+                ctx,
+            }
+        }
+
+        /// The page names, in tab order.
+        #[must_use]
+        pub fn pages() -> Vec<&'static str> {
+            PAGES.iter().map(|(_, n)| *n).collect()
+        }
+
+        /// Draws page `page` into a window of `window` logical points on a display of
+        /// `native_ppp` pixels per point, as the plugin window would, and returns egui's output.
+        pub fn render(
+            &mut self,
+            page: usize,
+            window: (u32, u32),
+            native_ppp: f32,
+        ) -> egui::FullOutput {
+            self.gui.page = PAGES[page].0;
+            let zoom = crate::scale::fit(window);
+            #[allow(clippy::cast_precision_loss)]
+            let points = egui::vec2(window.0 as f32, window.1 as f32) / zoom;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+                ..egui::RawInput::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(native_ppp);
+            let ctx = self.ctx.clone();
+            let setter = ParamSetter::new(&NoHost);
+            // A few passes, so lazily loaded state (the program list) and the zoom settle.
+            // Texture updates (the font atlas) from every pass are kept, in order.
+            let mut textures = egui::TexturesDelta::default();
+            let mut out = ctx.run(input.clone(), |c| self.gui.frame(c, &setter));
+            for _ in 0..3 {
+                textures.append(std::mem::take(&mut out.textures_delta));
+                out = ctx.run(input.clone(), |c| self.gui.frame(c, &setter));
+            }
+            textures.append(std::mem::take(&mut out.textures_delta));
+            out.textures_delta = textures;
+            out
+        }
+    }
+}

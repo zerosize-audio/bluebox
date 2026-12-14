@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -15,3 +16,16 @@ pedantic = { level = "warn", priority = -1 }
 [profile.release]
 lto = "fat"
 codegen-units = 1
+# Release builds strip debuginfo with the system `strip` by default; on current macOS the
+# stripped plugin dylib is rejected by dyld ("mis-aligned LINKEDIT string pool"). The
+# release profile carries no debuginfo of its own, so nothing is lost by not stripping.
+strip = "none"
+
+# egui-baseview that honours egui's zoom factor (see vendor/egui-baseview/README.md), and
+# nih_plug_egui with a public resize request and HiDPI-correct window resizing, for the
+# Bluebox editor's resize grip. See vendor/nih_plug_egui/README.md.
+[patch."https://github.com/BillyDM/egui-baseview.git"]
+egui-baseview = { path = "vendor/egui-baseview" }
+
+[patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug_egui = { path = "vendor/nih_plug_egui" }

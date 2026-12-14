@@ -1,0 +1,177 @@
+# Bluebox
+
+An emulator of the Dave Smith Instruments Evolver desktop synthesizer, written in Rust,
+and **Bluebox**, an instrument plugin (VST3, CLAP, AU) built on it.
+
+It emulates the hardware, not the sound. The instrument's own firmware runs unmodified:
+
+- the PIC18F452 that scans the panel and handles MIDI;
+- the ADSP-2191 that computes the digital oscillators, effects and control voltages;
+- the AD1836 codec between them and the analog board.
+
+The analog voices (oscillator cores, filter, VCA, output stage) are modelled at component
+level.
+
+![Bluebox, home screen](docs/screenshots/home.png)
+
+> Bluebox ships without the original operating system. The first time it starts it asks
+> for the OS files, which Sequential publishes for free. See
+> [Getting the OS files](#getting-the-os-files).
+
+## Listen
+
+These three renders come from `cargo run --release -p bluebox --example demos`, which uses
+the same engine path as the plugin. The patches are programmed from scratch in
+[`examples/common`](crates/bluebox/examples/common/mod.rs); no factory programs are used.
+
+| Demo | What it is |
+|------|------------|
+| [analog-bass.mp3](docs/audio/analog-bass.mp3) | Osc 1 saw over osc 2 pulse an octave down, 4-pole filter envelope |
+| [hybrid-pad.mp3](docs/audio/hybrid-pad.mp3) | Two detuned analog saws with the digital osc 3/4, LFO on cutoff, delay |
+| [tzfm-sequence.mp3](docs/audio/tzfm-sequence.mp3) | A-minor 16th-note sequence at 140 BPM, thru-zero FM on osc 1 (an emulator extension) swept by envelope 3 on every note |
+| [evil-drone.mp3](docs/audio/evil-drone.mp3) | Saw and pulse a tritone apart, cross-modulated digital oscillators, full output distortion, feedback and output hack |
+
+The files are peak-normalised and otherwise unprocessed.
+
+## Screens
+
+| | |
+|---|---|
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file; load, revert, export `.syx` | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
+| ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
+| ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks with their own randomiser |
+| ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Setup](docs/screenshots/setup.png) **SETUP**: OS files, extensions, engine statistics |
+
+[`examples/screenshots.rs`](crates/bluebox/examples/screenshots.rs) renders these from the
+real editor code while the engine runs.
+
+## Getting the OS files
+
+Bluebox runs the instrument's 3.x operating system. Sequential (formerly Dave Smith
+Instruments) publishes it in two downloads:
+
+| File | What it is | Where |
+|------|------------|-------|
+| `Evolver_Main_3.0.hex` | Main (PIC) firmware, **required** | *Evolver Desktop Service Documentation.zip*, attached to [Evolver Desktop Service Documentation](https://support.sequential.com/hc/en-gb/articles/25146994469394-Evolver-Desktop-Service-Documentation) on Sequential's support site |
+| `Evolver_DSP_3.5.syx` | DSP operating system, **required** | *Latest Evolver OS — v3.0* ([Evolver_OS+ReadMes.zip](https://sequential.com/wp-content/uploads/2014/09/Evolver_OS+ReadMes.zip)) on [Updating Evolver OS](https://sequential.com/updating-evolver-os/) |
+| `Evolver_Programs_All_3-0.syx` | Factory programs, optional (fills the PROGRAMS screen) | Same zip as the DSP OS |
+
+The other files in those zips are not needed: the schematic PDF, `Evolver_to1607_DSP_3.4.syx`
+(the DSP OS for early hardware), `Key_Programs_1.01.syx` and the readmes. Bluebox is
+developed and tested with DSP 3.5.
+
+### Loading them into Bluebox
+
+1. Download both zips and unzip them.
+2. Insert Bluebox on an instrument track. Without OS files it shows **OS FILES NEEDED**.
+3. Press **CHOOSE OS FILES…** and select `Evolver_Main_3.0.hex`, `Evolver_DSP_3.5.syx` and,
+   if you want the program list, `Evolver_Programs_All_3-0.syx`. You can also select the
+   unzipped folders. Bluebox recognises the files by their contents, so renamed files work,
+   and it ignores anything that isn't one of them.
+4. The emulator boots, which takes about a second, and the status bar shows **RUNNING**.
+
+Bluebox copies the files into its data folder, so every instance and project finds them
+and you are asked only once:
+
+| OS      | Data folder                                    |
+|---------|------------------------------------------------|
+| macOS   | `~/Library/Application Support/Bluebox`        |
+| Windows | `%APPDATA%\Bluebox`                            |
+| Linux   | `$XDG_DATA_HOME/bluebox` (`~/.local/share/bluebox`) |
+
+Bluebox stores them as `main.hex`, `dsp.syx` and `programs.syx`; copying the files into
+that folder by hand under those names works too. To replace them later, use SETUP →
+**CHOOSE FILES…**, or enter another folder (holding files with those names) on SETUP and
+press APPLY.
+
+## The plugin
+
+- **Formats:** VST3 and CLAP on macOS, Windows and Linux; Audio Unit (v2) on macOS.
+- **Parameters:** all 128 program parameters and 64 sequencer steps are host-automatable.
+- **Window:** resizable from its corner grip (640×480 to 2048×1536), and the size is
+  saved with the project.
+- **Settings:** the OS folder, extensions and host clock are global to the machine.
+  They live in `settings.json` in the data folder, shared by every instance and project.
+  Projects keep only the program, the sequence and the window size.
+- **Randomising:** an amount slider (25% by default) for the whole program or one
+  section, with undo. The sequencer has its own randomiser for values, rhythm or both.
+- **Host clock:** the host transport can drive the emulator as MIDI clock.
+- **Latency:** 32 ms, reported to the host. MIDI stays sample-accurate.
+- **CPU:** one instance runs at about 1.7× real time on one Apple M-series core.
+
+### Extensions
+
+These are not on the hardware. Each one can be switched off on SETUP:
+
+- **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
+  (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
+  both are alias-free.
+- **Math oscillators:** osc 3/4 play band-limited, morphing waveform families computed
+  from phase instead of wavetables.
+- **VCA gate:** a zero-cross VCA gate. In x-gate mode it also restarts all four
+  oscillators at note onset.
+
+## Building
+
+You need Rust 1.97 or newer.
+
+```sh
+cargo xtask bundle bluebox --release            # target/bundled/Bluebox.{clap,vst3}
+cargo xtask bundle-universal bluebox --release  # macOS, arm64 + x86_64
+```
+
+The Audio Unit (macOS) needs CMake 3.21 or newer:
+
+```sh
+cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release
+cmake --build target/auv2                       # target/auv2/Bluebox.component
+```
+
+On Linux, install the X11/GL headers listed in [crates/bluebox/README.md](crates/bluebox/README.md).
+[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) builds, lints and tests all
+three platforms.
+
+Tests that need the OS files look in `$BLUEBOX_OS_DIR` for `main.hex`, `dsp.syx`,
+`programs.syx` and (for the older DSP OS) `dsp-3.4.syx`, and skip when they are not there:
+
+```sh
+BLUEBOX_OS_DIR=/path/to/os/files cargo test --release
+```
+
+The demos and screenshots are generated the same way. The screenshot run imports the OS
+files into the data folder, so give it a throwaway `HOME`:
+
+```sh
+BLUEBOX_OS_DIR=/path/to/os/files cargo run --release -p bluebox --example demos -- out/
+HOME=$(mktemp -d) BLUEBOX_OS_DIR=/path/to/os/files \
+  cargo run --release -p bluebox --example screenshots -- docs/screenshots
+```
+
+## Repository layout
+
+| Crate | What it does |
+|-------|--------------|
+| [`pic18`](crates/pic18) | Cycle-accurate PIC18F452: core, timers, USART, MSSP/SPI, ports, EEPROM and flash |
+| [`adsp219x`](crates/adsp219x) | ADSP-219x instruction decoder, disassembler and core |
+| [`adsp2191`](crates/adsp2191) | The ADSP-2191's peripherals: clock, interrupts, timers, SPI, SPORT, DMA, boot ROM |
+| [`ad1836`](crates/ad1836) | AD1836A codec: SPI control port, serial ports, and the converters' filters, noise and full scale |
+| [`bluebox-analog`](crates/bluebox-analog) | Component-level analog voice: oscillator cores, OTA-cascade filter, current-mode VCA, output stage, autotune comparator |
+| [`bluebox-mathosc`](crates/bluebox-mathosc) | Math waveform generators for the digital oscillators |
+| [`bluebox-os`](crates/bluebox-os) | Decoders for the instrument's SysEx OS and program dumps |
+| [`bluebox-board`](crates/bluebox-board) | The whole board on one deterministic timebase: glue logic, boot flash, CV path, panel and MIDI |
+| [`bluebox`](crates/bluebox) | The plugin |
+
+`vendor/` holds patched copies of `nih_plug_egui` and `egui-baseview` used for the
+editor's resizing. Each one's README lists its change.
+
+## Legal
+
+Bluebox is an independent project, not affiliated with or endorsed by Sequential or Dave
+Smith Instruments. The name "Evolver" only says which instrument is emulated. No
+firmware, programs, schematics or other Sequential/DSI material is part of this
+repository or of the plugin binaries. You download the OS files from Sequential yourself.
+
+The code is licensed under MIT or Apache-2.0, at your option. The Geist fonts in
+`crates/bluebox/assets/fonts` are under the SIL Open Font License. VST3 builds link the
+VST3 SDK bindings (`vst3-sys`, GPL-3.0), so distributed VST3 binaries are covered by the
+GPL-3.0.
