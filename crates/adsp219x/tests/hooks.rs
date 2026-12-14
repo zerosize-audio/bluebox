@@ -35,7 +35,10 @@ fn hooks_register_replace_and_remove() {
     c.add_hook(3, h);
     assert!(c.has_hook(3));
     assert!(!c.has_hook(4));
-    assert!(!c.has_hook(u32::MAX), "out-of-range addresses are never hooked");
+    assert!(
+        !c.has_hook(u32::MAX),
+        "out-of-range addresses are never hooked"
+    );
 
     let (second, h) = counter(HookAction::Continue);
     c.add_hook(3, h);
@@ -52,7 +55,10 @@ fn hooks_register_replace_and_remove() {
         c.add_hook(pc, h);
     }
     let text = format!("{c:?}");
-    assert!(text.contains("Hooks { pcs: [1, 32767, 65535], .. }"), "{text}");
+    assert!(
+        text.contains("Hooks { pcs: [1, 32767, 65535], .. }"),
+        "{text}"
+    );
     c.clear_hooks();
     assert!(!c.has_hook(1) && !c.has_hook(0x7FFF) && !c.has_hook(0xFFFF));
     assert!(format!("{c:?}").contains("Hooks { pcs: [], .. }"));
@@ -94,7 +100,11 @@ fn a_skipped_two_word_instruction_keeps_its_length_and_cycles() {
     );
     assert_eq!(hooked.step(&mut NullBus).event, Event::Stall);
     hooked.step(&mut NullBus);
-    assert_eq!(hooked.pc(), 3, "continued past both words, not to the target");
+    assert_eq!(
+        hooked.pc(),
+        3,
+        "continued past both words, not to the target"
+    );
     assert_eq!(hooked.reg(names::AX0), 5);
     assert_eq!(n.load(Ordering::Relaxed), 1);
     assert_eq!(hooked.stats().two_cycle_stalls, 1);

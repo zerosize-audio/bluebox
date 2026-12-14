@@ -46,10 +46,10 @@ fn configuration_queries() {
 #[test]
 fn unsupported_configurations_transfer_nothing() {
     let configs: [(u16, u16, u16); 4] = [
-        (0, 0, 0x0021),                // fine
-        (cr::ICLK, 0, 0x0021),         // internal clock
-        (0, cr::IFS, 0x0021),          // internal frame sync
-        (0, 0, 0x0020),                // not multichannel
+        (0, 0, 0x0021),        // fine
+        (cr::ICLK, 0, 0x0021), // internal clock
+        (0, cr::IFS, 0x0021),  // internal frame sync
+        (0, 0, 0x0020),        // not multichannel
     ];
     for (i, (t, r, m)) in configs.into_iter().enumerate() {
         let mut p = WordPort::new();

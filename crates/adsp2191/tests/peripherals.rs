@@ -18,17 +18,17 @@ fn every_page_routes_to_its_peripheral() {
     let mut r = Rig::new(NullBoard);
     // (page, addr, value written, value read back)
     let cases: [(u8, u16, u16, u16); 11] = [
-        (0, 0x203, 0xFFFF, 0x003F),         // NXTSCR
-        (1, 0x201, 0x1234, 0x1234),         // IPR1
-        (2, 0x204, 0x0007, 0x0007),         // SP0 TSCKDIV
-        (3, 0x005, 0x0102, 0x0102),         // SP1 RSCKDIV
-        (3, 0x206, 0x0304, 0x0304),         // SP2 TFSDIV
-        (4, 0x005, 0x0010, 0x0010),         // SPIBAUD0
-        (4, 0x205, 0x0020, 0x0020),         // SPIBAUD1
-        (5, 0x007, 0x01A5, 0x00A5),         // UART SCR
-        (6, 0x00A, 0x00F0, 0x00F0),         // FSSR
-        (6, 0x209, 0x2001, 0x2001),         // MEMPG10
-        (7, 0x0FD, 0x0001, 0x0001),         // HPSMPHB
+        (0, 0x203, 0xFFFF, 0x003F), // NXTSCR
+        (1, 0x201, 0x1234, 0x1234), // IPR1
+        (2, 0x204, 0x0007, 0x0007), // SP0 TSCKDIV
+        (3, 0x005, 0x0102, 0x0102), // SP1 RSCKDIV
+        (3, 0x206, 0x0304, 0x0304), // SP2 TFSDIV
+        (4, 0x005, 0x0010, 0x0010), // SPIBAUD0
+        (4, 0x205, 0x0020, 0x0020), // SPIBAUD1
+        (5, 0x007, 0x01A5, 0x00A5), // UART SCR
+        (6, 0x00A, 0x00F0, 0x00F0), // FSSR
+        (6, 0x209, 0x2001, 0x2001), // MEMPG10
+        (7, 0x0FD, 0x0001, 0x0001), // HPSMPHB
     ];
     for (page, addr, v, want) in cases {
         r.wr(page, addr, v);
@@ -53,7 +53,13 @@ fn every_page_routes_to_its_peripheral() {
 #[test]
 fn unmodelled_registers_read_back() {
     let mut r = Rig::new(NullBoard);
-    for (page, addr) in [(0u8, 0x300u16), (2, 0x000), (4, 0x007), (6, 0x100), (5, 0x300)] {
+    for (page, addr) in [
+        (0u8, 0x300u16),
+        (2, 0x000),
+        (4, 0x007),
+        (6, 0x100),
+        (5, 0x300),
+    ] {
         assert_eq!(r.rd(page, addr), 0);
         r.wr(page, addr, addr ^ 0x5A5A);
         assert_eq!(r.rd(page, addr), addr ^ 0x5A5A);
@@ -72,8 +78,20 @@ fn touch_counts_reads_and_writes_when_enabled() {
     r.wr(5, 0x007, 1);
     let _ = r.p.io_peek(5, 0x007, 0);
     let t = r.p.touches.as_ref().expect("enabled");
-    assert_eq!(t[&(5, 0x005)], Touch { reads: 2, writes: 0 });
-    assert_eq!(t[&(5, 0x007)], Touch { reads: 0, writes: 1 });
+    assert_eq!(
+        t[&(5, 0x005)],
+        Touch {
+            reads: 2,
+            writes: 0
+        }
+    );
+    assert_eq!(
+        t[&(5, 0x007)],
+        Touch {
+            reads: 0,
+            writes: 1
+        }
+    );
     assert_eq!(t.len(), 2, "peeks are not counted");
 }
 
@@ -153,7 +171,11 @@ fn soft_reset_keeps_clock_touches_and_pins() {
     assert_eq!(r.rd(5, 0x007), 0, "UART reset");
     assert_eq!(r.p.hclk(), 0);
     assert_eq!(r.p.pins.pf_in, 0x0F, "pins kept");
-    assert!(r.p.touches.as_ref().is_some_and(|t| t.contains_key(&(5, 0x007))));
+    assert!(
+        r.p.touches
+            .as_ref()
+            .is_some_and(|t| t.contains_key(&(5, 0x007)))
+    );
 }
 
 /// A board that wires each SPI port's MOSI back to its MISO.
@@ -170,7 +192,8 @@ impl Board for SpiLoop {
         }
         pins.pf_in = 1; // SPISS0 high
         self.sck.push(pins.spi[0].sck_out);
-        self.ss.push(pins.pf_dir & 1 << 2 != 0 && pins.pf_out & 1 << 2 != 0);
+        self.ss
+            .push(pins.pf_dir & 1 << 2 != 0 && pins.pf_out & 1 << 2 != 0);
     }
 }
 
@@ -359,7 +382,12 @@ fn spi_select_outputs_follow_flg_with_cpha1() {
 #[test]
 fn flag_register_aliases_and_mask_clears() {
     let mut f = Flags::new();
-    for (a, b) in [(0x000, 0x001), (0x008, 0x009), (0x00A, 0x00B), (0x00C, 0x00D)] {
+    for (a, b) in [
+        (0x000, 0x001),
+        (0x008, 0x009),
+        (0x00A, 0x00B),
+        (0x00C, 0x00D),
+    ] {
         f.write(b, 0x1230 | b);
         assert_eq!(f.read(a), 0x1230 | b, "{b:#x} aliases {a:#x}");
         assert_eq!(f.read(b), 0x1230 | b);
@@ -407,7 +435,15 @@ impl DmaMem for Mem {
     }
 }
 
-fn start_channel(r: &mut Rig<Inputs>, m: &mut Mem, n: usize, at: u16, head: u16, buf: u16, cnt: u16) {
+fn start_channel(
+    r: &mut Rig<Inputs>,
+    m: &mut Mem,
+    n: usize,
+    at: u16,
+    head: u16,
+    buf: u16,
+    cnt: u16,
+) {
     for (i, w) in [head, 0, buf, cnt, 0].into_iter().enumerate() {
         m.0[usize::from(at) + i] = u32::from(w);
     }
@@ -432,8 +468,24 @@ fn uart_transmit_and_receive_by_dma_in_loopback() {
     r.wr(5, 0x003, 0x03);
     r.wr(5, 0x004, 0x10); // loopback
     r.wr(5, 0x001, 3); // ERBFI | ETBEI: masked while DMA owns the channels
-    start_channel(&mut r, &mut m, ch::UARTR, 0x100, cfg::DOWN | cfg::TRAN | cfg::DCOME, 0x500, 3);
-    start_channel(&mut r, &mut m, ch::UARTT, 0x110, cfg::DOWN | cfg::DCOME, 0x400, 3);
+    start_channel(
+        &mut r,
+        &mut m,
+        ch::UARTR,
+        0x100,
+        cfg::DOWN | cfg::TRAN | cfg::DCOME,
+        0x500,
+        3,
+    );
+    start_channel(
+        &mut r,
+        &mut m,
+        ch::UARTT,
+        0x110,
+        cfg::DOWN | cfg::DCOME,
+        0x400,
+        3,
+    );
     let core_irqs = irq_bit(Source::UartRx) | irq_bit(Source::UartTx);
     let mut raised = 0;
     for _ in 0..800 {
