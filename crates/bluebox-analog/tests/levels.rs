@@ -9,10 +9,10 @@
 
 mod common;
 
-use common::{FS, reset_train};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
+use common::{FS, reset_train};
 
 const H: f64 = 1.0 / FS;
 

@@ -15,12 +15,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ad1836::dsp::{Decimator, Oversampling};
-use crossbeam_queue::ArrayQueue;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_board::{
-    BoardParams, Engine as BoardEngine, Machine, Extensions, Time, VoiceLinkParams, files,
+    BoardParams, Engine as BoardEngine, Extensions, Machine, Time, VoiceLinkParams, files,
 };
+use crossbeam_queue::ArrayQueue;
 
 use crate::settings::{GateMode, Settings};
 

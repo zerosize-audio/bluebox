@@ -10,11 +10,11 @@
 
 mod common;
 
-use common::{FS, db, reset_train};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::vca_gate::{GateCounts, VcaGate, ZeroCrossGate};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
+use common::{FS, db, reset_train};
 
 const F: f64 = 110.0;
 /// Longest wait for a zero crossing of the tone: half a period, and a little.

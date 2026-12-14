@@ -8,13 +8,13 @@
 
 mod common;
 
-use common::{FS, ac_rms, reset_train, sine, tone};
 use bluebox_analog::board::{AnalogBoard, BoardOutput, BoardParams};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
+use common::{FS, ac_rms, reset_train, sine, tone};
 
 const H: f64 = 1.0 / FS;
 

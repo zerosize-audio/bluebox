@@ -14,13 +14,13 @@
 mod common;
 
 use ad1836::dsp::{Clipper, Decimator, Oversampling};
-use common::lattice::{pick_fc, power_spectrum, split};
-use common::{FS, db};
 use bluebox_analog::output::OutputStage;
 use bluebox_analog::physics::T_REF_CURTIS;
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::vca::{HEADROOM_CEILING_A, HEADROOM_ONSET, Headroom, SoftLimit, Vca};
 use bluebox_analog::voice::{Supplies, VoiceComponents};
+use common::lattice::{pick_fc, power_spectrum, split};
+use common::{FS, db};
 use std::fmt::Write as _;
 
 /// AD1836 ADC full scale: 2.18 V rms differential.

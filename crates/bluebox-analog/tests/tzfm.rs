@@ -13,13 +13,13 @@
 
 mod common;
 
-use common::lattice::{bessel_j, fir_decimate, hq_filter, pick_fc, power_spectrum, split};
-use common::{FS, reset_train, tone};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams, process_pair};
+use common::lattice::{bessel_j, fir_decimate, hq_filter, pick_fc, power_spectrum, split};
+use common::{FS, reset_train, tone};
 
 const BLOCK: usize = 384;
 

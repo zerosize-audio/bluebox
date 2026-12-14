@@ -40,7 +40,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use bluebox_board::{BoardParams, the instrument, Time};
+//! use bluebox_board::{BoardParams, Machine, Time};
 //!
 //! let Some(mut board) = Machine::from_private(BoardParams::default())? else {
 //!     return Ok(()); // firmware not available
@@ -102,8 +102,8 @@ pub mod codec_side;
 pub mod cv;
 pub mod dac8531;
 pub mod dsp_side;
-mod machine;
 pub mod flash;
+mod machine;
 pub mod mathosc;
 pub mod midi;
 pub mod net;
@@ -119,8 +119,8 @@ pub mod xgate;
 pub use analog::{AnalogInputs, AnalogSource, AudioFrame, Silence};
 pub use cv::{CvBank, CvEvent, CvLoad, CvParams, CvSample, Segment};
 pub use dsp_side::{CoreSetup, DspRunner, DspState, LogicEvent, LogicNet, TimerEdge};
-pub use machine::{BoardError, Machine, files};
 pub use flash::{Flash, FlashFamily, FlashOp, FlashOpKind, FlashParams, SectorMap};
+pub use machine::{BoardError, Machine, files};
 pub use panel::{Button, Digit, Panel};
 pub use params::{BoardParams, Crystals, DspParams, Engine, Extensions, GateDelays, PowerParams};
 pub use pic_side::{PicSide, SpiDevice, SpiRecord};

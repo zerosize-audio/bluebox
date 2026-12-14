@@ -1001,6 +1001,9 @@ impl Gui {
         if let Ok(mut s) = self.params.settings.write() {
             *s = new.clone();
         }
+        if let Err(e) = new.save() {
+            nih_plug::nih_log!("could not save the settings: {e}");
+        }
         self.shared
             .host_sync
             .store(new.host_sync, Ordering::Relaxed);
@@ -1083,7 +1086,7 @@ impl Gui {
             true,
             4.0,
         );
-        let body = "Bluebox runs the Machine's own operating system, which is not included.\n\
+        let body = "Bluebox runs the original operating system, which is not included.\n\
             Choose the official update files from your computer: the main firmware (.hex)\n\
             and the DSP OS (.syx). Add the factory programs (.syx) for the program list.\n\n\
             The files are copied into Bluebox's data folder, so this is asked only once.";
@@ -2390,7 +2393,7 @@ impl Gui {
             pos2(48.0, 120.0),
             Align2::LEFT_TOP,
             &format!(
-                "Bluebox runs the Machine's own OS: {} and {} (and, for the program list, {}).\nCHOOSE FILES… copies them into the data folder, {}. Or enter a folder below.",
+                "Bluebox runs the original OS: {} and {} (and, for the program list, {}).\nCHOOSE FILES… copies them into the data folder, {}. Or enter a folder below.",
                 bluebox_board::files::PIC_HEX,
                 bluebox_board::files::DSP_SYX,
                 bluebox_board::files::PROGRAMS_SYX,

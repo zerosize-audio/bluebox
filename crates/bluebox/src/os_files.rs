@@ -171,7 +171,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("bluebox-import-{}", std::process::id()));
         let incoming = tmp.join("downloads");
         std::fs::create_dir_all(&incoming).unwrap();
-        std::fs::copy(src.join(files::PIC_HEX), incoming.join("main.hex")).unwrap();
+        std::fs::copy(src.join(files::PIC_HEX), incoming.join("pic-firmware.hex")).unwrap();
         std::fs::copy(src.join(files::DSP_SYX), incoming.join("dsp-renamed.syx")).unwrap();
         std::fs::write(incoming.join("readme.txt"), "hello").unwrap();
         let dest = tmp.join("data");

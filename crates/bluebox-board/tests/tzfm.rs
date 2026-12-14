@@ -8,7 +8,7 @@
 //! ```
 
 use bluebox_board::tzfm::{self, FINGERPRINT_35};
-use bluebox_board::{AudioFrame, BoardParams, Machine, Extensions, Time, VoiceLinkParams};
+use bluebox_board::{AudioFrame, BoardParams, Extensions, Machine, Time, VoiceLinkParams};
 
 fn board(p: BoardParams) -> Option<Machine> {
     Machine::from_private(p).expect("firmware parses")

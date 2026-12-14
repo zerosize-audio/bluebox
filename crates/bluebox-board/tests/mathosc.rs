@@ -9,7 +9,7 @@
 
 #![allow(clippy::many_single_char_names)]
 
-use bluebox_board::{BoardParams, Machine, Extensions, Time};
+use bluebox_board::{BoardParams, Extensions, Machine, Time};
 
 fn first_program() -> Option<Vec<u8>> {
     let syx = bluebox_os::locate::read_private(bluebox_board::files::PROGRAMS_SYX)?;

@@ -293,8 +293,7 @@ fn last_codes(b: &Machine) -> Vec<(usize, u8, u16)> {
 }
 
 fn send_programs(count: Option<usize>) {
-    let Some(syx) = bluebox_os::locate::read_private(bluebox_board::files::PROGRAMS_SYX)
-    else {
+    let Some(syx) = bluebox_os::locate::read_private(bluebox_board::files::PROGRAMS_SYX) else {
         eprintln!("programs not available; skipped");
         return;
     };

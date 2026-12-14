@@ -16,14 +16,14 @@
 mod common;
 
 use ad1836::dsp::{Decimator, Oversampling};
-use common::FS;
-use common::lattice::{power_spectrum, split};
 use bluebox_analog::filter::Filter;
 use bluebox_analog::output::OutputStage;
 use bluebox_analog::physics::T_REF_CURTIS;
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::vca::{Headroom, Vca};
 use bluebox_analog::voice::{Supplies, VoiceComponents};
+use common::FS;
+use common::lattice::{power_spectrum, split};
 use std::fmt::Write as _;
 
 /// The FM-amount pin at the firmware's "off" level.
