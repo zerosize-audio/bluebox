@@ -41,7 +41,10 @@ fn run_loop(tcr: u16, rcr: u16, bits: u16, words: &[u16], flush: bool) -> Vec<u1
     let mut p = SportPins::default();
     s.write(TSCKDIV, 1);
     s.write(TFSDIV, bits + 1);
-    s.write(TCR, tcr | cr::SPEN | cr::ICLK | cr::IFS | cr::FSR | slen(bits));
+    s.write(
+        TCR,
+        tcr | cr::SPEN | cr::ICLK | cr::IFS | cr::FSR | slen(bits),
+    );
     s.write(RCR, rcr | cr::SPEN | cr::FSR | slen(bits));
     let mut all = words.to_vec();
     if flush {
@@ -87,7 +90,9 @@ fn without_a_successor_the_last_word_stays_in_the_shifter() {
 
 #[test]
 fn sixteen_bit_words_loop_back_in_order() {
-    let words: Vec<u16> = (0..8).map(|i| 0x1234u16.wrapping_mul(i + 1) ^ 0x8001).collect();
+    let words: Vec<u16> = (0..8)
+        .map(|i| 0x1234u16.wrapping_mul(i + 1) ^ 0x8001)
+        .collect();
     assert_eq!(loopback(0, 0, 16, &words), words);
 }
 
@@ -96,7 +101,11 @@ fn short_words_are_zero_or_sign_extended() {
     let words = [0x00A5, 0x0055, 0x0080, 0x007F];
     assert_eq!(loopback(0, 0, 8, &words), words, "DTYPE 0: zero-fill");
     let signed = loopback(0, 1 << 2, 8, &words);
-    assert_eq!(signed, [0xFFA5, 0x0055, 0xFF80, 0x007F], "DTYPE 1: sign-extend");
+    assert_eq!(
+        signed,
+        [0xFFA5, 0x0055, 0xFF80, 0x007F],
+        "DTYPE 1: sign-extend"
+    );
     // 3-bit words: only the low bits travel.
     assert_eq!(loopback(0, 0, 3, &[0xFFFD, 0x0002]), [5, 2]);
 }
@@ -116,7 +125,11 @@ fn companding_through_the_serial_line() {
     let lin: [i16; 6] = [0, 1, -1, 1000, -1000, 8000];
     let words: Vec<u16> = lin.iter().map(|&v| v.cast_unsigned()).collect();
     for (dtype, enc, dec) in [
-        (2u16, ulaw_encode as fn(i16) -> u8, ulaw_decode as fn(u8) -> i16),
+        (
+            2u16,
+            ulaw_encode as fn(i16) -> u8,
+            ulaw_decode as fn(u8) -> i16,
+        ),
         (3, alaw_encode, alaw_decode),
     ] {
         let d = dtype << 2;
@@ -225,7 +238,12 @@ fn internal_clock_divides_hclk() {
         }
         let toggles = |v: &[bool]| v.windows(2).filter(|w| w[0] != w[1]).count();
         assert_eq!(toggles(&t), 39 / usize::from(div + 1), "TSCKDIV {div}");
-        assert_eq!(toggles(&r), 39 / usize::from(div + 2), "RSCKDIV {}", div + 1);
+        assert_eq!(
+            toggles(&r),
+            39 / usize::from(div + 2),
+            "RSCKDIV {}",
+            div + 1
+        );
         assert!(t[0], "first HCLK raises the clock");
     }
 }

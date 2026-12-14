@@ -1331,16 +1331,16 @@ impl Em<'_, '_> {
             Addr::S(s) => {
                 self.b
                     .ins()
-                    .istore8(fm(), one, self.stale, i32::try_from(s).expect("o"));
+                    .store(fm(), one, self.stale, i32::try_from(s).expect("o"));
                 self.b
                     .ins()
-                    .istore8(fm(), one, self.stale, i32::try_from(s - 1).expect("o"));
+                    .store(fm(), one, self.stale, i32::try_from(s - 1).expect("o"));
             }
             Addr::D(v) => {
                 let w = self.b.ins().uextend(self.ptr, v);
                 let p = self.b.ins().iadd(self.stale, w);
-                self.b.ins().istore8(fm(), one, p, 0);
-                self.b.ins().istore8(fm(), one, p, -1);
+                self.b.ins().store(fm(), one, p, 0);
+                self.b.ins().store(fm(), one, p, -1);
             }
         }
         self.b.ins().jump(done, &[]);
@@ -2852,7 +2852,7 @@ impl Em<'_, '_> {
         self.b.switch_to_block(hb);
         let fl = self.fco(CACHE + ICache::LRU + set);
         let o = i32::try_from(CACHE + ICache::LRU + set).expect("offset");
-        self.b.ins().istore8(fl, h0, self.p_core, o);
+        self.b.ins().store(fl, h0, self.p_core, o);
         let hits = self.get(CACHE_HITS);
         let hits = self.b.ins().iadd_imm_s(hits, 1);
         self.set(CACHE_HITS, hits);

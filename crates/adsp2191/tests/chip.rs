@@ -162,7 +162,14 @@ fn memory_dma_steals_one_cycle_per_internal_access() {
     }
     descriptor(&mut c, 0x9000, cfg::DOWN | cfg::DCOME, 0, 0xA000, 4);
     // 16-bit words into 24-bit memory land in bits 23:8.
-    descriptor(&mut c, 0x9010, cfg::DOWN | cfg::TRAN | cfg::DCOME, 0, 0x0100, 4);
+    descriptor(
+        &mut c,
+        0x9010,
+        cfg::DOWN | cfg::TRAN | cfg::DCOME,
+        0,
+        0x0100,
+        4,
+    );
     set_dma(&mut c, ch::MEMR, 0x9000);
     set_dma(&mut c, ch::MEMW, 0x9010);
     let stolen = run_counting_stolen(&mut c, 400);
@@ -226,7 +233,12 @@ fn external_dma_costs_bus_cycles_times_hclk_div() {
     let phys = 0x01_0010 * 2;
     let b0 = Space::Bank(0);
     assert_eq!(
-        [ram[&(b0, phys)], ram[&(b0, phys + 1)], ram[&(b0, phys + 2)], ram[&(b0, phys + 3)]],
+        [
+            ram[&(b0, phys)],
+            ram[&(b0, phys + 1)],
+            ram[&(b0, phys + 2)],
+            ram[&(b0, phys + 3)]
+        ],
         [0x34, 0x12, 0x35, 0x12]
     );
     // Internal accesses cost 1; each external word 2 bus cycles × 2 HCLK × 2 CCLK.

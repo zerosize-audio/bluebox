@@ -153,11 +153,17 @@ fn unary_arithmetic_flags_for_all_values() {
     let mut negf = Rig::new(&[asm::negf(REG, ACCESS)]);
     for v in 0..=255u8 {
         let (w, r, st, _, _) = incf.run(0x33, v, 0);
-        assert_eq!((w, r, st & ALL), (0x33, add_ref(v, 1, false).0, add_ref(v, 1, false).1));
+        assert_eq!(
+            (w, r, st & ALL),
+            (0x33, add_ref(v, 1, false).0, add_ref(v, 1, false).1)
+        );
         let (_, r, st, _, _) = decf.run(0x33, v, 0);
         assert_eq!((r, st & ALL), sub_ref(v, 1, false), "DECF {v:#x}");
         let (w, r, st, _, _) = negf.run(0x33, v, 0);
-        assert_eq!((w, r, st & ALL), (0x33, sub_ref(0, v, false).0, sub_ref(0, v, false).1));
+        assert_eq!(
+            (w, r, st & ALL),
+            (0x33, sub_ref(0, v, false).0, sub_ref(0, v, false).1)
+        );
     }
     // Spot values: INCF 0x7F overflows, DECF 0x80 overflows, NEGF 0x80 = 0x80 with OV (no low-nibble borrow).
     assert_eq!(incf.run(0, 0x7F, 0).2 & ALL, OV | N | DC);
@@ -186,8 +192,16 @@ fn logic_and_move_ops_set_only_z_and_n() {
                 let (r, f_out, st, _, _) = rig.run(w, f, C | DC | OV);
                 let want = op(w, f);
                 // SWAPF changes no flags at all.
-                let flags = if i == 5 { C | DC | OV } else { C | DC | OV | zn_ref(want) };
-                assert_eq!((r, f_out, st & ALL), (want, f, flags), "op {i} W={w:#x} f={f:#x}");
+                let flags = if i == 5 {
+                    C | DC | OV
+                } else {
+                    C | DC | OV | zn_ref(want)
+                };
+                assert_eq!(
+                    (r, f_out, st & ALL),
+                    (want, f, flags),
+                    "op {i} W={w:#x} f={f:#x}"
+                );
             }
         }
     }
@@ -259,7 +273,10 @@ fn compare_skips_for_all_operand_pairs() {
     for (insn, cond) in cases {
         let mut rig = Rig::new(&[insn, asm::NOP]);
         for w in 0..=255u8 {
-            for f in (0..=255u8).step_by(7).chain([w.wrapping_sub(1), w, w.wrapping_add(1)]) {
+            for f in (0..=255u8)
+                .step_by(7)
+                .chain([w.wrapping_sub(1), w, w.wrapping_add(1)])
+            {
                 let (_, _, st, pc, cyc) = rig.run(w, f, 0);
                 let want = if cond(f, w) { (4, 2) } else { (2, 1) };
                 assert_eq!((pc, cyc), want, "{insn:#06x} f={f:#x} W={w:#x}");
