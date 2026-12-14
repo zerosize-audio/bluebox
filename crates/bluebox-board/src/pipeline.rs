@@ -112,10 +112,41 @@ struct DacFrame {
     regs: Option<Registers>,
 }
 
-/// Output of the DAC worker for a block: the output samples of each frame (normally
-/// eight).
+/// Promotes the current thread to high-priority interactive `QoS` on macOS so Apple
+/// Silicon schedules real-time audio/emulation workers on performance cores rather than
+/// demoting them to efficiency cores. No-op on other platforms.
+#[cfg(target_os = "macos")]
+pub fn promote_thread() {
+    // QOS_CLASS_USER_INTERACTIVE (0x21) from <sys/qos.h>.
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS
+    // class and returns an error code if rejected.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+/// Promotes the current thread for real-time audio/emulation work (no-op on this OS).
+#[cfg(not(target_os = "macos"))]
+pub fn promote_thread() {}
+
+/// Output of the DAC worker for a block: all frames' output samples packed into one flat
+/// buffer with per-frame sample counts.
 struct DacDone {
-    out: Vec<Vec<[f64; 6]>>,
+    samples: Vec<[f64; 6]>,
+    counts: [u16; BLOCK_FRAMES],
+    frames: usize,
+}
+
+/// DAC2 samples forwarded from the DAC worker to the voice worker for a block, packed
+/// into a single flat buffer.
+struct Dac2Block {
+    samples: Vec<[f64; 2]>,
+    counts: [u16; BLOCK_FRAMES],
+    frames: usize,
 }
 
 /// An event for the voice board.
@@ -219,8 +250,8 @@ pub struct Pipeline {
     source_comparator: VecDeque<(Time, bool)>,
     source_covered: Time,
     voice: Option<VoiceSide>,
-    /// Main-output samples received and not yet taken, with the frame they belong to.
-    out: VecDeque<(u64, Vec<[f64; 6]>)>,
+    /// Main-output blocks received and not yet taken, with the first frame index of each.
+    out: VecDeque<(u64, DacDone)>,
 }
 
 /// The digital side's end of the voice worker.
@@ -271,7 +302,7 @@ impl Pipeline {
         let (dac_tx, dac_jobs) = sync_channel::<Vec<DacFrame>>(DEPTH);
         let (dac_out, dac_rx) = channel::<DacDone>();
         let (dac2_tx, dac2_rx) = if voices.is_some() {
-            let (a, b) = channel::<Vec<Vec<[f64; 2]>>>();
+            let (a, b) = channel::<Dac2Block>();
             (Some(a), Some(b))
         } else {
             (None, None)
@@ -280,27 +311,45 @@ impl Pipeline {
         let dac_handle = std::thread::Builder::new()
             .name("codec-dac".into())
             .spawn(move || {
+                promote_thread();
                 for block in dac_jobs {
-                    let out: Vec<Vec<[f64; 6]>> = block
-                        .into_iter()
-                        .map(|f| {
-                            if let Some(r) = f.regs {
-                                dac.set_registers(&r);
-                            }
-                            dac.dac_frame(f.words);
-                            dac.dac_out().collect()
-                        })
-                        .collect();
+                    let frames = block.len();
+                    debug_assert!(frames <= BLOCK_FRAMES);
+                    let mut samples = Vec::with_capacity(frames * PER_FRAME);
+                    let mut counts = [0u16; BLOCK_FRAMES];
+                    for (idx, f) in block.into_iter().enumerate() {
+                        if let Some(r) = f.regs {
+                            dac.set_registers(&r);
+                        }
+                        dac.dac_frame(f.words);
+                        let before = samples.len();
+                        samples.extend(dac.dac_out());
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = (samples.len() - before) as u16;
+                        counts[idx] = n;
+                    }
                     if let Some(tx) = &dac2_tx {
-                        let d2 = out
-                            .iter()
-                            .map(|f| f.iter().map(|s| [s[2], s[3]]).collect())
-                            .collect();
-                        if tx.send(d2).is_err() {
+                        let mut d2 = Vec::with_capacity(samples.len());
+                        d2.extend(samples.iter().map(|s| [s[2], s[3]]));
+                        if tx
+                            .send(Dac2Block {
+                                samples: d2,
+                                counts,
+                                frames,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                    if dac_out.send(DacDone { out }).is_err() {
+                    if dac_out
+                        .send(DacDone {
+                            samples,
+                            counts,
+                            frames,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -326,6 +375,7 @@ impl Pipeline {
         let adc_handle = std::thread::Builder::new()
             .name("codec-adc".into())
             .spawn(move || {
+                promote_thread();
                 adc_worker(
                     clock, adc, source, comparator, &adc_jobs, &adc_out, voice_adc1,
                 )
@@ -493,11 +543,19 @@ impl Pipeline {
     /// Takes the DAC output samples of every frame started so far (waits for the
     /// worker): `(frame, eight samples)`.
     pub fn take_output(&mut self) -> FrameOutput {
+        let mut out = Vec::new();
+        self.drain_take_output(|h, s| out.push((h, s.to_vec())));
+        out
+    }
+
+    /// Waits for every frame started so far and passes each frame's output slice to `f`,
+    /// avoiding per-frame allocations.
+    pub(crate) fn drain_take_output(&mut self, f: impl FnMut(u64, &[[f64; 6]])) {
         self.send_dac();
         while self.dac_recv < self.dac_sent {
             self.recv_dac();
         }
-        self.out.drain(..).collect()
+        self.drain_out(f);
     }
 
     fn recv_dac(&mut self) {
@@ -506,18 +564,36 @@ impl Pipeline {
     }
 
     fn accept_dac(&mut self, d: DacDone) {
-        for f in d.out {
-            self.out.push_back((self.dac_recv, f));
-            self.dac_recv += 1;
+        let first = self.dac_recv;
+        self.dac_recv += d.frames as u64;
+        self.out.push_back((first, d));
+    }
+
+    fn drain_out(&mut self, mut f: impl FnMut(u64, &[[f64; 6]])) {
+        while let Some((first, d)) = self.out.pop_front() {
+            let mut off = 0usize;
+            for (idx, &len) in d.counts[..d.frames].iter().enumerate() {
+                let len = usize::from(len);
+                f(first + idx as u64, &d.samples[off..off + len]);
+                off += len;
+            }
         }
     }
 
     /// Takes whatever DAC output has arrived without waiting.
     pub fn poll_output(&mut self) -> FrameOutput {
+        let mut out = Vec::new();
+        self.drain_poll_output(|h, s| out.push((h, s.to_vec())));
+        out
+    }
+
+    /// Drains whatever DAC output has arrived without waiting into `f`, avoiding
+    /// per-frame allocations.
+    pub(crate) fn drain_poll_output(&mut self, f: impl FnMut(u64, &[[f64; 6]])) {
         while let Ok(d) = self.dac_rx.try_recv() {
             self.accept_dac(d);
         }
-        self.out.drain(..).collect()
+        self.drain_out(f);
     }
 
     /// Waits for every frame sent to the voice worker (all started so far but the last
@@ -539,8 +615,17 @@ impl Pipeline {
     ///
     /// # Panics
     /// If a worker panicked.
-    pub fn finish(mut self) -> (Finished, FrameOutput) {
-        let out = self.take_output();
+    #[must_use]
+    pub fn finish(self) -> (Finished, FrameOutput) {
+        let mut out = Vec::new();
+        let done = self.finish_with(|h, s| out.push((h, s.to_vec())));
+        (done, out)
+    }
+
+    /// Stops the workers after everything sent so far, passing any undelivered output to
+    /// `f`, and returns the workers' state.
+    pub(crate) fn finish_with(mut self, f: impl FnMut(u64, &[[f64; 6]])) -> Finished {
+        self.drain_take_output(f);
         if let Some(v) = &mut self.voice {
             // The frames the voice worker trails by.
             v.send(self.dac_sent);
@@ -561,16 +646,13 @@ impl Pipeline {
             .expect("ADC worker")
             .join()
             .expect("ADC worker finished");
-        (
-            Finished {
-                dac,
-                adc,
-                source,
-                comparator,
-                voices,
-            },
-            out,
-        )
+        Finished {
+            dac,
+            adc,
+            source,
+            comparator,
+            voices,
+        }
     }
 }
 
@@ -589,7 +671,7 @@ impl VoiceSide {
     fn start(
         clock: FrameClock,
         link: Box<VoiceLink>,
-        dac2: Receiver<Vec<Vec<[f64; 2]>>>,
+        dac2: Receiver<Dac2Block>,
     ) -> (Self, Receiver<Vec<[f64; 2]>>) {
         let (tx, jobs) = sync_channel::<VoiceBlock>(DEPTH);
         let (adc1_tx, adc1_rx) = channel::<Vec<[f64; 2]>>();
@@ -599,19 +681,30 @@ impl VoiceSide {
         let handle = std::thread::Builder::new()
             .name("voices".into())
             .spawn(move || {
-                let mut pending: VecDeque<Vec<[f64; 2]>> = VecDeque::new();
+                promote_thread();
+                let mut cur: Option<(Dac2Block, usize, usize)> = None;
                 for block in jobs {
                     let mut v = shared.lock().expect("voice link");
                     for e in block.events.iter().copied() {
                         e.apply(&mut v);
                     }
                     for h in block.first..block.first + block.n {
-                        while pending.is_empty() {
+                        let (slice_start, slice_end) = loop {
+                            if let Some((b, fi, off)) = &mut cur
+                                && *fi < b.frames
+                            {
+                                let len = usize::from(b.counts[*fi]);
+                                let start = *off;
+                                let end = start + len;
+                                *fi += 1;
+                                *off = end;
+                                break (start, end);
+                            }
                             match dac2.recv() {
-                                Ok(d) => pending.extend(d),
+                                Ok(b) => cur = Some((b, 0, 0)),
                                 Err(_) => return,
                             }
-                        }
+                        };
                         // As on the board: the frame's DAC2 samples arrive after the
                         // first sample instant of the frame.
                         let mut it = clock.instants(h + 1);
@@ -619,8 +712,10 @@ impl VoiceSide {
                             v.instant(t);
                         }
                         v.next_tz_frame();
-                        for d in pending.pop_front().unwrap_or_default() {
-                            v.push_dac2(d);
+                        if let Some((b, _, _)) = &cur {
+                            for &d in &b.samples[slice_start..slice_end] {
+                                v.push_dac2(d);
+                            }
                         }
                         for t in it {
                             v.instant(t);
@@ -643,7 +738,7 @@ impl VoiceSide {
                 rx_cmp,
                 handle: Some(handle),
                 link,
-                events: Vec::new(),
+                events: Vec::with_capacity(64),
                 sent: 0,
                 comparator: VecDeque::new(),
                 recv: 0,
@@ -658,10 +753,11 @@ impl VoiceSide {
         if upto <= self.sent {
             return;
         }
+        let cap = self.events.capacity().max(64);
         let block = VoiceBlock {
             first: self.sent,
             n: upto - self.sent,
-            events: std::mem::take(&mut self.events),
+            events: std::mem::replace(&mut self.events, Vec::with_capacity(cap)),
         };
         if let Some(tx) = &self.tx {
             let _ = tx.send(block);
@@ -708,7 +804,7 @@ fn adc_worker(
     let mut h = 0u64;
     let mut regs: VecDeque<(u64, Registers)> = VecDeque::new();
     let mut sources: VecDeque<(u64, Box<dyn AnalogSource + Send>)> = VecDeque::new();
-    let mut words = Vec::new();
+    let mut words = Vec::with_capacity(BLOCK_FRAMES);
     let mut edges = Vec::new();
     let mut first = 0u64;
     let l = codec.config().oversampling.factor();
@@ -765,7 +861,7 @@ fn adc_worker(
             if words.len() as u64 >= BLOCK || h == committed {
                 let done = AdcDone {
                     first,
-                    words: std::mem::take(&mut words),
+                    words: std::mem::replace(&mut words, Vec::with_capacity(BLOCK_FRAMES)),
                     comparator: std::mem::take(&mut edges),
                     covered,
                 };

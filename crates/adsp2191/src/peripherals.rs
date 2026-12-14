@@ -226,40 +226,91 @@ impl Peripherals {
     /// Request levels of the 15 interrupt sources (bit n = [`Source`] n).
     #[must_use]
     pub fn sources(&self) -> u16 {
-        let d = &self.dma;
+        let dm = self.dma.irq_mask();
         let spi_mode = self.clock.spi_mode();
-        let s5 = if spi_mode {
-            self.spi[0].irq() || d.irq(ch::SPI0)
+        let mut bits = 0u16;
+        if self.sport[0].rx_irq() {
+            bits |= Source::Sport0Rx.bit();
+        }
+        if self.sport[0].tx_irq() {
+            bits |= Source::Sport0Tx.bit();
+        }
+        if self.sport[1].rx_irq() {
+            bits |= Source::Sport1Rx.bit();
+        }
+        if self.sport[1].tx_irq() {
+            bits |= Source::Sport1Tx.bit();
+        }
+        if spi_mode {
+            if self.spi[0].irq() {
+                bits |= Source::Sport2RxSpi0.bit();
+            }
+            if self.spi[1].irq() {
+                bits |= Source::Sport2TxSpi1.bit();
+            }
         } else {
-            self.sport[2].rx_irq() || d.irq(ch::SP2R)
-        };
-        let s6 = if spi_mode {
-            self.spi[1].irq() || d.irq(ch::SPI1)
-        } else {
-            self.sport[2].tx_irq() || d.irq(ch::SP2T)
-        };
-        let levels = [
-            d.irq(ch::HOST),
-            self.sport[0].rx_irq() || d.irq(ch::SP0R),
-            self.sport[0].tx_irq() || d.irq(ch::SP0T),
-            self.sport[1].rx_irq() || d.irq(ch::SP1R),
-            self.sport[1].tx_irq() || d.irq(ch::SP1T),
-            s5,
-            s6,
-            self.uart.rx_irq() || d.irq(ch::UARTR),
-            self.uart.tx_irq() || d.irq(ch::UARTT),
-            self.timers.irq(0),
-            self.timers.irq(1),
-            self.timers.irq(2),
-            self.flags.irq_a(),
-            self.flags.irq_b(),
-            d.irq(ch::MEMR) || d.irq(ch::MEMW),
-        ];
-        Source::ALL
-            .iter()
-            .zip(levels)
-            .filter(|&(_, l)| l)
-            .fold(0, |acc, (s, _)| acc | s.bit())
+            if self.sport[2].rx_irq() {
+                bits |= Source::Sport2RxSpi0.bit();
+            }
+            if self.sport[2].tx_irq() {
+                bits |= Source::Sport2TxSpi1.bit();
+            }
+        }
+        if self.uart.rx_irq() {
+            bits |= Source::UartRx.bit();
+        }
+        if self.uart.tx_irq() {
+            bits |= Source::UartTx.bit();
+        }
+        if self.timers.irq(0) {
+            bits |= Source::Timer0.bit();
+        }
+        if self.timers.irq(1) {
+            bits |= Source::Timer1.bit();
+        }
+        if self.timers.irq(2) {
+            bits |= Source::Timer2.bit();
+        }
+        if self.flags.irq_a() {
+            bits |= Source::FlagA.bit();
+        }
+        if self.flags.irq_b() {
+            bits |= Source::FlagB.bit();
+        }
+        if dm != 0 {
+            let d = |c: usize| dm & (1u16 << c) != 0;
+            if d(ch::HOST) {
+                bits |= Source::Host.bit();
+            }
+            if d(ch::SP0R) {
+                bits |= Source::Sport0Rx.bit();
+            }
+            if d(ch::SP0T) {
+                bits |= Source::Sport0Tx.bit();
+            }
+            if d(ch::SP1R) {
+                bits |= Source::Sport1Rx.bit();
+            }
+            if d(ch::SP1T) {
+                bits |= Source::Sport1Tx.bit();
+            }
+            if if spi_mode { d(ch::SPI0) } else { d(ch::SP2R) } {
+                bits |= Source::Sport2RxSpi0.bit();
+            }
+            if if spi_mode { d(ch::SPI1) } else { d(ch::SP2T) } {
+                bits |= Source::Sport2TxSpi1.bit();
+            }
+            if d(ch::UARTR) {
+                bits |= Source::UartRx.bit();
+            }
+            if d(ch::UARTT) {
+                bits |= Source::UartTx.bit();
+            }
+            if d(ch::MEMR) || d(ch::MEMW) {
+                bits |= Source::MemDma.bit();
+            }
+        }
+        bits
     }
 
     /// HCLK edges from now until the first one at which [`Self::tick_hclk`] must run,

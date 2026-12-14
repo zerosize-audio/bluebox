@@ -9,12 +9,13 @@
 //! queue that both the GUI and the audio thread (automation) may push to.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use ad1836::dsp::{Decimator, Oversampling};
+use bluebox_analog::precision::Precision;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_board::{
@@ -115,6 +116,8 @@ pub struct Shared {
     /// Control changes for the engine.
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
+    parked: AtomicBool,
+    worker: OnceLock<Thread>,
 }
 
 impl Shared {
@@ -128,6 +131,8 @@ impl Shared {
             host_sync: AtomicBool::new(false),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            worker: OnceLock::new(),
         }
     }
 
@@ -141,9 +146,20 @@ impl Shared {
         self.status.store(s as u8, Ordering::Release);
     }
 
+    /// Wakes the engine thread if it is parked (lock-free, allocation-free).
+    pub fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::Relaxed)
+            && let Some(t) = self.worker.get()
+        {
+            t.unpark();
+        }
+    }
+
     /// Queues a control change; drops it if the queue is full.
     pub fn send(&self, c: Control) {
         let _ = self.controls.push(c);
+        self.wake();
     }
 }
 
@@ -175,11 +191,22 @@ impl Engine {
             .name("bluebox-engine".into())
             .spawn(move || Worker::new(sh, midi_rx, audio_tx).run(settings, program))
             .expect("spawn the engine thread");
+        let _ = shared.worker.set(thread.thread().clone());
         Self {
             shared,
             midi: midi_tx,
             audio: audio_rx,
             thread: Some(thread),
+        }
+    }
+
+    /// Wakes the engine thread if it is parked (lock-free, allocation-free).
+    pub fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::Relaxed)
+            && let Some(t) = &self.thread
+        {
+            t.thread().unpark();
         }
     }
 }
@@ -207,6 +234,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -314,6 +342,7 @@ impl Worker {
     }
 
     fn run(mut self, mut settings: Settings, program: [u8; 192]) {
+        bluebox_board::pipeline::promote_thread();
         let mut program = program;
         self.boot(&settings, &program);
         let mut window = (Instant::now(), 0u64);
@@ -358,11 +387,11 @@ impl Worker {
                     self.sched += 1;
                 }
                 while self.midi.pop().is_ok() {}
-                std::thread::sleep(Duration::from_millis(2));
+                self.wait(Duration::from_millis(2));
                 continue;
             }
             if !self.step() {
-                std::thread::sleep(Duration::from_micros(300));
+                self.wait(Duration::from_millis(1));
             }
             let elapsed = window.0.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -377,6 +406,20 @@ impl Worker {
                 window = (Instant::now(), self.sched);
             }
         }
+    }
+
+    /// Parks until woken by the audio thread / GUI or until `timeout` elapses (the
+    /// timeout keeps external callers that update `consumed` directly without `wake()`
+    /// moving promptly).
+    fn wait(&self, timeout: Duration) {
+        self.shared.parked.store(true, Ordering::SeqCst);
+        let more_work = self.stopping()
+            || !self.shared.controls.is_empty()
+            || self.sched < self.shared.consumed.load(Ordering::Acquire) + LATENCY;
+        if !more_work {
+            std::thread::park_timeout(timeout);
+        }
+        self.shared.parked.store(false, Ordering::Relaxed);
     }
 
     /// Builds and boots the board, then loads `program`.
@@ -404,15 +447,14 @@ impl Worker {
                 ..BoardParams::default()
             };
             let mut b = Machine::new(&fw, &os.image, params);
-            let link = VoiceLinkParams::default();
-            b.connect_voices(VoiceLinkParams {
-                tz_core: if settings.ideal_tz_core {
-                    TzCore::Ideal
-                } else {
-                    TzCore::Circuit
-                },
-                ..link
-            });
+            let mut link = VoiceLinkParams::default();
+            link.analog.precision = Precision::Fast;
+            link.tz_core = if settings.ideal_tz_core {
+                TzCore::Ideal
+            } else {
+                TzCore::Circuit
+            };
+            b.connect_voices(link);
             Ok(b)
         })();
         let Ok(mut b) = board else {

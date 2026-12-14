@@ -80,11 +80,29 @@ pub const CHANNEL_BASE: [(u8, u16); CHANNELS] = [
 
 /// The channel whose register block holds `page:addr`, with the register offset.
 #[must_use]
-pub fn channel_at(page: u8, addr: u16) -> Option<(usize, u16)> {
-    CHANNEL_BASE
-        .iter()
-        .position(|&(p, b)| p == page && (b..b + 8).contains(&addr))
-        .map(|n| (n, addr - CHANNEL_BASE[n].1))
+#[inline]
+pub const fn channel_at(page: u8, addr: u16) -> Option<(usize, u16)> {
+    // Every DMA register block sits at 0x100, 0x180, 0x300 or 0x380 (bit 8 set).
+    if addr & 0x100 == 0 || addr & 0x078 != 0 {
+        return None;
+    }
+    let ch = match (page, addr & !7) {
+        (2, 0x300) => ch::SP0R,
+        (3, 0x100) => ch::SP1R,
+        (3, 0x300) => ch::SP2R,
+        (2, 0x380) => ch::SP0T,
+        (3, 0x180) => ch::SP1T,
+        (3, 0x380) => ch::SP2T,
+        (4, 0x100) => ch::SPI0,
+        (4, 0x300) => ch::SPI1,
+        (5, 0x100) => ch::UARTR,
+        (5, 0x180) => ch::UARTT,
+        (7, 0x100) => ch::HOST,
+        (2, 0x180) => ch::MEMR,
+        (2, 0x100) => ch::MEMW,
+        _ => return None,
+    };
+    Some((ch, addr & 7))
 }
 
 /// A DMA memory address.
@@ -167,6 +185,8 @@ pub struct Dma {
     pub words: [u64; CHANNELS],
     /// Channels in a state that can make progress (bit n = channel n).
     live: u16,
+    /// Channels currently asserting an interrupt request (bit n = channel n).
+    irq_mask: u16,
     /// A register was written or a transfer made since the last
     /// [`Self::take_dirty`].
     dirty: bool,
@@ -208,6 +228,12 @@ impl Dma {
     pub fn irq(&self, n: usize) -> bool {
         let c = &self.c[n];
         c.irq & 1 != 0 || (c.irq & 2 != 0 && c.cfg & cfg::DERE != 0)
+    }
+
+    /// Bitmask of channels currently asserting an interrupt request (bit n = channel n).
+    #[must_use]
+    pub const fn irq_mask(&self) -> u16 {
+        self.irq_mask
     }
 
     /// Reads a channel register.
@@ -352,6 +378,11 @@ impl Dma {
             self.live | bit
         } else {
             self.live & !bit
+        };
+        self.irq_mask = if self.irq(n) {
+            self.irq_mask | bit
+        } else {
+            self.irq_mask & !bit
         };
     }
 

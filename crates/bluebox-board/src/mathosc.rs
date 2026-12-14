@@ -61,9 +61,7 @@ use std::sync::{Arc, Mutex};
 
 use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
-use bluebox_mathosc::{
-    BandLimit, I16_HEADROOM, MAX_HARMONIC, band_limited_pair, band_limited_with,
-};
+use bluebox_mathosc::{BandLimit, I16_HEADROOM, MAX_HARMONIC, spectrum};
 
 use crate::tzfm::{self, DepthRamp, FINGERPRINT_35, TzTap};
 
@@ -123,7 +121,7 @@ const WIDE_HARMONICS: usize = 512;
 /// Polyphase 4:1 decimator on four streams.
 #[derive(Debug, Clone)]
 struct Decimator {
-    h: Vec<f64>,
+    h: &'static [f64],
     /// Newest first, twice over.
     hist: Vec<[f64; 4]>,
     pos: usize,
@@ -237,7 +235,7 @@ fn decimator_taps() -> &'static [f64] {
 impl Decimator {
     fn new() -> Self {
         Self {
-            h: decimator_taps().to_vec(),
+            h: decimator_taps(),
             hist: vec![[0.0; 4]; 2 * TAPS],
             pos: 0,
         }
@@ -361,7 +359,7 @@ impl MathOsc {
     #[allow(clippy::cast_possible_truncation)]
     fn run(&mut self, mem: &[u32]) -> [f64; 4] {
         let c = self.ctl;
-        let wave = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
+        let sp = addr::WAVE.map(|a| spectrum((mem[a] & 0x7F) as u8));
         // Depths 71/72: a 12 kHz period is four samples of four sub-steps.
         if let Some(t) = &self.tap {
             for (r, d) in self.tz.iter_mut().zip([t.depth(2), t.depth(3)]) {
@@ -401,10 +399,10 @@ impl MathOsc {
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();
                 let (wide, narrow) = if modulating[k] && modulated[k] {
-                    band_limited_pair(wave[k], self.phase[k], inc, &WIDE, &NARROW)
+                    sp[k].eval_pair(self.phase[k], inc, &WIDE, &NARROW)
                 } else {
                     let limit = if modulated[k] { &WIDE } else { &NARROW };
-                    let x = band_limited_with(wave[k], self.phase[k], inc, limit);
+                    let x = sp[k].eval_with(self.phase[k], inc, limit);
                     (x, x)
                 };
                 v[k] = wide * I16_HEADROOM;
@@ -556,6 +554,7 @@ pub fn install(core: &mut Core, osc: &Arc<Mutex<MathOsc>>) {
 )]
 mod tests {
     use super::*;
+    use bluebox_mathosc::{band_limited_pair, band_limited_with};
 
     const N: usize = 1 << 15;
     const WARM: usize = 2048;

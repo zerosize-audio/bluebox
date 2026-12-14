@@ -345,10 +345,16 @@ impl PicSide {
 
     fn mux_inputs(&mut self, t: Time) {
         let addr = self.pins[2] & rc::ADDR;
+        let cv = self.p.cv;
         for (side, bit) in [(0u8, ra::SH_LEFT), (1, ra::SH_RIGHT)] {
             let en_n = self.pins[0] & bit != 0;
-            let actions = self.mux[usize::from(side)].inputs(t, en_n, addr, &self.p.cv);
-            for (ta, a, g) in actions {
+            let mut scheduled = [(Time::ZERO, MuxAction::Open(0), 0u64); 2];
+            let mut len = 0usize;
+            self.mux[usize::from(side)].inputs_into(t, en_n, addr, &cv, |ta, a, g| {
+                scheduled[len] = (ta, a, g);
+                len += 1;
+            });
+            for &(ta, a, g) in &scheduled[..len] {
                 self.push(ta, Glue::Mux(side, a, g));
             }
         }
@@ -463,59 +469,76 @@ impl PicSide {
         let mut sck = self.pins[2] & rc::SCK != 0;
         let mut sdo = self.pins[2] & rc::SDO != 0;
         let mut codec_bits = 0xFFu8;
-        let mut k = 0;
-        // When the DSP's (inverted) SCK last went low / high.
+        // When the DSP alone is listening (neither codec, DAC8531 nor MM5450 is active),
+        // the 16 clock toggles leave sck unchanged and only the final two edges matter.
+        let dsp_only = !codec_sel && self.dac.sync_high() && (self.decoder & y::LED_DE != 0);
         let mut dsp_edge = [t_end + inv; 2];
-        for s in 0..=16u64 {
-            let t = self.time_of(x.t_start + s * x.half_period);
-            let sample = if x.smp {
-                s >= 2 && s % 2 == 0
+        if dsp_only {
+            let (last1, last2) = if x.cke {
+                (15u64, 16u64)
             } else {
-                s % 2 == 1
+                (14u64, 15u64)
             };
-            if sample && codec_sel {
-                let ts = t.saturating_sub(self.p.gates.ahct08);
-                self.advance_dsp(ts);
-                // The DSP side may already be past `ts`: the control edges this byte
-                // drove since then still have to reach the codec's port.
-                let codec = &mut self.dsp.side_mut().codec;
-                codec.advance_to(ts);
-                let cout = codec.cout.at(ts);
-                if cout == Some(false) {
-                    codec_bits &= !(0x80 >> k);
+            // On last1, sck flips to !sck; on last2, sck returns to sck.
+            dsp_edge[usize::from(sck)] = self.time_of(x.t_start + last1 * x.half_period) + inv;
+            dsp_edge[usize::from(!sck)] = self.time_of(x.t_start + last2 * x.half_period) + inv;
+            sdo = x.mosi & 1 != 0;
+            // Keep DAC/LED clock edge detectors aligned with final SCK level.
+            let _ = self.dac.set_sclk(sck, sdo);
+            let _ = self.mm5450.clock(sck, sdo, true);
+        } else {
+            let mut k = 0;
+            for s in 0..=16u64 {
+                let t = self.time_of(x.t_start + s * x.half_period);
+                let sample = if x.smp {
+                    s >= 2 && s % 2 == 0
+                } else {
+                    s % 2 == 1
+                };
+                if sample && codec_sel {
+                    let ts = t.saturating_sub(self.p.gates.ahct08);
+                    self.advance_dsp(ts);
+                    // The DSP side may already be past `ts`: the control edges this byte
+                    // drove since then still have to reach the codec's port.
+                    let codec = &mut self.dsp.side_mut().codec;
+                    codec.advance_to(ts);
+                    let cout = codec.cout.at(ts);
+                    if cout == Some(false) {
+                        codec_bits &= !(0x80 >> k);
+                    }
                 }
-            }
-            if sample {
-                k += 1;
-            }
-            let toggles = if x.cke { (1..=16).contains(&s) } else { s < 16 };
-            let new_sck = sck ^ toggles;
-            let new_sdo = if s < 16 && s % 2 == 0 {
-                x.mosi >> (7 - s / 2) & 1 != 0
-            } else {
-                sdo
-            };
-            if new_sck != sck {
-                dsp_edge[usize::from(!new_sck)] = t + inv;
-                // A clock edge sees the data that was on the wire before it.
-                if let Some(frame) = self.dac.set_sclk(new_sck, sdo)
-                    && let Some((tk, g)) = self.cv.dac_write(t, frame)
-                {
-                    self.push(tk, Glue::DacKnee(g));
+                if sample {
+                    k += 1;
                 }
-                let de_n = self.decoder & y::LED_DE != 0;
-                if self.mm5450.clock(new_sck, sdo, de_n) {
-                    self.log_panel(t);
+                let toggles = if x.cke { (1..=16).contains(&s) } else { s < 16 };
+                let new_sck = sck ^ toggles;
+                let new_sdo = if s < 16 && s % 2 == 0 {
+                    x.mosi >> (7 - s / 2) & 1 != 0
+                } else {
+                    sdo
+                };
+                if new_sck != sck {
+                    dsp_edge[usize::from(!new_sck)] = t + inv;
+                    // A clock edge sees the data that was on the wire before it.
+                    if let Some(frame) = self.dac.set_sclk(new_sck, sdo)
+                        && let Some((tk, g)) = self.cv.dac_write(t, frame)
+                    {
+                        self.push(tk, Glue::DacKnee(g));
+                    }
+                    let de_n = self.decoder & y::LED_DE != 0;
+                    if self.mm5450.clock(new_sck, sdo, de_n) {
+                        self.log_panel(t);
+                    }
                 }
+                if codec_sel && (new_sck != sck || new_sdo != sdo) {
+                    let side = self.dsp.side_mut();
+                    side.codec.cclk.drive(t + inv, !new_sck);
+                    side.codec.cdata.drive(t + inv, !new_sdo);
+                    side.codec.refresh();
+                }
+                sck = new_sck;
+                sdo = new_sdo;
             }
-            if codec_sel && (new_sck != sck || new_sdo != sdo) {
-                let side = self.dsp.side_mut();
-                side.codec.cclk.drive(t + inv, !new_sck);
-                side.codec.cdata.drive(t + inv, !new_sdo);
-                side.codec.refresh();
-            }
-            sck = new_sck;
-            sdo = new_sdo;
         }
         // The nets end at the pins' final levels.
         let side = self.dsp.side_mut();

@@ -189,19 +189,21 @@ impl ExpMemo {
     }
 }
 
-/// [`Segment::rebased`], without the exponentials of absent terms (`c = 0`, which stay
-/// `c` exactly: `c·e^{−d/τ}` is a signed zero times a number in `[0, 1]`).
-fn rebased(s: &Segment, t1: Time) -> Segment {
-    let d = t1.saturating_sub(s.t0).as_secs();
+/// [`Segment::rebased`] using `m` for exponentials, skipping absent terms (`c = 0`).
+fn rebased_memo(s: &Segment, t1: Time, m: &mut ExpMemo) -> Segment {
+    if t1 <= s.t0 {
+        return *s;
+    }
+    let d = (t1 - s.t0).as_secs();
     Segment {
-        t0: t1.max(s.t0),
+        t0: t1,
         a: s.a + s.b * d,
         b: s.b,
         terms: s.terms.map(|(c, tau)| {
             if c == 0.0 && tau > 0.0 {
                 (c, tau)
             } else {
-                (c * (-d / tau).exp(), tau)
+                (c * m.exp(-d / tau), tau)
             }
         }),
     }
@@ -327,12 +329,15 @@ impl PinChannel {
     /// `∫ v_pin` over `[s0, s1)`.
     fn integrate(&mut self, s0: Time, s1: Time, current: &impl Fn(f64) -> f64, c_h: f64) -> f64 {
         let d = (s1 - s0).as_secs();
-        let seg = rebased(&self.seg, s0);
         if !self.rc {
+            let seg = rebased_memo(&self.seg, s0, &mut self.memo);
+            self.seg = seg;
             return integral(&seg, d, &mut self.memo);
         }
         let i = current(self.v_f);
         if self.connected {
+            let seg = rebased_memo(&self.seg, s0, &mut self.memo);
+            self.seg = seg;
             let tau = R_SMOOTH * C_SMOOTH;
             let (v, area) = lowpass(&seg, -i * R_SMOOTH, self.v_f, tau, d, &mut self.memo);
             self.v_f = v;
@@ -735,11 +740,11 @@ impl Shared {
     }
 }
 
-/// How long a thread spins on the other's progress before it parks.
-const SPIN: Duration = Duration::from_micros(200);
+/// Brief spin when the left voice waits for a right-voice chunk already in flight.
+const SPIN_WAIT: Duration = Duration::from_micros(20);
 
-/// Spins on `ready` for up to [`SPIN`]; whether it became true.
-fn spin_until(ready: impl Fn() -> bool) -> bool {
+/// Spins on `ready` for up to `limit`; whether it became true.
+fn spin_until(limit: Duration, ready: impl Fn() -> bool) -> bool {
     let start = Instant::now();
     loop {
         for _ in 0..64 {
@@ -748,7 +753,7 @@ fn spin_until(ready: impl Fn() -> bool) -> bool {
             }
             std::hint::spin_loop();
         }
-        if start.elapsed() > SPIN {
+        if start.elapsed() > limit {
             return ready();
         }
     }
@@ -794,11 +799,23 @@ impl Helper {
     }
 
     fn worker(shared: &Shared) {
+        crate::pipeline::promote_thread();
         let mut seen = 0;
         loop {
             let posted = || shared.posted.load(Ordering::Acquire);
             let exit = || shared.exit.load(Ordering::Acquire);
-            if !spin_until(|| posted() != seen || exit()) {
+            // Between blocks the next chunk is typically 200+ µs away: try a handful of
+            // pauses in case a chunk is already queued, then park immediately instead of
+            // burning an idle CPU core.
+            let mut ready = false;
+            for _ in 0..32 {
+                if posted() != seen || exit() {
+                    ready = true;
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if !ready {
                 while posted() == seen && !exit() {
                     std::thread::park();
                 }
@@ -833,7 +850,7 @@ impl Helper {
         let s = &*self.shared;
         let target = s.posted.load(Ordering::Relaxed);
         let done = || s.done.load(Ordering::Acquire) == target;
-        if spin_until(done) {
+        if spin_until(SPIN_WAIT, done) {
             return;
         }
         *s.waiter.lock().expect("waiter slot") = Some(std::thread::current());

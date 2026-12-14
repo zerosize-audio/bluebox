@@ -61,6 +61,9 @@ pub struct WordPort {
     rx_in_frame: bool,
     rx_enabled_at: u64,
     rx_pulse: bool,
+    /// Cached bitmask of enabled TX/RX channels `0..16`.
+    tx_mask: u16,
+    rx_mask: u16,
 }
 
 impl Default for WordPort {
@@ -91,7 +94,36 @@ impl WordPort {
             rx_in_frame: false,
             rx_enabled_at: 0,
             rx_pulse: false,
+            tx_mask: 0,
+            rx_mask: 0,
         }
+    }
+
+    fn refresh_masks(&mut self) {
+        let mut tm = 0u16;
+        let mut rm = 0u16;
+        for c in 0..16u16 {
+            if self.regs.chan_sel(c, &self.regs.mtcs).1 {
+                tm |= 1 << c;
+            }
+            if self.regs.chan_sel(c, &self.regs.mrcs).1 {
+                rm |= 1 << c;
+            }
+        }
+        self.tx_mask = tm;
+        self.rx_mask = rm;
+    }
+
+    /// Bitmask of enabled transmit channels `0..16`.
+    #[must_use]
+    pub const fn tx_chan_mask(&self) -> u16 {
+        self.tx_mask
+    }
+
+    /// Bitmask of enabled receive channels `0..16`.
+    #[must_use]
+    pub const fn rx_chan_mask(&self) -> u16 {
+        self.rx_mask
     }
 
     /// Whether the configuration is one this model follows (see the module
@@ -130,13 +162,21 @@ impl WordPort {
     /// Whether transmit channel `c` is enabled.
     #[must_use]
     pub fn tx_channel(&self, c: u16) -> bool {
-        self.regs.chan_sel(c, &self.regs.mtcs).1
+        if c < 16 {
+            self.tx_mask & (1 << c) != 0
+        } else {
+            self.regs.chan_sel(c, &self.regs.mtcs).1
+        }
     }
 
     /// Whether receive channel `c` is enabled.
     #[must_use]
     pub fn rx_channel(&self, c: u16) -> bool {
-        self.regs.chan_sel(c, &self.regs.mrcs).1
+        if c < 16 {
+            self.rx_mask & (1 << c) != 0
+        } else {
+            self.regs.chan_sel(c, &self.regs.mrcs).1
+        }
     }
 
     /// Whether a transmit frame is running.
@@ -289,7 +329,10 @@ impl WordPort {
                 }
                 self.tx_buf = Some(w);
             }
-            _ => self.regs.write(off, v),
+            _ => {
+                self.regs.write(off, v);
+                self.refresh_masks();
+            }
         }
     }
 

@@ -261,6 +261,13 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn time_of(self, n: u64) -> Time {
+        if self.den == 1 {
+            return Time(n.wrapping_mul(self.num as u64));
+        }
+        if self.den == 2 {
+            let p = (n as u128) * self.num;
+            return Time((p >> 1) as u64);
+        }
         Time(mul_div_floor(n as u128, self.num, self.den) as u64)
     }
 
@@ -268,6 +275,9 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
+        if self.den == 1 && self.num <= u64::MAX as u128 {
+            return t.0 / (self.num as u64) + 1;
+        }
         // floor(n·num/den) ≥ t+1  ⟺  n ≥ ceil((t+1)·den / num)
         mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64
     }
@@ -276,6 +286,9 @@ impl ClockDomain {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
+        if self.den == 1 && self.num <= u64::MAX as u128 {
+            return t.0.div_ceil(self.num as u64);
+        }
         mul_div_ceil(t.0 as u128, self.den, self.num) as u64
     }
 
