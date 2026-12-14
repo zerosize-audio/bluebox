@@ -202,6 +202,7 @@ impl Plugin for Bluebox {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let frames = buffer.samples();
+        let mut woke = false;
         while let Some(event) = context.next_event() {
             let timing = event.timing();
             if let Some(MidiResult::Basic(bytes)) = event.as_midi() {
@@ -212,6 +213,7 @@ impl Plugin for Bluebox {
                 // Program changes would switch away from the plugin's own edit buffer.
                 if bytes[0] & 0xF0 != 0xC0 {
                     self.queue_midi(timing, &bytes[..len]);
+                    woke = true;
                 }
             }
         }
@@ -228,6 +230,7 @@ impl Plugin for Bluebox {
                 let s = self.pull();
                 self.hist.rotate_left(1);
                 self.hist[3] = s;
+                woke = true;
             }
             #[allow(clippy::cast_possible_truncation)]
             let t = self.phase as f32;
@@ -242,6 +245,9 @@ impl Plugin for Bluebox {
                     t,
                 );
             }
+        }
+        if woke && let Some(e) = &self.engine {
+            e.wake();
         }
         ProcessStatus::KeepAlive
     }

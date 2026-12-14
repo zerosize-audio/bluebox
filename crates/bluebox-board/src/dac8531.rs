@@ -93,6 +93,12 @@ impl Default for Dac8531 {
 }
 
 impl Dac8531 {
+    /// Whether `SYNC` is currently high (clocks are ignored).
+    #[must_use]
+    pub const fn sync_high(&self) -> bool {
+        self.sync
+    }
+
     /// `SYNC` pin level.
     pub fn set_sync(&mut self, level: bool) {
         if level == self.sync {

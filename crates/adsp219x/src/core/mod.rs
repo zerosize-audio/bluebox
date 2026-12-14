@@ -606,17 +606,26 @@ impl Core {
     pub fn write_mem(&mut self, addr: u16, value: u32) {
         let a = usize::from(addr);
         self.mem_writes += 1;
-        self.mem[a] = if u32::from(addr) < DM16_BASE {
-            value & 0xFF_FFFF
+        if u32::from(addr) < DM16_BASE {
+            self.mem[a] = value & 0xFF_FFFF;
+            self.redecode(a);
+            if let Some(prev) = a.checked_sub(1) {
+                self.redecode(prev);
+            }
+            self.fast.invalidate(a);
+            self.jit_invalidate(a);
         } else {
-            value & 0xFFFF
-        };
-        self.redecode(a);
-        if let Some(prev) = a.checked_sub(1) {
-            self.redecode(prev);
+            self.mem[a] = value & 0xFFFF;
+            // Defer decoding of 16-bit data memory until fetched; JIT never compiles
+            // addresses >= 0x8000, so only a two-word instruction starting at 0x7FFF
+            // can be affected.
+            self.stale[a] = true;
+            self.stale[a - 1] = true;
+            self.fast.invalidate(a);
+            if u32::from(addr) == DM16_BASE {
+                self.jit_invalidate(a - 1);
+            }
         }
-        self.fast.invalidate(a);
-        self.jit_invalidate(a);
     }
 
     /// The active computational register bank (selected by the effective `SEC_REG`).

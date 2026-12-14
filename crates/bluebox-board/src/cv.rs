@@ -293,6 +293,39 @@ impl Mux {
         self.closed
     }
 
+    /// New control inputs at `t`; invokes `emit` for each switch action to schedule (at
+    /// most two: an open then a close), tagged with the mux generation.
+    pub(crate) fn inputs_into(
+        &mut self,
+        t: Time,
+        enable_n: bool,
+        addr: u8,
+        p: &CvParams,
+        mut emit: impl FnMut(Time, MuxAction, u64),
+    ) {
+        self.enable_n = enable_n;
+        self.addr = addr & 7;
+        let want = (!enable_n).then_some(self.addr);
+        if want == self.target {
+            return;
+        }
+        self.target = want;
+        self.generation += 1;
+        let g = self.generation;
+        let mut close_at = t + p.t_on;
+        if let Some(c) = self.closed
+            && Some(c) != want
+        {
+            emit(t + p.t_off, MuxAction::Open(c), g);
+            close_at = close_at.max(t + p.t_off + p.bbm_gap);
+        }
+        if let Some(c) = want
+            && Some(c) != self.closed
+        {
+            emit(close_at, MuxAction::Close(c), g);
+        }
+    }
+
     /// New control inputs at `t`; returns the switch actions to schedule, tagged with
     /// the mux generation.
     pub fn inputs(
@@ -302,28 +335,8 @@ impl Mux {
         addr: u8,
         p: &CvParams,
     ) -> Vec<(Time, MuxAction, u64)> {
-        self.enable_n = enable_n;
-        self.addr = addr & 7;
-        let want = (!enable_n).then_some(self.addr);
-        if want == self.target {
-            return Vec::new();
-        }
-        self.target = want;
-        self.generation += 1;
-        let g = self.generation;
         let mut out = Vec::new();
-        let mut close_at = t + p.t_on;
-        if let Some(c) = self.closed
-            && Some(c) != want
-        {
-            out.push((t + p.t_off, MuxAction::Open(c), g));
-            close_at = close_at.max(t + p.t_off + p.bbm_gap);
-        }
-        if let Some(c) = want
-            && Some(c) != self.closed
-        {
-            out.push((close_at, MuxAction::Close(c), g));
-        }
+        self.inputs_into(t, enable_n, addr, p, |ta, a, g| out.push((ta, a, g)));
         out
     }
 

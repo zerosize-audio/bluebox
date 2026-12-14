@@ -279,10 +279,19 @@ impl CodecSide {
         self.first_frame.get_or_insert(t);
         self.prev_fs = true;
         if h % crate::pipeline::BLOCK == 0 {
-            let clock = *fm.pipeline.clock();
-            let out = fm.pipeline.poll_output();
-            self.push_output(&clock, out);
+            self.poll_frame_output();
         }
+    }
+
+    fn poll_frame_output(&mut self) {
+        let Some(mut fm) = self.frame_mode.take() else {
+            return;
+        };
+        let clock = *fm.pipeline.clock();
+        fm.pipeline.drain_poll_output(|h, samples| {
+            self.push_frame_samples(&clock, h, samples);
+        });
+        self.frame_mode = Some(fm);
     }
 
     /// Ends frame mode: the workers finish every frame started and hand their state
@@ -292,8 +301,9 @@ impl CodecSide {
             return;
         };
         let clock = *fm.pipeline.clock();
-        let (done, out) = fm.pipeline.finish();
-        self.push_output(&clock, out);
+        let done = fm.pipeline.finish_with(|h, samples| {
+            self.push_frame_samples(&clock, h, samples);
+        });
         self.codec.adopt_converters(&done.dac, &done.adc);
         self.source = done.source;
         self.comparator = done.comparator;
@@ -302,23 +312,24 @@ impl CodecSide {
 
     /// In frame mode: waits for the output of every frame started so far.
     pub(super) fn collect_output(&mut self) {
-        if let Some(fm) = &mut self.frame_mode {
-            let clock = *fm.pipeline.clock();
-            let out = fm.pipeline.take_output();
-            self.push_output(&clock, out);
-        }
+        let Some(mut fm) = self.frame_mode.take() else {
+            return;
+        };
+        let clock = *fm.pipeline.clock();
+        fm.pipeline.drain_take_output(|h, samples| {
+            self.push_frame_samples(&clock, h, samples);
+        });
+        self.frame_mode = Some(fm);
     }
 
-    /// Queues DAC output samples of frames `(h, samples)` as audio frames, stamped as
+    /// Queues DAC output samples of one frame `(h, samples)` as audio frames, stamped as
     /// the edge-by-edge path stamps them (at the first sample instant after the frame
     /// start, earlier samples one sample period apart).
-    fn push_output(&mut self, clock: &FrameClock, out: Vec<(u64, Vec<[f64; 6]>)>) {
-        for (h, samples) in out {
-            let i = clock.frame_edge(h);
-            let first = (i + 1).next_multiple_of(crate::pipeline::INSTANT_EDGES) - 1;
-            let t = clock.edge_time(first);
-            self.queue_audio(t, &samples);
-        }
+    fn push_frame_samples(&mut self, clock: &FrameClock, h: u64, samples: &[[f64; 6]]) {
+        let i = clock.frame_edge(h);
+        let first = (i + 1).next_multiple_of(crate::pipeline::INSTANT_EDGES) - 1;
+        let t = clock.edge_time(first);
+        self.queue_audio(t, samples);
     }
 
     /// Appends output samples ending at `t` to the audio queue.

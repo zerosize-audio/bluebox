@@ -157,8 +157,14 @@ pub(super) struct FastDsp {
     rx_en_edge: u64,
     /// Interrupt source pulses not yet delivered.
     pulses: u16,
+    /// Last evaluated peripheral interrupt source levels.
+    src_levels: u16,
     /// The interrupt source levels may have changed since they were last delivered.
     src_dirty: bool,
+    /// Bitmask of interrupt sources currently heard by `mask` under `periph.sic`.
+    heard_mask: u16,
+    /// Whether `heard_mask` must be recomputed from `periph.sic` and `mask`.
+    heard_dirty: bool,
     /// Board time of the next SPORT0 moment or idle refill to apply (`Time::ZERO`:
     /// unknown).
     sport_due: Time,
@@ -195,10 +201,29 @@ impl FastDsp {
                 .first_cycle_at_or_after(t.saturating_sub(self.origin))
     }
 
-    /// Whether the core could recognise a request from `src` now.
-    fn heard(&self, sic: &adsp2191::sic::Sic, src: Source) -> bool {
-        sic.level(src)
-            .is_some_and(|l| self.mask & (1 << (l + 4)) != 0)
+    /// Recomputes [`Self::heard_mask`] if stale.
+    fn sync_heard(&mut self, sic: &adsp2191::sic::Sic) {
+        if !self.heard_dirty {
+            return;
+        }
+        self.heard_dirty = false;
+        let mut h = 0u16;
+        for s in Source::ALL {
+            if sic
+                .level(s)
+                .is_some_and(|l| self.mask & (1 << (l + 4)) != 0)
+            {
+                h |= s.bit();
+            }
+        }
+        self.heard_mask = h;
+    }
+
+    /// Whether the core could recognise a request from `src` now (requires
+    /// [`Self::sync_heard`] first).
+    #[inline]
+    const fn heard(&self, src: Source) -> bool {
+        self.heard_mask & src.bit() != 0
     }
 
     fn hclk_at(&self, cycle: u64) -> u64 {
@@ -340,6 +365,7 @@ impl Bus for FastBus<'_> {
                 // The interrupt priorities decide which SPORT0 moments must stop the
                 // core.
                 self.periph.io_write(page, addr, value, cycle);
+                self.f.heard_dirty = true;
                 self.f.stale = true;
                 self.f.src_dirty = true;
             }
@@ -411,6 +437,7 @@ impl Bus for FastBus<'_> {
             return (0, u64::MAX);
         }
         f.mask = mask;
+        f.heard_dirty = true;
         f.stale = true;
         f.stats.masks += 1;
         if !wider {
@@ -478,8 +505,11 @@ fn deliver(f: &mut FastDsp, periph: &mut Peripherals) -> u16 {
         // The levels are those of the last call: no rising edge.
         return 0;
     }
-    f.src_dirty = false;
-    let src = periph.sources();
+    if f.src_dirty {
+        f.src_dirty = false;
+        f.src_levels = periph.sources();
+    }
+    let src = f.src_levels;
     let pulses = std::mem::take(&mut f.pulses);
     if pulses == 0 {
         periph.sic.update(src)
@@ -555,7 +585,11 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
                     }
                 }
                 if f.sport.tx_enabled() {
-                    let prev = f.cycle_at(te).saturating_sub(f.cycles_per_edge);
+                    let prev = if f.sport.tx_refill_waiting() {
+                        f.cycle_at(te).saturating_sub(f.cycles_per_edge)
+                    } else {
+                        0
+                    };
                     let (pulse, word) = f.sport.tx_edge(TxEdge::Start(c), prev);
                     if pulse {
                         f.pulses |= Source::Sport0Tx.bit();
@@ -724,6 +758,7 @@ fn update_flags(periph: &mut Peripherals, board: &mut DspSide, t: Time) {
 /// Recomputes the next cycle at which the core must stop.
 fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64) {
     f.stale = false;
+    f.sync_heard(&periph.sic);
     let mut stop = u64::MAX;
     let mut cause = Cause::None;
     let mut at = |c: u64, why: Cause| {
@@ -736,7 +771,7 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
         // The transmit shifter can take a word: the next drive edge that may move it,
         // if the request it raises reaches the core (the refill itself is applied
         // whenever the core next touches the port).
-        if f.sport.tx_buf_full() && f.heard(&periph.sic, Source::Sport0Tx) {
+        if f.sport.tx_buf_full() && f.heard(Source::Sport0Tx) {
             if let Some(r) = f.idle_refill {
                 at(f.cycle_at(g.edge_time(r)), Cause::SportTx);
             }
@@ -746,18 +781,15 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
         }
         // A received word while the core can take the receive interrupt.
         if f.sport.rx_enabled()
-            && f.heard(&periph.sic, Source::Sport0Rx)
-            && let Some(i) = next_moment(f, &g, |m| match m {
-                Moment::Rx(c) => f.sport.rx_channel(c),
-                _ => false,
-            })
+            && f.heard(Source::Sport0Rx)
+            && let Some(i) = next_rx_moment(f, &g)
         {
             at(f.cycle_at(g.edge_time(i)), Cause::SportRx);
         }
     }
     // The timers' next possible interrupt request (their pin changes before it are
     // applied when the codec starts the frame that holds them, or earlier).
-    let want = [Source::Timer0, Source::Timer1, Source::Timer2].map(|s| f.heard(&periph.sic, s));
+    let want = [Source::Timer0, Source::Timer1, Source::Timer2].map(|s| f.heard(s));
     // (A timer whose request is already up cannot raise another.)
     let want = [0, 1, 2].map(|n| want[n] && periph.timers.irq_enabled(n) && !periph.timers.irq(n));
     let q = periph.timers.quiet_edges_of(want);
@@ -768,12 +800,12 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
     // interrupts can be taken, else the next falling one if it would make SPI0 request
     // its interrupt (the select is applied lazily otherwise: before the core touches
     // SPI or the flags, and wherever the core stops).
-    if f.heard(&periph.sic, Source::FlagA) || f.heard(&periph.sic, Source::FlagB) {
+    if f.heard(Source::FlagA) || f.heard(Source::FlagB) {
         if let Some(ts) = board.ss.next_change() {
             at(f.cycle_at(ts), Cause::Select);
         }
     } else if periph.clock.spi_mode()
-        && f.heard(&periph.sic, Source::Sport2RxSpi0)
+        && f.heard(Source::Sport2RxSpi0)
         && periph.spi[0].select_may_raise()
         && let Some((ts, _)) = board.ss.pending().find(|&(_, level)| !level)
     {
@@ -810,46 +842,63 @@ fn next_tx_refill(f: &FastDsp, grid: &FrameClock) -> Option<u64> {
     if !port.tx_enabled() {
         return None;
     }
-    let mut loaded = port.tx_loaded();
-    let mut in_frame = port.tx_in_frame();
-    let (mut frame, mut moment) = (f.frame, f.moment);
-    for _ in 0..2 * MOMENTS.len() {
-        match MOMENTS[moment] {
-            Moment::Start(c) => {
-                if !loaded {
-                    return Some(FastDsp::index(grid, frame, moment));
-                }
-                if in_frame && port.tx_channel(c) {
-                    loaded = false;
-                }
-            }
-            Moment::Rx(_) => {}
-            Moment::Sync => in_frame = true,
-        }
-        moment += 1;
-        if moment == MOMENTS.len() {
-            moment = 0;
-            frame += 1;
+    let loaded = port.tx_loaded();
+    let in_frame = port.tx_in_frame();
+    let (frame, moment) = (f.frame, f.moment);
+    // MOMENTS layout: Start(c) at 2*c (c=0..16), Rx(c) at 2*c+1, Sync at 32.
+    if !loaded {
+        let (tf, tm) = if moment <= 30 {
+            (frame, (moment + 1) & !1)
+        } else {
+            (frame + 1, 0)
+        };
+        return Some(FastDsp::index(grid, tf, tm));
+    }
+    let mask = port.tx_chan_mask();
+    if mask == 0 {
+        return None;
+    }
+    if in_frame && moment <= 30 {
+        let c0 = moment.div_ceil(2);
+        let rem = mask & (!0u16 << c0);
+        if rem != 0 {
+            let c = rem.trailing_zeros() as usize;
+            let (tf, tm) = if c < 15 {
+                (frame, 2 * (c + 1))
+            } else {
+                (frame + 1, 0)
+            };
+            return Some(FastDsp::index(grid, tf, tm));
         }
     }
-    None
+    let c = mask.trailing_zeros() as usize;
+    if c < 15 {
+        Some(FastDsp::index(grid, frame + 1, 2 * (c + 1)))
+    } else if moment >= 1 {
+        Some(FastDsp::index(grid, frame + 2, 0))
+    } else {
+        None
+    }
 }
 
-/// The half-period index of the next moment (from the current one, within two frames)
-/// that `want` accepts.
-fn next_moment(f: &FastDsp, g: &FrameClock, want: impl Fn(Moment) -> bool) -> Option<u64> {
-    let (mut k, mut j) = (f.frame, f.moment);
-    for _ in 0..2 * MOMENTS.len() {
-        if want(MOMENTS[j]) {
-            return Some(FastDsp::index(g, k, j));
-        }
-        j += 1;
-        if j == MOMENTS.len() {
-            j = 0;
-            k += 1;
+/// The half-period index of the next enabled receive-channel completion (within two
+/// frames), using the port's cached 16-bit channel mask.
+fn next_rx_moment(f: &FastDsp, g: &FrameClock) -> Option<u64> {
+    let mask = f.sport.rx_chan_mask();
+    if mask == 0 {
+        return None;
+    }
+    // MOMENTS layout: Rx(c) sits at 2*c + 1 for c = 0..16.
+    if f.moment <= 31 {
+        let c0 = f.moment / 2;
+        let rem = mask & (!0u16 << c0);
+        if rem != 0 {
+            let c = rem.trailing_zeros() as usize;
+            return Some(FastDsp::index(g, f.frame, 2 * c + 1));
         }
     }
-    None
+    let c = mask.trailing_zeros() as usize;
+    Some(FastDsp::index(g, f.frame + 1, 2 * c + 1))
 }
 
 impl DspRunner {
@@ -888,7 +937,10 @@ impl DspRunner {
             tx_en_edge: 0,
             rx_en_edge: 0,
             pulses: 0,
+            src_levels: 0,
             src_dirty: true,
+            heard_mask: 0,
+            heard_dirty: true,
             sport_due: Time::ZERO,
             stop: cycle,
             stale: true,
@@ -1030,6 +1082,7 @@ impl DspRunner {
             if chip.io.periph.clock.take_soft_reset() {
                 chip.soft_reset();
                 if let Some(f) = self.fast_dsp.as_deref_mut() {
+                    f.heard_dirty = true;
                     f.stale = true;
                     f.src_dirty = true;
                 }
