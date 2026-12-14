@@ -435,3 +435,205 @@ impl ResetNetwork {
         t
     }
 }
+
+#[cfg(test)]
+// Exact comparisons check values that are copied, not computed.
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::*;
+    use crate::bjt::Q2N3904;
+    use crate::physics::{T_NOM_SPICE, thermal_voltage};
+
+    const C: f64 = 10.1e-9;
+
+    fn net() -> ResetNetwork {
+        ResetNetwork::new(
+            Q2N3904,
+            thermal_voltage(T_NOM_SPICE),
+            C,
+            8200.0,
+            3.3,
+            100.0,
+            9.0,
+            1e-9,
+        )
+    }
+
+    fn tol() -> OracleTolerance {
+        OracleTolerance { v: 1e-10, vb: 1e-8 }
+    }
+
+    #[test]
+    fn accessors_and_drive() {
+        let n = net();
+        assert_eq!(n.capacitance(), C);
+        assert_eq!(n.vt(), thermal_voltage(T_NOM_SPICE));
+        assert_eq!(*n.transistor(), Q2N3904);
+        assert_eq!(n.drive(true), 3.3);
+        assert_eq!(n.drive(false), 0.0);
+    }
+
+    #[test]
+    fn source_current_has_early_slope_and_compliance() {
+        let n = net();
+        let i0 = 1e-4;
+        let (i, di) = n.i_src(i0, 0.0);
+        assert!((i - (i0 + 1e-9)).abs() < 1e-15, "{i}");
+        assert!((di - i0 / 100.0).abs() < 1e-12, "Early slope at 0 V: {di}");
+        for v in [0.5, 2.0, 5.0, 8.9, 9.0, 9.1] {
+            let h = 1e-6;
+            let fd = (n.i_src(i0, v + h).0 - n.i_src(i0, v - h).0) / (2.0 * h);
+            assert!(
+                (fd - n.i_src(i0, v).1).abs() <= 1e-6 * fd.abs().max(1e-9),
+                "{v}"
+            );
+        }
+        // Well above the compliance only the offset current is left.
+        assert!((n.i_src(i0, 10.0).0 - 1e-9).abs() < 1e-12);
+        assert!((n.i_src(i0, 9.0).0 - (0.5 * i0 * 1.09 + 1e-9)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn handoff_is_the_identity_with_the_base_at_ground() {
+        let n = net();
+        for v in [0.05, 1.0, 2.5, 7.0] {
+            let u = n.handoff(State { v, vb: 0.0 });
+            assert!((u - v).abs() < 1e-14, "{v}: {u}");
+            // Collector charge is the integral of the node capacitance.
+            let h = 1e-6;
+            let fd = (n.collector_charge(v + h).0 - n.collector_charge(v - h).0) / (2.0 * h);
+            assert!((fd - n.collector_charge(v).1).abs() < 1e-9 * fd);
+            assert!(n.collector_charge(v).1 > C, "junction adds capacitance");
+        }
+        // A raised base stores charge on the collector junction: the hand-off moves.
+        let raised = n.handoff(State { v: 1.0, vb: 0.6 });
+        assert!(raised != 1.0 && (raised - 1.0).abs() < 1e-3, "{raised}");
+        assert!((n.q_bc_depletion(0.0)).abs() < 1e-18);
+        assert!(n.q_bc_depletion(-5.0) < 0.0);
+        // Base voltage carrying the junction's displacement current through R_b.
+        let vb = n.base_quasi_static(2.0, 1e5);
+        let cj = n.collector_charge(2.0).1 - C;
+        assert!(
+            (vb - (8200.0 + Q2N3904.rb) * cj * 1e5).abs() < 1e-15,
+            "{vb}"
+        );
+    }
+
+    #[test]
+    fn free_run_charges_at_i_over_c() {
+        let n = net();
+        let i0 = 2e-5;
+        let mut x = State { v: 0.2, vb: 0.0 };
+        let mut dt = 1e-8;
+        let mut steps = Vec::new();
+        let t = n.integrate_oracle(i0, false, &mut x, 0.0, 50e-6, &mut dt, &tol(), |s| {
+            steps.push(*s);
+            true
+        });
+        assert_eq!(t, 50e-6);
+        let dv = x.v - 0.2;
+        let want = i0 * 50e-6 / C;
+        assert!((dv / want - 1.0).abs() < 0.02, "{dv} vs {want}");
+        // Dense output passes through the step ends and is continuous across steps.
+        for w in steps.windows(2) {
+            assert_eq!(w[0].t.1, w[1].t.0);
+            assert_eq!(w[0].x.1, w[1].x.0);
+        }
+        for s in &steps {
+            let a = s.at(s.t.0);
+            let b = s.at(s.t.1);
+            assert!((a.v - s.x.0.v).abs() < 1e-12 && (b.v - s.x.1.v).abs() < 1e-12);
+            let tm = 0.5 * (s.t.0 + s.t.1);
+            let vm = s.v_at(tm);
+            assert!(vm >= s.x.0.v.min(s.x.1.v) - 1e-9 && vm <= s.x.0.v.max(s.x.1.v) + 1e-9);
+            assert!(s.ic.abs() < 1e-9, "transistor off: {}", s.ic);
+            assert!((s.dv1 - s.i_src / C).abs() < 0.01 * s.dv1);
+        }
+    }
+
+    #[test]
+    fn driven_base_discharges_the_capacitor() {
+        let n = net();
+        let mut x = State { v: 2.5, vb: 0.0 };
+        let mut dt = 1e-10;
+        let mut peak_ic = 0.0f64;
+        n.integrate_oracle(1e-5, true, &mut x, 0.0, 2e-6, &mut dt, &tol(), |s| {
+            peak_ic = peak_ic.max(s.ic);
+            true
+        });
+        assert!(
+            x.v < 0.05,
+            "saturated switch holds the capacitor low: {}",
+            x.v
+        );
+        assert!(
+            x.vb > 0.5 && x.vb < 0.9,
+            "base clamps at a junction drop: {}",
+            x.vb
+        );
+        assert!(peak_ic > 1e-3, "{peak_ic}");
+        // Release: the base discharges and the ramp starts again.
+        let v_low = x.v;
+        n.integrate_oracle(1e-5, false, &mut x, 2e-6, 12e-6, &mut dt, &tol(), |_| true);
+        assert!(x.v > v_low, "{} vs {v_low}", x.v);
+        assert!(x.vb.abs() < 0.1, "{}", x.vb);
+    }
+
+    #[test]
+    fn sink_can_stop_the_integration() {
+        let n = net();
+        let mut x = State { v: 1.0, vb: 0.0 };
+        let mut dt = 1e-9;
+        let mut count = 0;
+        let t = n.integrate_oracle(1e-5, false, &mut x, 0.0, 1e-3, &mut dt, &tol(), |_| {
+            count += 1;
+            count < 3
+        });
+        assert_eq!(count, 3);
+        assert!(t > 0.0 && t < 1e-3);
+    }
+
+    #[test]
+    fn node_rates_solve_the_capacitance_matrix() {
+        let n = net();
+        let x = State { v: 1.5, vb: 0.7 };
+        let node = n.node(1e-4, 3.3, x);
+        let (dv, dvb) = node.rates(C);
+        let (cbe, cbc) = (node.ch.cbe, node.ch.cbc);
+        // M·[dv, dvb] = f.
+        let r0 = (C + cbc).mul_add(dv, -cbc * dvb) - node.f.0;
+        let r1 = (-cbc).mul_add(dv, (cbe + cbc) * dvb) - node.f.1;
+        assert!(r0.abs() < 1e-12 * node.f.0.abs().max(1e-9), "{r0}");
+        assert!(r1.abs() < 1e-12 * node.f.1.abs().max(1e-9), "{r1}");
+    }
+
+    #[test]
+    fn dense_solver() {
+        let mut a = [[0.0; 6]; 6];
+        for (i, row) in a.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = if i == j {
+                    4.0
+                } else {
+                    1.0 / (1.0 + (i + j) as f64)
+                };
+            }
+        }
+        let x = [1.0, -2.0, 3.0, 0.5, -0.25, 2.0];
+        let mut b = [0.0; 6];
+        for i in 0..6 {
+            b[i] = (0..6).map(|j| a[i][j] * x[j]).sum();
+        }
+        let mut m = a;
+        assert!(solve6(&mut m, &mut b));
+        for (got, want) in b.iter().zip(x) {
+            assert!((got - want).abs() < 1e-13);
+        }
+        let mut singular = [[1.0; 6]; 6];
+        assert!(!solve6(&mut singular, &mut [1.0; 6]));
+        let mut nan = a;
+        nan[0][0] = f64::NAN;
+        nan[1][0] = f64::NAN;
+        assert!(!solve6(&mut nan, &mut [0.0; 6]));
+    }
+}

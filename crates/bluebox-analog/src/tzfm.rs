@@ -837,3 +837,87 @@ fn integrate(r: &Ramp, scale: f64, ta: f64, tb: f64, sh: &Shaper, v_pw: f64, m: 
         a = b;
     }
 }
+
+#[cfg(test)]
+// Exact comparisons check values that are copied, not computed.
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ideal_parts_give_the_linear_depth_law() {
+        let p = TzfmParams::ideal();
+        assert_eq!(TzfmParams::default(), p);
+        for x in [-1.5, -1.0, -0.3, 0.0, 0.25, 1.0, 2.0] {
+            assert!((p.fm_gain(x) - DEPTH_LAW * x).abs() < 1e-15, "{x}");
+        }
+        assert!(!p.early);
+    }
+
+    #[test]
+    fn drawn_units_are_seeded_and_near_ideal() {
+        let tol = Tolerances::typical();
+        assert_eq!(TzfmParams::draw(9, tol), TzfmParams::draw(9, tol));
+        assert_ne!(TzfmParams::draw(9, tol), TzfmParams::draw(10, tol));
+        for seed in 0..50 {
+            let p = TzfmParams::draw(seed, tol);
+            assert_eq!(p.k, DEPTH_LAW);
+            assert!(p.early);
+            assert!(p.mirror_k.abs() <= 0.02 && p.ota_gain.abs() <= 0.02);
+            assert!(p.ota_offset.abs() <= 50e-6 / 0.0517 + 1e-15);
+            assert!(p.thr_lo.abs() <= 2e-3 && p.thr_hi.abs() <= 2e-3);
+            assert!((p.c_ratio - 1.0).abs() <= 0.001 + 1e-15);
+            // Small drives: within the mirror and OTA errors of the linear law.
+            let g = p.fm_gain(0.1) / (DEPTH_LAW * 0.1);
+            assert!((g - 1.0).abs() < 0.05, "seed {seed}: {g}");
+            // Rising inside the diodes' range (|x·x_max| < 1), flat at the pair's
+            // saturation beyond it.
+            let mut prev = f64::NEG_INFINITY;
+            for i in -30..=30 {
+                let x = f64::from(i) * 0.1;
+                let y = p.fm_gain(x);
+                if (x * p.x_max).abs() < 1.0 {
+                    assert!(y > prev, "seed {seed} x {x}");
+                } else {
+                    assert!(y >= prev, "seed {seed} x {x}");
+                }
+                prev = y;
+            }
+            let cap = DEPTH_LAW * (1.0 + p.mirror_k) / p.x_max;
+            assert!(p.fm_gain(10.0) <= cap && p.fm_gain(10.0) > 0.99 * cap);
+            assert!(p.fm_gain(-10.0) >= -cap && p.fm_gain(-10.0) < -0.99 * cap);
+        }
+    }
+
+    #[test]
+    fn modulator_sources() {
+        assert_eq!(Modulator::default(), Modulator::Samples(Signal::Const(0.0)));
+        assert!(!Modulator::Samples(Signal::Const(1.0)).uses_other_voice());
+        assert!(Modulator::OtherVoice.uses_other_voice());
+        assert!(
+            Modulator::Mix {
+                samples: Signal::Const(0.0),
+                other: Signal::Const(1.0)
+            }
+            .uses_other_voice()
+        );
+        let inputs = TzfmInputs::default();
+        assert_eq!(inputs.depth, Signal::Const(0.0));
+        assert!(inputs.f0.is_none() && inputs.sync.is_empty());
+    }
+
+    #[test]
+    fn a_new_add_on_is_disengaged() {
+        let cfg = TzfmConfig {
+            core: TzCore::Ideal,
+            params: TzfmParams::ideal(),
+        };
+        let t = Tzfm::new(cfg);
+        assert_eq!(*t.config(), cfg);
+        assert!(!t.engaged());
+        assert_eq!(t.v_eq(), 0.0);
+        assert!(t.measured_period().is_nan());
+        assert_eq!(TzfmConfig::default().core, TzCore::Circuit);
+        assert_eq!(TzCore::default(), TzCore::Circuit);
+    }
+}

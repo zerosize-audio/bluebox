@@ -102,4 +102,69 @@ mod tests {
         assert!((exprel(1e-6) - exprel(1.1e-5)).abs() < 1e-5);
         assert!((exprel(1.0) - (std::f64::consts::E - 1.0)).abs() < 1e-12);
     }
+
+    #[test]
+    fn constants_and_conversions() {
+        assert!((kelvin(0.0) - ZERO_CELSIUS).abs() < f64::EPSILON);
+        assert!((T_REF_CURTIS - 293.15).abs() < 1e-12);
+        assert!((T_NOM_SPICE - 300.15).abs() < 1e-12);
+        // kT/q scales with absolute temperature.
+        let r = thermal_voltage(kelvin(100.0)) / thermal_voltage(kelvin(0.0));
+        assert!((r - 373.15 / 273.15).abs() < 1e-15);
+    }
+
+    #[test]
+    fn noise_densities() {
+        let t = 300.0;
+        // 1 kΩ at 300 K: 4kT/R = 1.657e-23 A²/Hz.
+        assert!((thermal_current_psd(1e3, t) / 1.656_778_8e-23 - 1.0).abs() < 1e-6);
+        // Halving R doubles the current noise density.
+        assert!((thermal_current_psd(500.0, t) / thermal_current_psd(1e3, t) - 2.0).abs() < 1e-15);
+        // Shot noise of 1 mA: 2qI = 3.204e-22 A²/Hz, sign-independent.
+        assert!((shot_psd(1e-3) / 3.204_353_268e-22 - 1.0).abs() < 1e-9);
+        assert!((shot_psd(-1e-3) - shot_psd(1e-3)).abs() < f64::EPSILON);
+        assert!(shot_psd(0.0).abs() < f64::EPSILON);
+        // White noise of density S over fs/2: σ² = S·fs/2.
+        assert!((sample_sigma(2.0, 4.0) - 2.0).abs() < f64::EPSILON);
+        assert!(sample_sigma(0.0, 48e3).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn tempco_is_linear_about_the_reference() {
+        assert!((tempco(10.0, 1e-3, 310.0, 300.0) - 10.1).abs() < 1e-12);
+        assert!((tempco(10.0, 1e-3, 290.0, 300.0) - 9.9).abs() < 1e-12);
+        assert!((tempco(10.0, 0.5, 300.0, 300.0) - 10.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn softplus_and_logistic_cover_every_branch() {
+        for x in [-50.0_f64, -35.1, -34.9, -1.0, 0.0, 1.0, 34.9, 35.1, 50.0] {
+            let sp = softplus(x);
+            let exact = if x > 0.0 {
+                x + (-x).exp().ln_1p()
+            } else {
+                x.exp().ln_1p()
+            };
+            assert!((sp - exact).abs() <= 1e-15 * exact.abs().max(1e-300), "{x}");
+            let lg = logistic(x);
+            assert!((lg - 1.0 / (1.0 + (-x).exp())).abs() < 1e-15, "{x}");
+            // logistic is the derivative of softplus.
+            let h = 1e-6;
+            let d = (softplus(x + h) - softplus(x - h)) / (2.0 * h);
+            assert!((d - lg).abs() < 1e-8, "{x}: {d} vs {lg}");
+        }
+        assert!((softplus(0.0) - std::f64::consts::LN_2).abs() < f64::EPSILON);
+        assert!((logistic(0.0) - 0.5).abs() < f64::EPSILON);
+        assert!((logistic(41.0) - 1.0).abs() < f64::EPSILON);
+        assert!(logistic(-800.0) >= 0.0);
+        assert!((logistic(3.0) + logistic(-3.0) - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn exprel_matches_the_definition_on_both_sides_of_the_switch() {
+        for x in [-3.0_f64, -1e-4, -9e-6, -1e-12, 0.0, 1e-12, 9e-6, 1e-4, 2.0] {
+            let want = if x == 0.0 { 1.0 } else { x.exp_m1() / x };
+            assert!((exprel(x) - want).abs() < 1e-15, "{x}");
+        }
+    }
 }
