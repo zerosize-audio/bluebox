@@ -868,6 +868,74 @@ fn do_loops_match_the_interpreter() {
     assert!(compiled > 0, "no compiled code ran");
 }
 
+/// Compiling on the worker thread changes when compiled code starts running, never what
+/// it computes: the loop programs, run until the background compiler has delivered
+/// code, end in the interpreter's state.
+#[test]
+fn background_compilation_matches_the_interpreter() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    for seed in 0..3 {
+        let image = loop_image(seed);
+        let mut a = interpreting(&image);
+        let mut b = Core::new(&image);
+        b.set_jit_config(JitConfig {
+            hot: 1,
+            sync: false,
+        });
+        assert!(b.jit_enabled());
+        let mut rng = Rng(seed);
+        let (mut bus_a, mut bus_b) = (TestBus::new(seed), TestBus::new(seed));
+        let mut runs = 0;
+        while runs < 50 || (b.jit_stats().instructions == 0 && std::time::Instant::now() < deadline)
+        {
+            let lim = a.cycles() + 1 + rng.below(600);
+            assert_eq!(a.run_fast(&mut bus_a, lim), b.run_fast(&mut bus_b, lim));
+            runs += 1;
+        }
+        assert_eq!(bus_a.log, bus_b.log, "seed {seed}: bus traffic differs");
+        let (fa, fb) = (a.state_fingerprint(), b.state_fingerprint());
+        assert!(fa == fb, "seed {seed}: {}", first_difference(&fa, &fb));
+        let st = b.jit_stats();
+        assert!(st.compiled > 0 && st.instructions > 0, "seed {seed}: {st:?}");
+    }
+}
+
+/// Turning translation off, reconfiguring it or replacing memory drops compiled code.
+#[test]
+fn jit_switches_and_statistics() {
+    let image = loop_image(3);
+    let mut c = translating(&image);
+    assert!(c.jit_enabled());
+    let mut bus = TestBus::new(3);
+    for _ in 0..20 {
+        let lim = c.cycles() + 500;
+        c.run_fast(&mut bus, lim);
+    }
+    let st = c.jit_stats();
+    assert!(st.compiled > 0 && st.calls > 0 && st.instructions > 0);
+    assert!(st.code_bytes > 0 && st.translated > 0);
+    assert_eq!(st.resets, 0);
+
+    // New memory: everything compiled goes.
+    c.load_internal(&image);
+    assert_eq!(c.jit_stats().resets, 1);
+    // Nothing compiled since: a second load has nothing to drop.
+    c.load_internal(&image);
+    assert_eq!(c.jit_stats().resets, 1);
+
+    c.set_jit(false);
+    assert!(!c.jit_enabled());
+    let before = c.jit_stats();
+    c.set_pc(0);
+    for _ in 0..5 {
+        let lim = c.cycles() + 500;
+        c.run_fast(&mut bus, lim);
+    }
+    assert_eq!(c.jit_stats(), before, "no compiled code runs while off");
+    c.set_jit(true);
+    assert!(c.jit_enabled());
+}
+
 /// The DSP firmware on a bus of random answers and interrupts: compiled code ends every
 /// run where the interpreter does. Skipped without the private firmware files.
 #[test]
