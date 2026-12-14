@@ -33,9 +33,14 @@ pub struct Bluebox {
     /// Read position between `hist[1]` and `hist[2]`.
     phase: f64,
     hist: [[f32; 2]; 4],
-    /// Host transport state at the end of the last block (for MIDI clock).
+    /// Host transport state at the end of the last block (for MIDI clock & seq sync).
     was_playing: bool,
     next_tick: f64,
+    /// Free-running 24 PPQN accumulator used for manual `SEQ START` while the DAW is
+    /// stopped, or when a host reports tempo without a beat position.
+    free_tick_phase: f64,
+    last_boot_gen: u32,
+    last_host_sync: bool,
 }
 
 impl Default for Bluebox {
@@ -51,6 +56,9 @@ impl Default for Bluebox {
             hist: [[0.0; 2]; 4],
             was_playing: false,
             next_tick: 0.0,
+            free_tick_phase: 0.0,
+            last_boot_gen: 0,
+            last_host_sync: false,
         }
     }
 }
@@ -103,6 +111,79 @@ impl Bluebox {
             let off = ((self.next_tick - start).max(0.0) * samples_per_tick) as u32;
             self.queue_midi(off, &[0xF8]);
             self.next_tick += 1.0;
+        }
+    }
+
+    /// Emits free-running 24 PPQN `0xF8` MIDI clock ticks at `tempo` BPM across `frames`
+    /// host samples (used when the host omits `pos_beats()` or when the user manually
+    /// runs `SEQ START` while the DAW transport is stopped).
+    fn free_clock(&mut self, tempo: f64, frames: usize) {
+        if tempo <= 0.0 || frames == 0 {
+            return;
+        }
+        let ticks_per_sample = tempo * 24.0 / (60.0 * self.host_rate);
+        let mut phase = self.free_tick_phase;
+        #[allow(clippy::cast_precision_loss)]
+        let end = phase + frames as f64 * ticks_per_sample;
+        let mut next = phase.ceil();
+        while next < end {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let off = ((next - phase).max(0.0) / ticks_per_sample) as u32;
+            self.queue_midi(off, &[0xF8]);
+            next += 1.0;
+        }
+        phase = end - end.floor();
+        self.free_tick_phase = phase;
+    }
+
+    /// Synchronises the emulator's sequencer start/stop (and MIDI clock when `host_sync`
+    /// is enabled) with the host DAW transport.
+    fn sync_transport(
+        &mut self,
+        host_sync: bool,
+        playing: bool,
+        tempo: Option<f64>,
+        beats: Option<f64>,
+        frames: usize,
+    ) {
+        let boot_gen = self.shared.boot_gen.load(Ordering::Acquire);
+        if boot_gen != self.last_boot_gen {
+            self.last_boot_gen = boot_gen;
+            self.was_playing = false;
+            self.free_tick_phase = 0.0;
+        }
+        if host_sync {
+            if !self.last_host_sync {
+                self.was_playing = false;
+                self.free_tick_phase = 0.0;
+            }
+            self.last_host_sync = true;
+            let started_now = playing && !self.was_playing;
+            self.host_clock(playing, tempo, beats, frames);
+            if playing {
+                if beats.is_none()
+                    && let Some(bpm) = tempo
+                    && bpm > 0.0
+                {
+                    if started_now {
+                        self.free_tick_phase = 0.0;
+                    }
+                    self.free_clock(bpm, frames);
+                }
+            } else if self.shared.seq_running.load(Ordering::Relaxed) {
+                // Keep manual SEQ START moving at the DAW's current tempo while stopped.
+                let bpm = tempo.filter(|&t| t > 0.0).unwrap_or(120.0);
+                self.free_clock(bpm, frames);
+            } else {
+                self.free_tick_phase = 0.0;
+            }
+        } else {
+            self.last_host_sync = false;
+            self.free_tick_phase = 0.0;
+            if playing != self.was_playing {
+                self.was_playing = playing;
+                self.shared.send(engine::Control::SeqSet(playing));
+            }
         }
     }
 
@@ -217,11 +298,10 @@ impl Plugin for Bluebox {
                 }
             }
         }
-        if self.shared.host_sync.load(Ordering::Relaxed) {
-            let t = context.transport();
-            let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
-            self.host_clock(playing, tempo, beats, frames);
-        }
+        let t = context.transport();
+        let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
+        let host_sync = self.shared.host_sync.load(Ordering::Relaxed);
+        self.sync_transport(host_sync, playing, tempo, beats, frames);
 
         for mut frame in buffer.iter_samples() {
             self.phase += self.step;
@@ -479,6 +559,57 @@ mod tests {
         b.host_clock(true, Some(-5.0), Some(0.0), 5000);
         assert!(drain(&mut midi).is_empty());
         assert!(b.was_playing);
+    }
+
+    #[test]
+    fn sync_transport_drives_seq_in_both_modes_and_resyncs_after_boot() {
+        let (mut b, mut midi, _audio) = wired();
+        // Internal clock (host_sync = false): DAW play/stop emits Control::SeqSet.
+        b.sync_transport(false, true, Some(120.0), Some(0.0), 512);
+        assert!(matches!(
+            b.shared.controls.pop(),
+            Some(engine::Control::SeqSet(true))
+        ));
+        assert!(b.shared.controls.pop().is_none());
+        // Staying playing sends nothing extra.
+        b.sync_transport(false, true, Some(120.0), Some(0.1), 512);
+        assert!(b.shared.controls.pop().is_none());
+        // DAW stop emits Control::SeqSet(false).
+        b.sync_transport(false, false, Some(120.0), Some(0.2), 512);
+        assert!(matches!(
+            b.shared.controls.pop(),
+            Some(engine::Control::SeqSet(false))
+        ));
+        assert!(drain(&mut midi).is_empty());
+
+        // Switching to host_sync while playing sends 0xFA + clocks.
+        b.sync_transport(true, true, Some(120.0), Some(0.0), 1500);
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFA]);
+        assert!(ev.iter().skip(1).all(|(_, d)| d == &[0xF8]));
+
+        // After a reboot while still playing, transport re-sends 0xFA.
+        b.shared.boot_gen.fetch_add(1, Ordering::Release);
+        b.sync_transport(true, true, Some(120.0), Some(1.0), 1500);
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFA]);
+
+        // DAW stop sends 0xFC; manual SEQ START while stopped still gets DAW-tempo 0xF8 ticks.
+        b.sync_transport(true, false, Some(120.0), Some(1.5), 500);
+        assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFC])]);
+        b.shared.seq_running.store(true, Ordering::Relaxed);
+        b.sync_transport(true, false, Some(120.0), Some(1.5), 2500);
+        let ev = drain(&mut midi);
+        assert_eq!(ev.len(), 3);
+        assert!(ev.iter().all(|(_, d)| d == &[0xF8]));
+
+        // Playing with tempo but no beat position still sends 0xFA + 0xF8 ticks.
+        b.shared.seq_running.store(false, Ordering::Relaxed);
+        b.sync_transport(true, true, Some(120.0), None, 2500);
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFA]);
+        assert!(ev.len() >= 3);
+        assert!(ev.iter().skip(1).all(|(_, d)| d == &[0xF8]));
     }
 
     #[test]
