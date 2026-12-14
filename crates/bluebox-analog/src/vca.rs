@@ -565,7 +565,21 @@ impl Vca {
     fn raw_gain(&self, v: f64) -> f64 {
         let p = &self.p;
         let x = self.vt * softplus((v - p.v_onset) / self.vt) / (p.v_full - p.v_onset);
-        self.norm * x / x.powi(16).ln_1p().mul_add(1.0 / 16.0, 0.0).exp()
+        if self.precision == Precision::Fast {
+            let den = if x <= 0.15 {
+                1.0
+            } else if x >= 1e10 {
+                x
+            } else {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                x8.mul_add(x8, 1.0).sqrt().sqrt().sqrt().sqrt()
+            };
+            self.norm * x / den
+        } else {
+            self.norm * x / x.powi(16).ln_1p().mul_add(1.0 / 16.0, 0.0).exp()
+        }
     }
 
     /// Current gain at control voltage `v` (0..≈1).
@@ -613,16 +627,25 @@ impl Vca {
             // (|a| < 10 keeps it far from the form's pole at −1/tanh m.)
             let a = (x * 0.999_999).clamp(-10.0, 10.0);
             (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
+        } else if self.precision == Precision::Fast {
+            let ax = x.abs();
+            let xs = if ax <= 0.02 {
+                x
+            } else if ax >= 1e10 {
+                x.signum()
+            } else {
+                let x2 = ax * ax;
+                let x6 = x2 * x2 * x2;
+                x / (1.0 + x6).cbrt().sqrt()
+            };
+            let a = xs * 0.999_999;
+            // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
+            // transcendental calls.
+            (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
         } else {
             let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
             let a = xs * 0.999_999;
-            if self.precision == Precision::Fast {
-                // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
-                // transcendental calls.
-                (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
-            } else {
-                (a.atanh() + p.mismatch).tanh() - self.core_zero
-            }
+            (a.atanh() + p.mismatch).tanh() - self.core_zero
         };
         let gain = self.gain * scale;
         let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * gain;

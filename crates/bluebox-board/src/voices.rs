@@ -376,6 +376,135 @@ impl PinChannel {
         self.last
     }
 
+    /// Samples all spans in `spans` into `out`, using a fast constant-`dt` hoisted path
+    /// whenever no queued CV event falls inside `[spans[0].0, t_end)`.
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    fn sample_chunk(
+        &mut self,
+        spans: &[(Time, Time)],
+        voice: &Voice,
+        c_h: f64,
+        out: &mut Vec<f64>,
+    ) {
+        out.clear();
+        let (Some(&(t0, _)), Some(&(_, t_end))) = (spans.first(), spans.last()) else {
+            return;
+        };
+        // Apply any events already due at or before the start of the chunk.
+        while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= t0) {
+            let e = *e;
+            self.pending.pop_front();
+            self.apply(&e);
+        }
+        // Slow path if another event arrives mid-chunk.
+        let has_mid_event = self.pending.front().is_some_and(|e| e.segment.t0 < t_end);
+        let pin = self.pin;
+        if has_mid_event {
+            for &(ta, tb) in spans {
+                let v = self.sample(ta, tb, &|v| voice.cv_pin_current(pin, v), c_h);
+                out.push(v);
+            }
+            return;
+        }
+        // Fast path: no events during the entire chunk!
+        if !self.rc {
+            for &(ta, tb) in spans {
+                let d = (tb - ta).as_secs();
+                if d > 0.0 {
+                    let seg = rebased_memo(&self.seg, ta, &mut self.memo);
+                    self.seg = seg;
+                    let area = integral(&seg, d, &mut self.memo);
+                    self.last = area / d;
+                } else {
+                    self.last = self.seg.at(tb);
+                }
+                out.push(self.last);
+            }
+            return;
+        }
+        if !self.connected {
+            let ct = c_h + C_SMOOTH;
+            let tau = R_SMOOTH * c_h * C_SMOOTH / ct;
+            let mut v_h = self.v_h;
+            let mut v_f = self.v_f;
+            let mut last_d_bits = u64::MAX;
+            let mut e = 1.0;
+            let mut em1 = 0.0;
+            for &(ta, tb) in spans {
+                let d = (tb - ta).as_secs();
+                if d > 0.0 {
+                    let bits = d.to_bits();
+                    if bits != last_d_bits {
+                        last_d_bits = bits;
+                        (e, em1) = self.memo.get(-d / tau);
+                    }
+                    let i = voice.cv_pin_current(pin, v_f);
+                    let q0 = c_h.mul_add(v_h, C_SMOOTH * v_f);
+                    let d0 = v_h - v_f;
+                    let d_inf = i * tau / C_SMOOTH;
+                    let dd = (d0 - d_inf).mul_add(e, d_inf);
+                    let q = i.mul_add(-d, q0);
+                    let vf = c_h.mul_add(-dd, q) / ct;
+                    let q_area = q0 * d - 0.5 * i * d * d;
+                    let d_area = d_inf * d - (d0 - d_inf) * tau * em1;
+                    let area = c_h.mul_add(-d_area, q_area) / ct;
+                    v_h = vf + dd;
+                    v_f = vf;
+                    self.last = area / d;
+                } else {
+                    self.last = v_f;
+                }
+                out.push(self.last);
+            }
+            self.v_h = v_h;
+            self.v_f = v_f;
+            return;
+        }
+        // Connected RC channel with no mid-chunk events.
+        let tau = R_SMOOTH * C_SMOOTH;
+        let mut last_d_bits = u64::MAX;
+        let mut e_tau = 1.0;
+        let mut em1_tau = 0.0;
+        for &(ta, tb) in spans {
+            let d = (tb - ta).as_secs();
+            if d > 0.0 {
+                let bits = d.to_bits();
+                if bits != last_d_bits {
+                    last_d_bits = bits;
+                    (e_tau, em1_tau) = self.memo.get(-d / tau);
+                }
+                let seg = rebased_memo(&self.seg, ta, &mut self.memo);
+                self.seg = seg;
+                let i = voice.cv_pin_current(pin, self.v_f);
+                let a = seg.a - i * R_SMOOTH;
+                let b = seg.b;
+                let mut p0 = a - b * tau;
+                let mut end = b.mul_add(d - tau, a);
+                let mut area = a * d + b * (0.5 * d * d - tau * d);
+                for &(c, ti) in seg.terms.iter().filter(|&&(c, _)| c != 0.0) {
+                    let ti = if ((ti - tau) / tau).abs() < 1e-9 {
+                        ti * (1.0 + 1e-6)
+                    } else {
+                        ti
+                    };
+                    let k = c * ti / (ti - tau);
+                    let (et, em1t) = self.memo.get(-d / ti);
+                    p0 += k;
+                    end += k * et;
+                    area -= k * ti * em1t;
+                }
+                let hom = self.v_f - p0;
+                self.v_f = hom.mul_add(e_tau, end);
+                self.v_h = value_after(&seg, d, &mut self.memo);
+                let total_area = area - hom * tau * em1_tau;
+                self.last = total_area / d;
+            } else {
+                self.last = self.v_f;
+            }
+            out.push(self.last);
+        }
+    }
+
     fn value(&self, t: Time) -> f64 {
         if self.rc { self.v_f } else { self.seg.at(t) }
     }
@@ -617,16 +746,11 @@ impl Half {
     fn prepare(&mut self) {
         let w = self.window;
         let voice = &self.voice;
-        for b in &mut self.cv_buf {
-            b.clear();
+        for (c, buf) in self.ch.iter_mut().zip(&mut self.cv_buf) {
+            c.sample_chunk(&self.spans, voice, w.hold_cap, buf);
         }
         self.dac2_buf.clear();
-        for (&(ta, tb), &u) in self.spans.iter().zip(&self.dac2_in) {
-            for (c, buf) in self.ch.iter_mut().zip(&mut self.cv_buf) {
-                let pin = c.pin;
-                let v = c.sample(ta, tb, &|v| voice.cv_pin_current(pin, v), w.hold_cap);
-                buf.push(v);
-            }
+        for &u in &self.dac2_in {
             // DAC2: the reconstruction filter moves linearly to this sample's value.
             self.dac2_buf.push(self.filter.step(u));
         }

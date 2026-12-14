@@ -151,6 +151,8 @@ pub(crate) struct DacPath {
     buf: Vec<f64>,
     /// Gain change per sample while ramping.
     ramp: f64,
+    /// Use fast SIMD-pipelined FIR and zero-transcendental white noise.
+    fast_dsp: bool,
 }
 
 impl DacPath {
@@ -165,7 +167,16 @@ impl DacPath {
                 .collect(),
             buf: vec![0.0; os.factor()],
             ramp: ramp_lsb_per_sample / VOL_STEPS,
+            fast_dsp: false,
         }
+    }
+
+    pub(crate) const fn set_fast_dsp(&mut self, on: bool) {
+        self.fast_dsp = on;
+    }
+
+    pub(crate) const fn fast_dsp(&self) -> bool {
+        self.fast_dsp
     }
 
     /// Current (ramped) gain of a channel.
@@ -218,15 +229,28 @@ impl DacPath {
             } else {
                 self.deemph[ch].process(word_to_unit(words[ch])) * *g
             };
-            self.interp[ch].push(x, &mut self.buf);
-            for (k, &y) in self.buf.iter().enumerate() {
-                let y = y + k3 * y * y * y;
-                let n = if sigma > 0.0 {
-                    sigma * self.noise[ch].sample()
-                } else {
-                    0.0
-                };
-                out[first + k][ch] = y * fs_peak + p.dac_offset_v + n;
+            if self.fast_dsp {
+                self.interp[ch].push_fast(x, &mut self.buf);
+                for (k, &y) in self.buf.iter().enumerate() {
+                    let y = y + k3 * y * y * y;
+                    let n = if sigma > 0.0 {
+                        sigma * self.noise[ch].sample_fast()
+                    } else {
+                        0.0
+                    };
+                    out[first + k][ch] = y.mul_add(fs_peak, p.dac_offset_v + n);
+                }
+            } else {
+                self.interp[ch].push(x, &mut self.buf);
+                for (k, &y) in self.buf.iter().enumerate() {
+                    let y = y + k3 * y * y * y;
+                    let n = if sigma > 0.0 {
+                        sigma * self.noise[ch].sample()
+                    } else {
+                        0.0
+                    };
+                    out[first + k][ch] = y * fs_peak + p.dac_offset_v + n;
+                }
             }
         }
     }
@@ -242,6 +266,7 @@ pub(crate) struct AdcPath {
     noise: Vec<Gaussian>,
     peak: [f64; 4],
     l: usize,
+    fast_dsp: bool,
 }
 
 /// Peak register code for a magnitude (fraction of full scale): attenuation in whole
@@ -271,7 +296,12 @@ impl AdcPath {
                 .collect(),
             peak: [0.0; 4],
             l: os.factor(),
+            fast_dsp: false,
         }
+    }
+
+    pub(crate) const fn set_fast_dsp(&mut self, on: bool) {
+        self.fast_dsp = on;
     }
 
     /// Input samples consumed per output sample.
@@ -303,30 +333,6 @@ impl AdcPath {
         v
     }
 
-    /// Voltage presented to the modulator of channel `ch` after input selection and
-    /// PGA gain.
-    fn select(regs: &Registers, s: &AnalogIn, ch: usize) -> f64 {
-        match ch {
-            0 | 1 => s.adc1[ch],
-            _ => {
-                let side = ch - 2;
-                let right = side == 1;
-                let (v, pga) = match regs.adc2_input(right) {
-                    Adc2Input::Direct => (s.adc2[side], false),
-                    Adc2Input::DifferentialPga => (s.adc2[side], true),
-                    Adc2Input::Mux { input1 } => {
-                        (if input1 { s.adc2_mux1 } else { s.adc2 }[side], true)
-                    }
-                };
-                if pga {
-                    v * 10f64.powf(f64::from(regs.pga_gain_db(right)) / 20.0)
-                } else {
-                    v
-                }
-            }
-        }
-    }
-
     /// Consumes L input samples and returns one output frame `[1L, 1R, 2L, 2R]`.
     ///
     // ASSUMPTION(Table 2, "Functional Overview"): the PGA (0–12 dB, ADC Control 1) acts
@@ -352,17 +358,56 @@ impl AdcPath {
             p.adc_full_scale_vrms,
             rate_hz * self.l as f64,
         );
+        let pga_gain: [f64; 2] = std::array::from_fn(|side| {
+            let right = side == 1;
+            match regs.adc2_input(right) {
+                Adc2Input::Direct => 1.0,
+                Adc2Input::DifferentialPga | Adc2Input::Mux { .. } => {
+                    10f64.powf(f64::from(regs.pga_gain_db(right)) / 20.0)
+                }
+            }
+        });
+        let adc2_mux1: [bool; 2] = std::array::from_fn(|side| {
+            matches!(regs.adc2_input(side == 1), Adc2Input::Mux { input1: true })
+        });
+        let inv_fs = 1.0 / fs_peak;
         let mut y = [0.0; 4];
         for _ in 0..self.l {
             let s = inputs.next().unwrap_or_default();
             for ch in 0..4 {
-                let mut v = Self::select(regs, &s, ch) + p.adc_offset_v;
+                let raw = match ch {
+                    0 | 1 => s.adc1[ch],
+                    _ => {
+                        let side = ch - 2;
+                        let v = if adc2_mux1[side] {
+                            s.adc2_mux1[side]
+                        } else {
+                            s.adc2[side]
+                        };
+                        v * pga_gain[side]
+                    }
+                };
+                let mut v = raw + p.adc_offset_v;
                 if sigma > 0.0 {
-                    v += sigma * self.noise[ch].sample();
+                    v += sigma
+                        * if self.fast_dsp {
+                            self.noise[ch].sample_fast()
+                        } else {
+                            self.noise[ch].sample()
+                        };
                 }
-                let x = v / fs_peak;
+                let x = if self.fast_dsp {
+                    v * inv_fs
+                } else {
+                    v / fs_peak
+                };
                 let x = self.clip[ch].process(x + k3 * x * x * x);
-                if let Some(o) = self.dec[ch].push(x) {
+                let out_s = if self.fast_dsp {
+                    self.dec[ch].push_fast(x)
+                } else {
+                    self.dec[ch].push(x)
+                };
+                if let Some(o) = out_s {
                     y[ch] = o;
                 }
             }

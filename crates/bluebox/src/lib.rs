@@ -519,7 +519,9 @@ impl Bluebox {
                 s
             }
             Some(Err(_)) => {
-                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
+                if self.shared.status() != engine::Status::Booting {
+                    self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
+                }
                 [0.0; 2]
             }
             None => [0.0; 2],
@@ -645,6 +647,12 @@ impl Plugin for Bluebox {
             self.advance_clock(&plan, cursor, frames);
         }
 
+        if frames > 0
+            && let Some(e) = &self.engine
+            && e.audio.slots() < frames
+        {
+            e.wake();
+        }
         for mut frame in buffer.iter_samples() {
             self.phase += self.step;
             while self.phase >= 1.0 {

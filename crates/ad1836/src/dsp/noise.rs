@@ -60,6 +60,19 @@ impl Gaussian {
         self.spare = Some(r * th.sin());
         r * th.cos()
     }
+
+    /// Fast zero-transcendental unit-variance Gaussian approximation (4-uniform
+    /// Irwin–Hall from a single xoshiro word: exact mean 0, variance 1, white spectrum).
+    #[inline]
+    pub fn sample_fast(&mut self) -> f64 {
+        const SCALE: f64 = 1.732_050_807_568_877_2 / 65_536.0;
+        let x = self.next_u64();
+        let a = (x & 0xFFFF) as f64;
+        let b = ((x >> 16) & 0xFFFF) as f64;
+        let c = ((x >> 32) & 0xFFFF) as f64;
+        let d = (x >> 48) as f64;
+        ((a + b) + (c + d) - 131_070.0) * SCALE
+    }
 }
 
 #[cfg(test)]

@@ -270,6 +270,13 @@ impl Ad1836 {
         }
     }
 
+    /// Enables fast SIMD-pipelined FIR filtering and zero-transcendental white noise in
+    /// the converter paths (off by default so reference runs stay bit-exact).
+    pub const fn set_fast_dsp(&mut self, on: bool) {
+        self.dac.set_fast_dsp(on);
+        self.adc.set_fast_dsp(on);
+    }
+
     /// The configuration.
     #[must_use]
     pub const fn config(&self) -> &Config {
@@ -682,7 +689,9 @@ impl Ad1836 {
         let test = self.test_adc;
         let tap = self.dac_tap.take();
         let control = self.control;
+        let fast = self.dac.fast_dsp();
         *self = Self::new(self.cfg);
+        self.set_fast_dsp(fast);
         self.out = keep_out;
         self.inp = keep_in;
         self.test_adc = test;

@@ -30,7 +30,7 @@ pub const CODEC_RATE: f64 = 48_000.0;
 /// How far the board runs ahead of the host, in codec samples (32 ms).
 pub const LATENCY: u64 = 1536;
 /// Board time simulated per scheduling step, in codec samples.
-const CHUNK: u64 = 64;
+const CHUNK: u64 = 128;
 /// AD1836 DAC full scale: 2.0 V rms differential.
 const DAC_FULL_SCALE_PEAK: f64 = 2.0 * std::f64::consts::SQRT_2;
 /// Main parameter: MIDI clock select (0 internal, 2 MIDI clock in).
@@ -367,7 +367,7 @@ impl Worker {
         bluebox_board::pipeline::promote_thread();
         let mut program = program;
         self.boot(&settings, &program);
-        let mut window = (Instant::now(), 0u64);
+        let mut window = (Instant::now(), self.sched, Duration::ZERO);
         while !self.stopping() {
             // Parameter changes are gathered: a burst (a program loaded, a randomise) goes to
             // the board as one edit-buffer dump instead of a parameter message each.
@@ -426,20 +426,28 @@ impl Worker {
                 self.wait(Duration::from_millis(2));
                 continue;
             }
-            if !self.step() {
+            let t_step = Instant::now();
+            if self.step() {
+                window.2 += t_step.elapsed();
+            } else {
                 self.wait(Duration::from_millis(1));
             }
             let elapsed = window.0.elapsed();
             if elapsed >= Duration::from_secs(1) {
+                let produced = self.sched.saturating_sub(window.1);
+                let busy = window.2.as_secs_f64();
                 #[allow(
                     clippy::cast_precision_loss,
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss
                 )]
-                let speed = ((self.sched - window.1) as f64 / CODEC_RATE / elapsed.as_secs_f64()
-                    * 1000.0) as u32;
+                let speed = if produced > 0 && busy > 0.0 {
+                    (produced as f64 / CODEC_RATE / busy * 1000.0).min(99_990.0) as u32
+                } else {
+                    0
+                };
                 self.shared.speed_milli.store(speed, Ordering::Relaxed);
-                window = (Instant::now(), self.sched);
+                window = (Instant::now(), self.sched, Duration::ZERO);
             }
         }
     }
@@ -544,6 +552,7 @@ impl Worker {
             .seq_running
             .store(b.panel().start_stop, Ordering::Relaxed);
         self.board = Some(b);
+        self.shared.dropouts.store(0, Ordering::Relaxed);
         self.shared.boot_gen.fetch_add(1, Ordering::Release);
         self.shared.set_status(Status::Running);
     }
@@ -631,8 +640,8 @@ impl Worker {
             .store(board.panel().start_stop, Ordering::Relaxed);
         self.sched = target;
         for f in board.take_audio() {
-            let l = self.dec[0].push(f.main[0]);
-            let r = self.dec[1].push(f.main[1]);
+            let l = self.dec[0].push_fast(f.main[0]);
+            let r = self.dec[1].push_fast(f.main[1]);
             if let (Some(l), Some(r)) = (l, r) {
                 #[allow(clippy::cast_possible_truncation)]
                 let s = [
@@ -703,7 +712,7 @@ mod tests {
     fn constants_are_unchanged() {
         assert!((CODEC_RATE - 48_000.0).abs() < f64::EPSILON);
         assert_eq!(LATENCY, 1536);
-        assert_eq!(CHUNK, 64);
+        assert_eq!(CHUNK, 128);
         assert_eq!(MAIN_MIDI_CLOCK, 7);
         assert_eq!(MAIN_MIDI_CHANNEL, 14);
         assert_eq!(BURST, 12);

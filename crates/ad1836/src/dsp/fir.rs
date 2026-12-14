@@ -199,6 +199,65 @@ pub struct Interpolator {
     hist: Vec<f64>,
 }
 
+/// 8-way unrolled dot product so the compiler pipelines parallel SIMD FMAs instead of a
+/// single serial floating-point dependency chain.
+#[inline]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s = [0.0f64; 8];
+    let ac = a.chunks_exact(8);
+    let bc = b.chunks_exact(8);
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    for (x, y) in ac.zip(bc) {
+        s[0] = x[0].mul_add(y[0], s[0]);
+        s[1] = x[1].mul_add(y[1], s[1]);
+        s[2] = x[2].mul_add(y[2], s[2]);
+        s[3] = x[3].mul_add(y[3], s[3]);
+        s[4] = x[4].mul_add(y[4], s[4]);
+        s[5] = x[5].mul_add(y[5], s[5]);
+        s[6] = x[6].mul_add(y[6], s[6]);
+        s[7] = x[7].mul_add(y[7], s[7]);
+    }
+    let mut tail = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (&x, &y) in ar.iter().zip(br) {
+        tail = x.mul_add(y, tail);
+    }
+    tail
+}
+
+/// 8-way unrolled symmetric linear-phase dot product for odd-length symmetric FIR `h`
+/// (`h[i] == h[n - 1 - i]`), halving multiplies and pipelining SIMD FMAs.
+#[inline]
+fn dot_sym(h: &[f64], w: &[f64]) -> f64 {
+    debug_assert_eq!(h.len(), w.len());
+    let n = h.len();
+    let half = n / 2;
+    let mut s = [0.0f64; 8];
+    let mut i = 0;
+    while i + 8 <= half {
+        let j = n - 1 - i;
+        s[0] = h[i].mul_add(w[i] + w[j], s[0]);
+        s[1] = h[i + 1].mul_add(w[i + 1] + w[j - 1], s[1]);
+        s[2] = h[i + 2].mul_add(w[i + 2] + w[j - 2], s[2]);
+        s[3] = h[i + 3].mul_add(w[i + 3] + w[j - 3], s[3]);
+        s[4] = h[i + 4].mul_add(w[i + 4] + w[j - 4], s[4]);
+        s[5] = h[i + 5].mul_add(w[i + 5] + w[j - 5], s[5]);
+        s[6] = h[i + 6].mul_add(w[i + 6] + w[j - 6], s[6]);
+        s[7] = h[i + 7].mul_add(w[i + 7] + w[j - 7], s[7]);
+        i += 8;
+    }
+    let mut tail = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    while i < half {
+        tail = h[i].mul_add(w[i] + w[n - 1 - i], tail);
+        i += 1;
+    }
+    if n & 1 == 1 {
+        tail = h[half].mul_add(w[half], tail);
+    }
+    tail
+}
+
 impl Interpolator {
     /// An interpolator with the DAC filter for `os`, history cleared.
     #[must_use]
@@ -229,12 +288,21 @@ impl Interpolator {
         self.phases.len()
     }
 
-    /// Pushes one input sample and writes the L output samples.
+    /// Pushes one input sample and writes the L output samples (exact summation order).
     pub fn push(&mut self, x: f64, out: &mut [f64]) {
         self.hist.rotate_right(1);
         self.hist[0] = x;
         for (o, ph) in out.iter_mut().zip(&self.phases) {
             *o = ph.iter().zip(&self.hist).map(|(c, v)| c * v).sum();
+        }
+    }
+
+    /// Fast SIMD-pipelined variant of [`Self::push`] (equivalent within ~1e-15).
+    pub fn push_fast(&mut self, x: f64, out: &mut [f64]) {
+        self.hist.rotate_right(1);
+        self.hist[0] = x;
+        for (o, ph) in out.iter_mut().zip(&self.phases) {
+            *o = dot(ph, &self.hist);
         }
     }
 }
@@ -278,5 +346,23 @@ impl Decimator {
         // The window holds the last N inputs oldest-first; h is symmetric.
         let w = &self.buf[self.pos..self.pos + n];
         Some(self.h.iter().zip(w).map(|(c, v)| c * v).sum())
+    }
+
+    /// Fast symmetric SIMD-pipelined variant of [`Self::push`] (equivalent within ~1e-15).
+    pub fn push_fast(&mut self, x: f64) -> Option<f64> {
+        let n = self.h.len();
+        self.buf[self.pos] = x;
+        self.buf[self.pos + n] = x;
+        self.pos += 1;
+        if self.pos == n {
+            self.pos = 0;
+        }
+        self.phase += 1;
+        if self.phase < self.l {
+            return None;
+        }
+        self.phase = 0;
+        let w = &self.buf[self.pos..self.pos + n];
+        Some(dot_sym(self.h, w))
     }
 }

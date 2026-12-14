@@ -113,6 +113,9 @@ const PAGES: usize = JIT_WORDS >> PAGE_SHIFT;
 const HOT: u8 = 3;
 /// Instructions per region.
 pub(super) const MAX_NODES: usize = 128;
+/// Larger region cap in real-time lean mode (fewer region transitions and broader
+/// register promotion across DSP loops).
+pub(super) const MAX_NODES_LEAN: usize = 512;
 /// Whether a region ends where another one can be entered (less code, more
 /// transitions between regions).
 const STOP_AT_COVERED: bool = true;
@@ -414,7 +417,19 @@ pub(super) unsafe extern "C" fn h_rti(core: *mut Core, ctx: *mut Ctx, now: u64, 
     let (c, ctx) = unsafe { (&mut *core, &*ctx) };
     let saved = std::mem::replace(&mut c.cycle, now);
     let t = c.pc_pop() & 0xFF_FFFF;
-    c.sts_pop();
+    if c.jit.lean && c.eff.is_empty() && c.sts_sp > 0 && next >= now + 4 && next < ctx.lim {
+        // Fast path: all MSTAT latencies (0, 1, 3) have already matured by `next`
+        // (`now + 1 + BRANCH_BUBBLES = now + 5 >= now + 4`), avoiding four `Effects::write`
+        // queue operations + `tick_slow` + `apply_one` on every ISR return.
+        c.sts_sp -= 1;
+        let (a, m) = c.sts[c.sts_sp];
+        c.astat = a;
+        c.mstat = m;
+        c.eff.force(EffReg::Astat, a);
+        c.eff.force(EffReg::Mstat, m);
+    } else {
+        c.sts_pop();
+    }
     c.leave_interrupt();
     c.cycle = next;
     c.pc = t;
