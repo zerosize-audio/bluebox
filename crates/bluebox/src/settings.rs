@@ -18,6 +18,32 @@ pub enum GateMode {
     XGate,
 }
 
+/// How the step sequencer responds to the DAW transport and MIDI notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SeqMode {
+    /// Start/restart the sequencer on each MIDI note and stop when all notes release (or
+    /// when the DAW stops).
+    #[default]
+    Note = 0,
+    /// Keep the sequencer stopped (DAW clock still drives clock-synced LFOs and delays).
+    Disabled = 1,
+    /// Always run the sequencer with the DAW transport, regardless of MIDI notes.
+    Enabled = 2,
+}
+
+impl SeqMode {
+    /// Converts a stored atomic byte back to [`SeqMode`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Disabled,
+            2 => Self::Enabled,
+            _ => Self::Note,
+        }
+    }
+}
+
 /// Settings that are not program parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,6 +61,8 @@ pub struct Settings {
     pub math_osc: bool,
     /// Follow the host's transport (MIDI clock into the emulator).
     pub host_sync: bool,
+    /// Sequencer run mode (`Note` trigger by default).
+    pub seq_mode: SeqMode,
     /// The user's own program names, keyed by [`program_key`] of the program's contents,
     /// so a name follows the sound into any bank, slot or programs file.
     pub program_names: BTreeMap<String, String>,
@@ -49,6 +77,7 @@ impl Default for Settings {
             ideal_tz_core: false,
             math_osc: true,
             host_sync: true,
+            seq_mode: SeqMode::Note,
             program_names: BTreeMap::new(),
         }
     }
@@ -241,6 +270,7 @@ pub(crate) mod tests {
         assert!(!s.ideal_tz_core);
         assert!(s.math_osc);
         assert!(s.host_sync);
+        assert_eq!(s.seq_mode, SeqMode::Note);
     }
 
     #[test]
@@ -283,6 +313,10 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
+                seq_mode: SeqMode::Enabled,
+                ..base.clone()
+            },
+            Settings {
                 program_names: [("0123456789abcdef".to_owned(), "PAD".to_owned())].into(),
                 ..base.clone()
             },
@@ -302,17 +336,18 @@ pub(crate) mod tests {
             ideal_tz_core: true,
             math_osc: false,
             host_sync: true,
+            seq_mode: SeqMode::Enabled,
             program_names: [("0123456789abcdef".to_owned(), "Big Pad".to_owned())].into(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true,"seq_mode":"Enabled","program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":true,"seq_mode":"Note","program_names":{}}"#
         );
-        // Files from before program names still load.
+        // Files from before program names and seq_mode still load.
         let old: Settings = serde_json::from_str(
             r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#,
         )

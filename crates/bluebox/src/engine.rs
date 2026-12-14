@@ -23,7 +23,7 @@ use bluebox_board::{
 };
 use crossbeam_queue::ArrayQueue;
 
-use crate::settings::{GateMode, Settings};
+use crate::settings::{GateMode, SeqMode, Settings};
 
 /// The codec's sample rate.
 pub const CODEC_RATE: f64 = 48_000.0;
@@ -62,8 +62,10 @@ pub enum Control {
     Load(Box<[u8; 192]>),
     /// Start or stop the sequencer (the panel's START/STOP button).
     StartStop,
-    /// Ensure the sequencer is running (`true`) or stopped (`false`) to match DAW transport.
+    /// Ensure the sequencer is running (`true`) or stopped (`false`).
     SeqSet(bool),
+    /// Restart the sequencer from step 1 (used in internal-clock Note mode).
+    SeqRestart,
     /// The VCA gate mode (takes effect at once).
     Gate(GateMode),
     /// Main (global) parameter `n` to `v`.
@@ -115,6 +117,8 @@ pub struct Shared {
     pub seq_running: AtomicBool,
     /// Whether host transport is sent to the board as MIDI clock.
     pub host_sync: AtomicBool,
+    /// Sequencer run mode (`SeqMode` as `u8`).
+    seq_mode: AtomicU8,
     /// Incremented each time the board finishes booting (lets the audio thread re-sync
     /// transport state after a boot or restart).
     pub boot_gen: AtomicU32,
@@ -134,6 +138,7 @@ impl Shared {
             speed_milli: AtomicU32::new(0),
             seq_running: AtomicBool::new(false),
             host_sync: AtomicBool::new(false),
+            seq_mode: AtomicU8::new(SeqMode::default() as u8),
             boot_gen: AtomicU32::new(0),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
@@ -150,6 +155,17 @@ impl Shared {
 
     pub(crate) fn set_status(&self, s: Status) {
         self.status.store(s as u8, Ordering::Release);
+    }
+
+    /// Current sequencer run mode.
+    #[must_use]
+    pub fn seq_mode(&self) -> SeqMode {
+        SeqMode::from_u8(self.seq_mode.load(Ordering::Relaxed))
+    }
+
+    /// Updates the sequencer run mode (lock-free).
+    pub fn set_seq_mode(&self, mode: SeqMode) {
+        self.seq_mode.store(mode as u8, Ordering::Relaxed);
     }
 
     /// Wakes the engine thread if it is parked (lock-free, allocation-free).
@@ -531,8 +547,15 @@ impl Worker {
                 b.midi_send(&program_message(&p));
             }
             Control::StartStop => {
-                b.midi_send(&START_STOP);
-                self.shared.seq_running.fetch_xor(true, Ordering::Relaxed);
+                if self.shared.seq_mode() == SeqMode::Disabled {
+                    if b.panel().start_stop {
+                        b.midi_send(&START_STOP);
+                        self.shared.seq_running.store(false, Ordering::Relaxed);
+                    }
+                } else {
+                    b.midi_send(&START_STOP);
+                    self.shared.seq_running.fetch_xor(true, Ordering::Relaxed);
+                }
             }
             Control::SeqSet(want) => {
                 if b.panel().start_stop != want {
@@ -540,8 +563,19 @@ impl Worker {
                     self.shared.seq_running.store(want, Ordering::Relaxed);
                 }
             }
+            Control::SeqRestart => {
+                if b.panel().start_stop {
+                    b.midi_send(&START_STOP);
+                }
+                b.midi_send(&START_STOP);
+                self.shared.seq_running.store(true, Ordering::Relaxed);
+            }
             Control::Gate(g) => b.set_vca_gate(gate(g)),
             Control::Panic => {
+                if b.panel().start_stop {
+                    b.midi_send(&START_STOP);
+                    self.shared.seq_running.store(false, Ordering::Relaxed);
+                }
                 b.midi_send(&[0xB0, 123, 0]);
                 for n in 0..128u8 {
                     b.midi_send(&[0x80, n, 0]);
@@ -905,6 +939,86 @@ mod tests {
         assert!(
             !b.panel().start_stop,
             "DAW stop (0xFC) stops manual sequencer"
+        );
+
+        // SeqMode::Note pattern: 0xFA + Note On + 0xF8 starts, second 0xFA + Note On keeps
+        // running (restarts at step 1), Note Off + 0xFC stops cleanly.
+        let end = b.midi_send(&[0xFA, 0x90, 60, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(b.panel().start_stop, "Note-mode 0xFA + NoteOn starts seq");
+        let end = b.midi_send(&[0xFA, 0x90, 64, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(
+            b.panel().start_stop,
+            "second Note-mode 0xFA + NoteOn keeps seq running"
+        );
+        let end = b.midi_send(&[0x80, 60, 0, 0x80, 64, 0, 0xFC]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(!b.panel().start_stop, "NoteOff + 0xFC stops seq");
+    }
+
+    #[test]
+    fn firmware_sequencer_resets_to_step_one_on_start_and_combo_reset_ignores_clock_alone() {
+        let Some(mut b) = Machine::from_private(BoardParams {
+            engine: BoardEngine::Fast,
+            log_limit: 0,
+            ..BoardParams::default()
+        })
+        .expect("parse firmware") else {
+            return;
+        };
+        b.run_until(Time::from_ms(BOOT_MS));
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CHANNEL, 0, 0, 0xF7]);
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CLOCK, 2, 0, 0xF7]);
+        // Route Seq Track 1 -> Filter Cutoff (dest 20) with step 1 = 100, steps 2..16 = 0.
+        let mut seq_prog = crate::table::init_program();
+        seq_prog[54] = 0; // Trigger = ALL
+        seq_prog[16] = 20; // Low LPF cutoff so step 1's +100 boost is obvious on CV
+        seq_prog[56] = 20; // SEQ 1 DEST = FILTER CUTOFF
+        seq_prog[67] = 6; // Clock Div = 16N (6 MIDI clocks per step)
+        seq_prog[128] = 100;
+        let end = b.midi_send(&program_message(&seq_prog));
+        b.run_until(end + Time::from_ms(300.0));
+        let cutoff_cv = |b: &Machine| b.cv_voltage(0, 4, b.now());
+
+        // 0xFA + NoteOn + 0xF8 -> step 1 (high cutoff => negative CV).
+        let end = b.midi_send(&[0xFA, 0x90, 60, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(40.0));
+        let step1 = cutoff_cv(&b);
+        // Advance 6 clocks -> step 2 (val=0 => positive CV).
+        for _ in 0..6 {
+            let end = b.midi_send(&[0xF8]);
+            b.run_until(end + Time::from_ms(20.0));
+        }
+        let step2 = cutoff_cv(&b);
+        // Second 0xFA + NoteOn + 0xF8 while running -> resets to step 1.
+        let end = b.midi_send(&[0xFA, 0x90, 64, 100, 0xF8]);
+        b.run_until(end + Time::from_ms(40.0));
+        let restart = cutoff_cv(&b);
+        let end = b.midi_send(&[0x80, 60, 0, 0x80, 64, 0, 0xFC]);
+        b.run_until(end + Time::from_ms(60.0));
+        assert!(step1 < 0.0 && step2 > 1.0, "step1={step1} step2={step2}");
+        assert!(restart < 0.0, "second 0xFA resets to step 1: {restart}");
+
+        // Even on COMBO RESET (Trigger = 5), 0xF8 + NoteOn without 0xFA stays stopped.
+        seq_prog[54] = 5;
+        let end = b.midi_send(&program_message(&seq_prog));
+        b.run_until(end + Time::from_ms(120.0));
+        let end = b.midi_send(&[0x90, 60, 100]);
+        b.run_until(end + Time::from_ms(20.0));
+        for _ in 0..2 {
+            let end = b.midi_send(&[0xF8]);
+            b.run_until(end + Time::from_ms(20.0));
+        }
+        let combo1 = cutoff_cv(&b);
+        for _ in 0..6 {
+            let end = b.midi_send(&[0xF8]);
+            b.run_until(end + Time::from_ms(20.0));
+        }
+        let combo2 = cutoff_cv(&b);
+        assert!(
+            !b.panel().start_stop && (combo1 - combo2).abs() < 0.05,
+            "COMBO RESET stays stopped without 0xFA: {combo1} vs {combo2}"
         );
     }
 

@@ -32,7 +32,7 @@ use nih_plug_egui::{EguiState, create_egui_editor};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
-use crate::settings::{GateMode, Settings};
+use crate::settings::{GateMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 
 // Palette.
@@ -1143,6 +1143,7 @@ impl Gui {
         self.shared
             .host_sync
             .store(new.host_sync, Ordering::Relaxed);
+        self.shared.set_seq_mode(new.seq_mode);
         if old.needs_restart(&new) {
             self.shared.send(Control::Restart(Box::new(new)));
             return;
@@ -2314,6 +2315,18 @@ impl Gui {
         }
         cx.caption(pos2(330.0, 90.0), "DEST", INK2);
         cx.picker(pos2(400.0, 98.0), 56 + self.track, 15.0);
+        cx.caption(pos2(740.0, 90.0), "SEQ", INK2);
+        let mut settings = self.params.settings();
+        if let Some(i) = cx.selector(
+            pos2(792.0, 98.0),
+            &["NOTE", "OFF", "ON"],
+            settings.seq_mode as usize,
+            13.0,
+            "seq-run-mode",
+        ) {
+            settings.seq_mode = [SeqMode::Note, SeqMode::Disabled, SeqMode::Enabled][i];
+            self.apply_settings(settings);
+        }
         let running = self.shared.seq_running.load(Ordering::Relaxed);
         if cx.button(
             Rect::from_min_size(pos2(1052.0, 80.0), vec2(180.0, 36.0)),
@@ -3803,7 +3816,7 @@ mod tests {
         ("FILTER", 11_518_158_703_812_824_150),
         ("AMP", 1_109_712_370_630_403_534),
         ("MOD", 13_022_179_386_929_159_886),
-        ("SEQ", 9_349_246_666_384_422_254),
+        ("SEQ", 14_012_492_368_110_184_123),
         ("FX", 16_686_938_464_097_844_201),
         ("SETUP", 6_942_240_726_676_301_879),
     ];
@@ -3995,6 +4008,39 @@ mod tests {
             [Control::Main(engine::MAIN_MIDI_CLOCK, 2)]
         ));
         assert!(h.shared.host_sync.load(Ordering::Relaxed));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_seq_mode_switches_without_a_restart() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        h.gui.page = Page::Seq;
+        let texts = h.settle();
+        // Click the SEQ selector's "OFF" (the last "OFF" on the page, after DEST's "OFF").
+        let off = texts
+            .iter()
+            .rfind(|d| d.text == "OFF")
+            .expect("SEQ OFF")
+            .rect
+            .center();
+        h.click(off);
+        assert!(
+            h.controls().is_empty(),
+            "changing seq_mode does not restart"
+        );
+        assert_eq!(h.shared.seq_mode(), SeqMode::Disabled);
+        assert_eq!(Settings::load().seq_mode, SeqMode::Disabled);
+
+        h.click_text("ON");
+        assert!(h.controls().is_empty());
+        assert_eq!(h.shared.seq_mode(), SeqMode::Enabled);
+        assert_eq!(Settings::load().seq_mode, SeqMode::Enabled);
+
+        h.click_text("NOTE");
+        assert!(h.controls().is_empty());
+        assert_eq!(h.shared.seq_mode(), SeqMode::Note);
+        assert_eq!(Settings::load().seq_mode, SeqMode::Note);
         std::fs::remove_dir_all(&data).unwrap();
     }
 

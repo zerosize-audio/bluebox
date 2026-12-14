@@ -21,6 +21,7 @@ use nih_plug::prelude::*;
 
 use engine::{CODEC_RATE, Engine, LATENCY, MidiEvent, Shared};
 use params::BlueboxParams;
+use settings::SeqMode;
 
 /// The plugin.
 pub struct Bluebox {
@@ -36,11 +37,14 @@ pub struct Bluebox {
     /// Host transport state at the end of the last block (for MIDI clock & seq sync).
     was_playing: bool,
     next_tick: f64,
-    /// Free-running 24 PPQN accumulator used for manual `SEQ START` while the DAW is
-    /// stopped, or when a host reports tempo without a beat position.
+    /// Free-running 24 PPQN accumulator used for manual `SEQ START` / Note-mode audition
+    /// while the DAW is stopped, or when a host reports tempo without a beat position.
     free_tick_phase: f64,
+    /// Bitmask of currently held MIDI notes (0..127), for `SeqMode::Note`.
+    held_notes: u128,
     last_boot_gen: u32,
     last_host_sync: bool,
+    last_seq_mode: SeqMode,
 }
 
 impl Default for Bluebox {
@@ -57,10 +61,27 @@ impl Default for Bluebox {
             was_playing: false,
             next_tick: 0.0,
             free_tick_phase: 0.0,
+            held_notes: 0,
             last_boot_gen: 0,
             last_host_sync: false,
+            last_seq_mode: SeqMode::default(),
         }
     }
+}
+
+/// How 24 PPQN `0xF8` clock ticks are generated across sub-intervals of one audio block.
+#[derive(Clone, Copy)]
+enum ClockPlan {
+    None,
+    BeatLocked {
+        start_tick: f64,
+        samples_per_tick: f64,
+    },
+    Free {
+        tempo: f64,
+        /// If `false`, emit ticks only while `held_notes != 0 || seq_running`.
+        always: bool,
+    },
 }
 
 impl Bluebox {
@@ -84,6 +105,7 @@ impl Bluebox {
     }
 
     /// MIDI clock from the host transport, 24 ticks per quarter note.
+    #[cfg(test)]
     fn host_clock(&mut self, playing: bool, tempo: Option<f64>, beats: Option<f64>, frames: usize) {
         if playing != self.was_playing {
             self.queue_midi(0, if playing { &[0xFA] } else { &[0xFC] });
@@ -92,98 +114,313 @@ impl Bluebox {
                 self.next_tick = beats.map_or(0.0, |b| (b * 24.0).ceil());
             }
         }
+        if let Some((start_tick, samples_per_tick)) = self.prepare_beat_clock(playing, tempo, beats)
+        {
+            self.beat_clock_slice(start_tick, samples_per_tick, frames);
+        }
+    }
+
+    /// Prepares beat-locked 24 PPQN clock parameters for the current block, resyncing on
+    /// transport jumps.
+    fn prepare_beat_clock(
+        &mut self,
+        playing: bool,
+        tempo: Option<f64>,
+        beats: Option<f64>,
+    ) -> Option<(f64, f64)> {
         let (Some(tempo), Some(beats)) = (tempo, beats) else {
-            return;
+            return None;
         };
         if !playing || tempo <= 0.0 {
-            return;
+            return None;
         }
         let samples_per_tick = self.host_rate * 60.0 / tempo / 24.0;
-        let start = beats * 24.0;
-        if self.next_tick < start - 1.0 || self.next_tick > start + 48.0 {
+        let start_tick = beats * 24.0;
+        if self.next_tick < start_tick - 1.0 || self.next_tick > start_tick + 48.0 {
             // The host jumped: pick up the clock from here.
-            self.next_tick = start.ceil();
+            self.next_tick = start_tick.ceil();
         }
+        Some((start_tick, samples_per_tick))
+    }
+
+    /// Emits beat-locked `0xF8` ticks whose integer host sample offset is strictly `< to`.
+    fn beat_clock_slice(&mut self, start_tick: f64, samples_per_tick: f64, to: usize) {
         #[allow(clippy::cast_precision_loss)]
-        let end = start + frames as f64 / samples_per_tick;
-        while self.next_tick < end {
+        let max_tick = start_tick + to as f64 / samples_per_tick;
+        while self.next_tick < max_tick + 1e-9 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let off = ((self.next_tick - start).max(0.0) * samples_per_tick) as u32;
-            self.queue_midi(off, &[0xF8]);
+            let off = ((self.next_tick - start_tick).max(0.0) * samples_per_tick) as usize;
+            if off >= to {
+                break;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            self.queue_midi(off as u32, &[0xF8]);
             self.next_tick += 1.0;
         }
     }
 
-    /// Emits free-running 24 PPQN `0xF8` MIDI clock ticks at `tempo` BPM across `frames`
-    /// host samples (used when the host omits `pos_beats()` or when the user manually
-    /// runs `SEQ START` while the DAW transport is stopped).
-    fn free_clock(&mut self, tempo: f64, frames: usize) {
+    /// Emits free-running 24 PPQN `0xF8` MIDI clock ticks at `tempo` BPM across `[from, to)`.
+    fn free_clock_slice(&mut self, tempo: f64, from: usize, to: usize) {
+        let frames = to.saturating_sub(from);
         if tempo <= 0.0 || frames == 0 {
             return;
         }
         let ticks_per_sample = tempo * 24.0 / (60.0 * self.host_rate);
-        let mut phase = self.free_tick_phase;
+        let phase = self.free_tick_phase;
         #[allow(clippy::cast_precision_loss)]
         let end = phase + frames as f64 * ticks_per_sample;
         let mut next = phase.ceil();
         while next < end {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let off = ((next - phase).max(0.0) / ticks_per_sample) as u32;
-            self.queue_midi(off, &[0xF8]);
+            let rel = ((next - phase).max(0.0) / ticks_per_sample) as usize;
+            if rel >= frames {
+                break;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            self.queue_midi((from + rel) as u32, &[0xF8]);
             next += 1.0;
         }
-        phase = end - end.floor();
-        self.free_tick_phase = phase;
+        self.free_tick_phase = end - end.floor();
     }
 
-    /// Synchronises the emulator's sequencer start/stop (and MIDI clock when `host_sync`
-    /// is enabled) with the host DAW transport.
-    fn sync_transport(
+    /// Advances the block's `0xF8` clock plan across `[from, to)`.
+    fn advance_clock(&mut self, plan: &ClockPlan, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        match *plan {
+            ClockPlan::None => {}
+            ClockPlan::BeatLocked {
+                start_tick,
+                samples_per_tick,
+            } => self.beat_clock_slice(start_tick, samples_per_tick, to),
+            ClockPlan::Free { tempo, always } => {
+                if always || self.held_notes != 0 || self.shared.seq_running.load(Ordering::Relaxed)
+                {
+                    self.free_clock_slice(tempo, from, to);
+                } else {
+                    self.free_tick_phase = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Handles one incoming MIDI message, updating `held_notes` and (in `SeqMode::Note`)
+    /// restarting the sequencer on each Note On and stopping it when all notes release.
+    fn handle_midi(&mut self, timing: u32, bytes: &[u8], host_sync: bool, seq_mode: SeqMode) {
+        let status = bytes[0] & 0xF0;
+        if status == 0xC0 {
+            // Program changes would switch away from the plugin's own edit buffer.
+            return;
+        }
+        let len = match status {
+            0xC0 | 0xD0 => 2,
+            _ => 3,
+        };
+        let is_note_on = status == 0x90 && bytes.get(2).copied().unwrap_or(0) > 0;
+        let is_note_off =
+            status == 0x80 || (status == 0x90 && bytes.get(2).copied().unwrap_or(0) == 0);
+        let is_all_notes_off = status == 0xB0 && matches!(bytes.get(1).copied(), Some(120 | 123));
+
+        if is_note_on {
+            let note = bytes.get(1).copied().unwrap_or(0) & 0x7F;
+            self.held_notes |= 1u128 << note;
+            if seq_mode == SeqMode::Note {
+                if host_sync {
+                    self.queue_midi(timing, &[0xFA]);
+                    if !self.was_playing {
+                        self.free_tick_phase = 0.0;
+                    }
+                } else {
+                    self.shared.send(engine::Control::SeqRestart);
+                }
+            }
+            self.queue_midi(timing, &bytes[..len]);
+        } else if is_note_off {
+            let note = bytes.get(1).copied().unwrap_or(0) & 0x7F;
+            let was_held = self.held_notes != 0;
+            self.held_notes &= !(1u128 << note);
+            self.queue_midi(timing, &bytes[..len]);
+            if was_held && self.held_notes == 0 && seq_mode == SeqMode::Note {
+                if host_sync {
+                    self.queue_midi(timing, &[0xFC]);
+                } else {
+                    self.shared.send(engine::Control::SeqSet(false));
+                }
+            }
+        } else {
+            self.queue_midi(timing, &bytes[..len]);
+            if is_all_notes_off {
+                let was_held = self.held_notes != 0;
+                self.held_notes = 0;
+                if was_held && seq_mode == SeqMode::Note {
+                    if host_sync {
+                        self.queue_midi(timing, &[0xFC]);
+                    } else {
+                        self.shared.send(engine::Control::SeqSet(false));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops the sequencer immediately at `offset` via MIDI Stop (`0xFC`) or `SeqSet(false)`.
+    fn stop_sequencer(&mut self, offset: u32, host_sync: bool) {
+        if host_sync {
+            self.queue_midi(offset, &[0xFC]);
+        } else {
+            self.shared.send(engine::Control::SeqSet(false));
+        }
+    }
+
+    /// Returns the `0xF8` clock plan while the DAW transport is playing.
+    fn playing_clock_plan(
+        &mut self,
+        started_now: bool,
+        tempo: Option<f64>,
+        beats: Option<f64>,
+    ) -> ClockPlan {
+        if started_now {
+            self.next_tick = beats.map_or(0.0, |b| (b * 24.0).ceil());
+        }
+        if let Some((start_tick, samples_per_tick)) = self.prepare_beat_clock(true, tempo, beats) {
+            ClockPlan::BeatLocked {
+                start_tick,
+                samples_per_tick,
+            }
+        } else if let Some(bpm) = tempo
+            && bpm > 0.0
+        {
+            if started_now {
+                self.free_tick_phase = 0.0;
+            }
+            ClockPlan::Free {
+                tempo: bpm,
+                always: true,
+            }
+        } else {
+            ClockPlan::None
+        }
+    }
+
+    /// Synchronises sequencer start/stop at the start of an audio block and returns the
+    /// [`ClockPlan`] used to interleave `0xF8` ticks with the block's MIDI events.
+    fn begin_block_transport(
         &mut self,
         host_sync: bool,
+        seq_mode: SeqMode,
         playing: bool,
         tempo: Option<f64>,
         beats: Option<f64>,
-        frames: usize,
-    ) {
+    ) -> ClockPlan {
         let boot_gen = self.shared.boot_gen.load(Ordering::Acquire);
         if boot_gen != self.last_boot_gen {
             self.last_boot_gen = boot_gen;
             self.was_playing = false;
             self.free_tick_phase = 0.0;
         }
-        if host_sync {
-            if !self.last_host_sync {
-                self.was_playing = false;
-                self.free_tick_phase = 0.0;
+        if seq_mode != self.last_seq_mode {
+            self.last_seq_mode = seq_mode;
+            match seq_mode {
+                SeqMode::Disabled => self.stop_sequencer(0, host_sync),
+                SeqMode::Note if self.held_notes == 0 => self.stop_sequencer(0, host_sync),
+                SeqMode::Note => {}
+                SeqMode::Enabled => self.was_playing = false,
             }
-            self.last_host_sync = true;
-            let started_now = playing && !self.was_playing;
-            self.host_clock(playing, tempo, beats, frames);
-            if playing {
-                if beats.is_none()
-                    && let Some(bpm) = tempo
-                    && bpm > 0.0
-                {
-                    if started_now {
-                        self.free_tick_phase = 0.0;
+        }
+        let free_tempo = tempo.filter(|&t| t > 0.0).unwrap_or(120.0);
+        match seq_mode {
+            SeqMode::Enabled => {
+                if !host_sync {
+                    self.last_host_sync = false;
+                    self.free_tick_phase = 0.0;
+                    if playing != self.was_playing {
+                        self.was_playing = playing;
+                        self.shared.send(engine::Control::SeqSet(playing));
                     }
-                    self.free_clock(bpm, frames);
+                    return ClockPlan::None;
                 }
-            } else if self.shared.seq_running.load(Ordering::Relaxed) {
-                // Keep manual SEQ START moving at the DAW's current tempo while stopped.
-                let bpm = tempo.filter(|&t| t > 0.0).unwrap_or(120.0);
-                self.free_clock(bpm, frames);
-            } else {
-                self.free_tick_phase = 0.0;
+                if !self.last_host_sync {
+                    self.was_playing = false;
+                    self.free_tick_phase = 0.0;
+                }
+                self.last_host_sync = true;
+                let started_now = playing && !self.was_playing;
+                if playing != self.was_playing {
+                    self.queue_midi(0, if playing { &[0xFA] } else { &[0xFC] });
+                    self.was_playing = playing;
+                }
+                if playing {
+                    self.playing_clock_plan(started_now, tempo, beats)
+                } else if self.shared.seq_running.load(Ordering::Relaxed) {
+                    ClockPlan::Free {
+                        tempo: free_tempo,
+                        always: true,
+                    }
+                } else {
+                    self.free_tick_phase = 0.0;
+                    ClockPlan::None
+                }
             }
-        } else {
-            self.last_host_sync = false;
-            self.free_tick_phase = 0.0;
-            if playing != self.was_playing {
+            SeqMode::Note => {
+                self.last_host_sync = host_sync;
+                let stopped_now = self.was_playing && !playing;
+                let started_now = !self.was_playing && playing;
                 self.was_playing = playing;
-                self.shared.send(engine::Control::SeqSet(playing));
+                if stopped_now {
+                    self.held_notes = 0;
+                    self.stop_sequencer(0, host_sync);
+                }
+                if !host_sync {
+                    self.free_tick_phase = 0.0;
+                    ClockPlan::None
+                } else if playing {
+                    self.playing_clock_plan(started_now, tempo, beats)
+                } else {
+                    ClockPlan::Free {
+                        tempo: free_tempo,
+                        always: false,
+                    }
+                }
             }
+            SeqMode::Disabled => {
+                self.last_host_sync = host_sync;
+                let started_now = !self.was_playing && playing;
+                self.was_playing = playing;
+                if host_sync && playing {
+                    self.playing_clock_plan(started_now, tempo, beats)
+                } else {
+                    self.free_tick_phase = 0.0;
+                    ClockPlan::None
+                }
+            }
+        }
+    }
+
+    /// Runs transport sync + interleaved MIDI events + clock ticks for one block.
+    #[cfg(test)]
+    fn sync_block(
+        &mut self,
+        cfg: (bool, SeqMode),
+        transport: (bool, Option<f64>, Option<f64>),
+        frames: usize,
+        midi: &[(u32, &[u8])],
+    ) {
+        let (host_sync, seq_mode) = cfg;
+        let (playing, tempo, beats) = transport;
+        let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
+        let mut cursor = 0usize;
+        for &(timing, bytes) in midi {
+            let at = (timing as usize).min(frames);
+            if at > cursor {
+                self.advance_clock(&plan, cursor, at);
+                cursor = at;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            self.handle_midi(at as u32, bytes, host_sync, seq_mode);
+        }
+        if cursor < frames {
+            self.advance_clock(&plan, cursor, frames);
         }
     }
 
@@ -258,6 +495,8 @@ impl Plugin for Bluebox {
         self.shared
             .host_sync
             .store(settings.host_sync, Ordering::Relaxed);
+        self.shared.set_seq_mode(settings.seq_mode);
+        self.last_seq_mode = settings.seq_mode;
         if self.engine.is_none() {
             // Parameter callbacks from the state restore are already queued; the engine
             // boots with the whole program, so they are dropped.
@@ -274,6 +513,9 @@ impl Plugin for Bluebox {
     fn reset(&mut self) {
         self.phase = 0.0;
         self.hist = [[0.0; 2]; 4];
+        self.held_notes = 0;
+        self.was_playing = false;
+        self.free_tick_phase = 0.0;
     }
 
     fn process(
@@ -284,24 +526,27 @@ impl Plugin for Bluebox {
     ) -> ProcessStatus {
         let frames = buffer.samples();
         let mut woke = false;
-        while let Some(event) = context.next_event() {
-            let timing = event.timing();
-            if let Some(MidiResult::Basic(bytes)) = event.as_midi() {
-                let len = match bytes[0] & 0xF0 {
-                    0xC0 | 0xD0 => 2,
-                    _ => 3,
-                };
-                // Program changes would switch away from the plugin's own edit buffer.
-                if bytes[0] & 0xF0 != 0xC0 {
-                    self.queue_midi(timing, &bytes[..len]);
-                    woke = true;
-                }
-            }
-        }
+        let host_sync = self.shared.host_sync.load(Ordering::Relaxed);
+        let seq_mode = self.shared.seq_mode();
         let t = context.transport();
         let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
-        let host_sync = self.shared.host_sync.load(Ordering::Relaxed);
-        self.sync_transport(host_sync, playing, tempo, beats, frames);
+        let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
+        let mut cursor = 0usize;
+        while let Some(event) = context.next_event() {
+            let at = (event.timing() as usize).min(frames);
+            if at > cursor {
+                self.advance_clock(&plan, cursor, at);
+                cursor = at;
+            }
+            if let Some(MidiResult::Basic(bytes)) = event.as_midi() {
+                #[allow(clippy::cast_possible_truncation)]
+                self.handle_midi(at as u32, &bytes, host_sync, seq_mode);
+                woke = true;
+            }
+        }
+        if cursor < frames {
+            self.advance_clock(&plan, cursor, frames);
+        }
 
         for mut frame in buffer.iter_samples() {
             self.phase += self.step;
@@ -562,20 +807,22 @@ mod tests {
     }
 
     #[test]
-    fn sync_transport_drives_seq_in_both_modes_and_resyncs_after_boot() {
+    fn sync_transport_drives_seq_in_enabled_mode_and_resyncs_after_boot() {
         let (mut b, mut midi, _audio) = wired();
-        // Internal clock (host_sync = false): DAW play/stop emits Control::SeqSet.
-        b.sync_transport(false, true, Some(120.0), Some(0.0), 512);
+        let internal = (false, SeqMode::Enabled);
+        let synced = (true, SeqMode::Enabled);
+        // Internal clock (host_sync = false) in Enabled mode: DAW play/stop emits Control::SeqSet.
+        b.sync_block(internal, (true, Some(120.0), Some(0.0)), 512, &[]);
         assert!(matches!(
             b.shared.controls.pop(),
             Some(engine::Control::SeqSet(true))
         ));
         assert!(b.shared.controls.pop().is_none());
         // Staying playing sends nothing extra.
-        b.sync_transport(false, true, Some(120.0), Some(0.1), 512);
+        b.sync_block(internal, (true, Some(120.0), Some(0.1)), 512, &[]);
         assert!(b.shared.controls.pop().is_none());
         // DAW stop emits Control::SeqSet(false).
-        b.sync_transport(false, false, Some(120.0), Some(0.2), 512);
+        b.sync_block(internal, (false, Some(120.0), Some(0.2)), 512, &[]);
         assert!(matches!(
             b.shared.controls.pop(),
             Some(engine::Control::SeqSet(false))
@@ -583,33 +830,211 @@ mod tests {
         assert!(drain(&mut midi).is_empty());
 
         // Switching to host_sync while playing sends 0xFA + clocks.
-        b.sync_transport(true, true, Some(120.0), Some(0.0), 1500);
+        b.sync_block(synced, (true, Some(120.0), Some(0.0)), 1500, &[]);
         let ev = drain(&mut midi);
         assert_eq!(ev[0].1, [0xFA]);
         assert!(ev.iter().skip(1).all(|(_, d)| d == &[0xF8]));
 
         // After a reboot while still playing, transport re-sends 0xFA.
         b.shared.boot_gen.fetch_add(1, Ordering::Release);
-        b.sync_transport(true, true, Some(120.0), Some(1.0), 1500);
+        b.sync_block(synced, (true, Some(120.0), Some(1.0)), 1500, &[]);
         let ev = drain(&mut midi);
         assert_eq!(ev[0].1, [0xFA]);
 
         // DAW stop sends 0xFC; manual SEQ START while stopped still gets DAW-tempo 0xF8 ticks.
-        b.sync_transport(true, false, Some(120.0), Some(1.5), 500);
+        b.sync_block(synced, (false, Some(120.0), Some(1.5)), 500, &[]);
         assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFC])]);
         b.shared.seq_running.store(true, Ordering::Relaxed);
-        b.sync_transport(true, false, Some(120.0), Some(1.5), 2500);
+        b.sync_block(synced, (false, Some(120.0), Some(1.5)), 2500, &[]);
         let ev = drain(&mut midi);
         assert_eq!(ev.len(), 3);
         assert!(ev.iter().all(|(_, d)| d == &[0xF8]));
 
         // Playing with tempo but no beat position still sends 0xFA + 0xF8 ticks.
         b.shared.seq_running.store(false, Ordering::Relaxed);
-        b.sync_transport(true, true, Some(120.0), None, 2500);
+        b.sync_block(synced, (true, Some(120.0), None), 2500, &[]);
         let ev = drain(&mut midi);
         assert_eq!(ev[0].1, [0xFA]);
         assert!(ev.len() >= 3);
         assert!(ev.iter().skip(1).all(|(_, d)| d == &[0xF8]));
+    }
+
+    #[test]
+    fn note_mode_restarts_on_each_note_and_stops_on_release() {
+        let (mut b, mut midi, _audio) = wired();
+        let note = (true, SeqMode::Note);
+        // DAW playing with no notes held: emits 0xF8 clocks only, never 0xFA.
+        b.sync_block(note, (true, Some(120.0), Some(0.0)), 1500, &[]);
+        let ev = drain(&mut midi);
+        assert_eq!(ev.len(), 2);
+        assert!(ev.iter().all(|(_, d)| d == &[0xF8]));
+
+        // Note On on beat 1 (exact sample 0 of block): 0xFA -> NoteOn -> 0xF8 in order!
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(1.0)),
+            2500,
+            &[(0, &[0x90, 60, 100])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, vec![0xFA]),
+                (0, vec![0x90, 60, 100]),
+                (0, vec![0xF8]),
+                (1000, vec![0xF8]),
+                (2000, vec![0xF8]),
+            ]
+        );
+
+        // Second overlapping Note On at offset 500 restarts seq (0xFA) with monotonic stamps.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(1.0 + 2500.0 / 24_000.0)),
+            1500,
+            &[(500, &[0x90, 64, 90])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (500, vec![0xFA]),
+                (500, vec![0x90, 64, 90]),
+                (500, vec![0xF8]),
+            ]
+        );
+
+        // Releasing the first note while second is still held does NOT stop the sequencer.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(1.0 + 4000.0 / 24_000.0)),
+            500,
+            &[(100, &[0x80, 60, 0])],
+        );
+        assert!(drain(&mut midi).iter().all(|(_, d)| d[0] != 0xFC));
+
+        // Releasing the last note sends Note Off then 0xFC.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(1.0 + 4500.0 / 24_000.0)),
+            1000,
+            &[(200, &[0x90, 64, 0])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (200, vec![0x90, 64, 0]),
+                (200, vec![0xFC]),
+                (500, vec![0xF8]),
+            ]
+        );
+    }
+
+    #[test]
+    fn note_mode_auditions_while_daw_stopped_and_stops_on_daw_stop_or_cc123() {
+        let (mut b, mut midi, _audio) = wired();
+        let note = (true, SeqMode::Note);
+        // Holding a note while DAW stops clears held notes and emits 0xFC.
+        b.sync_block(
+            note,
+            (true, Some(120.0), Some(0.0)),
+            500,
+            &[(0, &[0x90, 60, 100])],
+        );
+        let _ = drain(&mut midi);
+        b.sync_block(note, (false, Some(120.0), Some(0.1)), 500, &[]);
+        assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFC])]);
+
+        // Auditioning a key while DAW is stopped: 0xFA -> NoteOn -> immediate 0xF8 at same sample.
+        b.sync_block(
+            note,
+            (false, Some(120.0), Some(2.0)),
+            1500,
+            &[(200, &[0x90, 60, 100])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (200, vec![0xFA]),
+                (200, vec![0x90, 60, 100]),
+                (200, vec![0xF8]),
+                (1200, vec![0xF8]),
+            ]
+        );
+
+        // CC 123 (All Notes Off) stops the sequencer.
+        b.sync_block(
+            note,
+            (false, Some(120.0), Some(2.0)),
+            500,
+            &[(50, &[0xB0, 123, 0])],
+        );
+        let got: Vec<(u64, Vec<u8>)> = drain(&mut midi)
+            .into_iter()
+            .map(|(s, d)| (s - LATENCY, d))
+            .collect();
+        assert_eq!(got, [(50, vec![0xB0, 123, 0]), (50, vec![0xFC])]);
+    }
+
+    #[test]
+    fn disabled_mode_never_starts_sequencer_and_mode_switches_stop_immediately() {
+        let (mut b, mut midi, _audio) = wired();
+        // Start in Enabled mode while DAW is playing.
+        b.sync_block(
+            (true, SeqMode::Enabled),
+            (true, Some(120.0), Some(0.0)),
+            1000,
+            &[],
+        );
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFA]);
+
+        // Switch live to Disabled: immediately sends 0xFC, never sends 0xFA on notes.
+        b.sync_block(
+            (true, SeqMode::Disabled),
+            (true, Some(120.0), Some(1000.0 / 24_000.0)),
+            1000,
+            &[(100, &[0x90, 60, 100]), (400, &[0x80, 60, 0])],
+        );
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFC]);
+        assert!(ev.iter().all(|(_, d)| d[0] != 0xFA));
+        assert!(ev.iter().any(|(_, d)| d == &[0x90, 60, 100]));
+
+        // Switch live back to Enabled while DAW is still playing: re-sends 0xFA.
+        b.sync_block(
+            (true, SeqMode::Enabled),
+            (true, Some(120.0), Some(2000.0 / 24_000.0)),
+            1000,
+            &[],
+        );
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFA]);
+
+        // Switch live to Note mode with no held notes: immediately stops (0xFC).
+        b.sync_block(
+            (true, SeqMode::Note),
+            (true, Some(120.0), Some(3000.0 / 24_000.0)),
+            500,
+            &[],
+        );
+        let ev = drain(&mut midi);
+        assert_eq!(ev[0].1, [0xFC]);
     }
 
     #[test]
