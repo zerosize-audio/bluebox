@@ -78,7 +78,18 @@ fn main() {
 
     let mut snap = Snapshot::new(params, shared);
     let mut textures = Textures::default();
-    for (i, page) in Snapshot::pages().iter().enumerate() {
+    // Every page, then the sequencer page again with its destination list open.
+    let pages = Snapshot::pages();
+    let seq = pages.iter().position(|p| *p == "SEQ").expect("a SEQ page");
+    let shots = pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.to_lowercase()))
+        .chain([(seq, "seq-destinations".to_owned())]);
+    for (i, name) in shots {
+        if name == "seq-destinations" {
+            snap.open_picker(56);
+        }
         let output = snap.render(i, EDITOR_SIZE, NATIVE_PPP);
         textures.update(&output.textures_delta);
         let ppp = output.pixels_per_point;
@@ -86,7 +97,7 @@ fn main() {
         let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as usize;
         let h = (EDITOR_SIZE.1 as f32 * NATIVE_PPP) as usize;
         let image = rasterise(&prims, &textures, ppp, w, h);
-        let path = out.join(format!("{}.png", page.to_lowercase()));
+        let path = out.join(format!("{name}.png"));
         write_png(&path, w, h, &image);
         eprintln!("{}", path.display());
     }
