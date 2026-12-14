@@ -531,4 +531,256 @@ mod tests {
             assert!((s.min..=s.max).contains(&p[n]), "{n} {}", s.name);
         }
     }
+
+    /// FNV-1a over `text`: a stable fingerprint for long tables.
+    fn fnv(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn dump_program() -> String {
+        use std::fmt::Write;
+        PROGRAM
+            .iter()
+            .enumerate()
+            .fold(String::new(), |mut out, (n, s)| {
+                let _ = writeln!(
+                    out,
+                    "{n}|{}|{}|{}|{}|{:?}",
+                    s.name, s.short, s.min, s.max, s.fmt
+                );
+                out
+            })
+    }
+
+    #[test]
+    fn the_parameter_table_is_unchanged() {
+        // Names, ranges and formats are part of saved projects and of the host's view.
+        let dump = dump_program();
+        assert_eq!(fnv(&dump), PROGRAM_FINGERPRINT, "{dump}");
+    }
+
+    const PROGRAM_FINGERPRINT: u64 = 15_756_281_862_307_309_186;
+
+    #[test]
+    fn every_parameter_has_a_sane_range_and_name() {
+        for (n, s) in PROGRAM.iter().enumerate() {
+            assert!(s.min <= s.max, "{n}");
+            assert!(!s.name.is_empty() && !s.short.is_empty(), "{n}");
+            assert_eq!(s.short, s.short.to_uppercase(), "{n}");
+        }
+        assert_eq!(PROGRAM.iter().filter(|s| s.min != 0).count(), MIN_NONZERO);
+    }
+
+    const MIN_NONZERO: usize = 1;
+
+    #[test]
+    fn table_formats_cover_their_ranges() {
+        // Every value a table-backed parameter can take reads as a name, not a number.
+        for (n, s) in PROGRAM.iter().enumerate() {
+            let table: &[&str] = match s.fmt {
+                Fmt::Pan => &PANS,
+                Fmt::LfoShape => &LFO_SHAPES,
+                Fmt::Dest => &DESTS,
+                Fmt::Source => &SOURCES,
+                Fmt::Trigger => &TRIGGERS,
+                Fmt::ClockDiv => &CLOCK_DIVS,
+                Fmt::KeyMode => &KEY_MODES,
+                Fmt::ExtMode => &EXT_MODES,
+                _ => continue,
+            };
+            for v in s.min..=s.max {
+                assert_eq!(
+                    format(s.fmt, i32::from(v)),
+                    table[usize::from(v)],
+                    "{n} {v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn name_lists_are_unchanged() {
+        assert_eq!(DESTS.len(), 76);
+        assert_eq!(SOURCES.len(), 25);
+        assert_eq!(
+            (DESTS[0], DESTS[20], DESTS[68], DESTS[75]),
+            ("OFF", "FILTER CUTOFF", "DISTORTION", "MIDI FOOT OUT")
+        );
+        assert_eq!(
+            (SOURCES[0], SOURCES[9], SOURCES[24]),
+            ("OFF", "FILTER ENV", "OSC 4")
+        );
+        assert_eq!(
+            fnv(&[
+                &DESTS[..],
+                &SOURCES,
+                &LFO_SHAPES,
+                &LFO_SHAPE_NAMES,
+                &TRIGGERS,
+                &CLOCK_DIVS,
+                &PANS,
+                &KEY_MODES,
+                &EXT_MODES
+            ]
+            .concat()
+            .join("|")),
+            NAMES_FINGERPRINT
+        );
+    }
+
+    const NAMES_FINGERPRINT: u64 = 5_553_305_848_837_794_946;
+
+    #[test]
+    fn table_formats_fall_back_to_the_number_outside_their_lists() {
+        assert_eq!(format(Fmt::Pan, 7), "7");
+        assert_eq!(format(Fmt::Pan, -1), "-1");
+        assert_eq!(format(Fmt::Dest, 76), "76");
+        assert_eq!(format(Fmt::Source, 25), "25");
+        assert_eq!(format(Fmt::LfoShape, 5), "5");
+        assert_eq!(format(Fmt::Trigger, 14), "14");
+        assert_eq!(format(Fmt::ClockDiv, 13), "13");
+        assert_eq!(format(Fmt::KeyMode, 6), "6");
+        assert_eq!(format(Fmt::ExtMode, 4), "4");
+    }
+
+    #[test]
+    fn every_format_reads_as_before() {
+        let cases: &[(Fmt, i32, &str)] = &[
+            (Fmt::Plain, 0, "0"),
+            (Fmt::Plain, 250, "250"),
+            (Fmt::Bipolar, 99, "0"),
+            (Fmt::Bipolar, 100, "+1"),
+            (Fmt::Bipolar, 198, "+99"),
+            (Fmt::Fine, 0, "-50"),
+            (Fmt::Fine, 50, "0"),
+            (Fmt::Fine, 100, "+50"),
+            (Fmt::AnalogShape, 0, "SAW"),
+            (Fmt::AnalogShape, 1, "TRI"),
+            (Fmt::AnalogShape, 2, "SAW/TRI"),
+            (Fmt::AnalogShape, 3, "PULSE 0"),
+            (Fmt::AnalogShape, 102, "PULSE 99"),
+            (Fmt::Wave, 0, "WAVE 1"),
+            (Fmt::Wave, 127, "WAVE 128"),
+            (Fmt::Switch, 0, "OFF"),
+            (Fmt::Switch, 1, "ON"),
+            (Fmt::Switch, 7, "ON"),
+            (Fmt::Pan, 0, "L/R FULL"),
+            (Fmt::Pan, 3, "MONO"),
+            (Fmt::Pan, 6, "R/L FULL"),
+            (Fmt::LfoShape, 4, "RANDOM"),
+            (Fmt::LfoFreq, 0, "0"),
+            (Fmt::LfoFreq, 150, "150"),
+            (Fmt::LfoFreq, 151, "SEQ/32"),
+            (Fmt::LfoFreq, 152, "SEQ/16"),
+            (Fmt::LfoFreq, 155, "SEQ/2"),
+            (Fmt::LfoFreq, 156, "1/STEP"),
+            (Fmt::LfoFreq, 157, "2/STEP"),
+            (Fmt::LfoFreq, 159, "8/STEP"),
+            (Fmt::LfoFreq, 160, "16/STEP"),
+            (Fmt::LfoFreq, 200, "16/STEP"),
+            (Fmt::Dest, 0, "OFF"),
+            (Fmt::Source, 23, "OSC 3"),
+            (Fmt::Trigger, 13, "KEY HIT ONCE"),
+            (Fmt::Transpose, 1, "-36"),
+            (Fmt::Transpose, 73, "+36"),
+            (Fmt::ClockDiv, 6, "16N"),
+            (Fmt::Glide, 0, "0"),
+            (Fmt::Glide, 100, "100"),
+            (Fmt::Glide, 101, "FING 1"),
+            (Fmt::Glide, 199, "FING 99"),
+            (Fmt::Glide, 200, "OFF"),
+            (Fmt::KeyMode, 5, "LAST RETRIG"),
+            (Fmt::Poles, 0, "2-POLE"),
+            (Fmt::Poles, 1, "4-POLE"),
+            (Fmt::ExtMode, 3, "L AUDIO R CTRL"),
+            (Fmt::ShapeMod, 0, "OFF"),
+            (Fmt::ShapeMod, 4, "SEQ 4"),
+            (Fmt::InOut, 0, "OUT 0"),
+            (Fmt::InOut, 99, "OUT 99"),
+            (Fmt::InOut, 100, "IN 0"),
+            (Fmt::InOut, 199, "IN 99"),
+            (Fmt::EnvCurve, 0, "EXP"),
+            (Fmt::EnvCurve, 1, "LIN"),
+            (Fmt::Step, 0, "0"),
+            (Fmt::Step, 100, "100"),
+            (Fmt::Step, 101, "RST"),
+            (Fmt::Step, 102, "OFF"),
+            (Fmt::Step, 300, "300"),
+        ];
+        for (fmt, v, want) in cases {
+            assert_eq!(format(*fmt, *v), *want, "{fmt:?} {v}");
+        }
+    }
+
+    #[test]
+    fn step_values_reset_and_rest() {
+        assert_eq!((STEP_RESET, STEP_REST), (101, 102));
+    }
+
+    #[test]
+    fn the_init_program_is_unchanged() {
+        let p = init_program();
+        let set: Vec<(usize, u8)> = p
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .map(|(n, v)| (n, *v))
+            .collect();
+        assert_eq!(
+            set,
+            [
+                (0, 24),
+                (1, 50),
+                (3, 100),
+                (4, 24),
+                (5, 53),
+                (7, 100),
+                (8, 24),
+                (9, 50),
+                (12, 24),
+                (13, 50),
+                (16, 120),
+                (17, 99),
+                (20, 100),
+                (25, 100),
+                (28, 100),
+                (29, 20),
+                (30, 3),
+                (31, 75),
+                (48, 99),
+                (54, 2),
+                (55, 37),
+                (66, 120),
+                (67, 6),
+                (70, 2),
+                (80, 1),
+                (86, 99),
+                (91, 99),
+                (94, 99),
+                (97, 99),
+                (114, 99),
+                (116, 99),
+                (118, 99),
+                (120, 99),
+                (122, 99),
+                (124, 99),
+                (126, 99),
+            ]
+        );
+        // The sequence is all zero steps.
+        assert!(p[128..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn init_program_reads_as_documented() {
+        let p = init_program();
+        let read = |n: usize| format(PROGRAM[n].fmt, i32::from(p[n]));
+        assert_eq!(read(0), "24");
+        assert_eq!(read(1), "0");
+        assert_eq!(read(54), "MIDI");
+        assert_eq!(read(55), "0");
+        assert_eq!(read(67), "16N");
+    }
 }

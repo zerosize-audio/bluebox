@@ -137,7 +137,7 @@ impl Shared {
         Status::from_u8(self.status.load(Ordering::Acquire))
     }
 
-    fn set_status(&self, s: Status) {
+    pub(crate) fn set_status(&self, s: Status) {
         self.status.store(s as u8, Ordering::Release);
     }
 
@@ -181,6 +181,25 @@ impl Engine {
             audio: audio_rx,
             thread: Some(thread),
         }
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    /// An engine with no thread: the test holds the thread's ends of the queues.
+    pub(crate) fn detached(
+        shared: Arc<Shared>,
+    ) -> (Self, rtrb::Consumer<MidiEvent>, rtrb::Producer<[f32; 2]>) {
+        let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
+        let (audio_tx, audio_rx) =
+            rtrb::RingBuffer::new(usize::try_from(4 * LATENCY).expect("small"));
+        let e = Self {
+            shared,
+            midi: midi_tx,
+            audio: audio_rx,
+            thread: None,
+        };
+        (e, midi_rx, audio_tx)
     }
 }
 
@@ -524,6 +543,8 @@ const fn gate(g: GateMode) -> VcaGate {
 }
 
 #[cfg(test)]
+// The engine's silence is exactly zero.
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
 
@@ -536,5 +557,254 @@ mod tests {
         assert_eq!(packed.len(), 220);
         assert!(packed.iter().all(|b| b & 0x80 == 0));
         assert_eq!(bluebox_os::unpack_8to7(&packed), data);
+    }
+
+    /// A unique scratch folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bluebox-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A folder with both firmware files present but unloadable: the main firmware is a
+    /// valid (empty) HEX file, the DSP OS is junk.
+    fn junk_firmware(name: &str) -> PathBuf {
+        let d = scratch(name);
+        std::fs::write(d.join(files::PIC_HEX), b":00000001FF\n").unwrap();
+        std::fs::write(d.join(files::DSP_SYX), b"junk").unwrap();
+        d
+    }
+
+    /// Waits (briefly) for `f` to hold.
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn constants_are_unchanged() {
+        assert!((CODEC_RATE - 48_000.0).abs() < f64::EPSILON);
+        assert_eq!(LATENCY, 1536);
+        assert_eq!(CHUNK, 64);
+        assert_eq!(MAIN_MIDI_CLOCK, 7);
+        assert_eq!(MAIN_MIDI_CHANNEL, 14);
+        assert_eq!(BURST, 12);
+        assert!((BOOT_MS - 1500.0).abs() < f64::EPSILON);
+        assert!((DAC_FULL_SCALE_PEAK - 2.828_427_124_746_19).abs() < 1e-12);
+    }
+
+    #[test]
+    fn status_round_trips_through_its_byte() {
+        for s in [
+            Status::Idle,
+            Status::Booting,
+            Status::Running,
+            Status::NoFirmware,
+            Status::Failed,
+        ] {
+            assert_eq!(Status::from_u8(s as u8), s);
+        }
+        assert_eq!(
+            [
+                Status::Idle as u8,
+                Status::Booting as u8,
+                Status::Running as u8,
+                Status::NoFirmware as u8,
+                Status::Failed as u8
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(Status::from_u8(5), Status::Idle);
+        assert_eq!(Status::from_u8(255), Status::Idle);
+    }
+
+    #[test]
+    fn shared_state_starts_idle_and_empty() {
+        let sh = shared();
+        assert_eq!(sh.status(), Status::Idle);
+        assert_eq!(sh.consumed.load(Ordering::Relaxed), 0);
+        assert_eq!(sh.dropouts.load(Ordering::Relaxed), 0);
+        assert_eq!(sh.speed_milli.load(Ordering::Relaxed), 0);
+        assert!(!sh.seq_running.load(Ordering::Relaxed));
+        assert!(!sh.host_sync.load(Ordering::Relaxed));
+        assert!(sh.controls.is_empty());
+        assert_eq!(sh.controls.capacity(), 4096);
+        sh.set_status(Status::Running);
+        assert_eq!(sh.status(), Status::Running);
+    }
+
+    #[test]
+    fn controls_queue_in_order_and_drop_when_full() {
+        let sh = shared();
+        for n in 0..5000u32 {
+            sh.send(Control::Param((n % 192) as u8, (n % 100) as u8));
+        }
+        assert_eq!(sh.controls.len(), 4096);
+        for n in 0..4096u32 {
+            match sh.controls.pop() {
+                Some(Control::Param(p, v)) => {
+                    assert_eq!((u32::from(p), u32::from(v)), (n % 192, n % 100));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(sh.controls.pop().is_none());
+    }
+
+    #[test]
+    fn packing_7_to_8_puts_the_high_bits_first() {
+        assert!(pack_7to8(&[]).is_empty());
+        assert_eq!(pack_7to8(&[0x80]), [0x01, 0x00]);
+        assert_eq!(pack_7to8(&[0x7F, 0xFF]), [0x02, 0x7F, 0x7F]);
+        assert_eq!(
+            pack_7to8(&[0x81, 0, 0, 0, 0, 0, 0x82, 0x83]),
+            [0x41, 0x01, 0, 0, 0, 0, 0, 0x02, 0x01, 0x03]
+        );
+        assert_eq!(pack_7to8(&[0; 7]).len(), 8);
+        assert_eq!(pack_7to8(&[0; 8]).len(), 10);
+    }
+
+    #[test]
+    fn parameter_and_step_messages_split_the_value_into_nibbles() {
+        assert_eq!(
+            param_message(16, 0xAB),
+            [0xF0, 0x01, 0x20, 0x01, 0x01, 16, 0x0B, 0x0A, 0xF7]
+        );
+        assert_eq!(
+            param_message(127, 0),
+            [0xF0, 0x01, 0x20, 0x01, 0x01, 127, 0, 0, 0xF7]
+        );
+        assert_eq!(
+            step_message(63, 102),
+            [0xF0, 0x01, 0x20, 0x01, 0x08, 63, 0x06, 0x06, 0xF7]
+        );
+        assert_eq!(START_STOP, [0xF0, 0x01, 0x20, 0x01, 0x12, 0xF7]);
+    }
+
+    #[test]
+    fn a_program_dump_is_the_packed_edit_buffer() {
+        let p = crate::table::init_program();
+        let m = program_message(&p);
+        assert_eq!(m.len(), 5 + 220 + 1);
+        assert_eq!(m[..5], [0xF0, 0x01, 0x20, 0x01, 0x03]);
+        assert_eq!(m.last(), Some(&0xF7));
+        assert!(m[1..m.len() - 1].iter().all(|b| b & 0x80 == 0));
+        assert_eq!(bluebox_os::unpack_8to7(&m[5..m.len() - 1])[..192], p);
+    }
+
+    #[test]
+    fn gate_modes_map_to_the_vca_gate() {
+        assert!(matches!(gate(GateMode::Off), VcaGate::Off));
+        assert!(matches!(gate(GateMode::ZeroCross), VcaGate::ZeroCross));
+        assert!(matches!(gate(GateMode::XGate), VcaGate::XGate));
+    }
+
+    #[test]
+    fn firmware_needs_both_files() {
+        let d = scratch("both-files");
+        assert!(!firmware_in(&d));
+        std::fs::write(d.join(files::PIC_HEX), b"").unwrap();
+        assert!(!firmware_in(&d));
+        std::fs::write(d.join(files::DSP_SYX), b"").unwrap();
+        assert!(firmware_in(&d));
+        std::fs::remove_file(d.join(files::PIC_HEX)).unwrap();
+        std::fs::create_dir(d.join(files::PIC_HEX)).unwrap();
+        assert!(!firmware_in(&d), "a folder is not a file");
+        assert!(!firmware_in(&d.join("missing")));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_configured_firmware_folder_comes_first() {
+        let d = junk_firmware("configured");
+        let s = Settings {
+            firmware_dir: Some(d.clone()),
+            ..Settings::default()
+        };
+        assert_eq!(firmware_dir(&s), Some(d.clone()));
+        // A configured folder without the files is passed over for the standard places.
+        let empty = scratch("configured-empty");
+        let s = Settings {
+            firmware_dir: Some(empty.clone()),
+            ..Settings::default()
+        };
+        assert_ne!(firmware_dir(&s), Some(empty.clone()));
+        assert_eq!(
+            firmware_dir(&s),
+            crate::settings::default_dirs().find(|d| firmware_in(d))
+        );
+        std::fs::remove_dir_all(d).unwrap();
+        std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    #[test]
+    fn firmware_that_does_not_load_fails_and_plays_silence() {
+        let d = junk_firmware("fails");
+        let settings = Settings {
+            firmware_dir: Some(d.clone()),
+            ..Settings::default()
+        };
+        let sh = shared();
+        sh.consumed.store(999, Ordering::Relaxed);
+        let mut e = Engine::start(sh.clone(), settings.clone(), crate::table::init_program());
+        // Starting resets the host's sample count.
+        assert!(sh.consumed.load(Ordering::Relaxed) < 999);
+        wait_for("failed status", || sh.status() == Status::Failed);
+        // The host is kept fed with silence, a latency's worth ahead.
+        let mut got = 0u64;
+        wait_for("silence", || {
+            while let Ok(s) = e.audio.pop() {
+                assert_eq!(s, [0.0; 2]);
+                got += 1;
+                sh.consumed.fetch_add(1, Ordering::Release);
+            }
+            got >= 3 * LATENCY
+        });
+        // MIDI is drained, not queued forever.
+        for _ in 0..4096 {
+            let _ = e.midi.push(MidiEvent {
+                stamp: 0,
+                data: [0x90, 60, 100],
+                len: 3,
+            });
+        }
+        wait_for("midi drained", || e.midi.slots() == 4096);
+        // Controls are taken (and do nothing without a board).
+        sh.send(Control::StartStop);
+        sh.send(Control::Param(3, 7));
+        sh.send(Control::Panic);
+        wait_for("controls taken", || sh.controls.is_empty());
+        assert!(!sh.seq_running.load(Ordering::Relaxed));
+        // A restart boots again with the new settings.
+        sh.set_status(Status::Idle);
+        sh.send(Control::Restart(Box::new(settings)));
+        wait_for("failed again", || sh.status() == Status::Failed);
+        drop(e);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn no_firmware_anywhere_reports_it() {
+        if std::env::var_os(bluebox_os::locate::ENV).is_some() {
+            eprintln!("skipping: {} is set", bluebox_os::locate::ENV);
+            return;
+        }
+        let empty = scratch("nowhere");
+        let sh = shared();
+        let e = Engine::start(
+            sh.clone(),
+            Settings {
+                firmware_dir: Some(empty.clone()),
+                ..Settings::default()
+            },
+            crate::table::init_program(),
+        );
+        wait_for("no firmware", || sh.status() == Status::NoFirmware);
+        drop(e);
+        std::fs::remove_dir_all(empty).unwrap();
     }
 }
