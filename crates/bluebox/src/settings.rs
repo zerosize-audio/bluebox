@@ -48,7 +48,7 @@ impl Default for Settings {
             tzfm: true,
             ideal_tz_core: false,
             math_osc: true,
-            host_sync: false,
+            host_sync: true,
             program_names: BTreeMap::new(),
         }
     }
@@ -221,7 +221,7 @@ pub(crate) mod tests {
         let s = Settings {
             gate: GateMode::XGate,
             tzfm: false,
-            host_sync: true,
+            host_sync: false,
             ..Settings::default()
         };
         s.save_to(&path).unwrap();
@@ -240,7 +240,7 @@ pub(crate) mod tests {
         assert!(s.tzfm);
         assert!(!s.ideal_tz_core);
         assert!(s.math_osc);
-        assert!(!s.host_sync);
+        assert!(s.host_sync);
     }
 
     #[test]
@@ -279,7 +279,7 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
-                host_sync: true,
+                host_sync: false,
                 ..base.clone()
             },
             Settings {
@@ -310,14 +310,20 @@ pub(crate) mod tests {
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":true,"program_names":{}}"#
         );
         // Files from before program names still load.
         let old: Settings = serde_json::from_str(
             r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#,
         )
         .unwrap();
-        assert_eq!(old, Settings::default());
+        assert_eq!(
+            old,
+            Settings {
+                host_sync: false,
+                ..Settings::default()
+            }
+        );
         for (g, name) in [
             (GateMode::Off, "\"Off\""),
             (GateMode::ZeroCross, "\"ZeroCross\""),

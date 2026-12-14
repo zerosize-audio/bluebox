@@ -3968,20 +3968,33 @@ mod tests {
             [Control::Gate(GateMode::ZeroCross)]
         ));
         assert_eq!(h.params.settings().gate, GateMode::ZeroCross);
+        let texts = h.settle();
+        let off = texts
+            .iter()
+            .rfind(|d| d.text == "OFF")
+            .expect("HOST CLOCK OFF")
+            .rect
+            .center();
+        h.click(off);
+        assert!(matches!(
+            h.controls()[..],
+            [Control::Main(engine::MAIN_MIDI_CLOCK, 0)]
+        ));
+        assert!(!h.shared.host_sync.load(Ordering::Relaxed));
+        assert_eq!(
+            Settings::load(),
+            Settings {
+                gate: GateMode::ZeroCross,
+                host_sync: false,
+                ..Settings::default()
+            }
+        );
         h.click_text("SYNC");
         assert!(matches!(
             h.controls()[..],
             [Control::Main(engine::MAIN_MIDI_CLOCK, 2)]
         ));
         assert!(h.shared.host_sync.load(Ordering::Relaxed));
-        assert_eq!(
-            Settings::load(),
-            Settings {
-                gate: GateMode::ZeroCross,
-                host_sync: true,
-                ..Settings::default()
-            }
-        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 

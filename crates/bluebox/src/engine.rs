@@ -62,6 +62,8 @@ pub enum Control {
     Load(Box<[u8; 192]>),
     /// Start or stop the sequencer (the panel's START/STOP button).
     StartStop,
+    /// Ensure the sequencer is running (`true`) or stopped (`false`) to match DAW transport.
+    SeqSet(bool),
     /// The VCA gate mode (takes effect at once).
     Gate(GateMode),
     /// Main (global) parameter `n` to `v`.
@@ -113,6 +115,9 @@ pub struct Shared {
     pub seq_running: AtomicBool,
     /// Whether host transport is sent to the board as MIDI clock.
     pub host_sync: AtomicBool,
+    /// Incremented each time the board finishes booting (lets the audio thread re-sync
+    /// transport state after a boot or restart).
+    pub boot_gen: AtomicU32,
     /// Control changes for the engine.
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
@@ -129,6 +134,7 @@ impl Shared {
             speed_milli: AtomicU32::new(0),
             seq_running: AtomicBool::new(false),
             host_sync: AtomicBool::new(false),
+            boot_gen: AtomicU32::new(0),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
@@ -467,13 +473,6 @@ impl Worker {
             return;
         };
         b.set_vca_gate(gate(settings.gate));
-        // Receive on every MIDI channel; take the clock from the host when synced.
-        for (n, v) in [
-            (MAIN_MIDI_CHANNEL, 0),
-            (MAIN_MIDI_CLOCK, if settings.host_sync { 2 } else { 0 }),
-        ] {
-            b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
-        }
         // Boot in slices so a stop request is not held up.
         let boot_end = Time::from_ms(BOOT_MS);
         while b.now() < boot_end {
@@ -481,6 +480,14 @@ impl Worker {
                 return;
             }
             b.run_until((b.now() + Time::from_ms(50.0)).min(boot_end));
+        }
+        // Receive on every MIDI channel; take the clock from the host when synced.
+        // Sent after boot so the PIC's MIDI receiver is already running.
+        for (n, v) in [
+            (MAIN_MIDI_CHANNEL, 0),
+            (MAIN_MIDI_CLOCK, if settings.host_sync { 2 } else { 0 }),
+        ] {
+            b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
         }
         let end = b.midi_send(&program_message(program));
         b.run_until(end + Time::from_ms(300.0));
@@ -503,8 +510,11 @@ impl Worker {
         self.base = self.sched;
         self.t0 = b.now();
         while self.midi.pop().is_ok() {}
-        self.shared.seq_running.store(false, Ordering::Relaxed);
+        self.shared
+            .seq_running
+            .store(b.panel().start_stop, Ordering::Relaxed);
         self.board = Some(b);
+        self.shared.boot_gen.fetch_add(1, Ordering::Release);
         self.shared.set_status(Status::Running);
     }
 
@@ -523,6 +533,12 @@ impl Worker {
             Control::StartStop => {
                 b.midi_send(&START_STOP);
                 self.shared.seq_running.fetch_xor(true, Ordering::Relaxed);
+            }
+            Control::SeqSet(want) => {
+                if b.panel().start_stop != want {
+                    b.midi_send(&START_STOP);
+                    self.shared.seq_running.store(want, Ordering::Relaxed);
+                }
             }
             Control::Gate(g) => b.set_vca_gate(gate(g)),
             Control::Panic => {
@@ -562,6 +578,9 @@ impl Worker {
         #[allow(clippy::cast_precision_loss)]
         let t = self.t0 + Time::from_secs((target - self.base) as f64 / CODEC_RATE);
         board.run_until(t);
+        self.shared
+            .seq_running
+            .store(board.panel().start_stop, Ordering::Relaxed);
         self.sched = target;
         for f in board.take_audio() {
             let l = self.dec[0].push(f.main[0]);
@@ -832,6 +851,61 @@ mod tests {
         wait_for("failed again", || sh.status() == Status::Failed);
         drop(e);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn daw_transport_starts_and_stops_firmware_sequencer() {
+        let Some(mut b) = Machine::from_private(BoardParams {
+            engine: BoardEngine::Fast,
+            log_limit: 0,
+            ..BoardParams::default()
+        })
+        .expect("parse firmware") else {
+            return;
+        };
+        b.run_until(Time::from_ms(BOOT_MS));
+        // Send Main MIDI Clock = 0 (internal) and Init program (Trigger = ALL so seq runs).
+        let mut prog = crate::table::init_program();
+        prog[54] = 0; // Trigger Select = ALL
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CHANNEL, 0, 0, 0xF7]);
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CLOCK, 0, 0, 0xF7]);
+        let end = b.midi_send(&program_message(&prog));
+        b.run_until(end + Time::from_ms(300.0));
+        assert!(!b.panel().start_stop, "sequencer starts stopped");
+
+        // Internal-clock mode: START_STOP SysEx starts and stops the sequencer LED.
+        let end = b.midi_send(&START_STOP);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(b.panel().start_stop, "START_STOP starts sequencer");
+        let end = b.midi_send(&START_STOP);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(!b.panel().start_stop, "START_STOP stops sequencer");
+
+        // Host-clock mode (MAIN_MIDI_CLOCK = 2): 0xFA + 0xF8 starts, 0xFC stops.
+        let end = b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CLOCK, 2, 0, 0xF7]);
+        b.run_until(end + Time::from_ms(80.0));
+        let end = b.midi_send(&[0xFA, 0xF8]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(b.panel().start_stop, "MIDI Start (0xFA) starts sequencer");
+        let end = b.midi_send(&[0xFC]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(!b.panel().start_stop, "MIDI Stop (0xFC) stops sequencer");
+
+        // Manual SEQ START while DAW is stopped in host-clock mode (with free 0xF8 ticks).
+        let end = b.midi_send(&START_STOP);
+        b.run_until(end + Time::from_ms(40.0));
+        let end = b.midi_send(&[0xF8, 0xF8]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(
+            b.panel().start_stop,
+            "manual START_STOP works in host-clock mode"
+        );
+        let end = b.midi_send(&[0xFC]);
+        b.run_until(end + Time::from_ms(80.0));
+        assert!(
+            !b.panel().start_stop,
+            "DAW stop (0xFC) stops manual sequencer"
+        );
     }
 
     #[test]
