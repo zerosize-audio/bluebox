@@ -1610,6 +1610,10 @@ impl DspRunner {
 
     /// Runs the program up to board time `until` in the fast engine.
     pub(super) fn run_fast(&mut self, until: Time) {
+        self.run_fast_impl(until, true);
+    }
+
+    fn run_fast_impl(&mut self, until: Time, sync_codec_tail: bool) {
         let pc_every = u64::from(self.params.dsp.pc_sample_cycles);
         if let Some(f) = self.fast_dsp.as_deref_mut() {
             // The PIC may have driven the slave select, and the comparator stream may
@@ -1640,12 +1644,21 @@ impl DspRunner {
             let t_now = f.time_of(now);
             // Timers first: their pin changes up to now reach the voice board before
             // the codec starts the frames up to now.
-            timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
-            catch_up_sport(f, &mut chip.io.periph, &mut chip.io.board, t_now);
-            if f.batch.count != 0 {
-                flush_sport_batch(f, &mut chip.core);
+            if f.timer_stop_dirty
+                || now >= f.timer_stop_cycle
+                || chip.io.periph.timers.may_watch_input(2)
+            {
+                timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
             }
-            apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+            if chip.io.board.codec.epochs != f.epoch || t_now >= f.sport_due {
+                catch_up_sport(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+                if f.batch.count != 0 {
+                    flush_sport_batch(f, &mut chip.core);
+                }
+            }
+            if chip.io.board.ss.pending_len() > 0 {
+                apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+            }
             if f.lock_end.is_some_and(|l| l <= now) {
                 let left = u64::from(chip.io.periph.clock.read(0x201));
                 chip.io.periph.clock.skip(left.max(1));
@@ -1653,9 +1666,11 @@ impl DspRunner {
                 f.stale = true;
                 f.src_dirty = true;
             }
-            let bits = deliver(f, &mut chip.io.periph);
-            if bits != 0 {
-                chip.core.raise_irq(bits);
+            if f.src_dirty || f.pulses != 0 {
+                let bits = deliver(f, &mut chip.io.periph);
+                if bits != 0 {
+                    chip.core.raise_irq(bits);
+                }
             }
             if f.stale {
                 refresh_stop(f, &chip.io.periph, &chip.io.board, now);
@@ -1734,7 +1749,9 @@ impl DspRunner {
             }
             f.ss_left = io.board.ss.pending_len();
         }
-        io.board.codec.advance_to(until);
+        if sync_codec_tail {
+            io.board.codec.advance_to(until);
+        }
         self.t = until;
     }
 
@@ -1793,7 +1810,17 @@ impl DspRunner {
             let lat = u64::from(adsp2191::spi::RXS_LATENCY) + 1;
             f.time_of(f.hclk_cycle(h + lat))
         });
-        self.advance_to(t);
+        if self.state == super::DspState::Running
+            && self.fast_dsp.is_some()
+            && self.chip.core.jit_lean()
+            && self.reset_n.next_change().is_none()
+        {
+            if self.t < t {
+                self.run_fast_impl(t, false);
+            }
+        } else {
+            self.advance_to(t);
+        }
         if self.state != super::DspState::Running || self.fast_dsp.is_none() {
             return None;
         }
@@ -1803,10 +1830,23 @@ impl DspRunner {
         }
         let out = chip.io.periph.spi[0].slave_word(u16::from(mosi), sck_rest);
         if let Some(f) = self.fast_dsp.as_deref_mut() {
-            f.src_dirty = true;
-            let bits = deliver(f, &mut chip.io.periph);
-            if bits != 0 {
-                chip.core.raise_irq(bits);
+            if !f.src_dirty && f.pulses == 0 {
+                let bit = Source::Sport2RxSpi0.bit();
+                if chip.io.periph.spi[0].irq() {
+                    f.src_levels |= bit;
+                } else {
+                    f.src_levels &= !bit;
+                }
+                let bits = chip.io.periph.sic.update(f.src_levels);
+                if bits != 0 {
+                    chip.core.raise_irq(bits);
+                }
+            } else {
+                f.src_dirty = true;
+                let bits = deliver(f, &mut chip.io.periph);
+                if bits != 0 {
+                    chip.core.raise_irq(bits);
+                }
             }
         }
         out.map(|w| (w & 0xFF) as u8)

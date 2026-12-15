@@ -476,6 +476,18 @@ impl CvBank {
         self.tap.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// Drains any tapped segment changes into `f` while preserving buffer capacity.
+    #[inline]
+    pub fn drain_tap(&mut self, mut f: impl FnMut(CvEvent)) {
+        if let Some(tap) = &mut self.tap
+            && !tap.is_empty()
+        {
+            for ev in tap.drain(..) {
+                f(ev);
+            }
+        }
+    }
+
     fn push_event(&mut self, ev: CvEvent) {
         if let Some(tap) = &mut self.tap {
             tap.push(ev);
