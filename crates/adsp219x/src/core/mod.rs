@@ -581,6 +581,24 @@ impl Core {
         self.iopg
     }
 
+    /// Data-memory page 1 register (`DMPG1`).
+    #[must_use]
+    pub const fn dmpg1(&self) -> u16 {
+        self.dmpg1
+    }
+
+    /// Whether the core can be fast-forwarded cleanly via [`Self::idle_until`] without
+    /// entering compiled code (no pending interrupt, effects, delay slots or hooks).
+    #[inline]
+    #[must_use]
+    pub fn can_fast_idle(&self) -> bool {
+        self.jit_lean()
+            && self.eff.is_empty()
+            && self.ds_left == 0
+            && !self.idle
+            && !self.irq_ready()
+    }
+
     /// Direct mutable access to computational register bank `bank` (`0` = primary, `1` = secondary).
     #[inline]
     pub const fn regs_bank_mut(&mut self, bank: usize) -> &mut DataRegs {
@@ -622,6 +640,20 @@ impl Core {
         self.dm16[usize::from(addr)]
     }
 
+    /// Fast read of a 16-bit internal word from any internal address (`0x0000..=0xFFFF`).
+    #[inline]
+    #[must_use]
+    pub fn read_dm16_any(&self, addr: u16) -> u16 {
+        self.dm16[usize::from(addr)]
+    }
+
+    /// Fast read of a 24-bit internal PM word (`addr < 0x8000`).
+    #[inline]
+    #[must_use]
+    pub fn read_pm24_fast(&self, addr: u16) -> u32 {
+        self.mem[usize::from(addr)]
+    }
+
     /// Fast write of a 16-bit internal DM word (`addr >= 0x8000`) in lean mode.
     #[inline]
     pub fn write_dm16_fast(&mut self, addr: u16, val: u16) {
@@ -629,6 +661,74 @@ impl Core {
         let a = usize::from(addr);
         self.mem[a] = u32::from(val);
         self.dm16[a] = val;
+    }
+
+    /// Fast write of a 16-bit word to any internal address (`0x0000..=0xFFFF`) when
+    /// `addr >= 0x8000`, or low 16 bits of PM when `< 0x8000` (without invalidating code).
+    #[inline]
+    pub fn write_dm16_any(&mut self, addr: u16, val: u16) {
+        let a = usize::from(addr);
+        if addr >= 0x8000 {
+            self.mem[a] = u32::from(val);
+            self.dm16[a] = val;
+        } else {
+            self.write_mem(addr, u32::from(val));
+        }
+    }
+
+    /// Pops and returns the top of the PC stack (as `RTS` does).
+    #[inline]
+    pub fn pop_pc_stack(&mut self) -> u32 {
+        self.pc_pop() & 0xFF_FFFF
+    }
+
+    /// Updates `MSTAT` bits immediately (both architectural and effective) when no pending
+    /// effects exist.
+    #[inline]
+    pub fn set_mstat_fast(&mut self, clear_bits: u16, set_bits: u16) {
+        let m = (self.mstat & !clear_bits) | set_bits;
+        self.mstat = m;
+        self.eff.force(effects::EffReg::Mstat, m);
+    }
+
+    /// Current loop counter (`CNTR`).
+    #[inline]
+    #[must_use]
+    pub const fn cntr(&self) -> u16 {
+        self.cntr
+    }
+
+    /// Sets the loop counter (`CNTR`).
+    #[inline]
+    pub const fn set_cntr(&mut self, v: u16) {
+        self.cntr = v;
+    }
+
+    /// Current `ASTAT` register.
+    #[inline]
+    #[must_use]
+    pub const fn astat_raw(&self) -> u16 {
+        self.astat
+    }
+
+    /// Sets `ASTAT` (both architectural and effective) immediately.
+    #[inline]
+    pub fn set_astat_fast(&mut self, v: u16) {
+        self.astat = v;
+        self.eff.force(effects::EffReg::Astat, v);
+    }
+
+    /// Current effective `MSTAT`.
+    #[inline]
+    #[must_use]
+    pub fn eff_mstat(&self) -> u16 {
+        self.eff.get(effects::EffReg::Mstat)
+    }
+
+    /// Sets `PX` (program-memory extension byte).
+    #[inline]
+    pub const fn set_px(&mut self, v: u16) {
+        self.px = v & 0xFF;
     }
 
     /// Accounts for an in-place fast-path ISR that consumed `cycles` core cycles for

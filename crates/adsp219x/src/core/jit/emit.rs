@@ -116,6 +116,7 @@ fn prescan_hot_slots(
     let mut add = |off: usize, w: u32| {
         *counts.entry(off).or_insert(0) += w;
     };
+    let mut do_end: Option<u32> = None;
     let dreg_off = |code: u8| -> usize {
         match Em::data_field(code) {
             Some(f) => d_off(b, f),
@@ -141,10 +142,27 @@ fn prescan_hot_slots(
         }
         let instr = core.instr_at(addr as usize);
         let words = instr.words();
+        if let Instr::Do { offset, term } = instr
+            && term.0 == term::CE
+            && (1..=64).contains(&offset)
+        {
+            has_loop = true;
+            let end = (addr + u32::from(offset)) & 0xFF_FFFF;
+            do_end = Some(do_end.map_or(end, |cur| cur.max(end)));
+        }
+        let mult: u32 = if do_end.is_some_and(|e| addr <= e) {
+            4
+        } else {
+            1
+        };
+        if do_end.is_some_and(|e| addr >= e) {
+            do_end = None;
+        }
         let is_loop_end = key.loop_end.wrapping_sub(addr) < words;
         if is_loop_end {
             has_loop = true;
         }
+        let mut add_w = |off: usize, w: u32| add(off, w * mult);
         let tally_compute = |c: Compute, add: &mut dyn FnMut(usize, u32)| {
             if c.is_mac() {
                 add(d_off(b, offset_of!(DataRegs, mr)), 3);
@@ -205,7 +223,9 @@ fn prescan_hot_slots(
         let tally_dag = |d: Dag, add: &mut dyn FnMut(usize, u32)| {
             add(dag_i(d.i), 3);
             add(dag_m(d.m), 2);
-            add(dag_l(d.i), 2);
+            if (key.l_mask & (1u16 << (db * 8 + usize::from(d.i & 7)))) != 0 {
+                add(dag_l(d.i), 2);
+            }
         };
 
         match instr {
@@ -217,89 +237,99 @@ fn prescan_hot_slots(
                 pm,
             } => {
                 if let Some(c) = compute {
-                    tally_compute(c, &mut add);
+                    tally_compute(c, &mut add_w);
                 }
-                add(dreg_off(dm_dst), 2);
-                add(dreg_off(pm_dst), 2);
-                tally_dag(dm, &mut add);
-                tally_dag(pm, &mut add);
+                add_w(dreg_off(dm_dst), 2);
+                add_w(dreg_off(pm_dst), 2);
+                add_w(PX, 2);
+                tally_dag(dm, &mut add_w);
+                tally_dag(pm, &mut add_w);
             }
             Instr::ComputeDm {
                 compute, dreg, dag, ..
             } => {
                 if let Some(c) = compute {
-                    tally_compute(c, &mut add);
+                    tally_compute(c, &mut add_w);
                 }
-                add(dreg_off(dreg), 2);
-                tally_dag(dag, &mut add);
+                add_w(dreg_off(dreg), 2);
+                tally_dag(dag, &mut add_w);
             }
             Instr::ComputeMove { compute, dst, src } => {
                 if let Some(c) = compute {
-                    tally_compute(c, &mut add);
+                    tally_compute(c, &mut add_w);
                 }
-                add(dreg_off(dst), 2);
-                add(dreg_off(src), 1);
+                add_w(dreg_off(dst), 2);
+                add_w(dreg_off(src), 1);
             }
             Instr::AluStatus(c) | Instr::CondCompute { compute: c, .. } => {
-                tally_compute(c, &mut add);
+                tally_compute(c, &mut add_w);
             }
             Instr::ShiftDm { dreg, dag, .. } => {
-                add(d_off(b, offset_of!(DataRegs, sr)), 2);
-                add(dreg_off(dreg), 2);
-                tally_dag(dag, &mut add);
+                add_w(d_off(b, offset_of!(DataRegs, sr)), 2);
+                add_w(dreg_off(dreg), 2);
+                tally_dag(dag, &mut add_w);
             }
             Instr::ShiftMove { dst, src, .. } => {
-                add(d_off(b, offset_of!(DataRegs, sr)), 2);
-                add(dreg_off(dst), 2);
-                add(dreg_off(src), 1);
+                add_w(d_off(b, offset_of!(DataRegs, sr)), 2);
+                add_w(dreg_off(dst), 2);
+                add_w(dreg_off(src), 1);
             }
             Instr::ShiftImm { .. } | Instr::CondShift { .. } => {
-                add(d_off(b, offset_of!(DataRegs, sr)), 2);
+                add_w(d_off(b, offset_of!(DataRegs, sr)), 2);
             }
             Instr::DirectDm { reg, .. } | Instr::LoadImm { reg, .. } => {
                 if reg.group == 0 {
-                    add(dreg_off(reg.code), 2);
+                    add_w(dreg_off(reg.code), 2);
                 }
             }
             Instr::Move { dst, src } => {
                 if dst.group == 0 {
-                    add(dreg_off(dst.code), 2);
+                    add_w(dreg_off(dst.code), 2);
                 }
                 if src.group == 0 {
-                    add(dreg_off(src.code), 1);
+                    add_w(dreg_off(src.code), 1);
                 }
             }
             Instr::DmImmOffset {
                 dreg, i, update, ..
             } => {
-                add(dreg_off(dreg), 2);
-                add(dag_i(i), if update { 3 } else { 1 });
-                if update {
-                    add(dag_l(i), 2);
+                add_w(dreg_off(dreg), 2);
+                add_w(dag_i(i), if update { 3 } else { 1 });
+                if update && (key.l_mask & (1u16 << (db * 8 + usize::from(i & 7)))) != 0 {
+                    add_w(dag_l(i), 2);
                 }
             }
             Instr::RegMem {
-                reg, dag, update, ..
+                reg,
+                dag,
+                pm,
+                write,
+                update,
             } => {
                 if reg.group == 0 {
-                    add(dreg_off(reg.code), 2);
+                    add_w(dreg_off(reg.code), 2);
+                }
+                if pm && !write {
+                    add_w(PX, 2);
                 }
                 if update {
-                    tally_dag(dag, &mut add);
+                    tally_dag(dag, &mut add_w);
                 } else {
-                    add(dag_i(dag.i), 1);
-                    add(dag_m(dag.m), 1);
+                    add_w(dag_i(dag.i), 1);
+                    add_w(dag_m(dag.m), 1);
                 }
             }
             Instr::Modify { dag }
             | Instr::StoreDm16 { dag, .. }
             | Instr::StorePm24 { dag, .. }
             | Instr::DagStore { dag, .. } => {
-                tally_dag(dag, &mut add);
+                tally_dag(dag, &mut add_w);
             }
             Instr::ModifyImm { i, .. } => {
-                add(dag_i(i), 3);
-                add(dag_l(i), 2);
+                add_w(dag_i(i), 3);
+                if (key.l_mask & (1u16 << (db * 8 + usize::from(i & 7)))) != 0 {
+                    add_w(dag_l(i), 2);
+                }
             }
             Instr::Sat { sr } => {
                 let f = if sr {
@@ -307,7 +337,7 @@ fn prescan_hot_slots(
                 } else {
                     offset_of!(DataRegs, mr)
                 };
-                add(d_off(b, f), 2);
+                add_w(d_off(b, f), 2);
             }
             Instr::Io { .. } | Instr::SysReg { .. } => {
                 has_calls += 1;
@@ -492,6 +522,11 @@ enum Ds {
 struct Node {
     addr: u32,
     mstat: u16,
+    /// Known non-zero DAG `L0..L7` mask (`0` in exact mode).
+    l_mask: u16,
+    /// Bits of `l_mask` whose exact zero/non-zero state is unknown (e.g. dynamic write
+    /// to `L[n]`); those bits are also set in `l_mask` so `modify()` stays circular.
+    l_uncertain: u16,
     ds: Ds,
     /// Return addresses of the subroutine calls followed into this region.
     ret: Ret,
@@ -506,7 +541,7 @@ struct Ret {
 }
 
 /// Nested calls followed within a region.
-const RET_DEPTH: usize = 3;
+const RET_DEPTH: usize = 1;
 
 impl Ret {
     fn push(self, r: u32) -> Option<Self> {
@@ -532,11 +567,121 @@ enum Pc {
     D(Value),
 }
 
-/// An effective `MSTAT`: static, or computed (I32).
+/// A packed `(mstat, l_mask)` tag: static, or computed (I32).
 #[derive(Clone, Copy)]
-enum Ms {
-    S(u16),
+enum Tag {
+    S(u32),
     D(Value),
+}
+
+#[inline]
+const fn pack_tag(ms: u16, l_mask: u16) -> u32 {
+    (ms as u32) | ((l_mask as u32) << 16)
+}
+
+#[inline]
+const fn dag_l_bit(ms: u16, r: Reg) -> Option<u16> {
+    match r.group & 3 {
+        g @ (1 | 2) if r.code >= 8 && r.code <= 11 => {
+            let base = if g == 2 { 4 } else { 0 };
+            let n = base + (r.code & 3) as usize;
+            Some(1u16 << (dbank(ms) * 8 + n))
+        }
+        _ => None,
+    }
+}
+
+/// Updates static `(l_mask, l_uncertain)` after executing `instr` under `ms`.
+fn update_l_state(lean: bool, ms: u16, l_mask: u16, l_uncertain: u16, instr: &Instr) -> (u16, u16) {
+    if !lean {
+        return (0, 0);
+    }
+    match *instr {
+        Instr::LoadImm { reg, value } => {
+            if let Some(bit) = dag_l_bit(ms, reg) {
+                if value == 0 {
+                    (l_mask & !bit, l_uncertain & !bit)
+                } else {
+                    (l_mask | bit, l_uncertain & !bit)
+                }
+            } else {
+                (l_mask, l_uncertain)
+            }
+        }
+        Instr::DirectDm {
+            reg, write: false, ..
+        }
+        | Instr::Move { dst: reg, .. }
+        | Instr::RegMem {
+            reg, write: false, ..
+        }
+        | Instr::DagStore { reg, .. } => {
+            if let Some(bit) = dag_l_bit(ms, reg) {
+                (l_mask | bit, l_uncertain | bit)
+            } else {
+                (l_mask, l_uncertain)
+            }
+        }
+        _ => (l_mask, l_uncertain),
+    }
+}
+
+fn is_px_reg(r: Reg) -> bool {
+    (r.group & 3) == 3 && r.code == 7
+}
+
+fn instr_reads_px(instr: &Instr) -> bool {
+    match *instr {
+        Instr::Move { src, .. } => is_px_reg(src),
+        Instr::DirectDm {
+            reg, write: true, ..
+        } => is_px_reg(reg),
+        Instr::RegMem {
+            reg,
+            pm,
+            write: true,
+            ..
+        } => pm || is_px_reg(reg),
+        Instr::DagStore { reg, .. } => is_px_reg(reg),
+        _ => false,
+    }
+}
+
+fn instr_writes_px(instr: &Instr) -> bool {
+    match *instr {
+        Instr::DualRead { .. }
+        | Instr::RegMem {
+            pm: true,
+            write: false,
+            ..
+        } => true,
+        Instr::LoadImm { reg, .. }
+        | Instr::DirectDm {
+            reg, write: false, ..
+        }
+        | Instr::RegMem {
+            reg, write: false, ..
+        }
+        | Instr::DagStore { reg, .. } => is_px_reg(reg),
+        Instr::Move { dst, .. } => is_px_reg(dst),
+        _ => false,
+    }
+}
+
+fn instr_may_force_exit(instr: &Instr) -> bool {
+    match *instr {
+        Instr::DirectDm {
+            addr, write: true, ..
+        } => addr < 0x8000,
+        Instr::ComputeDm { write: true, .. }
+        | Instr::ShiftDm { write: true, .. }
+        | Instr::StoreDm16 { .. }
+        | Instr::StorePm24 { .. }
+        | Instr::DmImmOffset { write: true, .. }
+        | Instr::RegMem { write: true, .. }
+        | Instr::DagStore { .. } => true,
+        _ => false,
+    }
 }
 
 /// Internal block of a data access (`4` never occurs: all accesses are internal).
@@ -897,9 +1042,9 @@ struct Em<'a, 'c> {
     chain_blk: Option<Block>,
     /// Whether another region already starts at a key (the walk stops there).
     elsewhere: &'c dyn Fn(Key) -> bool,
-    entries: Vec<(u32, u16)>,
+    entries: Vec<(u32, u16, u16)>,
     entry_blocks: Vec<Block>,
-    entry_seen: std::collections::HashSet<(u32, u16)>,
+    entry_seen: std::collections::HashSet<(u32, u16, u16)>,
     /// The return prediction of the node being translated.
     cur_ret: Ret,
     /// Blocks that stop in front of an instruction, filled after the nodes.
@@ -929,6 +1074,10 @@ struct Em<'a, 'c> {
     v_af_mv: Variable,
     v_af_sv: Variable,
     v_af_rest: Variable,
+    /// Per-instruction dead-`PX` hint (lean mode only).
+    skip_px: bool,
+    /// Static `l_mask` of the instruction currently being lowered (`0` in exact mode).
+    cur_l_mask: u16,
 }
 
 /// Builds the region for `key` into `func` (whose signature has the right calling
@@ -1122,10 +1271,12 @@ pub(super) fn build(
         v_af_mv,
         v_af_sv,
         v_af_rest,
+        skip_px: false,
+        cur_l_mask: key.l_mask,
     };
     let dispatch = em.b.create_block();
     em.b.ins().jump(dispatch, &[]);
-    em.goto(key.pc, key.mstat, Ds::None)
+    em.goto(key.pc, key.mstat, key.l_mask, 0, Ds::None)
         .expect("entry is compilable");
     while let Some((node, instr)) = em.queue.pop_front() {
         let blk = em.nodes[&node];
@@ -1161,9 +1312,9 @@ pub(super) fn build(
 pub(super) struct Built {
     /// The instruction words it was translated from.
     pub covered: Vec<u32>,
-    /// Its entry points (address, effective MSTAT), by entry index; the first is the
-    /// region's own key.
-    pub entries: Vec<(u32, u16)>,
+    /// Its entry points `(address, effective MSTAT, l_mask)`, by entry index; the first
+    /// is the region's own key.
+    pub entries: Vec<(u32, u16, u16)>,
 }
 
 impl Em<'_, '_> {
@@ -1560,8 +1711,13 @@ impl Em<'_, '_> {
     /// `Core::modify` with modify value `m` (I32, signed; `ms` static sign if known).
     fn modify(&mut self, ms: u16, i: usize, m: Value, msign: Option<bool>) {
         let iv = self.get(Self::dag_reg(ms, 0, i));
-        let l = self.get(Self::dag_reg(ms, 2, i));
         let t = self.b.ins().iadd(iv, m);
+        if self.lean && (self.cur_l_mask & (1u16 << (dbank(ms) * 8 + i))) == 0 {
+            let r = self.mask16(t);
+            self.set(Self::dag_reg(ms, 0, i), r);
+            return;
+        }
+        let l = self.get(Self::dag_reg(ms, 2, i));
         // Linear addressing (L = 0) skips the wrap-around.
         let circ = self.b.create_block();
         let join = self.b.create_block();
@@ -1683,6 +1839,10 @@ impl Em<'_, '_> {
     }
 
     fn pm_read(&mut self, a: Addr, acc: &mut Vec<Access>) -> Value {
+        if self.lean && self.skip_px {
+            let (p, o) = self.dm16_ptr(a);
+            return self.b.ins().uload16(I32, fm(), p, o);
+        }
         let block = self.block(a);
         acc.push(Access { pm: true, block });
         let (p, o) = self.mem_ptr(a);
@@ -1803,6 +1963,50 @@ impl Em<'_, '_> {
     }
 
     fn dm_write(&mut self, a: Addr, v: Value, acc: &mut Vec<Access>) -> Option<Value> {
+        if self.lean {
+            match a {
+                Addr::S(s) if s >= 0x8000 => {
+                    self.store16(a, v);
+                    return None;
+                }
+                Addr::S(s) => {
+                    let w = self.b.ins().ishl_imm_s(v, 8);
+                    let core = self.p_core;
+                    let av = self.c32(i64::from(s));
+                    return self.call(
+                        self.sigs.store,
+                        h_store as *const () as usize,
+                        &[core, av, w],
+                    );
+                }
+                Addr::D(addr_v) => {
+                    let lo = self.below_16k_blocks(a).expect("dynamic");
+                    let slow = self.b.create_block();
+                    let fast = self.b.create_block();
+                    let join = self.b.create_block();
+                    let flag = self.b.append_block_param(join, I32);
+                    self.b.set_cold_block(slow);
+                    self.b.ins().brif(lo, slow, &[], fast, &[]);
+                    self.b.switch_to_block(slow);
+                    let w = self.b.ins().ishl_imm_s(v, 8);
+                    let core = self.p_core;
+                    let r = self
+                        .call(
+                            self.sigs.store,
+                            h_store as *const () as usize,
+                            &[core, addr_v, w],
+                        )
+                        .expect("result");
+                    self.b.ins().jump(join, &[r.into()]);
+                    self.b.switch_to_block(fast);
+                    self.store16(a, v);
+                    let z = self.c32(0);
+                    self.b.ins().jump(join, &[z.into()]);
+                    self.b.switch_to_block(join);
+                    return Some(flag);
+                }
+            }
+        }
         let block = self.block(a);
         acc.push(Access { pm: false, block });
         let w = match a {
@@ -2299,12 +2503,26 @@ impl Em<'_, '_> {
 
     // ---- control ----
 
-    /// The node for `addr` in context `(mstat, ds)`: existing, newly queued, or `None`
-    /// if it can't be compiled or the region is full.
-    fn goto(&mut self, addr: u32, mstat: u16, ds: Ds) -> Option<Block> {
+    /// The node for `addr` in context `(mstat, l_mask, l_uncertain, ds)`: existing,
+    /// newly queued, or `None` if it can't be compiled or the region is full.
+    fn goto(
+        &mut self,
+        addr: u32,
+        mstat: u16,
+        l_mask: u16,
+        l_uncertain: u16,
+        ds: Ds,
+    ) -> Option<Block> {
+        let (l_mask, l_uncertain) = if self.lean {
+            (l_mask, l_uncertain)
+        } else {
+            (0, 0)
+        };
         let node = Node {
             addr,
             mstat,
+            l_mask,
+            l_uncertain,
             ds,
             ret: self.cur_ret,
         };
@@ -2315,10 +2533,12 @@ impl Em<'_, '_> {
             return None;
         }
         if ds == Ds::None
+            && l_uncertain == 0
             && !self.nodes.is_empty()
             && (self.elsewhere)(Key {
                 pc: addr,
                 mstat,
+                l_mask,
                 ..self.key
             })
         {
@@ -2332,8 +2552,11 @@ impl Em<'_, '_> {
         self.nodes.insert(node, b);
         self.queue.push_back((node, instr));
         self.covered.push(addr);
-        if ds == Ds::None && self.entry_seen.insert((addr, mstat)) {
-            self.entries.push((addr, mstat));
+        if ds == Ds::None
+            && l_uncertain == 0
+            && self.entry_seen.insert((addr, mstat, l_mask))
+        {
+            self.entries.push((addr, mstat, l_mask));
             self.entry_blocks.push(b);
         }
         if instr.words() == 2 {
@@ -2429,7 +2652,13 @@ impl Em<'_, '_> {
     /// through `h_step` (with the bus), then the region continues if the dispatch
     /// conditions still hold and it went on sequentially.
     fn step_node(&mut self, node: Node, instr: Instr) {
-        let Node { addr, mstat, .. } = node;
+        let Node {
+            addr,
+            mstat,
+            l_mask,
+            l_uncertain,
+            ..
+        } = node;
         let words = instr.words();
         let now0 = self.get(CYCLE);
         let lim = self.b.use_var(self.v_lim);
@@ -2463,7 +2692,12 @@ impl Em<'_, '_> {
         let core = self.p_core;
         let ctx = self.p_ctx;
         let e = self.c32(i64::from(expect));
-        let m = self.c32(i64::from(mstat));
+        let expect_tag = if l_uncertain == 0 {
+            pack_tag(mstat, l_mask)
+        } else {
+            u32::MAX
+        };
+        let m = self.c32(i64::from(expect_tag));
         let call = self
             .b
             .ins()
@@ -2489,8 +2723,13 @@ impl Em<'_, '_> {
             .b
             .ins()
             .load(I32, fl, self.p_core, i32::try_from(PC).expect("offset"));
-        let ms = self.ld16(eff_off(EffReg::Mstat));
-        self.chain(EXIT_STOP, Pc::D(pc), Ms::D(ms), None);
+        let tag = self.b.ins().load(
+            I32,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, tag)).expect("offset"),
+        );
+        self.chain(EXIT_STOP, Pc::D(pc), Tag::D(tag), None);
         self.b.switch_to_block(leave);
         // The core holds the whole state (with an `ASTAT` write pending, the two
         // values of `ASTAT` differ: nothing may be stored over them).
@@ -2503,11 +2742,13 @@ impl Em<'_, '_> {
         self.b.switch_to_block(cont);
         if expect == u32::MAX {
             self.exit(EXIT_STOP, Pc::S(seq), Ds::None);
-        } else if let Some(blk) = self.goto(seq, mstat, Ds::None) {
+        } else if let Some(blk) = self.goto(seq, mstat, l_mask, l_uncertain, Ds::None) {
             self.b.ins().jump(blk, &[]);
-        } else {
+        } else if l_uncertain == 0 {
             // `h_step` made the polling check and every dispatch check.
-            self.chain(EXIT_STOP, Pc::S(seq), Ms::S(mstat), None);
+            self.chain(EXIT_STOP, Pc::S(seq), Tag::S(pack_tag(mstat, l_mask)), None);
+        } else {
+            self.exit(EXIT_STOP, Pc::S(seq), Ds::None);
         }
     }
 
@@ -2524,7 +2765,7 @@ impl Em<'_, '_> {
     /// could be taken (compiled code leaves through a forced exit when one may have
     /// appeared), the same loop, and, outside the polling check's reach, nothing for
     /// `poll_after` to do; what remains is the cycle limit and the lookup, made here.
-    fn chain(&mut self, code: u64, pc: Pc, ms: Ms, after: Option<u32>) {
+    fn chain(&mut self, code: u64, pc: Pc, tag: Tag, after: Option<u32>) {
         if let Pc::S(t) = pc
             && t as usize >= JIT_WORDS
         {
@@ -2601,7 +2842,7 @@ impl Em<'_, '_> {
             Pc::D(v) => v,
         };
         let mut hit = self.b.ins().icmp(IntCC::Equal, spc, tv);
-        if let Ms::D(m) = ms {
+        if let Tag::D(m) = tag {
             let sms = self
                 .b
                 .ins()
@@ -2655,7 +2896,7 @@ impl Em<'_, '_> {
             }
         };
         if let Some(g) = g {
-            self.global_entry(g, ms, go, other);
+            self.global_entry(g, tag, go, other);
         }
         self.b.switch_to_block(go);
         let cb = *self.chain_blk.get_or_insert_with(|| {
@@ -2676,12 +2917,12 @@ impl Em<'_, '_> {
         self.exit(code, pc, Ds::None);
     }
 
-    /// The entry in [`GSlot`] `g` if it is for loop `(expect_le, expect_lb)` and MSTAT
-    /// `ms`: on to `go` with it (region, entry index), else to `other`.
+    /// The entry in [`GSlot`] `g` if it is for loop `(expect_le, expect_lb)` and packed
+    /// `(mstat, l_mask)` tag `tag`: on to `go` with it (region, entry index), else to `other`.
     fn global_entry_for(
         &mut self,
         g: Value,
-        ms: Ms,
+        tag: Tag,
         expect_le: u32,
         expect_lb: u32,
         go: Block,
@@ -2704,9 +2945,9 @@ impl Em<'_, '_> {
             .b
             .ins()
             .load(I32, fx(), g, off(offset_of!(GSlot, loop_begin)));
-        let msv = match ms {
-            Ms::S(m) => self.c32(i64::from(m)),
-            Ms::D(v) => v,
+        let msv = match tag {
+            Tag::S(m) => self.c32(i64::from(m)),
+            Tag::D(v) => v,
         };
         let h1 = self.b.ins().icmp(IntCC::Equal, gms, msv);
         let h2 = self
@@ -2728,14 +2969,22 @@ impl Em<'_, '_> {
         self.b.ins().jump(go, &[gf.into(), gidx.into()]);
     }
 
-    fn global_entry(&mut self, g: Value, ms: Ms, go: Block, other: Block) {
-        self.global_entry_for(g, ms, self.key.loop_end, self.key.loop_begin, go, other);
+    fn global_entry(&mut self, g: Value, tag: Tag, go: Block, other: Block) {
+        self.global_entry_for(g, tag, self.key.loop_end, self.key.loop_begin, go, other);
     }
 
     /// Tail-chains directly via `GSlot[target]` for a new loop context `(le, lb)` if
     /// below `v_lim` and `GSlot[target]` matches; otherwise exits with `EXIT_STOP`.
-    fn chain_loop_ctx(&mut self, target: u32, ms: u16, le: u32, lb: u32) {
-        if target as usize >= JIT_WORDS {
+    fn chain_loop_ctx(
+        &mut self,
+        target: u32,
+        ms: u16,
+        l_mask: u16,
+        l_uncertain: u16,
+        le: u32,
+        lb: u32,
+    ) {
+        if target as usize >= JIT_WORDS || l_uncertain != 0 {
             self.exit(EXIT_STOP, Pc::S(target), Ds::None);
             return;
         }
@@ -2755,7 +3004,7 @@ impl Em<'_, '_> {
         let go = self.b.create_block();
         let fv = self.b.append_block_param(go, self.ptr);
         let iv = self.b.append_block_param(go, I32);
-        self.global_entry_for(g, Ms::S(ms), le, lb, go, leave);
+        self.global_entry_for(g, Tag::S(pack_tag(ms, l_mask)), le, lb, go, leave);
         self.b.switch_to_block(go);
         let off = |o: usize| i32::try_from(o).expect("offset");
         let lev = self.c32(i64::from(le));
@@ -2878,17 +3127,66 @@ impl Em<'_, '_> {
         })
     }
 
+    /// Returns true if in lean mode, `PX` written by the instruction at `addr` (length
+    /// `words`) is guaranteed to be overwritten before any read or possible region exit.
+    fn px_dead_ahead(&mut self, addr: u32, words: u32) -> bool {
+        if !self.lean || self.key.loop_end.wrapping_sub(addr) < words {
+            return false;
+        }
+        let mut p = (addr + words) & 0xFF_FFFF;
+        for _ in 0..8 {
+            if p as usize >= JIT_WORDS || self.core.hooks.has(p) {
+                return false;
+            }
+            let ins = self.core.instr_at(p as usize);
+            let w = ins.words();
+            if self.key.loop_end.wrapping_sub(p) < w
+                || on_bus(&ins)
+                || !compilable(self.core, &self.key, p, &ins, Ds::None, true)
+            {
+                return false;
+            }
+            if matches!(
+                ins,
+                Instr::BranchRel { .. }
+                    | Instr::BranchInd { .. }
+                    | Instr::LongBranch { .. }
+                    | Instr::Return { .. }
+                    | Instr::Do { .. }
+                    | Instr::Idle(_)
+                    | Instr::Stack { .. }
+                    | Instr::IntCtl { .. }
+            ) {
+                return false;
+            }
+            if instr_reads_px(&ins) {
+                return false;
+            }
+            if instr_writes_px(&ins) {
+                return true;
+            }
+            if instr_may_force_exit(&ins) {
+                return false;
+            }
+            p = (p + w) & 0xFF_FFFF;
+        }
+        false
+    }
+
     /// One instruction: limit check, interlock, effects, conflicts, sequencing.
     #[allow(clippy::too_many_lines)]
     fn node(&mut self, node: Node, instr: Instr) {
         let Node {
             addr,
             mstat: ms,
+            l_mask,
+            l_uncertain,
             ds,
             ret,
         } = node;
         self.cur_ret = ret;
         self.cur_addr = addr;
+        self.cur_l_mask = l_mask;
         if !compilable(self.core, &self.key, addr, &instr, ds, self.lean) {
             self.step_node(node, instr);
             return;
@@ -2960,7 +3258,7 @@ impl Em<'_, '_> {
         }
         self.hook_force = None;
         if self.core.hooks.has(addr) {
-            let r = self.hook(addr, ms);
+            let r = self.hook(addr, ms, l_mask, l_uncertain);
             let leave = self.b.ins().band_imm_s(r, i64::from(HOOK_LEAVE));
             self.hook_force = Some(leave);
             let skip = self.b.ins().band_imm_s(r, i64::from(HOOK_SKIP));
@@ -2969,7 +3267,7 @@ impl Em<'_, '_> {
             self.b.ins().brif(skip, skipped, &[], go, &[]);
             self.b.switch_to_block(skipped);
             // Skipped: a NOP of the same length.
-            self.sequence(node, now, words, Fl::Next, None, ms, None);
+            self.sequence(node, now, words, Fl::Next, None, ms, l_mask, l_uncertain, None);
             self.b.switch_to_block(go);
         }
         match instr {
@@ -3030,7 +3328,7 @@ impl Em<'_, '_> {
                 self.b.ins().store(f_le, ev, self.p_core, o(le_off));
                 let c1 = self.b.ins().iadd_imm_s(now, 1);
                 self.set(CYCLE, c1);
-                self.chain_loop_ctx(begin, ms, end, begin);
+                self.chain_loop_ctx(begin, ms, l_mask, l_uncertain, end, begin);
             }
             Instr::Return {
                 rti: true, cond, ..
@@ -3089,7 +3387,7 @@ impl Em<'_, '_> {
                 self.b.ins().brif(c, taken, &[], not, &[]);
                 self.b.switch_to_block(not);
                 let fl = if delayed { Fl::Slots } else { Fl::Next };
-                self.sequence(node, now, words, fl, None, ms, None);
+                self.sequence(node, now, words, fl, None, ms, l_mask, l_uncertain, None);
                 self.b.switch_to_block(taken);
                 let r = self.pc_pop();
                 let t = self.b.ins().ireduce(I32, r);
@@ -3113,6 +3411,8 @@ impl Em<'_, '_> {
                         Fl::Jump(Pc::S(expect), false),
                         None,
                         ms,
+                        l_mask,
+                        l_uncertain,
                         None,
                     );
                     self.cur_ret = saved;
@@ -3125,18 +3425,46 @@ impl Em<'_, '_> {
                     Fl::Jump(Pc::D(t), delayed),
                     None,
                     ms,
+                    l_mask,
+                    l_uncertain,
                     Some(raised),
                 );
             }
             _ => {
                 let mut acc = Vec::new();
+                self.skip_px = self.lean
+                    && ds == Ds::None
+                    && self.hook_force.is_none()
+                    && matches!(
+                        instr,
+                        Instr::DualRead { .. }
+                            | Instr::RegMem {
+                                pm: true,
+                                write: false,
+                                ..
+                            }
+                    )
+                    && self.px_dead_ahead(addr, words);
                 let (ms2, force) = self.exec(ms, instr, now, &mut acc);
+                self.skip_px = false;
+                let (l_mask2, l_uncertain2) =
+                    update_l_state(self.lean, ms, l_mask, l_uncertain, &instr);
                 let extra = self.conflicts(addr, &acc);
                 let extra = match (extra, self.bus_extra.take()) {
                     (Some(a), Some(b)) => Some(self.b.ins().iadd(a, b)),
                     (a, b) => a.or(b),
                 };
-                self.sequence(node, now, words, Fl::Next, extra, ms2, force);
+                self.sequence(
+                    node,
+                    now,
+                    words,
+                    Fl::Next,
+                    extra,
+                    ms2,
+                    l_mask2,
+                    l_uncertain2,
+                    force,
+                );
             }
         }
     }
@@ -3144,7 +3472,7 @@ impl Em<'_, '_> {
     /// The hook at `addr` through `h_hook` (the instruction is counted, its cycle is
     /// `CYCLE`): the [`HOOK_SKIP`]/[`HOOK_LEAVE`] bits (I32). If the interpreter had to
     /// finish the instruction, the region returns from here.
-    fn hook(&mut self, addr: u32, ms: u16) -> Value {
+    fn hook(&mut self, addr: u32, ms: u16, l_mask: u16, l_uncertain: u16) -> Value {
         // The hook and the interpreter see the whole state.
         self.store_deferred();
         let pcv = self.c32(i64::from(addr));
@@ -3157,7 +3485,12 @@ impl Em<'_, '_> {
             .load(self.ptr, fx(), self.p_ctx, o(offset_of!(Ctx, hook)));
         let core = self.p_core;
         let ctx = self.p_ctx;
-        let m = self.c32(i64::from(ms));
+        let expect_tag = if l_uncertain == 0 {
+            pack_tag(ms, l_mask)
+        } else {
+            u32::MAX
+        };
+        let m = self.c32(i64::from(expect_tag));
         let call = self
             .b
             .ins()
@@ -3173,8 +3506,26 @@ impl Em<'_, '_> {
         self.b.set_cold_block(bail);
         self.b.ins().brif(done, bail, &[], ok, &[]);
         self.b.switch_to_block(bail);
-        // The core holds the whole state.
+        // The core holds the whole state. If the hook jumped to a new PC and
+        // `Core::step_gone` passed (`STEP_GONE`), chain directly without returning to Rust.
         let code = self.b.ins().ushr_imm_s(r, i64::from(HOOK_DONE_SHIFT));
+        let is_gone = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, code, i64::from(STEP_GONE));
+        let gone_blk = self.b.create_block();
+        let ret_blk = self.b.create_block();
+        self.b.ins().brif(is_gone, gone_blk, &[], ret_blk, &[]);
+        self.b.switch_to_block(gone_blk);
+        self.reload_deferred();
+        let fl_pc = self.fco(PC);
+        let new_pc = self.b.ins().load(I32, fl_pc, self.p_core, o(PC));
+        let new_tag = self
+            .b
+            .ins()
+            .load(I32, fx(), self.p_ctx, o(offset_of!(Ctx, tag)));
+        self.chain(EXIT_STOP, Pc::D(new_pc), Tag::D(new_tag), None);
+        self.b.switch_to_block(ret_blk);
         let r64 = self.b.ins().uextend(I64, code);
         let shifted = self.b.ins().ishl_imm_s(r64, 32);
         let one = self.b.ins().icmp_imm_s(IntCC::Equal, code, 1);
@@ -3201,8 +3552,9 @@ impl Em<'_, '_> {
         self.b.def_var(self.v_lim, l);
     }
 
-    /// RTI (never delayed, never the last instruction of the innermost loop) through
-    /// `h_rti`; not taken, it costs one more cycle and goes on sequentially.
+    /// RTI (never delayed, never the last instruction of the innermost loop): inlined in
+    /// lean mode when `sts_sp > 0 && irptl == 0 && next < lim`, otherwise through `h_rti`;
+    /// not taken, it costs one more cycle and goes on sequentially.
     fn rti(&mut self, node: Node, now: Value, cond: Cond, words: u32) {
         let addr = node.addr;
         let after = EXIT_AFTER | u64::from(addr);
@@ -3214,7 +3566,15 @@ impl Em<'_, '_> {
         let n = self.b.ins().iadd_imm_s(now, i64::from(words) + 1);
         self.set(CYCLE, n);
         let seq = (addr + words) & 0xFF_FFFF;
-        self.finish(addr, Pc::S(seq), Ds::None, node.mstat, None);
+        self.finish(
+            addr,
+            Pc::S(seq),
+            Ds::None,
+            node.mstat,
+            node.l_mask,
+            node.l_uncertain,
+            None,
+        );
         self.b.switch_to_block(taken);
         let next = self
             .b
@@ -3252,8 +3612,13 @@ impl Em<'_, '_> {
         self.b.switch_to_block(leave);
         self.exit(after, Pc::D(t), Ds::None);
         self.b.switch_to_block(go);
-        let ms = self.ld16(eff_off(EffReg::Mstat));
-        self.chain(after, Pc::D(t), Ms::D(ms), Some(addr));
+        let tag = self.b.ins().load(
+            I32,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, tag)).expect("offset"),
+        );
+        self.chain(after, Pc::D(t), Tag::D(tag), Some(addr));
         self.hook_force = force;
     }
 
@@ -3275,7 +3640,17 @@ impl Em<'_, '_> {
         self.b.ins().brif(c, taken, &[], not, &[]);
         self.b.switch_to_block(not);
         let fl = if delayed { Fl::Slots } else { Fl::Next };
-        self.sequence(node, now, words, fl, None, node.mstat, None);
+        self.sequence(
+            node,
+            now,
+            words,
+            fl,
+            None,
+            node.mstat,
+            node.l_mask,
+            node.l_uncertain,
+            None,
+        );
         self.b.switch_to_block(taken);
         let force = call_ret.map(|ret| {
             let r = self.c32(i64::from(ret));
@@ -3302,6 +3677,8 @@ impl Em<'_, '_> {
             Fl::Jump(target, delayed),
             None,
             node.mstat,
+            node.l_mask,
+            node.l_uncertain,
             force,
         );
         self.cur_ret = saved;
@@ -3602,6 +3979,8 @@ impl Em<'_, '_> {
         flow: Fl,
         extra: Option<Value>,
         ms2: u16,
+        l_mask2: u16,
+        l_uncertain2: u16,
         force: Option<Value>,
     ) {
         let addr = node.addr;
@@ -3633,7 +4012,7 @@ impl Em<'_, '_> {
             Fl::Next => {
                 if self.key.loop_end.wrapping_sub(addr) < words {
                     // The innermost loop's last instruction (never in a delay slot).
-                    self.loop_end(node, now, cost, extra, ms2, force);
+                    self.loop_end(node, now, cost, extra, ms2, l_mask2, l_uncertain2, force);
                     return;
                 }
                 (Pc::S(seq), Ds::None)
@@ -3669,10 +4048,11 @@ impl Em<'_, '_> {
             c = self.b.ins().iadd(c, e);
         }
         self.set(CYCLE, c);
-        self.finish(addr, next, ds2, ms2, force);
+        self.finish(addr, next, ds2, ms2, l_mask2, l_uncertain2, force);
     }
 
     /// The loop-end test (`Core::sequential_next`) through `h_loop_end`.
+    #[allow(clippy::too_many_arguments)]
     fn loop_end(
         &mut self,
         node: Node,
@@ -3680,6 +4060,8 @@ impl Em<'_, '_> {
         cost: i64,
         extra: Option<Value>,
         ms2: u16,
+        l_mask2: u16,
+        l_uncertain2: u16,
         force: Option<Value>,
     ) {
         let r = self.loop_test(now);
@@ -3710,7 +4092,7 @@ impl Em<'_, '_> {
             self.b.set_cold_block(slow_out);
             self.b.ins().brif(empty, fast_out, &[], slow_out, &[]);
             self.b.switch_to_block(fast_out);
-            self.chain_loop_ctx(seq, ms2, u32::MAX, 0);
+            self.chain_loop_ctx(seq, ms2, l_mask2, l_uncertain2, u32::MAX, 0);
             self.b.switch_to_block(slow_out);
         }
         self.exit(EXIT_AFTER | u64::from(node.addr), Pc::S(seq), Ds::None);
@@ -3721,11 +4103,29 @@ impl Em<'_, '_> {
         let bub = self.b.ins().select(short, bub, z);
         let c2 = self.b.ins().iadd(c, bub);
         self.set(CYCLE, c2);
-        self.finish(node.addr, Pc::S(self.key.loop_begin), Ds::None, ms2, force);
+        self.finish(
+            node.addr,
+            Pc::S(self.key.loop_begin),
+            Ds::None,
+            ms2,
+            l_mask2,
+            l_uncertain2,
+            force,
+        );
     }
 
     /// Continue at `next` (a node of this region) or leave.
-    fn finish(&mut self, addr: u32, next: Pc, ds2: Ds, ms2: u16, force: Option<Value>) {
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        addr: u32,
+        next: Pc,
+        ds2: Ds,
+        ms2: u16,
+        l_mask2: u16,
+        l_uncertain2: u16,
+        force: Option<Value>,
+    ) {
         let after = EXIT_AFTER | u64::from(addr);
         let force = match (force, self.hook_force) {
             (Some(a), Some(b)) => Some(self.b.ins().bor(a, b)),
@@ -3741,16 +4141,16 @@ impl Em<'_, '_> {
             self.b.switch_to_block(stay);
         }
         let Pc::S(t) = next else {
-            if ds2 == Ds::None {
-                self.chain(after, next, Ms::S(ms2), Some(addr));
+            if ds2 == Ds::None && l_uncertain2 == 0 {
+                self.chain(after, next, Tag::S(pack_tag(ms2, l_mask2)), Some(addr));
             } else {
                 self.exit(after, next, ds2);
             }
             return;
         };
-        let Some(blk) = self.goto(t, ms2, ds2) else {
-            if ds2 == Ds::None {
-                self.chain(after, next, Ms::S(ms2), Some(addr));
+        let Some(blk) = self.goto(t, ms2, l_mask2, l_uncertain2, ds2) else {
+            if ds2 == Ds::None && l_uncertain2 == 0 {
+                self.chain(after, next, Tag::S(pack_tag(ms2, l_mask2)), Some(addr));
             } else {
                 self.exit(after, next, ds2);
             }

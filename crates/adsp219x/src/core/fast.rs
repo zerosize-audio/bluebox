@@ -605,7 +605,20 @@ impl Core {
         self.acc_n = 0;
         self.stats.instructions += 1;
         tap.cycle = now;
-        let instr = self.hooked(pc, instr);
+        let instr = match self.run_hook(pc) {
+            super::HookAction::Continue => instr,
+            super::HookAction::Skip => Instr::Nop,
+            super::HookAction::Jump {
+                pc: target,
+                cycles,
+            } => {
+                self.pc = target & 0xFF_FFFF;
+                self.cycle = now + cycles.max(1);
+                self.irq_ok_at = self.cycle;
+                self.fast.watch_head = NO_WATCH;
+                return None;
+            }
+        };
         self.fast_finish(tap, now, lim, pc, instr, in_slot, words)
     }
 

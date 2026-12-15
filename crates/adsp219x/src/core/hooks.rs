@@ -31,6 +31,14 @@ pub enum HookAction {
     Continue,
     /// Do not execute it (it still takes its cycles and words).
     Skip,
+    /// Skip the instruction and jump directly to `pc`, advancing the core cycle counter
+    /// by `cycles` (used by verified lean-mode native routine accelerators).
+    Jump {
+        /// Target PC to resume execution at.
+        pc: u32,
+        /// Core cycles consumed by the accelerated routine.
+        cycles: u64,
+    },
 }
 
 /// A PC hook.
@@ -209,12 +217,11 @@ impl Core {
         self.hooks.has(pc)
     }
 
-    /// Runs the hook at `pc`, if any, and returns the instruction to execute in place of
-    /// `instr` (a NOP if the hook skips it; the caller keeps `instr`'s length).
+    /// Runs the hook at `pc`, if any, and returns its [`HookAction`].
     #[inline]
-    pub(super) fn hooked(&mut self, pc: u32, instr: Instr) -> Instr {
+    pub(super) fn run_hook(&mut self, pc: u32) -> HookAction {
         if self.hooks.bits.is_none() || !self.hooks.has(pc) {
-            return instr;
+            return HookAction::Continue;
         }
         if let Some(slot_idx) = self
             .hooks
@@ -243,19 +250,23 @@ impl Core {
                 {
                     *slot = Some(h);
                 }
-                return match action {
-                    HookAction::Continue => instr,
-                    HookAction::Skip => Instr::Nop,
-                };
+                return action;
             }
         }
         let Some(h) = self.hooks.map.get(&pc).cloned() else {
-            return instr;
+            return HookAction::Continue;
         };
         let mut f = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match f(self) {
+        f(self)
+    }
+
+    /// Runs the hook at `pc`, if any, and returns the instruction to execute in place of
+    /// `instr` (a NOP if the hook skips it; the caller keeps `instr`'s length).
+    #[inline]
+    pub(super) fn hooked(&mut self, pc: u32, instr: Instr) -> Instr {
+        match self.run_hook(pc) {
             HookAction::Continue => instr,
-            HookAction::Skip => Instr::Nop,
+            HookAction::Skip | HookAction::Jump { .. } => Instr::Nop,
         }
     }
 }
