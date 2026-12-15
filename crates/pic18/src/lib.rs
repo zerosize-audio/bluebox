@@ -118,6 +118,8 @@ mod chip;
 mod config;
 mod exec;
 mod hex;
+#[cfg(feature = "jit")]
+mod jit;
 mod loops;
 mod mssp;
 mod nvm;

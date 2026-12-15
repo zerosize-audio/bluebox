@@ -102,78 +102,87 @@ fn file_op(op: u16, op6: u16, d: bool) -> Option<u16> {
     (op >> 10 == op6 && (op & 0x200 != 0) == d && op & 0x100 == 0).then(|| access(op as u8))
 }
 
-impl<B: Board> Pic18<B> {
-    fn decode_loop(&self, head: u32) -> Loop {
-        let w = |i: u32| self.fetch(head + 2 * i);
-        // Poll: BTFSx f,b; BRA -2.
-        if let Some((f, mask, skip)) = bit_test(w(0))
-            && poll_reg(f)
-        {
-            // The loop continues when the test does not skip (Poll) or skips (others).
-            if bra(w(1), -2) {
-                return Loop::Poll {
-                    f,
-                    mask,
-                    level: !skip,
-                };
-            }
-            if !is_two_word(w(1))
-                && let Some(c) = file_op(w(2), 0x0B, true)
-                && counter_reg(c)
-                && c != f
-                && bra(w(3), -4)
-            {
-                return Loop::PollCount {
-                    f,
-                    mask,
-                    level: skip,
-                    c,
-                };
-            }
-        }
-        // Count up: MOVF a,W; SUBWF c,W; BTFSC STATUS,C; exit; INCF c,F; BRA -6.
-        if let Some(a) = file_op(w(0), 0x14, false)
-            && let Some(c) = file_op(w(1), 0x17, false)
-            && w(2) == 0xB0D8
-            && !is_two_word(w(3))
-            && file_op(w(4), 0x0A, true) == Some(c)
-            && bra(w(5), -6)
-            && counter_reg(a)
-            && counter_reg(c)
-            && a != c
-        {
-            return Loop::CountUp { a, c };
-        }
-        // 16-bit count up.
-        if let Some(lo) = file_op(w(0), 0x12, true)
-            && let Some(hi) = file_op(w(1), 0x0A, true)
-            && file_op(w(2), 0x14, false) == Some(hi)
-            && w(3) == 0x0A80
-            && w(4) >> 8 == 0x0F
-            && w(4) & 0xFF != 0
-            && w(5) >> 8 == 0x0E
-            && w(6) == 0xB4D8
-            && file_op(w(7), 0x17, false) == Some(lo)
-            && w(8) == 0xA0D8
-            && bra(w(9), -10)
-            && counter_reg(lo)
-            && counter_reg(hi)
-            && lo != hi
-        {
-            return Loop::CountUp16 {
-                lo,
-                hi,
-                k1: w(4) as u8,
-                k2: w(5) as u8,
+pub(crate) fn decode_loop_words(words: &[u16], head: u32) -> Loop {
+    let w = |i: u32| -> u16 {
+        let idx = ((head.wrapping_add(2 * i)) >> 1) as usize;
+        if idx < words.len() { words[idx] } else { 0 }
+    };
+    // Poll: BTFSx f,b; BRA -2.
+    if let Some((f, mask, skip)) = bit_test(w(0))
+        && poll_reg(f)
+    {
+        // The loop continues when the test does not skip (Poll) or skips (others).
+        if bra(w(1), -2) {
+            return Loop::Poll {
+                f,
+                mask,
+                level: !skip,
             };
         }
-        Loop::None
+        if !is_two_word(w(1))
+            && let Some(c) = file_op(w(2), 0x0B, true)
+            && counter_reg(c)
+            && c != f
+            && bra(w(3), -4)
+        {
+            return Loop::PollCount {
+                f,
+                mask,
+                level: skip,
+                c,
+            };
+        }
+    }
+    // Count up: MOVF a,W; SUBWF c,W; BTFSC STATUS,C; exit; INCF c,F; BRA -6.
+    if let Some(a) = file_op(w(0), 0x14, false)
+        && let Some(c) = file_op(w(1), 0x17, false)
+        && w(2) == 0xB0D8
+        && !is_two_word(w(3))
+        && file_op(w(4), 0x0A, true) == Some(c)
+        && bra(w(5), -6)
+        && counter_reg(a)
+        && counter_reg(c)
+        && a != c
+    {
+        return Loop::CountUp { a, c };
+    }
+    // 16-bit count up.
+    if let Some(lo) = file_op(w(0), 0x12, true)
+        && let Some(hi) = file_op(w(1), 0x0A, true)
+        && file_op(w(2), 0x14, false) == Some(hi)
+        && w(3) == 0x0A80
+        && w(4) >> 8 == 0x0F
+        && w(4) & 0xFF != 0
+        && w(5) >> 8 == 0x0E
+        && w(6) == 0xB4D8
+        && file_op(w(7), 0x17, false) == Some(lo)
+        && w(8) == 0xA0D8
+        && bra(w(9), -10)
+        && counter_reg(lo)
+        && counter_reg(hi)
+        && lo != hi
+    {
+        return Loop::CountUp16 {
+            lo,
+            hi,
+            k1: w(4) as u8,
+            k2: w(5) as u8,
+        };
+    }
+    Loop::None
+}
+
+impl<B: Board> Pic18<B> {
+    fn decode_loop(&self, head: u32) -> Loop {
+        decode_loop_words(&self.flash_words, head)
     }
 
     /// Forgets the decoded loops and refreshes the word cache (the flash changed).
     pub(crate) fn forget_loops(&mut self) {
         self.sync_flash_words();
         self.loops.fill(Loop::Unknown);
+        #[cfg(feature = "jit")]
+        self.invalidate_jit();
     }
 
     /// Writes a counter register as an instruction would (FSR halves, statistics).
