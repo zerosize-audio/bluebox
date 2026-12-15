@@ -210,3 +210,88 @@ fn osc_to_osc_freq_redirects_to_tzfm_when_enabled() {
         rec_off.depth
     );
 }
+
+#[test]
+fn mod_slot_amount_destinations_modulate_slot_depth_and_static_fm() {
+    let run_case = |env3_dest: u8| -> Option<(Vec<[f64; 2]>, i32, i16)> {
+        let mut params = BoardParams::default();
+        params.extensions.tzfm = true;
+        let mut b = Machine::from_private(params).expect("firmware parses")?;
+        b.connect_voices(VoiceLinkParams::default());
+        b.run_until(Time::from_ms(1500.0));
+        // Mod 1: OSC 1 (25) -> OSC 3 FREQ (3) with BASE AMOUNT = 0 (raw 99).
+        // Mod 3: OFF (0) -> FM 2->1 (73) with BASE AMOUNT = 0 (raw 99).
+        // Env 3: instant full sustain (+99 = 198) -> `env3_dest` (0 = OFF, 79 = MOD ALL AMT).
+        let edits: &[(u8, u8)] = &[
+            (0, 24),
+            (2, 0),
+            (3, 100),
+            (4, 31),
+            (6, 1),
+            (7, 100),
+            (8, 60),
+            (10, 0),
+            (11, 100),
+            (15, 0),
+            (16, 140),
+            (25, 100),
+            (26, 0),
+            (28, 100),
+            (31, 100),
+            (48, 198),       // Env 3 amount +99
+            (49, env3_dest), // Env 3 dest
+            (50, 0),         // Env 3 attack 0
+            (52, 100),       // Env 3 sustain 100
+            (54, 2),
+            (55, 37),
+            (85, 25), // Mod 1 src = OSC 1
+            (86, 99), // Mod 1 base amount = 0
+            (87, 3),  // Mod 1 dest = OSC 3 FREQ
+            (93, 0),  // Mod 3 src = OFF (static FM slot)
+            (94, 99), // Mod 3 base amount = 0
+            (95, 73), // Mod 3 dest = FM 2->1
+        ];
+        let mut end = b.now();
+        for &(n, v) in edits {
+            end = b.midi_send(&param_msg(n, v));
+        }
+        b.run_until(end + Time::from_ms(80.0));
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(80.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(80.0));
+        let audio: Vec<[f64; 2]> = b.take_audio().into_iter().map(|f| f.main).collect();
+        let tap = b.codec().tz_tap.as_ref().expect("tz tap");
+        Some((audio, tap.mod_amt(0), tap.record().depth[4]))
+    };
+
+    let Some((base_audio, base_amt, base_fm)) = run_case(0) else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    let (mod_audio, mod_amt, mod_fm) = run_case(79).expect("firmware present");
+
+    assert_eq!(base_amt, 0);
+    assert_eq!(base_fm, 0);
+    assert!(
+        mod_amt > 10_000,
+        "Env 3 -> MOD ALL AMT (79) should drive mod_amt(0), got {mod_amt}"
+    );
+    assert!(
+        mod_fm > 10_000,
+        "Env 3 -> MOD ALL AMT (79) should drive static FM slot Mod 3 depth, got {mod_fm}"
+    );
+    let n = base_audio.len().min(mod_audio.len());
+    #[allow(clippy::cast_precision_loss)]
+    let diff = (base_audio[..n]
+        .iter()
+        .zip(&mod_audio[..n])
+        .map(|(a, b)| (a[0] - b[0]).powi(2))
+        .sum::<f64>()
+        / n as f64)
+        .sqrt();
+    assert!(
+        diff > 0.05,
+        "MOD ALL AMT modulation of Mod 1 (base amount 0) should audibly modulate Osc 3 (diff {diff})"
+    );
+}
