@@ -663,8 +663,9 @@ impl Core {
         self.dm16[a] = val;
     }
 
-    /// Fast write of a 16-bit word to any internal address (`0x0000..=0xFFFF`) when
-    /// `addr >= 0x8000`, or low 16 bits of PM when `< 0x8000` (without invalidating code).
+    /// Fast write of a 16-bit DM word to any internal address (`0x0000..=0xFFFF`).
+    /// For 24-bit PM blocks (`< 0x8000`) stores `val << 8` (matching `Core::dm_write`)
+    /// and defers predecode while still invalidating any compiled code on that page.
     #[inline]
     pub fn write_dm16_any(&mut self, addr: u16, val: u16) {
         let a = usize::from(addr);
@@ -672,7 +673,13 @@ impl Core {
             self.mem[a] = u32::from(val);
             self.dm16[a] = val;
         } else {
-            self.write_mem(addr, u32::from(val));
+            self.mem[a] = u32::from(val) << 8;
+            self.dm16[a] = val;
+            self.stale[a] = true;
+            if let Some(prev) = a.checked_sub(1) {
+                self.stale[prev] = true;
+            }
+            self.jit_invalidate(a);
         }
     }
 

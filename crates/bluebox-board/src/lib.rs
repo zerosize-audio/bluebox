@@ -102,6 +102,7 @@ pub mod analog_mod;
 pub mod codec_side;
 pub mod cv;
 pub mod dac8531;
+mod dsp_kernels;
 pub mod dsp_side;
 pub mod flash;
 mod machine;

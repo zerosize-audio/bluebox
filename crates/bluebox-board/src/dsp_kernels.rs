@@ -1,0 +1,776 @@
+//! Clean-room FNV-1a verified native fast-paths for hot lean-mode DSP audio kernels.
+//!
+//! Only installed when [`Core::jit_lean`] is enabled (`Precision::Fast`). `Precision::Reference`
+//! never installs these hooks. Each kernel verifies the exact 64-bit FNV-1a integrity hash of
+//! the DSP instruction words it accelerates before running; if any word differs (e.g. a
+//! different firmware revision), the hook transparently falls back to `HookAction::Continue`.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use adsp219x::core::{Core, HookAction};
+use adsp219x::units::{Acc40, Mstat};
+
+const HPF_0886_PC: u32 = 0x0886;
+const HPF_0886_LEN: usize = 121;
+const HPF_0886_HASH: u64 = 0x04e9_1193_0f0e_65b7;
+
+const BIQUAD_093F_PC: u32 = 0x093F;
+const BIQUAD_093F_LEN: usize = 37;
+const BIQUAD_093F_HASH: u64 = 0xc066_3730_5d04_9583;
+
+const DELAY_056C_PC: u32 = 0x056C;
+const DELAY_056C_LEN: usize = 108;
+const DELAY_056C_HASH: u64 = 0xe79b_69f4_b0e1_115e;
+
+const DELAY_TAP_05D8_PC: u32 = 0x05D8;
+const DELAY_TAP_05D8_LEN: usize = 124;
+const DELAY_TAP_05D8_HASH: u64 = 0xcb4a_4e75_110b_68ec;
+
+const OSC3_WT_1061_PC: u32 = 0x1061;
+const OSC3_WT_1061_LEN: usize = 60;
+const OSC3_WT_1061_HASH: u64 = 0x4a7a_349a_93d0_b7a9;
+
+const OSC4_WT_10DB_PC: u32 = 0x10DB;
+const OSC4_WT_10DB_LEN: usize = 61;
+const OSC4_WT_10DB_HASH: u64 = 0xc3da_9c17_6a84_113d;
+
+#[inline]
+fn fnv1a_u32(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in words {
+        for b in w.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[inline]
+fn check_cached(state: &AtomicU8, core: &Core, checks: &[(usize, usize, u64)]) -> bool {
+    match state.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let mem = core.mem();
+    let ok = checks
+        .iter()
+        .all(|&(pc, len, hash)| mem.get(pc..pc + len).is_some_and(|s| fnv1a_u32(s) == hash));
+    state.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    ok
+}
+
+// ---- exact ADSP-2191 fractional fixed-point arithmetic helpers (M_MODE = 0) ----
+
+#[inline]
+const fn wrap40(v: i64) -> i64 {
+    (v << 24) >> 24
+}
+
+#[inline]
+const fn sat_mr(v: i64) -> i64 {
+    let lo = v as i32 as i64;
+    if lo != v {
+        if v < 0 { -0x8000_0000 } else { 0x7FFF_FFFF }
+    } else {
+        v
+    }
+}
+
+#[inline]
+const fn mr0(acc: i64) -> u16 {
+    (acc & 0xFFFF) as u16
+}
+
+#[inline]
+const fn mr1(acc: i64) -> u16 {
+    ((acc >> 16) & 0xFFFF) as u16
+}
+
+#[inline]
+const fn mr2(acc: i64) -> u16 {
+    ((acc >> 32) & 0xFFFF) as u16
+}
+
+#[inline]
+fn mul_ss(x: u16, y: u16) -> i64 {
+    wrap40((i64::from(x as i16) * i64::from(y as i16)) << 1)
+}
+
+#[inline]
+fn mul_us(x: u16, y: u16) -> i64 {
+    wrap40((i64::from(x) * i64::from(y as i16)) << 1)
+}
+
+#[inline]
+fn mul_su(x: u16, y: u16) -> i64 {
+    wrap40((i64::from(x as i16) * i64::from(y)) << 1)
+}
+
+#[inline]
+fn mul_uu(x: u16, y: u16) -> i64 {
+    wrap40((i64::from(x) * i64::from(y)) << 1)
+}
+
+/// 16-bit saturating signed add (`ENA AR_SAT`: `AR = x + y`).
+#[inline]
+fn add_sat16(x: u16, y: u16) -> u16 {
+    let s = i32::from(x as i16) + i32::from(y as i16);
+    if s > 0x7FFF {
+        0x7FFF
+    } else if s < -0x8000 {
+        0x8000
+    } else {
+        (s as i16) as u16
+    }
+}
+
+/// 16-bit saturating signed add with carry (`AR = x + y + c`).
+#[inline]
+fn addc_sat16(x: u16, y: u16, c: u32) -> u16 {
+    let sum = u32::from(x) + u32::from(y) + c;
+    let s7 = (u32::from(x) & 0x7FFF) + (u32::from(y) & 0x7FFF) + c;
+    let into15 = (s7 >> 15) & 1;
+    let ac = (sum >> 16) & 1;
+    let av = into15 ^ ac;
+    if av != 0 {
+        if ac != 0 { 0x8000 } else { 0x7FFF }
+    } else {
+        sum as u16
+    }
+}
+
+#[inline]
+const fn clamp_nonneg(v: u16) -> u16 {
+    if (v as i16) < 0 { 0 } else { v }
+}
+
+/// Circular DAG post-modify (`I += M` modulo `[B, B + L)` when `L != 0`).
+#[inline]
+fn dag_mod(i: &mut u16, m: u16, l: u16, b: u16) -> u16 {
+    let cur = *i;
+    let ms = m as i16 as i32;
+    let mut next = i32::from(cur) + ms;
+    if l != 0 {
+        let bi = i32::from(b);
+        let li = i32::from(l);
+        if ms >= 0 {
+            if next >= bi + li {
+                next -= li;
+            }
+        } else if next < bi {
+            next += li;
+        }
+    }
+    *i = (next & 0xFFFF) as u16;
+    cur
+}
+
+#[inline]
+fn shift40(val: i64, pos: i32) -> i64 {
+    if pos >= 40 {
+        0
+    } else if pos >= 0 {
+        wrap40(val << pos)
+    } else {
+        let r = (-pos).min(63);
+        wrap40(val >> r)
+    }
+}
+
+#[inline]
+const fn or40(a: i64, b: i64) -> i64 {
+    const MASK: i64 = (1i64 << 40) - 1;
+    wrap40((a & MASK) | (b & MASK))
+}
+
+/// Executes the verified double-precision biquad cascade kernel (`0x093F..=0x0962`).
+#[inline]
+fn run_biquad_093f(c: &mut Core, cntr: usize) {
+    let (mut i0, l0, b0, m1, m2, mut m3) = {
+        let d = c.dag();
+        (d.i[0], d.l[0], d.b[0], d.m[1], d.m[2], d.m[3])
+    };
+    let (mut i4, l4, b4, mut i7, l7, b7, m5, m7) = {
+        let d = c.dag();
+        (
+            d.i[4], d.l[4], d.b[4], d.i[7], d.l[7], d.b[7], d.m[5], d.m[7],
+        )
+    };
+    let (ax0, ax1) = {
+        let r = c.regs();
+        (r.ax0, r.ax1)
+    };
+
+    let mut my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+    let mut si = c.read_dm16_any(dag_mod(&mut i7, m5, l7, b7));
+    let mut se = si;
+    let mut sr0 = ax1;
+    let mut mx1 = ax0;
+    let mut mx0 = c.regs().mx0;
+    let mut mr = c.regs().mr.value();
+    let mut sr = c.regs().sr.value();
+    let mut ay0 = c.regs().ay0;
+
+    for _ in 0..cntr {
+        // 0x0945..0x0949: low-word US products
+        mr = mul_us(sr0, my0);
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_us(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_us(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_us(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m3, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m7, l4, b4));
+
+        mr = wrap40(mr + mul_us(mx0, my0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        // 0x094A..0x094B: MR0 = MR1; MR1 = MR2
+        mr >>= 16;
+
+        // 0x094C..0x0950: high-word SS products
+        mr = wrap40(mr + mul_ss(mx1, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_ss(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_ss(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m2, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_ss(mx0, my0));
+        mx0 = c.read_dm16_any(dag_mod(&mut i0, m3, l0, b0));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        mr = wrap40(mr + mul_ss(mx0, my0));
+
+        // 0x0951..0x0958: shift 40-bit MR left/right by SE (signed 8-bit)
+        let sh = i32::from(se as i8);
+        let m2v = mr2(mr);
+        let m1v = mr1(mr);
+        let m0v = mr0(mr);
+
+        sr = shift40(i64::from(m2v as i16), sh + 16);
+        sr = or40(sr, shift40(i64::from(m1v), sh));
+        my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
+
+        si = mr1(sr);
+        sr = shift40(i64::from(m1v as i16), sh + 16);
+        sr = or40(sr, shift40(i64::from(m0v), sh));
+        ay0 = c.read_dm16_any(dag_mod(&mut i7, m5, l7, b7));
+        se = ay0;
+
+        let new_m0 = mr0(sr);
+        let new_m1 = mr1(sr);
+        mr = wrap40(
+            (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
+        );
+        // 0x0959..0x095E: AR is 0, so MR + 0 * MY0 = MR; SAT MR; store MR0, MR1
+        mr = sat_mr(mr);
+        mx1 = mr1(mr);
+        sr0 = mr0(mr);
+        let a0 = dag_mod(&mut i0, m1, l0, b0);
+        c.write_dm16_any(a0, sr0);
+        let a1 = dag_mod(&mut i0, m1, l0, b0);
+        c.write_dm16_any(a1, mx1);
+    }
+
+    // 0x095F..0x0962
+    let _ = dag_mod(&mut i0, m2, l0, b0);
+    let a_ax1 = dag_mod(&mut i0, m1, l0, b0);
+    c.write_dm16_any(a_ax1, ax1);
+    m3 = 0xFFFF;
+    let a_ax0 = dag_mod(&mut i0, m3, l0, b0);
+    c.write_dm16_any(a_ax0, ax0);
+
+    {
+        let d = c.dag_mut();
+        d.i[0] = i0;
+        d.i[4] = i4;
+        d.i[7] = i7;
+        d.m[3] = m3;
+    }
+    let r = c.regs_mut();
+    r.ar = 0;
+    r.ay0 = ay0;
+    r.mx0 = mx0;
+    r.mx1 = mx1;
+    r.my0 = my0;
+    r.si = si;
+    r.se = se;
+    r.mr = Acc40::new(mr);
+    // SR0 was overwritten by `SR0 = MR0` at 0x095C.
+    let sr_fin = (sr & !0xFFFF) | i64::from(sr0);
+    r.sr = Acc40::new(sr_fin);
+}
+
+/// Executes the verified stereo high-pass filter (`0x0886..=0x08FE`).
+fn run_hpf_0886(c: &mut Core) -> u64 {
+    let ar0 = c.regs().ar;
+    if ar0 == 0 {
+        return 7;
+    }
+    let my1 = ar0;
+    let mod_base = c.read_dm16_fast(0xF813);
+    let mod_val = c.read_dm16_any(0x0017u16.wrapping_add(mod_base));
+    // SR = ASHIFT AY0 BY -9 (HI): pos = -9 + 16 = +7
+    let sr_mod = shift40(i64::from(mod_val as i16), 7);
+    let mut sr0 = mr0(sr_mod);
+    let sr1 = mr1(sr_mod);
+    // AR = MY1 + SR1 + C (C=0 after AR = SR0 + 0)
+    let mut idx = my1.wrapping_add(sr1);
+    if (idx as i16) < 0 {
+        idx = 0;
+        sr0 = 0;
+    } else if (idx as i16) > 0x54 {
+        idx = 0x54;
+        sr0 = 0;
+    }
+    let mx1 = sr0;
+    let prod = (u32::from(idx) * 10) << 1; // MX0=10 * AR (UU, M_MODE=0)
+    let off = (prod & 0xFFFF) >> 1; // LSHIFT SR0 BY -1 (LO)
+    let mut i7 = 0x2369u16.wrapping_add(off as u16);
+    let frac = mx1 >> 1; // SR0 = LSHIFT MX1 BY -1 (LO)
+
+    // Linearly interpolate 6 biquad coefficients into DM(0xF763..=0xF76C)
+    let interp = |c: &Core, i7: &mut u16, step_back: i16| -> u16 {
+        let ax1 = c.read_dm16_any(*i7);
+        *i7 = i7.wrapping_add(10);
+        let ay1 = c.read_dm16_any(*i7);
+        *i7 = i7.wrapping_add(step_back as u16);
+        let diff = ay1.wrapping_sub(ax1);
+        let p = mul_su(diff, frac);
+        mr1(p).wrapping_add(ax1)
+    };
+    let c0 = interp(c, &mut i7, -9);
+    c.write_dm16_fast(0xF763, c0);
+    c.write_dm16_fast(0xF765, c0);
+    let c1 = interp(c, &mut i7, -8);
+    c.write_dm16_fast(0xF764, c1);
+    let c2 = interp(c, &mut i7, -9);
+    c.write_dm16_fast(0xF766, c2);
+    let c3 = interp(c, &mut i7, -6);
+    c.write_dm16_fast(0xF767, c3);
+    let c4 = interp(c, &mut i7, -9);
+    c.write_dm16_fast(0xF76B, c4);
+    let ax1 = c.read_dm16_any(i7);
+    let ay1 = c.read_dm16_any(i7.wrapping_add(10));
+    let c5 = mr1(mul_su(ay1.wrapping_sub(ax1), frac)).wrapping_add(ax1);
+    c.write_dm16_fast(0xF76C, c5);
+
+    let mut i3 = c.dag().i[3];
+    // Channel 0 (Left): state at 0xF74A.. (L0 = 0xC), pointer DM(0xF749)
+    {
+        let x0 = c.read_dm16_any(i3);
+        let p = mul_ss(x0, 0x0800);
+        {
+            let r = c.regs_mut();
+            r.ax0 = mr1(p);
+            r.ax1 = mr0(p);
+        }
+        let p0 = c.read_dm16_fast(0xF749);
+        {
+            let d = c.dag_mut();
+            d.i[0] = p0;
+            d.l[0] = 0xC;
+            d.b[0] = 0xF74A;
+            d.i[4] = 0xF763;
+            d.i[7] = 0x2367;
+            d.m[0] = 5;
+            d.m[2] = 2;
+            d.m[3] = 0xFFFB;
+            d.m[4] = 0xFFFF;
+            d.m[6] = 2;
+            d.m[7] = 0xFFFC;
+        }
+        run_biquad_093f(c, 2);
+        let mr_v = c.regs().mr.value();
+        let m1v = mr1(mr_v);
+        let s1 = shift40(i64::from(m1v as i16), 4);
+        let s2 = or40(s1, shift40(i64::from(m1v), -12));
+        let mr_sat = sat_mr(wrap40(
+            (i64::from(mr1(s2) as i16) << 32)
+                | (i64::from(mr0(s2)) << 16)
+                | i64::from(mr0(mr_v)),
+        ));
+        c.write_dm16_fast(0xF749, c.dag().i[0]);
+        c.write_dm16_any(i3, mr1(mr_sat));
+        i3 = i3.wrapping_add(1);
+        c.write_dm16_any(i3, 0);
+        i3 = i3.wrapping_add(3);
+    }
+
+    // Channel 1 (Right): state at 0xF757.. (L0 = 0xC), pointer DM(0xF756)
+    {
+        let x1 = c.read_dm16_any(i3);
+        let p = mul_ss(x1, 0x0800);
+        {
+            let r = c.regs_mut();
+            r.ax0 = mr1(p);
+            r.ax1 = mr0(p);
+        }
+        let p1 = c.read_dm16_fast(0xF756);
+        {
+            let d = c.dag_mut();
+            d.i[0] = p1;
+            d.l[0] = 0xC;
+            d.b[0] = 0xF757;
+            d.i[4] = 0xF763;
+            d.i[7] = 0x2367;
+            d.m[3] = 0xFFFB;
+        }
+        run_biquad_093f(c, 2);
+        let mr_v = c.regs().mr.value();
+        let m1v = mr1(mr_v);
+        let s1 = shift40(i64::from(m1v as i16), 4);
+        let s2 = or40(s1, shift40(i64::from(m1v), -12));
+        let mr_sat = sat_mr(wrap40(
+            (i64::from(mr1(s2) as i16) << 32)
+                | (i64::from(mr0(s2)) << 16)
+                | i64::from(mr0(mr_v)),
+        ));
+        c.write_dm16_fast(0xF756, c.dag().i[0]);
+        c.write_dm16_any(i3, mr1(mr_sat));
+        i3 = i3.wrapping_add(1);
+        c.write_dm16_any(i3, 0);
+        c.regs_mut().mr = Acc40::new(mr_sat);
+    }
+
+    {
+        let d = c.dag_mut();
+        d.i[3] = i3;
+        d.m[6] = 0;
+        d.l[0] = 0;
+    }
+    c.set_cntr(0);
+    240
+}
+
+/// Executes one delay tap lookup & linear interpolation (`0x05D8..=0x0653`).
+#[inline]
+fn run_delay_tap_05d8(c: &Core, time_param: u16, mod_idx: u16, mod_base: u16) -> u16 {
+    let (sr1_fin, sr0_fin) = if (time_param as i16) < 0x97 {
+        // Tempo-unsynced delay time (0..=150)
+        let my1 = time_param;
+        let ay0 = c.read_dm16_any(mod_idx.wrapping_add(mod_base));
+        // SR = ASHIFT AY0 BY -9 (HI) -> pos = +7
+        let sr_m = shift40(i64::from(ay0 as i16), 7);
+        let neg_sr0 = 0u16.wrapping_sub(mr0(sr_m));
+        let borrow = u16::from(mr0(sr_m) != 0);
+        let mut idx = my1.wrapping_sub(mr1(sr_m)).wrapping_sub(borrow);
+        let mut frac = neg_sr0;
+        if (idx as i16) < 0 {
+            idx = 0;
+            frac = 0;
+        } else if (idx as i16) > 0x96 {
+            idx = 0x96;
+            frac = 0;
+        }
+        let tab = 0x201Fu16.wrapping_add(idx);
+        let ax0 = c.read_dm16_any(tab);
+        let ay0_t = c.read_dm16_any(tab.wrapping_add(1));
+        let diff = ay0_t.wrapping_sub(ax0);
+        let p = mul_uu(diff, frac >> 1);
+        (mr1(p).wrapping_add(ax0), mr0(p))
+    } else {
+        // Tempo-synced delay time (>= 151)
+        let ax1 = time_param.wrapping_sub(0x97);
+        let bpm = c.read_dm16_fast(0xF6F1);
+        let pm_addr = bpm.wrapping_sub(0x1E).wrapping_add(0x20B7);
+        let pm24 = c.read_pm24_fast(pm_addr);
+        let si = ((pm24 >> 8) & 0xFFFF) as u16;
+        let px = (pm24 & 0xFF) as u16;
+        // SR = (SI << 8) | PX (40-bit unsigned in SR1:SR0)
+        let sr_bpm = or40(shift40(i64::from(px), 0), shift40(i64::from(si), 8));
+        let sr0_b = mr0(sr_bpm);
+        let sr1_b = mr1(sr_bpm);
+        let clk_div = c.read_dm16_fast(0xF6F2);
+        let div_off = c.read_dm16_any(0x2224u16.wrapping_add(clk_div));
+        let mult = c.read_dm16_any(0x2194u16.wrapping_add(div_off.wrapping_add(ax1)));
+        let mut mr = mul_uu(mult, sr0_b);
+        mr >>= 16;
+        mr = wrap40(mr + mul_us(mult, sr1_b));
+        let mut sr0 = mr0(mr);
+        let mut sr1 = mr1(mr);
+        while sr1 != 0 {
+            sr0 = (sr0 >> 1) | ((sr1 & 1) << 15);
+            sr1 >>= 1;
+        }
+        sr1 = sr0;
+        sr0 = 0;
+        while sr1 >= 0xBB80 {
+            sr0 = (sr0 >> 1) | ((sr1 & 1) << 15);
+            sr1 >>= 1;
+        }
+        // Shift SR1:SR0 right by 8
+        let s_hi = (sr1 >> 8) & 0xFF;
+        let s_lo = ((sr1 & 0xFF) << 8) | (sr0 >> 8);
+        // Apply delay-time modulation (`0x0629..0x063E`)
+        let ay0 = c.read_dm16_any(mod_idx.wrapping_add(mod_base));
+        let m_sh = shift40(i64::from(ay0 as i16), 3);
+        let m_lo = mr0(m_sh);
+        let m_hi = mr1(m_sh);
+        let (lo_diff, borrow) = s_lo.overflowing_sub(m_lo);
+        let (hi_diff, b1) = s_hi.overflowing_sub(m_hi);
+        let (hi_diff, b2) = hi_diff.overflowing_sub(u16::from(borrow));
+        let no_borrow = !(b1 || b2);
+        let (mut ar_h, mut sr0_l) = if !no_borrow {
+            (0u16, 0u16)
+        } else if (hi_diff as i16) > 0xBB {
+            (0xBB, 0)
+        } else {
+            (hi_diff, lo_diff)
+        };
+        let s_out = or40(shift40(i64::from(sr0_l), 8), shift40(i64::from(ar_h), 24));
+        ar_h = mr1(s_out);
+        sr0_l = mr0(s_out);
+        (ar_h, sr0_l)
+    };
+
+    // Read circular delay buffer `[0x2E00, 0xEA00)` (length 0xBC00)
+    let wr_ptr = c.read_dm16_fast(0xF782);
+    let mut rd_ptr = if sr1_fin == 0 {
+        wr_ptr
+    } else {
+        let rel = wr_ptr.wrapping_sub(0x2E00);
+        let (mut d, borrow) = rel.overflowing_sub(sr1_fin);
+        if borrow {
+            d = d.wrapping_add(0xBC00);
+        }
+        d.wrapping_add(0x2E00)
+    };
+    let a0 = dag_mod(&mut rd_ptr, 0xFFFF, 0xBC00, 0x2E00);
+    let ax1 = c.read_dm16_any(a0);
+    let ay1 = c.read_dm16_any(rd_ptr);
+    let diff = ax1.wrapping_sub(ay1);
+    let p = mul_su(diff, sr0_fin >> 1);
+    ax1.wrapping_sub(mr1(p))
+}
+
+/// Executes the verified 3-tap stereo delay engine (`0x056C..=0x05D7`).
+fn run_delay_056c(c: &mut Core) -> u64 {
+    let mod_base = c.read_dm16_fast(0xF813);
+
+    // Feedback amount
+    let fb_p = c.read_dm16_fast(0xF647);
+    let fb_base = mr0(mul_uu(fb_p, 0x00A3));
+    let fb_mod = c.read_dm16_any(0x0024u16.wrapping_add(mod_base));
+    let fb = clamp_nonneg(add_sat16(fb_base, fb_mod));
+
+    // Write mono sum + feedback into circular delay buffer `[0x2E00, 0xEA00)`
+    let in_l = c.read_dm16_fast(0xF610);
+    let in_r = c.read_dm16_fast(0xF614);
+    let prev_fb = c.read_dm16_fast(0xF783);
+    let mut mr = mul_ss(in_l, 0x4000);
+    mr = wrap40(mr + mul_ss(in_r, 0x4000));
+    mr = wrap40(mr + mul_ss(fb, prev_fb));
+    mr = sat_mr(mr);
+    let mut i4 = c.read_dm16_fast(0xF782);
+    let _ = dag_mod(&mut i4, 1, 0xBC00, 0x2E00);
+    c.write_dm16_any(i4, mr1(mr));
+    c.write_dm16_fast(0xF782, i4);
+
+    // 3 delay taps
+    let t1 = run_delay_tap_05d8(c, c.read_dm16_fast(0xF645), 0x1C, mod_base);
+    c.write_dm16_fast(0xF784, t1);
+    let t2 = run_delay_tap_05d8(c, c.read_dm16_fast(0xF685), 0x1D, mod_base);
+    c.write_dm16_fast(0xF785, t2);
+    let t3 = run_delay_tap_05d8(c, c.read_dm16_fast(0xF687), 0x1E, mod_base);
+    c.write_dm16_fast(0xF786, t3);
+
+    // Tap levels (with mod)
+    let lv1 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF646), 0x00A3)),
+        c.read_dm16_any(0x0020u16.wrapping_add(mod_base)),
+    ));
+    let lv2 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF686), 0x00A3)),
+        c.read_dm16_any(0x0021u16.wrapping_add(mod_base)),
+    ));
+    let lv3 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF688), 0x00A3)),
+        c.read_dm16_any(0x0022u16.wrapping_add(mod_base)),
+    ));
+
+    // Sum taps with per-tap saturation
+    let mut sum = sat_mr(mul_ss(t1, lv1));
+    sum = sat_mr(wrap40(sum + mul_ss(t2, lv2)));
+    sum = sat_mr(wrap40(sum + mul_ss(t3, lv3)));
+    let s_lo = mr0(sum);
+    let s_hi = mr1(sum);
+    c.write_dm16_fast(0xF783, s_hi);
+
+    // Double-precision saturating add into L (`0xF610:0xF611`) and R (`0xF614:0xF615`)
+    let (l_lo, l_c) = c.read_dm16_fast(0xF611).overflowing_add(s_lo);
+    c.write_dm16_fast(0xF611, l_lo);
+    let l_hi = addc_sat16(c.read_dm16_fast(0xF610), s_hi, u32::from(l_c));
+    c.write_dm16_fast(0xF610, l_hi);
+
+    let (r_lo, r_c) = c.read_dm16_fast(0xF615).overflowing_add(s_lo);
+    c.write_dm16_fast(0xF615, r_lo);
+    let r_hi = addc_sat16(c.read_dm16_fast(0xF614), s_hi, u32::from(r_c));
+    c.write_dm16_fast(0xF614, r_hi);
+
+    c.dag_mut().l[4] = 0;
+    c.regs_mut().mr = Acc40::new(sum);
+    c.regs_mut().ar = r_hi;
+    220
+}
+
+/// Installs lean-mode clean-room FNV-1a verified DSP fast kernels on `core`.
+pub fn install(core: &mut Core, math_osc_enabled: bool) {
+    if !core.jit_lean() {
+        return;
+    }
+
+    // 1. Stereo high-pass filter (`0x0886..=0x08FE`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            HPF_0886_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[
+                        (HPF_0886_PC as usize, HPF_0886_LEN, HPF_0886_HASH),
+                        (BIQUAD_093F_PC as usize, BIQUAD_093F_LEN, BIQUAD_093F_HASH),
+                    ],
+                ) {
+                    return HookAction::Continue;
+                }
+                let cyc = run_hpf_0886(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: cyc,
+                }
+            }),
+        );
+    }
+
+    // 2. Standalone double-precision biquad cascade (`0x093F..=0x0963`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            BIQUAD_093F_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                let cntr = usize::from(c.cntr());
+                if cntr == 0 || ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[(BIQUAD_093F_PC as usize, BIQUAD_093F_LEN, BIQUAD_093F_HASH)],
+                ) {
+                    return HookAction::Continue;
+                }
+                run_biquad_093f(c, cntr);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: 16 + 26 * (cntr as u64),
+                }
+            }),
+        );
+    }
+
+    // 3. 3-tap stereo delay engine (`0x056C..=0x05D7`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            DELAY_056C_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[
+                        (DELAY_056C_PC as usize, DELAY_056C_LEN, DELAY_056C_HASH),
+                        (
+                            DELAY_TAP_05D8_PC as usize,
+                            DELAY_TAP_05D8_LEN,
+                            DELAY_TAP_05D8_HASH,
+                        ),
+                    ],
+                ) {
+                    return HookAction::Continue;
+                }
+                let cyc = run_delay_056c(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: cyc,
+                }
+            }),
+        );
+    }
+
+    // 4. Dead stock Osc 3 & Osc 4 wavetable synthesis skip when `MathOsc` replaces them
+    if math_osc_enabled {
+        let st3 = AtomicU8::new(0);
+        core.add_hook(
+            OSC3_WT_1061_PC,
+            Box::new(move |c: &mut Core| {
+                if !check_cached(
+                    &st3,
+                    c,
+                    &[(
+                        OSC3_WT_1061_PC as usize,
+                        OSC3_WT_1061_LEN,
+                        OSC3_WT_1061_HASH,
+                    )],
+                ) {
+                    return HookAction::Continue;
+                }
+                HookAction::Jump {
+                    pc: 0x109D,
+                    cycles: 60,
+                }
+            }),
+        );
+        let st4 = AtomicU8::new(0);
+        core.add_hook(
+            OSC4_WT_10DB_PC,
+            Box::new(move |c: &mut Core| {
+                if !check_cached(
+                    &st4,
+                    c,
+                    &[(
+                        OSC4_WT_10DB_PC as usize,
+                        OSC4_WT_10DB_LEN,
+                        OSC4_WT_10DB_HASH,
+                    )],
+                ) {
+                    return HookAction::Continue;
+                }
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: 66,
+                }
+            }),
+        );
+    }
+}
