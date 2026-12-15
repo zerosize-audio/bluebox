@@ -78,6 +78,7 @@ pub(crate) struct JitState {
     pub fast_fwd: unsafe extern "C" fn(*mut JitState) -> u8,
     pub read_sfr: unsafe extern "C" fn(*mut c_void, u16, u64) -> u8,
     pub write_sfr: unsafe extern "C" fn(*mut JitState, u16, u8) -> u8,
+    pub rmw_port: unsafe extern "C" fn(*mut JitState, u32, u8) -> u8,
     pub dispatch: *const DispatchSlot,
 }
 
@@ -2279,16 +2280,59 @@ fn build_ir(
                     }
                     // BTG / BSF / BCF
                     0x70..=0x9F => {
-                        let mask = 1i64 << ((op >> 9) & 7);
-                        let v = em.load_file(loc, banked_ptr);
-                        let r = match op >> 8 {
-                            0x70..=0x7F => em.b.ins().bxor_imm_u(v, mask),
-                            0x80..=0x8F => em.b.ins().bor_imm_u(v, mask),
-                            _ => em.b.ins().band_imm_u(v, !mask & 0xFF),
-                        };
-                        em.store_file(loc, banked_ptr, r, 0);
-                        em.bump_time(1);
-                        em.emit_jump_or_chain(next_w, &node_blocks);
+                        let mask = 1u8 << ((op >> 9) & 7);
+                        if let FileLoc::DirectSfr(ea) = loc
+                            && (crate::sfr::PORTA..=crate::sfr::PORTE).contains(&ea)
+                        {
+                            let (and_m, xor_m) = match op >> 8 {
+                                0x70..=0x7F => (0xFFu8, mask),
+                                0x80..=0x8F => (!mask, mask),
+                                _ => (!mask, 0u8),
+                            };
+                            let now = em.b.use_var(em.v_now);
+                            em.b.ins().store(
+                                mem_state(),
+                                now,
+                                em.v_state,
+                                offset_of!(JitState, now) as i32,
+                            );
+                            let fptr = em.b.ins().load(
+                                em.ptr_ty,
+                                mem_state(),
+                                em.v_state,
+                                offset_of!(JitState, rmw_port) as i32,
+                            );
+                            let packed = u32::from(ea) | (u32::from(and_m) << 16);
+                            let v_packed = em.b.ins().iconst(I32, i64::from(packed));
+                            let v_xor = em.b.ins().iconst(I8, i64::from(xor_m));
+                            let call = em.b.ins().call_indirect(
+                                em.sig_write_sfr,
+                                fptr,
+                                &[em.v_state, v_packed, v_xor],
+                            );
+                            let stop_flag = em.b.inst_results(call)[0];
+                            let new_stop = em.b.ins().load(
+                                I64,
+                                mem_state(),
+                                em.v_state,
+                                offset_of!(JitState, stop) as i32,
+                            );
+                            em.b.def_var(em.v_stop, new_stop);
+                            em.pending_sfr_stop = Some(stop_flag);
+                            em.bump_time(1);
+                            em.emit_jump_or_chain(next_w, &node_blocks);
+                        } else {
+                            let mask64 = i64::from(mask);
+                            let v = em.load_file(loc, banked_ptr);
+                            let r = match op >> 8 {
+                                0x70..=0x7F => em.b.ins().bxor_imm_u(v, mask64),
+                                0x80..=0x8F => em.b.ins().bor_imm_u(v, mask64),
+                                _ => em.b.ins().band_imm_u(v, !mask64 & 0xFF),
+                            };
+                            em.store_file(loc, banked_ptr, r, 0);
+                            em.bump_time(1);
+                            em.emit_jump_or_chain(next_w, &node_blocks);
+                        }
                     }
                     // BTFSS / BTFSC
                     0xA0..=0xBF => {
@@ -2346,6 +2390,24 @@ unsafe extern "C" fn h_write_sfr<B: Board>(st: *mut JitState, ea: u16, val: u8) 
     } else {
         pic.write(ea, val);
     }
+    let stop = pic.jit_end.min(pic.next_event);
+    st.stop = stop;
+    u8::from(pic.jit_dirty || pic.irq_pending || pic.state != CpuState::Running)
+}
+
+unsafe extern "C" fn h_rmw_port<B: Board>(st: *mut JitState, ea_and: u32, xor_m: u8) -> u8 {
+    // SAFETY: `st` and `st.pic` are valid for the duration of `Pic18::run_jit`.
+    let st = unsafe { &mut *st };
+    let pic = unsafe { &mut *(st.pic.cast::<Pic18<B>>()) };
+    let ea = (ea_and & 0xFFFF) as u16;
+    let and_m = ((ea_and >> 16) & 0xFF) as u8;
+    let port = crate::board::Port::ALL[(ea - crate::sfr::PORTA) as usize];
+    pic.now = st.now;
+    pic.ctx_t = st.now;
+    let cur = pic.read_port_reg(port);
+    let next = (cur & and_m) ^ xor_m;
+    pic.stats.sfr_writes[(ea - 0xF80) as usize] += 1;
+    pic.write_lat(port, next);
     let stop = pic.jit_end.min(pic.next_event);
     st.stop = stop;
     u8::from(pic.jit_dirty || pic.irq_pending || pic.state != CpuState::Running)
@@ -2481,6 +2543,7 @@ impl<B: Board> Pic18<B> {
             fast_fwd: h_fast_fwd::<B>,
             read_sfr: h_read_sfr::<B>,
             write_sfr: h_write_sfr::<B>,
+            rmw_port: h_rmw_port::<B>,
             dispatch: disp_ptr,
         };
         let before_now = self.now;

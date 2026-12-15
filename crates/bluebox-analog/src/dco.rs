@@ -1029,10 +1029,8 @@ impl WaveConverter {
                         let dt2 = dt * dt;
                         let dt3 = dt2 * dt;
                         let i0 = dt * s0.mul_add(1.0, dt * (0.5 * s1 + (1.0 / 3.0) * s2 * dt));
-                        let i1 =
-                            dt2 * s0.mul_add(0.5, dt * ((1.0 / 3.0) * s1 + 0.25 * s2 * dt));
-                        let i2 = dt3
-                            * s0.mul_add(1.0 / 3.0, dt * (0.25 * s1 + 0.2 * s2 * dt));
+                        let i1 = dt2 * s0.mul_add(0.5, dt * ((1.0 / 3.0) * s1 + 0.25 * s2 * dt));
+                        let i2 = dt3 * s0.mul_add(1.0 / 3.0, dt * (0.25 * s1 + 0.2 * s2 * dt));
                         m.slope[0] += i0;
                         if a == 0.0 {
                             m.slope[1] += i1;

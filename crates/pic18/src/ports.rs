@@ -169,8 +169,11 @@ impl<B: Board> Pic18<B> {
     pub(crate) fn read_port_reg(&mut self, p: Port) -> u8 {
         let i = p.index();
         let t = self.board_time(self.ctx_t);
-        self.ports.sampled[i] = self.board.read_port(p, t);
-        self.recompute_pins(p, t);
+        let sampled = self.board.read_port(p, t);
+        if sampled != self.ports.sampled[i] {
+            self.ports.sampled[i] = sampled;
+            self.recompute_pins(p, t);
+        }
         let v = self.ports.pin[i] & self.port_mask(p) & !self.analog_pins(p);
         if p == Port::B {
             self.ports.rb_latch = v;
@@ -196,6 +199,9 @@ impl<B: Board> Pic18<B> {
 
     pub(crate) fn write_lat(&mut self, p: Port, v: u8) {
         let i = p.index();
+        if v == self.ports.lat[i] {
+            return;
+        }
         self.ports.lat[i] = v;
         self.ram[LATA as usize + i] = v & self.port_mask(p);
         self.update_port(p);
