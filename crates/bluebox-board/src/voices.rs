@@ -1026,10 +1026,7 @@ impl ReconstructionFilter {
     pub fn step_slice(&mut self, input: &[f64], out: &mut Vec<f64>) {
         out.clear();
         out.reserve(input.len());
-        if self.u == 0.0
-            && self.x == [0.0; 4]
-            && input.iter().all(|&v| v == 0.0)
-        {
+        if self.u == 0.0 && self.x == [0.0; 4] && input.iter().all(|&v| v == 0.0) {
             out.resize(input.len(), 0.0);
             return;
         }
@@ -1379,6 +1376,8 @@ struct Shared {
     exit: AtomicBool,
     /// Whether the helper thread is currently parked (avoids kernel `unpark` syscalls while spinning).
     parked: AtomicBool,
+    /// Whether the caller thread is parked inside `wait()` (avoids `waiter.lock()` on every chunk).
+    waiter_parked: AtomicBool,
     /// The thread waiting for the helper, if it parked.
     waiter: Mutex<Option<Thread>>,
 }
@@ -1390,13 +1389,25 @@ impl Shared {
 }
 
 /// Brief spin when the left voice waits for a right-voice chunk already in flight.
-const SPIN_WAIT: Duration = Duration::from_micros(20);
+const SPIN_WAIT: Duration = Duration::from_micros(40);
+/// Brief spin on the right-voice helper between consecutive blocks before parking.
+const WORKER_SPIN: Duration = Duration::from_micros(45);
 
 /// Spins on `ready` for up to `limit`; whether it became true.
+#[inline]
 fn spin_until(limit: Duration, ready: impl Fn() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    for _ in 0..128 {
+        if ready() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
     let start = Instant::now();
     loop {
-        for _ in 0..64 {
+        for _ in 0..256 {
             if ready() {
                 return true;
             }
@@ -1422,13 +1433,15 @@ struct DoneGuard<'a>(&'a Shared, u64);
 impl Drop for DoneGuard<'_> {
     fn drop(&mut self) {
         self.0.done.store(self.1, Ordering::Release);
-        let waiter = self
-            .0
-            .waiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(t) = waiter.as_ref() {
-            t.unpark();
+        if self.0.waiter_parked.load(Ordering::Acquire) {
+            let waiter = self
+                .0
+                .waiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(t) = waiter.as_ref() {
+                t.unpark();
+            }
         }
     }
 }
@@ -1442,6 +1455,7 @@ impl Helper {
                 done: AtomicU64::new(0),
                 exit: AtomicBool::new(false),
                 parked: AtomicBool::new(false),
+                waiter_parked: AtomicBool::new(false),
                 waiter: Mutex::new(None),
             }),
             thread: None,
@@ -1454,18 +1468,7 @@ impl Helper {
         loop {
             let posted = || shared.posted.load(Ordering::Acquire);
             let exit = || shared.exit.load(Ordering::Acquire);
-            // Between blocks the next chunk is typically 200+ µs away: try a handful of
-            // pauses in case a chunk is already queued, then park immediately instead of
-            // burning an idle CPU core.
-            let mut ready = false;
-            for _ in 0..128 {
-                if posted() != seen || exit() {
-                    ready = true;
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-            if !ready {
+            if !spin_until(WORKER_SPIN, || posted() != seen || exit()) {
                 shared.parked.store(true, Ordering::Release);
                 while posted() == seen && !exit() {
                     std::thread::park();
@@ -1508,9 +1511,11 @@ impl Helper {
             return;
         }
         *s.waiter.lock().expect("waiter slot") = Some(std::thread::current());
+        s.waiter_parked.store(true, Ordering::Release);
         while !done() {
             std::thread::park();
         }
+        s.waiter_parked.store(false, Ordering::Relaxed);
         *s.waiter.lock().expect("waiter slot") = None;
     }
 }
@@ -1908,6 +1913,17 @@ impl VoiceLink {
     /// of the samples computed since the last call.
     pub fn take_osc_a(&mut self) -> std::vec::Drain<'_, [f64; 2]> {
         self.osc_a.drain(..)
+    }
+
+    /// Borrows the queued pre-level analog oscillator outputs without allocating.
+    #[must_use]
+    pub fn osc_a_slice(&self) -> &[[f64; 2]] {
+        &self.osc_a
+    }
+
+    /// Clears the queued pre-level analog oscillator outputs after reading [`Self::osc_a_slice`].
+    pub fn clear_osc_a(&mut self) {
+        self.osc_a.clear();
     }
 
     /// Takes the comparator output edges `(time, level)` produced since the last call.

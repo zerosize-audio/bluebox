@@ -287,9 +287,7 @@ impl OutputStage {
             ),
         };
         let g0_const = std::array::from_fn(|i| {
-            g0_t[V_BIAS][i] * p.v_bias
-                + g0_t[E1][i] * p.u_iv.vos
-                + g0_t[E2][i] * p.u_inv.vos
+            g0_t[V_BIAS][i] * p.v_bias + g0_t[E1][i] * p.u_iv.vos + g0_t[E2][i] * p.u_inv.vos
         });
         let iv_vref = p.v_bias + p.u_iv.vos;
         let inv_vref = p.v_bias + p.u_inv.vos;

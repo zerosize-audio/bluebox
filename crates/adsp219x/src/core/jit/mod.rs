@@ -111,11 +111,13 @@ const PAGE_SHIFT: usize = 6;
 const PAGES: usize = JIT_WORDS >> PAGE_SHIFT;
 /// Entry visits before a region is compiled.
 const HOT: u8 = 3;
+/// Higher hotness threshold in real-time lean mode so one-shot boot/calibration code is
+/// not compiled into throwaway native regions.
+const HOT_LEAN: u8 = 16;
 /// Instructions per region.
 pub(super) const MAX_NODES: usize = 128;
-/// Larger region cap in real-time lean mode (fewer region transitions and broader
-/// register promotion across DSP loops).
-pub(super) const MAX_NODES_LEAN: usize = 512;
+/// Region cap in real-time lean mode (balanced compile latency vs steady-state throughput).
+pub(super) const MAX_NODES_LEAN: usize = 128;
 /// Whether a region ends where another one can be entered (less code, more
 /// transitions between regions).
 const STOP_AT_COVERED: bool = true;
@@ -1051,6 +1053,11 @@ impl Core {
     pub fn set_jit_lean(&mut self, lean: bool) {
         if self.jit.lean != lean {
             self.jit.lean = lean;
+            if lean && self.jit.cfg.hot == HOT {
+                self.jit.cfg.hot = HOT_LEAN;
+            } else if !lean && self.jit.cfg.hot == HOT_LEAN {
+                self.jit.cfg.hot = HOT;
+            }
             self.jit.st = None;
         }
     }

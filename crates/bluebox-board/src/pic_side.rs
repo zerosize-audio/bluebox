@@ -647,10 +647,11 @@ impl PicSide {
 
 impl Board for PicSide {
     fn read_port(&mut self, port: Port, t: u64) -> u8 {
-        let t = self.time_of(t);
-        self.drain(t);
         match port {
+            Port::A => 0xFF,
             Port::B => {
+                let t = self.time_of(t);
+                self.drain(t);
                 self.inputs.advance(t);
                 match self.buffers {
                     // ASSUMPTION: both buffers enabled at once (never selected by the
@@ -662,13 +663,16 @@ impl Board for PicSide {
                 }
             }
             Port::C => {
+                let t = self.time_of(t);
                 let ts = t.saturating_sub(self.p.gates.ahct08);
                 // The fast engine never drives MISO as a pin (whole bytes go through
                 // `spi_word`), so the DSP need not be brought up to `ts` unless the
                 // codec may be driving the line by then.
-                if !(self.dsp.is_fast() && self.dsp.side().codec.cout_off_through(ts)) {
-                    self.advance_dsp(ts);
+                if self.dsp.is_fast() && self.dsp.side().codec.cout_off_through(ts) {
+                    let rx = self.midi_in.level_at(t);
+                    return !(rc::SDI | rc::RX) | rc::SDI | (u8::from(rx) << 7);
                 }
+                self.advance_dsp(ts);
                 let dsp = self.dsp.miso.at(ts);
                 let codec = self.dsp.side_mut().codec.cout.at(ts);
                 let miso = match (dsp, codec) {
@@ -683,15 +687,16 @@ impl Board for PicSide {
                 !(rc::SDI | rc::RX) | u8::from(miso) << 4 | u8::from(rx) << 7
             }
             Port::D => {
+                let t = self.time_of(t);
                 self.inputs.advance(t);
                 let cols_low = !(self.pins[3] >> 4) & 0x07;
                 0xF0 | self.inputs.rows(cols_low)
             }
             Port::E => {
+                let t = self.time_of(t);
                 self.inputs.advance(t);
                 0xFE | u8::from(self.inputs.shift_pin())
             }
-            Port::A => 0xFF,
         }
     }
 
@@ -737,8 +742,18 @@ impl Board for PicSide {
             return;
         }
         let t = self.time_of(ev.t);
-        self.drain(t);
         self.pins[i] = new;
+        // Fast path for the hottest pin toggle on the board: `RA2` (`DSP_SS_N`) alone
+        // never touches `glue_q`, codec latch, muxes, decoder, or panel LEDs.
+        if ev.port == Port::A && (old ^ new) == ra::DSP_SS_N {
+            let inv = self.p.gates.lvc04;
+            self.dsp
+                .side_mut()
+                .ss
+                .drive(t + inv, new & ra::DSP_SS_N == 0);
+            return;
+        }
+        self.drain(t);
         match ev.port {
             Port::A => self.port_a(t, old, new),
             Port::B => {}

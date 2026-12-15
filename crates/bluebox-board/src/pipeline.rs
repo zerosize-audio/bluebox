@@ -765,7 +765,7 @@ impl VoiceSide {
                     }
                     v.flush();
                     let adc1: Vec<[f64; 2]> = v.take_adc1().collect();
-                    let osc_raw: Vec<[f64; 2]> = v.take_osc_a().collect();
+                    let osc_raw = v.osc_a_slice();
                     #[allow(clippy::cast_precision_loss)]
                     let inv = 1.0 / (per_frame as f64);
                     let mut osc_a = Vec::with_capacity(osc_raw.len() / per_frame.max(1));
@@ -780,6 +780,7 @@ impl VoiceSide {
                             crate::analog_mod::norm_to_i16(r * inv),
                         ]);
                     }
+                    v.clear_osc_a();
                     let cmp: Vec<(Time, bool)> = v.take_comparator().collect();
                     drop(v);
                     let upto = block.first + block.n;

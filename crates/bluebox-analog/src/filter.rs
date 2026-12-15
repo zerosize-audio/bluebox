@@ -568,7 +568,10 @@ impl<C: Cell> Filter<C> {
             let cj = self.sw[i].c_off;
             self.inv_e_est_01[0][i] = 1.0 / (cp + c_ext * cj / (c_ext + cj));
             self.inv_e_est_01[1][i] = 1.0 / (cp + c_ext);
-            for (fp, (gs, vs)) in [(0, (G_LEAK, 0.0)), (1, (self.inv_r_on[i], self.sw[i].v_off))] {
+            for (fp, (gs, vs)) in [
+                (0, (G_LEAK, 0.0)),
+                (1, (self.inv_r_on[i], self.sw[i].v_off)),
+            ] {
                 let ht_gs = half_h * gs;
                 let inv_den = 1.0 / (cj + c_ext + ht_gs);
                 let alpha = c_ext * inv_den;
@@ -1030,11 +1033,8 @@ impl<C: Cell> Filter<C> {
                 let vs = if four_pole { s.v_off } else { 0.0 };
                 beta[i] = (cj * w0 - c_ext * (v0 - w0) - ht_gs * (w0 - vs) + ht_gs_vs) * inv_den;
                 e[i] = ei;
-                r[i] = cp * v0
-                    + c_ext * (v0 - w0)
-                    + c_ext * beta[i]
-                    + half_h * self.f_prev[i]
-                    + h * n;
+                r[i] =
+                    cp * v0 + c_ext * (v0 - w0) + c_ext * beta[i] + half_h * self.f_prev[i] + h * n;
             } else {
                 let (gs, vs) = if four_pole {
                     (self.inv_r_on[i], s.v_off)
