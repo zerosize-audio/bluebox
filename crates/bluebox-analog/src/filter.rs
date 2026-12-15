@@ -115,12 +115,31 @@ use crate::physics::{
 use crate::precision::Precision;
 use crate::tolerance::Draw;
 
-/// Branchless single-division rational `tanh(x)`: direct Padé `[7/6]` for `|x| <= 2.0`
-/// (max error `< 1.1e-8`, `< 1.6e-12` for `|x| <= 1`), and Padé `[7/6]` on `x/2` with
-/// angle doubling for `|x| > 2.0` (max error `< 1.6e-8` everywhere).
+/// Chebyshev degree-11 odd minimax polynomial coefficients for `tanh(x)` on `[-0.65, 0.65]`
+/// (max error `< 3.5e-9`, zero divisions).
+const TANH_P0: f64 = 9.999_999_938_484_44e-1;
+const TANH_P1: f64 = -3.333_322_825_276_861e-1;
+const TANH_P2: f64 = 1.333_039_599_723_321_6e-1;
+const TANH_P3: f64 = -5.366_401_975_872_648e-2;
+const TANH_P4: f64 = 2.041_179_989_876_155_3e-2;
+const TANH_P5: f64 = -5.465_067_507_765_295e-3;
+
+/// Fast `tanh(x)`: division-free Chebyshev degree-11 for `|x| <= 0.65` (`< 3.5e-9`),
+/// direct Padé `[7/6]` for `0.65 < |x| <= 2.0` (`< 1.1e-8`), and Padé `[7/6]` on `x/2`
+/// with angle doubling for `|x| > 2.0` (`< 1.6e-8` everywhere).
 #[inline]
 pub(crate) fn fast_tanh(x: f64) -> f64 {
-    if x.abs() <= 2.0 {
+    let ax = x.abs();
+    if ax <= 0.65 {
+        let s = x * x;
+        x * s.mul_add(
+            s.mul_add(
+                s.mul_add(s.mul_add(s.mul_add(TANH_P5, TANH_P4), TANH_P3), TANH_P2),
+                TANH_P1,
+            ),
+            TANH_P0,
+        )
+    } else if ax <= 2.0 {
         let x2 = x * x;
         let num = x * x2.mul_add(x2.mul_add(x2 + 378.0, 17325.0), 135_135.0);
         let den = x2.mul_add(x2.mul_add(x2.mul_add(28.0, 3150.0), 62370.0), 135_135.0);
@@ -139,7 +158,43 @@ pub(crate) fn fast_tanh(x: f64) -> f64 {
 #[inline]
 #[cfg(target_arch = "aarch64")]
 fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
-    if x[0].abs().max(x[1].abs()).max(x[2].abs()).max(x[3].abs()) <= 2.0 {
+    let max_a = x[0].abs().max(x[1].abs()).max(x[2].abs()).max(x[3].abs());
+    if max_a <= 0.65 {
+        use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64};
+        // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `x`/`out` have length 4.
+        unsafe {
+            let p0 = vdupq_n_f64(TANH_P0);
+            let p1 = vdupq_n_f64(TANH_P1);
+            let p2 = vdupq_n_f64(TANH_P2);
+            let p3 = vdupq_n_f64(TANH_P3);
+            let p4 = vdupq_n_f64(TANH_P4);
+            let p5 = vdupq_n_f64(TANH_P5);
+            let x0 = vld1q_f64(x.as_ptr());
+            let x1 = vld1q_f64(x.as_ptr().add(2));
+            let s0 = vmulq_f64(x0, x0);
+            let s1 = vmulq_f64(x1, x1);
+            let r0 = vmulq_f64(
+                x0,
+                vfmaq_f64(
+                    p0,
+                    s0,
+                    vfmaq_f64(p1, s0, vfmaq_f64(p2, s0, vfmaq_f64(p3, s0, vfmaq_f64(p4, s0, p5)))),
+                ),
+            );
+            let r1 = vmulq_f64(
+                x1,
+                vfmaq_f64(
+                    p0,
+                    s1,
+                    vfmaq_f64(p1, s1, vfmaq_f64(p2, s1, vfmaq_f64(p3, s1, vfmaq_f64(p4, s1, p5)))),
+                ),
+            );
+            let mut out = [0.0; 4];
+            vst1q_f64(out.as_mut_ptr(), r0);
+            vst1q_f64(out.as_mut_ptr().add(2), r1);
+            out
+        }
+    } else if max_a <= 2.0 {
         use std::arch::aarch64::{
             vdivq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64,
         };

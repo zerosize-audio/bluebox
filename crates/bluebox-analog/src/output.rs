@@ -458,16 +458,83 @@ impl OutputStage {
     fn step_fast(&mut self, i_chip: f64) -> OutputSample {
         let u0 = self.u_chip;
         let du = i_chip - u0;
-        let x = self.x;
-        let mut nx = self.g0_const;
-        let c_g0 = &self.g0_t[I_CHIP];
-        let c_g1 = &self.g1_chip;
-        for i in 0..N {
-            nx[i] = c_g1[i].mul_add(du, c_g0[i].mul_add(u0, nx[i]));
+        let mut nx: [f64; N];
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vdupq_n_f64, vfmaq_f64, vfmaq_laneq_f64, vld1q_f64, vst1q_f64,
+            };
+            let pt = &self.phi_t;
+            let g0 = &self.g0_t[I_CHIP];
+            let g1 = &self.g1_chip;
+            let gc = &self.g0_const;
+            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `N == 6`.
+            unsafe {
+                let x01 = vld1q_f64(self.x.as_ptr());
+                let x23 = vld1q_f64(self.x.as_ptr().add(2));
+                let x45 = vld1q_f64(self.x.as_ptr().add(4));
+                let vu0 = vdupq_n_f64(u0);
+                let vdu = vdupq_n_f64(du);
+                let mut n01 = vfmaq_f64(
+                    vfmaq_f64(vld1q_f64(gc.as_ptr()), vld1q_f64(g0.as_ptr()), vu0),
+                    vld1q_f64(g1.as_ptr()),
+                    vdu,
+                );
+                let mut n23 = vfmaq_f64(
+                    vfmaq_f64(
+                        vld1q_f64(gc.as_ptr().add(2)),
+                        vld1q_f64(g0.as_ptr().add(2)),
+                        vu0,
+                    ),
+                    vld1q_f64(g1.as_ptr().add(2)),
+                    vdu,
+                );
+                let mut n45 = vfmaq_f64(
+                    vfmaq_f64(
+                        vld1q_f64(gc.as_ptr().add(4)),
+                        vld1q_f64(g0.as_ptr().add(4)),
+                        vu0,
+                    ),
+                    vld1q_f64(g1.as_ptr().add(4)),
+                    vdu,
+                );
+                n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[0].as_ptr()), x01);
+                n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[0].as_ptr().add(2)), x01);
+                n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[0].as_ptr().add(4)), x01);
+                n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[1].as_ptr()), x01);
+                n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[1].as_ptr().add(2)), x01);
+                n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[1].as_ptr().add(4)), x01);
+                n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[2].as_ptr()), x23);
+                n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[2].as_ptr().add(2)), x23);
+                n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[2].as_ptr().add(4)), x23);
+                n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[3].as_ptr()), x23);
+                n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[3].as_ptr().add(2)), x23);
+                n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[3].as_ptr().add(4)), x23);
+                n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[4].as_ptr()), x45);
+                n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[4].as_ptr().add(2)), x45);
+                n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[4].as_ptr().add(4)), x45);
+                n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[5].as_ptr()), x45);
+                n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[5].as_ptr().add(2)), x45);
+                n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[5].as_ptr().add(4)), x45);
+                nx = [0.0; N];
+                vst1q_f64(nx.as_mut_ptr(), n01);
+                vst1q_f64(nx.as_mut_ptr().add(2), n23);
+                vst1q_f64(nx.as_mut_ptr().add(4), n45);
+            }
         }
-        for (col, &xj) in self.phi_t.iter().zip(&x) {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let x = self.x;
+            nx = self.g0_const;
+            let c_g0 = &self.g0_t[I_CHIP];
+            let c_g1 = &self.g1_chip;
             for i in 0..N {
-                nx[i] = col[i].mul_add(xj, nx[i]);
+                nx[i] = c_g1[i].mul_add(du, c_g0[i].mul_add(u0, nx[i]));
+            }
+            for (col, &xj) in self.phi_t.iter().zip(&x) {
+                for i in 0..N {
+                    nx[i] = col[i].mul_add(xj, nx[i]);
+                }
             }
         }
         let next_ok = self.linear_ok_fast(&nx);
@@ -504,6 +571,7 @@ impl OutputStage {
 
     /// Advances one sample with the chip output current `i_chip` (into the summing
     /// node) at the end of the step; the current is taken as linear across the step.
+    #[inline]
     pub fn step(&mut self, i_chip: f64) -> OutputSample {
         if self.precision == Precision::Fast {
             return self.step_fast(i_chip);
