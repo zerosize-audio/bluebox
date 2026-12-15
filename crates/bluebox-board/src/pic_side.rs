@@ -7,9 +7,6 @@
 //! DSP (with the codec) is advanced only as far as needed to answer a read of a net it
 //! drives.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use pic18::{Board, PinEvent, Port, SpiTransfer};
 
 use crate::cv::{CvBank, Mux, MuxAction};
@@ -131,7 +128,9 @@ pub struct PicSide {
     p: BoardParams,
     /// The DSP and everything on its side.
     pub dsp: DspRunner,
-    heap: BinaryHeap<Reverse<(Time, u64, Glue)>>,
+    /// Delayed glue-logic events sorted descending by `(t, seq)` so `last()` is earliest.
+    glue_q: Vec<(Time, u64, Glue)>,
+    next_glue: Time,
     seq: u64,
     /// Effective pin levels (driven or pulled), ports A–E.
     pins: [u8; 5],
@@ -188,7 +187,8 @@ impl PicSide {
             origin,
             p: p.clone(),
             dsp,
-            heap: BinaryHeap::new(),
+            glue_q: Vec::with_capacity(8),
+            next_glue: Time::MAX,
             seq: 0,
             pins: [0xFF; 5],
             decoder: 0xFF,
@@ -247,28 +247,47 @@ impl PicSide {
         self.pins[port.index()]
     }
 
+    #[inline]
     fn push(&mut self, t: Time, g: Glue) {
         self.seq += 1;
-        self.heap.push(Reverse((t, self.seq, g)));
+        let item = (t, self.seq, g);
+        if t < self.next_glue {
+            self.next_glue = t;
+            self.glue_q.push(item);
+            return;
+        }
+        // Keep sorted descending by `(t, seq)` so `last()` is the minimum.
+        let mut i = self.glue_q.len();
+        while i > 0 {
+            let (ti, si, _) = self.glue_q[i - 1];
+            if (ti, si) >= (t, self.seq) {
+                break;
+            }
+            i -= 1;
+        }
+        self.glue_q.insert(i, item);
     }
 
     /// Processes every glue event at or before `t`.
     #[inline]
     pub fn drain(&mut self, t: Time) {
-        if self.heap.peek().is_none_or(|&Reverse((tg, _, _))| tg > t) {
+        if t < self.next_glue {
             return;
         }
         self.drain_slow(t);
     }
 
     fn drain_slow(&mut self, t: Time) {
-        while let Some(&Reverse((tg, _, g))) = self.heap.peek() {
+        while let Some(&(tg, _, g)) = self.glue_q.last() {
             if tg > t {
-                break;
+                self.next_glue = tg;
+                return;
             }
-            self.heap.pop();
+            self.glue_q.pop();
+            self.next_glue = self.glue_q.last().map_or(Time::MAX, |&(tn, _, _)| tn);
             self.glue(tg, g);
         }
+        self.next_glue = Time::MAX;
     }
 
     /// Hands the CV segments created so far to the analog voice link, if connected.

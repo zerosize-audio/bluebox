@@ -142,7 +142,16 @@ impl<B: Board> Pic18<B> {
         let old = self.ports.pin[i];
         if new != old {
             self.ports.pin[i] = new;
-            self.pins_changed(p, old, new, t);
+            let diff = old ^ new;
+            let interesting = match p {
+                Port::A => diff & 0x10 != 0,
+                Port::B => true,
+                Port::C => diff & 0x81 != 0,
+                Port::D | Port::E => false,
+            };
+            if interesting {
+                self.pins_changed(p, old, new, t);
+            }
         }
     }
 
