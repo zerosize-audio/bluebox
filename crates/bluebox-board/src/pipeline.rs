@@ -24,12 +24,210 @@
 //!   reaches the digital side [`VOICE_DELAY`] frames late, so the voices of one block
 //!   compute while the digital side runs the next ones.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
 use ad1836::{Ad1836, Registers};
+
+/// Cache-line-padded lock-free SPSC ring channel that spins briefly before parking,
+/// eliminating ~10–30 µs OS kernel semaphore wakeups on every 16-frame pipeline hop.
+mod spsc {
+    use super::*;
+
+    const SPIN_LIMIT: Duration = Duration::from_micros(45);
+
+    #[repr(align(128))]
+    struct CachePadded<T>(T);
+
+    struct Inner<T> {
+        buf: Box<[UnsafeCell<MaybeUninit<T>>]>,
+        mask: usize,
+        head: CachePadded<AtomicUsize>,
+        tail: CachePadded<AtomicUsize>,
+        closed: AtomicBool,
+        rx_parked: AtomicBool,
+        tx_parked: AtomicBool,
+        rx_waiter: Mutex<Option<Thread>>,
+        tx_waiter: Mutex<Option<Thread>>,
+    }
+
+    // SAFETY: Single producer writes only slots in `[tail, head + cap)` and owns `tail`;
+    // single consumer reads only slots in `[head, tail)` and owns `head`; `T: Send`.
+    unsafe impl<T: Send> Sync for Inner<T> {}
+    unsafe impl<T: Send> Send for Inner<T> {}
+
+    impl<T> Drop for Inner<T> {
+        fn drop(&mut self) {
+            let mut h = *self.head.0.get_mut();
+            let t = *self.tail.0.get_mut();
+            while h != t {
+                // SAFETY: Every slot in `[head, tail)` holds an initialized `T`.
+                unsafe {
+                    (*self.buf[h & self.mask].get()).assume_init_drop();
+                }
+                h = h.wrapping_add(1);
+            }
+        }
+    }
+
+    pub struct SpscTx<T>(Arc<Inner<T>>);
+    pub struct SpscRx<T>(Arc<Inner<T>>);
+
+    pub fn channel<T>(cap: usize) -> (SpscTx<T>, SpscRx<T>) {
+        let cap = cap.max(2).next_power_of_two();
+        let buf = (0..cap)
+            .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let inner = Arc::new(Inner {
+            buf,
+            mask: cap - 1,
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            closed: AtomicBool::new(false),
+            rx_parked: AtomicBool::new(false),
+            tx_parked: AtomicBool::new(false),
+            rx_waiter: Mutex::new(None),
+            tx_waiter: Mutex::new(None),
+        });
+        (SpscTx(Arc::clone(&inner)), SpscRx(inner))
+    }
+
+    #[inline]
+    fn spin_until(ready: impl Fn() -> bool) -> bool {
+        if ready() {
+            return true;
+        }
+        for _ in 0..128 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        let start = Instant::now();
+        loop {
+            for _ in 0..256 {
+                if ready() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            if start.elapsed() > SPIN_LIMIT {
+                return ready();
+            }
+        }
+    }
+
+    impl<T> SpscTx<T> {
+        pub fn send(&self, val: T) -> Result<(), T> {
+            let s = &*self.0;
+            let cap = s.mask + 1;
+            let t = s.tail.0.load(Ordering::Relaxed);
+            loop {
+                if s.closed.load(Ordering::Acquire) {
+                    return Err(val);
+                }
+                let h = s.head.0.load(Ordering::Acquire);
+                if t.wrapping_sub(h) < cap {
+                    break;
+                }
+                if spin_until(|| {
+                    t.wrapping_sub(s.head.0.load(Ordering::Acquire)) < cap
+                        || s.closed.load(Ordering::Acquire)
+                }) {
+                    continue;
+                }
+                *s.tx_waiter.lock().expect("spsc tx waiter") = Some(std::thread::current());
+                s.tx_parked.store(true, Ordering::SeqCst);
+                while t.wrapping_sub(s.head.0.load(Ordering::SeqCst)) >= cap
+                    && !s.closed.load(Ordering::SeqCst)
+                {
+                    std::thread::park();
+                }
+                s.tx_parked.store(false, Ordering::Release);
+                *s.tx_waiter.lock().expect("spsc tx waiter") = None;
+            }
+            // SAFETY: Single producer owns slot `t & mask`, which is currently vacant.
+            unsafe {
+                (*s.buf[t & s.mask].get()).write(val);
+            }
+            s.tail.0.store(t.wrapping_add(1), Ordering::SeqCst);
+            if s.rx_parked.load(Ordering::SeqCst)
+                && let Some(th) = s.rx_waiter.lock().expect("spsc rx waiter").as_ref()
+            {
+                th.unpark();
+            }
+            Ok(())
+        }
+    }
+
+    impl<T> Drop for SpscTx<T> {
+        fn drop(&mut self) {
+            let s = &*self.0;
+            s.closed.store(true, Ordering::SeqCst);
+            if let Some(th) = s.rx_waiter.lock().expect("spsc rx waiter").as_ref() {
+                th.unpark();
+            }
+        }
+    }
+
+    impl<T> SpscRx<T> {
+        pub fn recv(&self) -> Result<T, ()> {
+            let s = &*self.0;
+            let h = s.head.0.load(Ordering::Relaxed);
+            loop {
+                if h != s.tail.0.load(Ordering::Acquire) {
+                    break;
+                }
+                if s.closed.load(Ordering::Acquire) {
+                    if h != s.tail.0.load(Ordering::Acquire) {
+                        break;
+                    }
+                    return Err(());
+                }
+                if spin_until(|| {
+                    h != s.tail.0.load(Ordering::Acquire) || s.closed.load(Ordering::Acquire)
+                }) {
+                    continue;
+                }
+                *s.rx_waiter.lock().expect("spsc rx waiter") = Some(std::thread::current());
+                s.rx_parked.store(true, Ordering::SeqCst);
+                while h == s.tail.0.load(Ordering::SeqCst) && !s.closed.load(Ordering::SeqCst) {
+                    std::thread::park();
+                }
+                s.rx_parked.store(false, Ordering::Release);
+                *s.rx_waiter.lock().expect("spsc rx waiter") = None;
+            }
+            // SAFETY: Producer published slot `h & mask` before advancing `tail`.
+            let val = unsafe { (*s.buf[h & s.mask].get()).assume_init_read() };
+            s.head.0.store(h.wrapping_add(1), Ordering::SeqCst);
+            if s.tx_parked.load(Ordering::SeqCst)
+                && let Some(th) = s.tx_waiter.lock().expect("spsc tx waiter").as_ref()
+            {
+                th.unpark();
+            }
+            Ok(val)
+        }
+    }
+
+    impl<T> Drop for SpscRx<T> {
+        fn drop(&mut self) {
+            let s = &*self.0;
+            s.closed.store(true, Ordering::SeqCst);
+            if let Some(th) = s.tx_waiter.lock().expect("spsc tx waiter").as_ref() {
+                th.unpark();
+            }
+        }
+    }
+}
+
+use spsc::{SpscRx, SpscTx};
 
 use crate::analog::{AnalogSource, Comparator};
 use crate::cv::CvEvent;
@@ -117,6 +315,26 @@ impl FrameClock {
 struct DacFrame {
     words: [i32; 6],
     regs: Option<Registers>,
+}
+
+const EMPTY_DAC_FRAME: DacFrame = DacFrame {
+    words: [0; 6],
+    regs: None,
+};
+
+/// Inline batch of frames handed to the DAC worker (avoids per-block heap allocation).
+struct DacBatch {
+    frames: [DacFrame; MAX_DAC_BATCH],
+    len: usize,
+}
+
+impl DacBatch {
+    const fn new() -> Self {
+        Self {
+            frames: [EMPTY_DAC_FRAME; MAX_DAC_BATCH],
+            len: 0,
+        }
+    }
 }
 
 /// Promotes the current thread to high-priority interactive `QoS` on macOS so Apple
@@ -215,13 +433,14 @@ struct VoiceSamples {
     osc_a: Vec<[i16; 2]>,
 }
 
-/// Output of the ADC worker for a run of frames.
+/// Output of the ADC worker for a run of frames (up to [`BLOCK_FRAMES`]).
 struct AdcDone {
     first: u64,
+    len: usize,
     /// Per frame: the words and the peak detectors' magnitudes over the frame.
-    words: Vec<([i32; 4], [f64; 4])>,
+    words: [([i32; 4], [f64; 4]); BLOCK_FRAMES],
     /// Per frame: averaged `[osc 1, osc 2]` samples (±32767) for analog mod sources.
-    osc_a: Vec<[i16; 2]>,
+    osc_a: [[i16; 2]; BLOCK_FRAMES],
     /// Comparator edges of the source (`time`, level), with the time up to which the
     /// source has been evaluated.
     comparator: Vec<(Time, bool)>,
@@ -253,15 +472,15 @@ pub struct Finished {
 /// The worker threads and the digital side's end of their queues.
 pub struct Pipeline {
     clock: FrameClock,
-    dac_tx: Option<SyncSender<Vec<DacFrame>>>,
+    dac_tx: Option<SpscTx<DacBatch>>,
     dac_rx: Receiver<DacDone>,
     dac_handle: Option<JoinHandle<Ad1836>>,
-    dac_batch: Vec<DacFrame>,
+    dac_batch: DacBatch,
     /// Frames sent to / received from the DAC worker.
     dac_sent: u64,
     dac_recv: u64,
-    adc_tx: Option<Sender<AdcJob>>,
-    adc_rx: Receiver<AdcDone>,
+    adc_tx: Option<SpscTx<AdcJob>>,
+    adc_rx: SpscRx<AdcDone>,
     adc_handle: Option<JoinHandle<AdcState>>,
     adc_words: VecDeque<([i32; 4], [f64; 4])>,
     adc_osc: VecDeque<[i16; 2]>,
@@ -278,7 +497,7 @@ pub struct Pipeline {
 
 /// The digital side's end of the voice worker.
 struct VoiceSide {
-    tx: Option<SyncSender<VoiceBlock>>,
+    tx: Option<SpscTx<VoiceBlock>>,
     rx_cmp: Receiver<(u64, Vec<(Time, bool)>)>,
     handle: Option<JoinHandle<()>>,
     link: Arc<Mutex<Box<VoiceLink>>>,
@@ -302,7 +521,7 @@ impl std::fmt::Debug for Pipeline {
 }
 
 /// Queue depth (blocks) between the threads.
-const DEPTH: usize = 8;
+const DEPTH: usize = 16;
 
 impl Pipeline {
     /// Starts the workers. `codec` is the codec as it stands at the start of frame 0
@@ -321,10 +540,10 @@ impl Pipeline {
         voices: Option<Box<VoiceLink>>,
     ) -> Self {
         // DAC worker.
-        let (dac_tx, dac_jobs) = sync_channel::<Vec<DacFrame>>(DEPTH);
+        let (dac_tx, dac_jobs) = spsc::channel::<DacBatch>(DEPTH);
         let (dac_out, dac_rx) = channel::<DacDone>();
         let (dac2_tx, dac2_rx) = if voices.is_some() {
-            let (a, b) = channel::<Dac2Block>();
+            let (a, b) = spsc::channel::<Dac2Block>(DEPTH * 2);
             (Some(a), Some(b))
         } else {
             (None, None)
@@ -335,12 +554,12 @@ impl Pipeline {
             .name("codec-dac".into())
             .spawn(move || {
                 promote_thread();
-                for block in dac_jobs {
-                    let frames = block.len();
+                while let Ok(block) = dac_jobs.recv() {
+                    let frames = block.len;
                     debug_assert!(frames <= MAX_DAC_BATCH);
                     let mut samples = Vec::with_capacity(frames * per_frame);
                     let mut counts = [0u16; MAX_DAC_BATCH];
-                    for (idx, f) in block.into_iter().enumerate() {
+                    for (idx, &f) in block.frames[..frames].iter().enumerate() {
                         if let Some(r) = f.regs {
                             dac.set_registers(&r);
                         }
@@ -390,8 +609,8 @@ impl Pipeline {
         };
 
         // ADC worker.
-        let (adc_tx, adc_jobs) = channel::<AdcJob>();
-        let (adc_out, adc_rx) = channel::<AdcDone>();
+        let (adc_tx, adc_jobs) = spsc::channel::<AdcJob>(64);
+        let (adc_out, adc_rx) = spsc::channel::<AdcDone>(64);
         let mut adc = codec.clone();
         // The detectors' state so far stays with the caller's instance.
         adc.take_peaks();
@@ -410,7 +629,7 @@ impl Pipeline {
             dac_tx: Some(dac_tx),
             dac_rx,
             dac_handle: Some(dac_handle),
-            dac_batch: Vec::with_capacity(BLOCK_FRAMES),
+            dac_batch: DacBatch::new(),
             dac_sent: 0,
             dac_recv: 0,
             adc_tx: Some(adc_tx),
@@ -444,8 +663,10 @@ impl Pipeline {
     /// Frame `h` starts: its DAC words, and the register file if it changed since the
     /// last frame. Frames must come in order from 0.
     pub fn frame(&mut self, h: u64, words: [i32; 6], regs: Option<Registers>) {
-        debug_assert_eq!(h, self.dac_sent + self.dac_batch.len() as u64);
-        self.dac_batch.push(DacFrame { words, regs });
+        debug_assert_eq!(h, self.dac_sent + self.dac_batch.len as u64);
+        let idx = self.dac_batch.len;
+        self.dac_batch.frames[idx] = DacFrame { words, regs };
+        self.dac_batch.len = idx + 1;
         if let Some(r) = regs {
             // ASSUMPTION: ADC-side register changes apply ADC_LEAD frames late (see
             // the module documentation).
@@ -461,7 +682,7 @@ impl Pipeline {
         } else {
             ADC_LEAD
         };
-        if self.dac_batch.len() as u64 >= dac_stride {
+        if self.dac_batch.len as u64 >= dac_stride {
             self.send_dac();
         }
     }
@@ -475,11 +696,11 @@ impl Pipeline {
     }
 
     fn send_dac(&mut self) {
-        if self.dac_batch.is_empty() {
+        if self.dac_batch.len == 0 {
             return;
         }
-        let block = std::mem::replace(&mut self.dac_batch, Vec::with_capacity(BLOCK_FRAMES));
-        let n = block.len() as u64;
+        let block = std::mem::replace(&mut self.dac_batch, DacBatch::new());
+        let n = block.len as u64;
         if let Some(tx) = &self.dac_tx {
             let _ = tx.send(block);
         }
@@ -530,8 +751,8 @@ impl Pipeline {
             self.adc_base = d.first;
         }
         debug_assert_eq!(d.first, self.adc_base + self.adc_words.len() as u64);
-        self.adc_words.extend(d.words);
-        self.adc_osc.extend(d.osc_a);
+        self.adc_words.extend(d.words[..d.len].iter().copied());
+        self.adc_osc.extend(d.osc_a[..d.len].iter().copied());
         self.source_comparator.extend(d.comparator);
         self.source_covered = d.covered;
     }
@@ -713,10 +934,10 @@ impl VoiceSide {
         clock: FrameClock,
         per_frame: usize,
         link: Box<VoiceLink>,
-        dac2: Receiver<Dac2Block>,
-    ) -> (Self, Receiver<VoiceSamples>) {
-        let (tx, jobs) = sync_channel::<VoiceBlock>(DEPTH);
-        let (adc1_tx, adc1_rx) = channel::<VoiceSamples>();
+        dac2: SpscRx<Dac2Block>,
+    ) -> (Self, SpscRx<VoiceSamples>) {
+        let (tx, jobs) = spsc::channel::<VoiceBlock>(DEPTH);
+        let (adc1_tx, adc1_rx) = spsc::channel::<VoiceSamples>(DEPTH * 2);
         let (cmp_tx, rx_cmp) = channel::<(u64, Vec<(Time, bool)>)>();
         let link = Arc::new(Mutex::new(link));
         let shared = Arc::clone(&link);
@@ -725,7 +946,7 @@ impl VoiceSide {
             .spawn(move || {
                 promote_thread();
                 let mut cur: Option<(Dac2Block, usize, usize)> = None;
-                for block in jobs {
+                while let Ok(block) = jobs.recv() {
                     let mut v = shared.lock().expect("voice link");
                     for e in block.events.iter().copied() {
                         e.apply(&mut v);
@@ -856,16 +1077,17 @@ fn adc_worker(
     mut codec: Ad1836,
     mut source: Box<dyn AnalogSource + Send>,
     mut comparator: Comparator,
-    jobs: &Receiver<AdcJob>,
-    out: &Sender<AdcDone>,
-    voice_adc1: Option<Receiver<VoiceSamples>>,
+    jobs: &SpscRx<AdcJob>,
+    out: &SpscTx<AdcDone>,
+    voice_adc1: Option<SpscRx<VoiceSamples>>,
 ) -> (Ad1836, Box<dyn AnalogSource + Send>, Comparator) {
     let mut committed = 0u64;
     let mut h = 0u64;
     let mut regs: VecDeque<(u64, Registers)> = VecDeque::new();
     let mut sources: VecDeque<(u64, Box<dyn AnalogSource + Send>)> = VecDeque::new();
-    let mut words = Vec::with_capacity(BLOCK_FRAMES);
-    let mut osc_frames = Vec::with_capacity(BLOCK_FRAMES);
+    let mut words = [([0i32; 4], [0.0f64; 4]); BLOCK_FRAMES];
+    let mut osc_frames = [[0i16; 2]; BLOCK_FRAMES];
+    let mut count = 0usize;
     let mut edges = Vec::new();
     let mut first = 0u64;
     let l = codec.config().oversampling.factor();
@@ -921,21 +1143,24 @@ fn adc_worker(
                     frame_osc = o;
                 }
             }
-            if words.is_empty() {
+            if count == 0 {
                 first = h;
             }
             let w = codec.adc_frame();
-            words.push((w, codec.take_peaks()));
-            osc_frames.push(frame_osc);
+            words[count] = (w, codec.take_peaks());
+            osc_frames[count] = frame_osc;
+            count += 1;
             h += 1;
-            if words.len() as u64 >= BLOCK || h == committed {
+            if count >= BLOCK_FRAMES || h == committed {
                 let done = AdcDone {
                     first,
-                    words: std::mem::replace(&mut words, Vec::with_capacity(BLOCK_FRAMES)),
-                    osc_a: std::mem::replace(&mut osc_frames, Vec::with_capacity(BLOCK_FRAMES)),
+                    len: count,
+                    words,
+                    osc_a: osc_frames,
                     comparator: std::mem::take(&mut edges),
                     covered,
                 };
+                count = 0;
                 if out.send(done).is_err() {
                     return (codec, source, comparator);
                 }
