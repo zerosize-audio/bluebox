@@ -69,6 +69,30 @@ const CV_161D_PC: u32 = 0x161D;
 const CV_161D_LEN: usize = 77;
 const CV_161D_HASH: u64 = 0xb6db_cfb4_30c6_c363;
 
+const PHASE_0E0A_PC: usize = 0x0E0A;
+const PHASE_0E0A_LEN: usize = 500;
+const PHASE_0E0A_HASH: u64 = 0x7e8b_b11f_0858_a3bf;
+
+const OSC12_1119_PC: usize = 0x1119;
+const OSC12_1119_LEN: usize = 261;
+const OSC12_1119_HASH: u64 = 0x46b8_6649_00f2_3146;
+
+const OSCLVL_15EA_PC: usize = 0x15EA;
+const OSCLVL_15EA_LEN: usize = 51;
+const OSCLVL_15EA_HASH: u64 = 0xefb7_5a78_8361_346a;
+
+const MOD_166A_PC: usize = 0x166A;
+const MOD_166A_LEN: usize = 406;
+const MOD_166A_HASH: u64 = 0xc13b_efbe_a2a9_5500;
+
+const IDLE_0B03_PC: usize = 0x0B03;
+const IDLE_0B03_LEN: usize = 18;
+const IDLE_0B03_HASH: u64 = 0x16e1_9423_7828_6a20;
+
+const IDLE_0B56_PC: usize = 0x0B56;
+const IDLE_0B56_LEN: usize = 3;
+const IDLE_0B56_HASH: u64 = 0x29a8_5fa2_15be_23a2;
+
 #[inline]
 fn fnv1a_u32(words: &[u32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -1592,6 +1616,670 @@ fn run_cv_161d(c: &mut Core) {
     c.write_dm16_fast(0xF713, res_r);
 }
 
+/// Outcome of [`run_12khz_phase`] after executing one 48 kHz control phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseOutcome {
+    /// Firmware hash mismatch or unknown phase address — caller should jump to `phase_pc`.
+    Fallback,
+    /// Phase completed and all rare tail/idle flags are zero: core stays idle at `0x0B80`
+    /// with `0x0E03` on the PC stack and `DM(0xF78C) == 0`.
+    StayIdle0B80,
+    /// Phase completed but one of the rare tail flags (`0x0FDD`) or `DM(0xF7A9)` (`0x0F29`)
+    /// is non-zero: caller should pop `0x0E03` and resume at `pc`.
+    Jump(u32),
+    /// Phase & tail completed, but one of the rare idle flags (`0x0B03`) is non-zero:
+    /// caller should keep `0x0E03` on the PC stack and resume at `0x0B03`.
+    Call0B03,
+}
+
+/// Executes `0x1200..=0x121D` (24-bit PM period lookup + fractional interpolation)
+/// writing `(lo, hi)` to `DM(out_addr..=out_addr+1)` and returning `hi`.
+#[inline]
+fn run_period_1200(c: &mut Core, ay1: u16, mx0: u16, out_addr: u16) -> u16 {
+    let tab = 0x1940u16.wrapping_add(ay1);
+    let pm0 = c.read_pm24_fast(tab);
+    let pm1 = c.read_pm24_fast(tab.wrapping_add(1));
+    let ax1 = ((pm0 >> 16) & 0xFF) as u16;
+    let ax0 = (pm0 & 0xFFFF) as u16;
+    let ay1_p = ((pm1 >> 16) & 0xFF) as u16;
+    let ay0_p = (pm1 & 0xFFFF) as u16;
+    let (my0, b0) = ax0.overflowing_sub(ay0_p);
+    let my1 = ax1.wrapping_sub(ay1_p).wrapping_sub(u16::from(b0));
+    let p_hi = mr0(mul_uu(mx0, my1));
+    let mr = wrap40((i64::from(p_hi) << 16) + mul_uu(mx0, my0));
+    let m1 = mr1(mr);
+    let m0 = mr0(mr);
+    let sr1 = m1 >> 9;
+    let sr0 = ((m1 & 0x1FF) << 7) | (m0 >> 9);
+    let (lo, b1) = ax0.overflowing_sub(sr0);
+    let hi = ax1.wrapping_sub(sr1).wrapping_sub(u16::from(b1));
+    c.write_dm16_fast(out_addr, lo);
+    c.write_dm16_fast(out_addr.wrapping_add(1), hi);
+    hi
+}
+
+/// Executes Osc 1 (`0x1119..=0x118E`) or Osc 2 (`0x118F..=0x11FF`) pitch & timer update.
+#[inline]
+fn run_osc12_pitch<F>(c: &mut Core, osc2: bool, timer_write: &mut F)
+where
+    F: FnMut(u16, u16),
+{
+    let mod_base = c.read_dm16_fast(0xF813);
+    let (
+        mod_off,
+        freq_a,
+        note_a,
+        slop_a,
+        fine_a,
+        glide_a,
+        flag_a,
+        cal_base,
+        shape_a,
+        dac_buf_a,
+        note_hist_a,
+        per_lo_a,
+        pend_a,
+        dac_out_a,
+        io_base,
+        hook_pcs,
+    ) = if !osc2 {
+        (
+            0x0001u16,
+            0xF622u16,
+            0xF6EDu16,
+            0xF6FEu16,
+            0xF623u16,
+            0xF6ECu16,
+            0xF7A3u16,
+            0xF9AAu16,
+            0xF624u16,
+            0xF79Au16,
+            0xF791u16,
+            0xF793u16,
+            0xF79Cu16,
+            0xF705u16,
+            0x0204u16,
+            [0x1182u32, 0x1183, 0x1185],
+        )
+    } else {
+        (
+            0x0002u16,
+            0xF626u16,
+            0xF6F8u16,
+            0xF6FFu16,
+            0xF627u16,
+            0xF6F7u16,
+            0xF7A4u16,
+            0xFA2Au16,
+            0xF628u16,
+            0xF79Bu16,
+            0xF796u16,
+            0xF798u16,
+            0xF79Du16,
+            0xF70Du16,
+            0x020Cu16,
+            [0x11F4u32, 0x11F5, 0x11F7],
+        )
+    };
+
+    let pitch_mod = ((c.read_dm16_any(mod_off.wrapping_add(mod_base)) as i16) >> 1) as u16;
+    c.write_dm16_fast(0xF7B7, pitch_mod);
+
+    let freq = c.read_dm16_fast(freq_a);
+    let note = c.read_dm16_fast(note_a);
+    let mut ar = freq
+        .wrapping_add(note)
+        .wrapping_add(c.read_dm16_fast(0xF6F6));
+    let mut ay1 = c.read_dm16_fast(0xF659);
+    if note == 0 {
+        ay1 = 0;
+    }
+    ar = ar.wrapping_add(ay1);
+    let sub = if ay1 == 0 { 0x24 } else { 0x49 };
+    ar = ar.wrapping_sub(sub);
+    if (ar as i16) < 0 {
+        ar = 0;
+    }
+    while (ar as i16) >= 0x79 {
+        ar = ar.wrapping_sub(12);
+    }
+    let sr0 = ar.wrapping_shl(8);
+    let slop = c.read_dm16_fast(slop_a);
+    c.write_dm16_fast(0xF7B8, slop);
+    let fine = c.read_dm16_fast(fine_a);
+    let glide = c.read_dm16_fast(glide_a);
+    let pitch = calc_osc_pitch_1220(c, sr0, fine, glide, pitch_mod, slop);
+    let mx0 = pitch & 0xFF;
+    let note_idx = (pitch >> 8).min(0x7E);
+
+    let above_4f = (note_idx as i16) > 0x4F;
+    c.write_dm16_fast(flag_a, u16::from(above_4f));
+
+    // Note: stock Osc 1 (`0x1144..0x1146`) skips the extra `0x4F - AY1` compare that Osc 2
+    // (`0x11BC`) performs, so Osc 1 uses backward diff for `note_idx <= 0x4F` while Osc 2
+    // uses backward diff only at `note_idx == 0x4F`.
+    let use_back = if !osc2 { !above_4f } else { note_idx == 0x4F };
+    let cal_a = cal_base.wrapping_add(note_idx);
+    let ax0_cal = c.read_dm16_fast(cal_a);
+    let cal_diff = if use_back {
+        ax0_cal.wrapping_sub(c.read_dm16_fast(cal_a.wrapping_sub(1)))
+    } else {
+        c.read_dm16_fast(cal_a.wrapping_add(1))
+            .wrapping_sub(ax0_cal)
+    };
+    let mr_cal = mul_uu(mx0, cal_diff);
+    let sr0_cal = ((mr_cal as u64 >> 9) & 0xFFFF) as u16;
+    let mut cv = ax0_cal.wrapping_add(sr0_cal);
+
+    let shape = c.read_dm16_fast(shape_a);
+    let pulse_mode = match shape {
+        0 => {
+            cv = (cv >> 1).wrapping_add(0x8000);
+            false
+        }
+        1 => {
+            cv = cv.wrapping_add(0x8000);
+            false
+        }
+        2 => {
+            cv = (cv >> 1).wrapping_add(cv >> 2).wrapping_add(0x8000);
+            false
+        }
+        _ => {
+            cv = mr1(mul_uu(cv, 0x7E00)).wrapping_add(0x8000);
+            true
+        }
+    };
+
+    if !osc2 && !pulse_mode && c.read_dm16_fast(0xF795) != 0 {
+        c.write_dm16_fast(dac_out_a, cv);
+        return;
+    }
+
+    c.write_dm16_fast(dac_buf_a, cv);
+    let old_note = c.read_dm16_fast(note_hist_a);
+    c.write_dm16_fast(note_hist_a, note_idx);
+
+    if !pulse_mode {
+        let diff = (old_note as i16).wrapping_sub(note_idx as i16);
+        if diff.wrapping_abs() > 2 && diff > 0 {
+            let hi = run_period_1200(c, note_idx, mx0, per_lo_a);
+            let lo = c.read_dm16_fast(per_lo_a);
+            c.set_iopg_fast(5);
+            {
+                let r = c.regs_mut();
+                r.ax0 = lo;
+                r.ar = hi;
+            }
+            let _ = c.run_hook(hook_pcs[0]);
+            timer_write(io_base, lo);
+            let _ = c.run_hook(hook_pcs[1]);
+            timer_write(io_base + 1, hi);
+            c.regs_mut().ar = 0x00F0;
+            let _ = c.run_hook(hook_pcs[2]);
+            timer_write(io_base + 2, 0x00F0);
+            c.write_dm16_fast(pend_a, 1);
+            return;
+        }
+    }
+
+    if c.read_dm16_fast(pend_a) == 0 {
+        c.write_dm16_fast(dac_out_a, cv);
+    }
+    let _ = run_period_1200(c, note_idx, mx0, per_lo_a);
+}
+
+/// Executes Osc 1 & Osc 2 level CV + TMR0/TMR1 GSR (`0x15EA..=0x161C`).
+#[inline]
+fn run_osc_lvl_15ea<F>(c: &mut Core, timer_write: &mut F)
+where
+    F: FnMut(u16, u16),
+{
+    let mod_base = c.read_dm16_fast(0xF813);
+    c.set_iopg_fast(5);
+
+    // Osc 1 level -> IO(5, 0x200) & DM(0xF708)
+    let lv1_base = mr0(mul_uu(c.read_dm16_fast(0xF625), 0x00A3));
+    let lv1 = clamp_nonneg(add_sat16(
+        lv1_base,
+        c.read_dm16_any(0x0006u16.wrapping_add(mod_base)),
+    ));
+    timer_write(0x200, if lv1 != 0 { 0x0100 } else { 0x0200 });
+    let (out1, ov1) = lv1.overflowing_add(0x3500);
+    c.write_dm16_fast(0xF708, if ov1 { 0xFFFF } else { out1 });
+
+    // Osc 2 level -> IO(5, 0x208) & DM(0xF710)
+    let lv2_base = mr0(mul_uu(c.read_dm16_fast(0xF629), 0x00A3));
+    let lv2 = clamp_nonneg(add_sat16(
+        lv2_base,
+        c.read_dm16_any(0x0007u16.wrapping_add(mod_base)),
+    ));
+    let sync = c.read_dm16_fast(0xF663);
+    timer_write(
+        0x208,
+        if lv2 != 0 || sync != 0 {
+            0x0400
+        } else {
+            0x0800
+        },
+    );
+    let (out2, ov2) = lv2.overflowing_add(0x3500);
+    c.write_dm16_fast(0xF710, if ov2 { 0xFFFF } else { out2 });
+}
+
+/// Executes the verified mod-destination dispatcher (`0x16CE..=0x17C3`), firing the
+/// `0x16D3` PC hook (`TzTap::dispatch`) identically to the DSP core.
+#[inline]
+fn run_mod_dispatch_16ce(c: &mut Core, dest: u16, ax0: u16, seq_ret: Option<u32>) {
+    if dest == 0 || ax0 == 0 {
+        return;
+    }
+    let target0 = 0x16D4u16.wrapping_add(dest);
+    {
+        let r = c.regs_mut();
+        r.ar = dest;
+        r.ax0 = ax0;
+    }
+    c.dag_mut().i[0] = target0;
+    if let Some(ret) = seq_ret {
+        c.push_pc_stack(ret);
+    }
+    let _ = c.run_hook(0x16D3);
+    if seq_ret.is_some() {
+        let _ = c.pop_pc_stack();
+    }
+    let target = c.dag().i[0];
+    if target == 0x16D4 {
+        return;
+    }
+    let eff_dest = target.wrapping_sub(0x16D4);
+    let val = c.regs().ax0;
+    let base = c.read_dm16_fast(0xF812);
+    let mut acc = |off: u16| {
+        let a = off.wrapping_add(base);
+        let cur = c.read_dm16_fast(a);
+        c.write_dm16_fast(a, add_sat16(cur, val));
+    };
+    match eff_dest {
+        0 | 69..=75 => {}
+        5 => {
+            for o in [1, 2, 3, 4] {
+                acc(o);
+            }
+        }
+        10 => {
+            for o in [6, 7, 8, 9] {
+                acc(o);
+            }
+        }
+        15 => {
+            for o in [0x0D, 0x0E] {
+                acc(o);
+            }
+        }
+        31 => {
+            for o in [0x1C, 0x1D, 0x1E] {
+                acc(o);
+            }
+        }
+        35 => {
+            for o in [0x20, 0x21, 0x22] {
+                acc(o);
+            }
+        }
+        42 => {
+            for o in [0x26, 0x27, 0x28, 0x29] {
+                acc(o);
+            }
+        }
+        47 => {
+            for o in [0x2B, 0x2C, 0x2D, 0x2E] {
+                acc(o);
+            }
+        }
+        51 => {
+            for o in [0x30, 0x31, 0x32] {
+                acc(o);
+            }
+        }
+        55 => {
+            for o in [0x34, 0x35, 0x36] {
+                acc(o);
+            }
+        }
+        59 => {
+            for o in [0x38, 0x39, 0x3A] {
+                acc(o);
+            }
+        }
+        63 => {
+            for o in [0x3C, 0x3D, 0x3E] {
+                acc(o);
+            }
+        }
+        1..=68 => acc(eff_dest),
+        _ => {}
+    }
+}
+
+/// Executes one verified mod-matrix slot (`0x166A..=0x16CD`), firing both `0x166F`
+/// (`AnalogModTap`) and `0x16C6` (`TzTap::apply_mod_amt`).
+#[inline]
+fn run_mod_slot_166a(c: &mut Core, slot_addr: u16) {
+    let src = c.read_dm16_fast(slot_addr);
+    if src == 0 {
+        return;
+    }
+    let amt_addr = slot_addr.wrapping_add(1);
+    let dst_addr = slot_addr.wrapping_add(2);
+    let target0 = 0x1670u16.wrapping_add(src.wrapping_shl(1));
+    c.regs_mut().ar = src;
+    {
+        let d = c.dag_mut();
+        d.i[5] = amt_addr;
+        d.i[0] = target0;
+    }
+    let _ = c.run_hook(0x166F);
+    let my0 = if c.dag().i[0] == 0x16C1 {
+        c.regs().my0
+    } else {
+        match src {
+            0 => c.read_dm16_any(0x1AD7),
+            1..=4 => {
+                let s = c.read_dm16_fast(0xF6E2u16.wrapping_add(src));
+                c.read_dm16_any(0x1AD7u16.wrapping_add(s))
+            }
+            5 => c.read_dm16_fast(0xF7BC),
+            6 => c.read_dm16_fast(0xF7C0),
+            7 => c.read_dm16_fast(0xF7C4),
+            8 => c.read_dm16_fast(0xF7C8),
+            9 => c.read_dm16_fast(0xF802),
+            10 => c.read_dm16_fast(0xF807),
+            11 => c.read_dm16_fast(0xF80C),
+            12 => c.read_dm16_fast(0xF7FC),
+            13 => c.read_dm16_fast(0xF7D7),
+            14 => c.read_dm16_fast(0xF7A6).wrapping_sub(0x2000),
+            15 => c.read_dm16_fast(0xF6EB).wrapping_shl(8),
+            16 => c.read_dm16_fast(0xF6F3).wrapping_shl(8),
+            17 => c.read_dm16_fast(0xF6F4).wrapping_shl(8),
+            18 => c.read_dm16_fast(0xF6F5).wrapping_shl(8),
+            19 => c.read_dm16_fast(0xF6EE).wrapping_shl(8),
+            20 => {
+                let mut ar = c
+                    .read_dm16_fast(0xF6ED)
+                    .wrapping_add(c.read_dm16_fast(0xF6F6));
+                let ax1 = c.read_dm16_fast(0xF659);
+                ar = ar.wrapping_add(ax1);
+                let sub = if ax1 == 0 { 0x24 } else { 0x49 };
+                ar = ar.wrapping_sub(sub);
+                if (ar as i16) < 0 {
+                    ar = 0;
+                }
+                while (ar as i16) >= 0x79 {
+                    ar = ar.wrapping_sub(12);
+                }
+                ar.wrapping_shl(8)
+            }
+            21 => c.read_dm16_fast(0xF6FD).wrapping_shl(8),
+            22 => c.read_dm16_fast(0xF7CD),
+            23 => c.read_dm16_fast(0xF7D0),
+            24 => c.read_dm16_fast(0xF7D2),
+            _ => 0,
+        }
+    };
+    let amt_idx = c.read_dm16_fast(amt_addr);
+    let mx0 = c.read_dm16_any(0x1B3Cu16.wrapping_add(amt_idx));
+    c.dag_mut().i[5] = dst_addr;
+    {
+        let r = c.regs_mut();
+        r.mx0 = mx0;
+        r.my0 = my0;
+    }
+    let _ = c.run_hook(0x16C6);
+    let (mx0_eff, my0_eff) = {
+        let r = c.regs();
+        (r.mx0, r.my0)
+    };
+    let ax0 = mr1(sat_mr(mul_ss(mx0_eff, my0_eff)));
+    let dst = c.read_dm16_fast(dst_addr);
+    run_mod_dispatch_16ce(c, dst, ax0, None);
+}
+
+#[inline]
+fn run_lfo_phase(
+    c: &mut Core,
+    freq_mod_off: u16,
+    amt_mod_off: u16,
+    param_addr: u16,
+    state_addr: u16,
+) {
+    let mod_base = c.read_dm16_fast(0xF813);
+    let i4 = c.read_dm16_any(freq_mod_off.wrapping_add(mod_base));
+    let i5 = c.read_dm16_any(amt_mod_off.wrapping_add(mod_base));
+    c.regs_mut().ar = c.read_dm16_fast(param_addr);
+    {
+        let d = c.dag_mut();
+        d.i[0] = param_addr.wrapping_add(1);
+        d.i[4] = i4;
+        d.i[5] = i5;
+        d.i[6] = state_addr;
+    }
+    if let Some((ax0, dst)) = run_lfo_0c86(c) {
+        run_mod_dispatch_16ce(c, dst, ax0, None);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_env_phase(
+    c: &mut Core,
+    att_off: u16,
+    amt_off: u16,
+    dec_off: u16,
+    rel_off: u16,
+    gate_addr: u16,
+    state_addr: u16,
+    param_addr: u16,
+) {
+    let mod_base = c.read_dm16_fast(0xF813);
+    let i4 = c.read_dm16_any(att_off.wrapping_add(mod_base));
+    let i5 = c.read_dm16_any(amt_off.wrapping_add(mod_base));
+    c.write_dm16_fast(0xF810, c.read_dm16_any(dec_off.wrapping_add(mod_base)));
+    c.write_dm16_fast(0xF811, c.read_dm16_any(rel_off.wrapping_add(mod_base)));
+    let gate = c.read_dm16_fast(gate_addr);
+    let fl = (c.read_dm16_fast(state_addr) & 0xFFDF) | gate;
+    c.write_dm16_fast(state_addr, fl);
+    c.regs_mut().ar = fl;
+    {
+        let d = c.dag_mut();
+        d.i[0] = param_addr;
+        d.i[4] = i4;
+        d.i[5] = i5;
+        d.i[6] = state_addr;
+    }
+    run_env_071d(c);
+}
+
+#[inline]
+fn run_seq_row(c: &mut Core, val_addr: u16, dst_addr: u16, seq_ret: u32) {
+    let ax0 = c.read_dm16_fast(val_addr).wrapping_shl(8);
+    if ax0 != 0 {
+        let dst = c.read_dm16_fast(dst_addr);
+        run_mod_dispatch_16ce(c, dst, ax0, Some(seq_ret));
+    }
+}
+
+#[inline]
+fn run_smooth_ctrl(
+    c: &mut Core,
+    amt_addr: u16,
+    raw_addr: u16,
+    st_hi: u16,
+    st_lo: u16,
+    dst_addr: u16,
+) {
+    let my0 = c.read_dm16_any(0x1B3Cu16.wrapping_add(c.read_dm16_fast(amt_addr)));
+    let mut ar = c.read_dm16_fast(raw_addr).wrapping_shl(8);
+    if ar == 0x007F {
+        ar = 0x7FFF;
+    }
+    let s_hi = c.read_dm16_fast(st_hi);
+    let s_lo = c.read_dm16_fast(st_lo);
+    let mut mr = mul_uu(s_lo, 0x7F80);
+    mr >>= 16;
+    mr = wrap40(mr + mul_su(s_hi, 0x7F80));
+    mr = wrap40(mr + mul_ss(ar, 0x0080));
+    let n_hi = mr1(mr);
+    let n_lo = mr0(mr);
+    c.write_dm16_fast(st_hi, n_hi);
+    c.write_dm16_fast(st_lo, n_lo);
+    let ax0 = mr1(mul_ss(n_hi, my0));
+    let dst = c.read_dm16_fast(dst_addr);
+    run_mod_dispatch_16ce(c, dst, ax0, None);
+}
+
+/// Executes one verified 12 kHz control phase (`0x0E0A`, `0x0E4E`, `0x0E93`, `0x0F40`)
+/// directly in Rust, avoiding `Core::run_fast` and DSP JIT entry on steady-state frames.
+pub fn run_12khz_phase<F>(
+    state: &mut u8,
+    c: &mut Core,
+    phase_pc: u16,
+    mut timer_write: F,
+) -> PhaseOutcome
+where
+    F: FnMut(u16, u16),
+{
+    if !matches!(phase_pc, 0x0E0A | 0x0E4E | 0x0E93 | 0x0F40) {
+        return PhaseOutcome::Fallback;
+    }
+    if *state == 0 {
+        const CHECKS: [(usize, usize, u64); 12] = [
+            (PHASE_0E0A_PC, PHASE_0E0A_LEN, PHASE_0E0A_HASH),
+            (OSC12_1119_PC, OSC12_1119_LEN, OSC12_1119_HASH),
+            (PITCH_1220_PC as usize, PITCH_1220_LEN, PITCH_1220_HASH),
+            (OSCLVL_15EA_PC, OSCLVL_15EA_LEN, OSCLVL_15EA_HASH),
+            (MOD_166A_PC, MOD_166A_LEN, MOD_166A_HASH),
+            (LFO_0C86_PC as usize, LFO_0C86_LEN, LFO_0C86_HASH),
+            (ENV_071D_PC as usize, ENV_071D_LEN, ENV_071D_HASH),
+            (CV_151F_PC as usize, CV_151F_LEN, CV_151F_HASH),
+            (CV_15CB_PC as usize, CV_15CB_LEN, CV_15CB_HASH),
+            (CV_161D_PC as usize, CV_161D_LEN, CV_161D_HASH),
+            (IDLE_0B03_PC, IDLE_0B03_LEN, IDLE_0B03_HASH),
+            (IDLE_0B56_PC, IDLE_0B56_LEN, IDLE_0B56_HASH),
+        ];
+        let mem = c.mem();
+        let ok = CHECKS
+            .iter()
+            .all(|&(pc, len, hash)| mem.get(pc..pc + len).is_some_and(|s| fnv1a_u32(s) == hash));
+        *state = if ok { 1 } else { 2 };
+    }
+    if *state != 1 {
+        return PhaseOutcome::Fallback;
+    }
+
+    match phase_pc {
+        0x0E0A => {
+            c.write_dm16_fast(0xF7A7, 0x0E4E);
+            run_osc12_pitch(c, false, &mut timer_write);
+            run_lfo_phase(c, 0x26, 0x2B, 0xF64A, 0xF7B9);
+            run_env_phase(c, 0x34, 0x30, 0x38, 0x3C, 0xF6E8, 0xF801, 0xF634);
+            run_seq_row(c, 0xF6E3, 0xF65A, 0x0E48);
+            run_mod_slot_166a(c, 0xF677);
+        }
+        0x0E4E => {
+            c.write_dm16_fast(0xF7A7, 0x0E93);
+            run_osc12_pitch(c, true, &mut timer_write);
+            run_cv_151f(c);
+            run_lfo_phase(c, 0x27, 0x2C, 0xF64E, 0xF7BD);
+            run_env_phase(c, 0x35, 0x31, 0x39, 0x3D, 0xF6E9, 0xF806, 0xF63C);
+            run_seq_row(c, 0xF6E4, 0xF65B, 0x0E8D);
+            run_mod_slot_166a(c, 0xF67C);
+        }
+        0x0E93 => {
+            c.write_dm16_fast(0xF7A7, 0x0F40);
+            run_osc_lvl_15ea(c, &mut timer_write);
+            run_cv_15cb(c);
+            run_lfo_phase(c, 0x28, 0x2D, 0xF68A, 0xF7C1);
+            run_env_phase(c, 0x36, 0x32, 0x3A, 0x3E, 0xF6EA, 0xF80B, 0xF654);
+            // Env 3 -> destination (`0x0EC9..=0x0EDE`)
+            let mod_base = c.read_dm16_fast(0xF813);
+            let amt = add_sat16(
+                c.read_dm16_any(0x1B3Cu16.wrapping_add(c.read_dm16_fast(0xF652))),
+                c.read_dm16_any(0x0032u16.wrapping_add(mod_base)),
+            );
+            let env3_out = mr1(sat_mr(mul_ss(c.read_dm16_fast(0xF80C), amt)));
+            run_mod_dispatch_16ce(c, c.read_dm16_fast(0xF653), env3_out, None);
+            // Mod wheel & Pressure smoothers
+            run_smooth_ctrl(c, 0xF69E, 0xF6F4, 0xF7F6, 0xF7F7, 0xF69F);
+            run_smooth_ctrl(c, 0xF6A0, 0xF6F5, 0xF7F8, 0xF7F9, 0xF6A1);
+            run_seq_row(c, 0xF6E5, 0xF65C, 0x0F24);
+            run_mod_slot_166a(c, 0xF67F);
+            if c.read_dm16_fast(0xF7A9) != 0 {
+                return PhaseOutcome::Jump(0x0F29);
+            }
+        }
+        0x0F40 => {
+            c.write_dm16_fast(0xF7A7, 0x0E0A);
+            run_cv_161d(c);
+            run_lfo_phase(c, 0x29, 0x2E, 0xF68E, 0xF7C5);
+            run_seq_row(c, 0xF6E6, 0xF65D, 0x0F5D);
+            run_mod_slot_166a(c, 0xF682);
+            // Velocity -> destination + fixed env1/2/3 velocity (`0x0F62..=0x0F90`)
+            let vel_sh = c.read_dm16_fast(0xF6EE).wrapping_shl(8);
+            let vel_amt = c.read_dm16_any(0x1B3Cu16.wrapping_add(c.read_dm16_fast(0xF698)));
+            run_mod_dispatch_16ce(
+                c,
+                c.read_dm16_fast(0xF699),
+                mr1(mul_ss(vel_sh, vel_amt)),
+                None,
+            );
+            for (p, dst) in [(0xF673u16, 0x0030u16), (0xF67B, 0x0031), (0xF693, 0x0032)] {
+                let a = c.read_dm16_any(0x1AD7u16.wrapping_add(c.read_dm16_fast(p)));
+                run_mod_dispatch_16ce(c, dst, mr1(mul_ss(vel_sh, a)), None);
+            }
+            // Breath & Foot smoothers
+            run_smooth_ctrl(c, 0xF69A, 0xF6EB, 0xF7F4, 0xF7F5, 0xF69B);
+            run_smooth_ctrl(c, 0xF69C, 0xF6F3, 0xF7F2, 0xF7F3, 0xF69D);
+            // Swap mod double-buffer (`0x0FCD..=0x0FDC`) + `TzTap::swap` hook (`0x0FD9`)
+            let (new_wr, new_rd) = if c.read_dm16_fast(0xF812) == 0xF814 {
+                (0xF85F, 0xF814)
+            } else {
+                (0xF814, 0xF85F)
+            };
+            c.write_dm16_fast(0xF812, new_wr);
+            c.write_dm16_fast(0xF813, new_rd);
+            c.dag_mut().i[0] = new_wr;
+            let _ = c.run_hook(0x0FD9);
+            for off in 0..0x4Bu16 {
+                c.write_dm16_fast(new_wr.wrapping_add(off), 0);
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    // Rare tail checks (`0x0FDD..=0x0FFC`)
+    let tail_flags = c.read_dm16_fast(0xF78E)
+        | c.read_dm16_fast(0xF78D)
+        | c.read_dm16_fast(0xF747)
+        | c.read_dm16_fast(0xF73D)
+        | c.read_dm16_fast(0xFAEC);
+    if tail_flags != 0 {
+        return PhaseOutcome::Jump(0x0FDD);
+    }
+
+    // Rare idle-entry checks (`0x0B03..=0x0B11` + `0x0B56..=0x0B58`)
+    let idle_flags = c.read_dm16_fast(0xF7B2)
+        | c.read_dm16_fast(0xF7A9)
+        | c.read_dm16_fast(0xF7A8)
+        | c.read_dm16_fast(0xF7AA)
+        | c.read_dm16_fast(0xF7AB);
+    if idle_flags != 0 {
+        return PhaseOutcome::Call0B03;
+    }
+
+    PhaseOutcome::StayIdle0B80
+}
+
 /// Installs lean-mode clean-room FNV-1a verified DSP fast kernels on `core`.
 pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
     if !core.jit_lean() {
@@ -1914,5 +2602,174 @@ pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
                 }
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rom(Vec<u8>);
+    impl adsp2191::Board for Rom {
+        fn ext_read(&mut self, _space: adsp2191::Space, addr: u32) -> u16 {
+            u16::from(self.0.get(addr as usize).copied().unwrap_or(0xFF))
+        }
+    }
+
+    #[test]
+    fn hpf_0886_matches_interpreter_bit_for_bit() {
+        let Some(syx) = bluebox_os::locate::read_private("dsp.syx") else {
+            return;
+        };
+        let image = bluebox_os::DspOs::parse(&syx).unwrap().image;
+        let mut chip_ref = adsp2191::Chip::new(Rom(image.clone()), adsp2191::ChipConfig::default());
+        chip_ref.boot().unwrap();
+        let mut chip_fast = adsp2191::Chip::new(Rom(image), adsp2191::ChipConfig::default());
+        chip_fast.boot().unwrap();
+        chip_fast.core.set_jit_lean(true);
+        install(&mut chip_fast.core, None);
+
+        for ch in [&mut chip_ref, &mut chip_fast] {
+            ch.core.write_dm16_fast(0xF749, 0xF74A);
+            ch.core.write_dm16_fast(0xF756, 0xF757);
+            ch.core.write_dm16_fast(0xF813, 0xF814);
+            ch.core.dag_mut().m[1] = 1;
+            ch.core.dag_mut().m[5] = 1;
+        }
+
+        for step in 0..50i32 {
+            let xl = ((step.wrapping_mul(12345)) ^ 0x5555) as i16 as u16;
+            let xr = ((-step.wrapping_mul(23456)) ^ 0x3333) as i16 as u16;
+            for ch in [&mut chip_ref, &mut chip_fast] {
+                ch.core.write_dm16_fast(0xF610, xl);
+                ch.core.write_dm16_fast(0xF611, 0);
+                ch.core.write_dm16_fast(0xF614, xr);
+                ch.core.write_dm16_fast(0xF615, 0);
+                ch.core.regs_mut().ar = 1;
+                ch.core.dag_mut().i[3] = 0xF610;
+                ch.core.push_pc_stack(0x0227);
+                ch.core.set_pc_fast(0x0886);
+            }
+            while chip_ref.core.pc() != 0x0227 {
+                chip_ref.step();
+            }
+            let _ = chip_fast.core.run_hook(0x0886);
+            assert_eq!(
+                chip_ref.core.read_dm16_fast(0xF610),
+                chip_fast.core.read_dm16_fast(0xF610),
+                "L mismatch at step {step}"
+            );
+            assert_eq!(
+                chip_ref.core.read_dm16_fast(0xF614),
+                chip_fast.core.read_dm16_fast(0xF614),
+                "R mismatch at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn phases_12khz_match_interpreter_bit_for_bit() {
+        let Some(syx) = bluebox_os::locate::read_private("dsp.syx") else {
+            return;
+        };
+        let image = bluebox_os::DspOs::parse(&syx).unwrap().image;
+        let mut chip_ref = adsp2191::Chip::new(Rom(image.clone()), adsp2191::ChipConfig::default());
+        chip_ref.boot().unwrap();
+        let mut chip_fast = adsp2191::Chip::new(Rom(image), adsp2191::ChipConfig::default());
+        chip_fast.boot().unwrap();
+
+        // Populate realistic synth state: notes, LFOs (synced + unsynced), envs, seqs, mod slots, smoothers
+        for ch in [&mut chip_ref, &mut chip_fast] {
+            let c = &mut ch.core;
+            c.dag_mut().m[1] = 1;
+            c.dag_mut().m[5] = 1;
+            c.write_dm16_fast(0xF812, 0xF814);
+            c.write_dm16_fast(0xF813, 0xF85F);
+            c.write_dm16_fast(0xF7A7, 0x0E0A);
+            c.write_dm16_fast(0xF6F1, 120); // BPM
+            c.write_dm16_fast(0xF6F2, 4); // clock div
+            c.write_dm16_fast(0xF6ED, 60); // note 1
+            c.write_dm16_fast(0xF6F8, 64); // note 2
+            c.write_dm16_fast(0xF6EE, 100); // velocity
+            c.write_dm16_fast(0xF622, 24); // osc1 freq
+            c.write_dm16_fast(0xF623, 50); // osc1 fine
+            c.write_dm16_fast(0xF624, 50); // osc1 shape (pulse)
+            c.write_dm16_fast(0xF625, 80); // osc1 level
+            c.write_dm16_fast(0xF626, 36); // osc2 freq
+            c.write_dm16_fast(0xF627, 55); // osc2 fine
+            c.write_dm16_fast(0xF628, 2); // osc2 shape (saw+tri)
+            c.write_dm16_fast(0xF629, 90); // osc2 level
+            c.write_dm16_fast(0xF632, 60); // filter cutoff
+            c.write_dm16_fast(0xF633, 120); // filter env
+            c.write_dm16_fast(0xF638, 40); // filter res
+            c.write_dm16_fast(0xF63A, 20); // vca level
+            c.write_dm16_fast(0xF63B, 90); // vca env
+            c.write_dm16_fast(0xF64A, 40); // lfo1 freq (unsynced)
+            c.write_dm16_fast(0xF64B, 0); // tri
+            c.write_dm16_fast(0xF64C, 60); // amt
+            c.write_dm16_fast(0xF64D, 20); // dst
+            c.write_dm16_fast(0xF64E, 156); // lfo2 freq (synced)
+            c.write_dm16_fast(0xF64F, 3); // square
+            c.write_dm16_fast(0xF650, 40); // amt
+            c.write_dm16_fast(0xF651, 16); // dst
+            c.write_dm16_fast(0xF6E8, 0x20); // env1 gate on
+            c.write_dm16_fast(0xF6E9, 0x20); // env2 gate on
+            c.write_dm16_fast(0xF6EA, 0x20); // env3 gate on
+            c.write_dm16_fast(0xF652, 130); // env3 amt
+            c.write_dm16_fast(0xF653, 14); // env3 dst
+            c.write_dm16_fast(0xF6E3, 64); // seq1 val
+            c.write_dm16_fast(0xF65A, 1); // seq1 dst
+            c.write_dm16_fast(0xF677, 19); // mod1 src = velocity
+            c.write_dm16_fast(0xF678, 150); // mod1 amt
+            c.write_dm16_fast(0xF679, 5); // mod1 dst = osc all freq
+            c.write_dm16_fast(0xF6F4, 90); // mod wheel
+            c.write_dm16_fast(0xF69E, 140); // mw amt
+            c.write_dm16_fast(0xF69F, 21); // mw dst
+            c.write_dm16_fast(0xF698, 140); // vel amt
+            c.write_dm16_fast(0xF699, 20); // vel dst
+            c.write_dm16_fast(0xF7A6, 0x2000); // center pitch bend
+            c.write_dm16_fast(0xF668, 2); // bend range
+            for k in 0..128u16 {
+                c.write_dm16_fast(0xF9AA + k, 0x1000 + k * 64);
+                c.write_dm16_fast(0xFA2A + k, 0x1000 + k * 64);
+            }
+            for k in 0..16u16 {
+                c.write_dm16_fast(0xF715 + k, 0x7000 - k * 256);
+                c.write_dm16_fast(0xF721 + k, 0x7000 - k * 256);
+            }
+            c.write_dm16_fast(0xF742, 0x4000);
+            c.write_dm16_fast(0xF743, 0x4000);
+        }
+
+        let mut phase_state = 0u8;
+        for step in 0..16 {
+            let phase = chip_ref.core.read_dm16_fast(0xF7A7);
+            assert_eq!(phase, chip_fast.core.read_dm16_fast(0xF7A7));
+            chip_ref.core.set_pc_fast(u32::from(phase));
+            while chip_ref.core.pc() != 0x0FDD {
+                chip_ref.step();
+            }
+            let mut wr = Vec::new();
+            let outcome = run_12khz_phase(&mut phase_state, &mut chip_fast.core, phase, |a, v| {
+                wr.push((a, v));
+            });
+            assert_eq!(outcome, PhaseOutcome::StayIdle0B80);
+            // Compare all CV outputs, mod buffers, LFO/Env states, osc periods, and flags
+            for &(lo, hi, label) in &[
+                (0xF705u16, 0xF714u16, "CV_DACs"),
+                (0xF739, 0xF741, "Filter_slew"),
+                (0xF791, 0xF7A7, "Osc12_state"),
+                (0xF7B7, 0xF7C9, "LFO_state"),
+                (0xF7F2, 0xF8AB, "Smooth_Env_ModBuf"),
+            ] {
+                for a in lo..=hi {
+                    assert_eq!(
+                        chip_ref.core.read_dm16_fast(a),
+                        chip_fast.core.read_dm16_fast(a),
+                        "step {step} phase {phase:#06x} {label} DM({a:#06x}) mismatch"
+                    );
+                }
+            }
+        }
     }
 }

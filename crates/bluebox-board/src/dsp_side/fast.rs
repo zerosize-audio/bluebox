@@ -222,6 +222,8 @@ pub(super) struct FastDsp {
     sport0_isr_state: u8,
     /// Verified DSP 3.5 wait+audio dispatch (`0x0B80..0x0B84` and `0x0E02..0x0E0A`).
     loop_0e02_state: u8,
+    /// Verified DSP 3.5 12 kHz control-loop phases (`0x0E0A..0x0FFE` + helpers).
+    phase_12khz_state: u8,
     /// Cached `IRPTL` bit position (4..=15) for `Source::Sport0Tx` when mapped.
     sport0_tx_irq: u8,
     /// Verified DSP 3.5 SPI0 RXS ISR handlers (`0` = unchecked, `1` = ok, `2` = mismatch).
@@ -1161,9 +1163,9 @@ fn catch_up_sport(
             let tx_f610 = c.read_dm16_fast(0xF610);
             let tx_f611 = c.read_dm16_fast(0xF611);
             let batch_tx = f.batch.tx_words;
-            if let Some((tx_out, rx_out)) =
-                f.sport
-                    .step_tdm_frame_0f0f(rx_raw, &batch_tx, tx_f610, tx_f611, prev1, c_te12)
+            if let Some((tx_out, rx_out)) = f
+                .sport
+                .step_tdm_frame_0f0f(rx_raw, &batch_tx, tx_f610, tx_f611, prev1, c_te12)
             {
                 const ACTIVE_CH: [u16; 8] = [0, 1, 2, 3, 8, 9, 10, 11];
                 for (&ch, w) in ACTIVE_CH.iter().zip(tx_out) {
@@ -1204,15 +1206,17 @@ fn catch_up_sport(
                 r.ar = rx_out[7];
                 r.af = 0x00C0u16.wrapping_sub(f.batch.my1);
                 c.record_batched_isrs(8, f.sport0_tx_irq);
-                // Direct `0x0B80 -> RTS(0x0E03) -> DM(0xF78C)=0 -> LCALL 0x0200 -> JUMP (DM(0xF7A7))`
-                // fast-path: runs the verified 48 kHz audio kernel inline and jumps straight to the
-                // current 12 kHz phase without bouncing through `0x0B80`, `0x0E03..0x0E09`, or `h_hook`.
+                // Direct `0x0B80 -> RTS(0x0E03) -> DM(0xF78C)=0 -> LCALL 0x0200 -> 12 kHz phase -> 0x0B80`
+                // fast-path: runs the verified 48 kHz audio kernel and 12 kHz control phase inline
+                // so steady-state frames never bounce through `Core::run_fast` or DSP JIT.
                 let mut ran_inline_audio = false;
                 if m5 != 0
                     && m6 == 0
-                    && matches!(c.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                    && matches!(c.pc(), 0x0B80..=0x0B83 | 0x0B8D..=0x0B90 | 0x0B99..=0x0B9C)
                     && c.peek_pc_stack() == Some(0x0E03)
                     && c.read_dm16_fast(0xF7AC) == 0
+                    && c.dmpg1() == 0
+                    && c.dmpg2() == 0
                     && c.eff_mstat()
                         & (adsp219x::units::Mstat::M_MODE
                             | adsp219x::units::Mstat::SEC_REG
@@ -1237,15 +1241,64 @@ fn catch_up_sport(
                     }
                     if f.loop_0e02_state == 1 {
                         c.write_dm16_fast(0xF78C, 0);
-                        let _ = c.pop_pc_stack();
+                        // Keep `0x0E03` on the PC stack while calling `0x0200` (which pops `0x0E08`).
                         c.push_pc_stack(0x0E08);
                         if let adsp219x::core::HookAction::Jump { pc: 0x0E08, .. } =
                             c.run_hook(0x0200)
                         {
                             let next_phase = c.read_dm16_fast(0xF7A7);
-                            c.dag_mut().i[0] = next_phase;
-                            c.set_pc_fast(u32::from(next_phase));
+                            let mut phase_state = f.phase_12khz_state;
+                            let outcome = crate::dsp_kernels::run_12khz_phase(
+                                &mut phase_state,
+                                c,
+                                next_phase,
+                                |addr, value| match periph.timers.classify_write(addr, value) {
+                                    Some(true) => {}
+                                    Some(false) => {
+                                        periph.timers.write(addr, value, c_te12);
+                                    }
+                                    None => {
+                                        timers_to(f, periph, board, c_te12);
+                                        periph.io_write(5, addr, value, c_te12);
+                                        let n = usize::from((addr - 0x200) / 8);
+                                        let src = match n {
+                                            0 => Source::Timer0,
+                                            1 => Source::Timer1,
+                                            _ => Source::Timer2,
+                                        };
+                                        if (addr & 7) != 6
+                                            || f.heard(src)
+                                            || periph.timers.irq_enabled(n)
+                                        {
+                                            f.stale = true;
+                                            f.src_dirty = true;
+                                            f.timer_stop_dirty = true;
+                                        }
+                                    }
+                                },
+                            );
+                            f.phase_12khz_state = phase_state;
+                            match outcome {
+                                crate::dsp_kernels::PhaseOutcome::StayIdle0B80 => {
+                                    c.set_pc_fast(0x0B80);
+                                }
+                                crate::dsp_kernels::PhaseOutcome::Call0B03 => {
+                                    c.set_pc_fast(0x0B03);
+                                }
+                                crate::dsp_kernels::PhaseOutcome::Jump(pc) => {
+                                    let _ = c.pop_pc_stack();
+                                    c.set_pc_fast(pc);
+                                }
+                                crate::dsp_kernels::PhaseOutcome::Fallback => {
+                                    let _ = c.pop_pc_stack();
+                                    c.dag_mut().i[0] = next_phase;
+                                    c.set_pc_fast(u32::from(next_phase));
+                                }
+                            }
                         } else {
+                            let _ = c.pop_pc_stack();
+                            let _ = c.pop_pc_stack();
+                            c.push_pc_stack(0x0E08);
                             c.set_pc_fast(0x0200);
                         }
                         ran_inline_audio = true;
@@ -1834,6 +1887,7 @@ impl DspRunner {
             ss_left: usize::MAX,
             sport0_isr_state: 0,
             loop_0e02_state: 0,
+            phase_12khz_state: 0,
             sport0_tx_irq: 0,
             spi0_isr_state: 0,
             spi0_irq: 0,
@@ -1933,7 +1987,10 @@ impl DspRunner {
             if chip.io.board.codec.epochs != f.epoch || t_now >= f.sport_due {
                 let defer = chip.core.jit_lean()
                     && !chip.core.irq_ready()
-                    && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                    && matches!(
+                        chip.core.pc(),
+                        0x0B80..=0x0B83 | 0x0B8D..=0x0B90 | 0x0B99..=0x0B9C
+                    )
                     && chip.core.read_dm16_fast(0xF78C) == 0
                     && f.deferred_swap_due().is_some_and(|te12| t_now < te12);
                 if !defer {
@@ -1992,12 +2049,13 @@ impl DspRunner {
             let chip = &mut self.chip;
             if chip.core.jit_lean()
                 && !chip.core.irq_ready()
-                && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                && matches!(
+                    chip.core.pc(),
+                    0x0B80..=0x0B83 | 0x0B8D..=0x0B90 | 0x0B99..=0x0B9C
+                )
                 && chip.core.read_dm16_fast(0xF78C) == 0
                 && matches!(f.cause, Cause::SportTx)
-                && end < f.timer_stop_cycle
                 && !chip.io.periph.timers.may_watch_input(2)
-                && chip.io.board.ss.pending_len() == 0
                 && f.lock_end.is_none()
                 && let Some(te12) = f.deferred_swap_due()
             {
@@ -2008,25 +2066,30 @@ impl DspRunner {
                     deferred_tail = !sync_codec_tail;
                     break;
                 }
-                if c12 > now {
-                    chip.core.idle_until(c12);
-                    self.steps += c12 - now;
+                if c12 < f.timer_stop_cycle {
+                    if c12 > now {
+                        chip.core.idle_until(c12);
+                        self.steps += c12 - now;
+                    }
+                    catch_up_sport(
+                        f,
+                        &mut chip.io.periph,
+                        &mut chip.io.board,
+                        Some(&mut chip.core),
+                        te12,
+                    );
+                    continue;
                 }
-                catch_up_sport(
-                    f,
-                    &mut chip.io.periph,
-                    &mut chip.io.board,
-                    Some(&mut chip.core),
-                    te12,
-                );
-                continue;
             }
             let limit = end.min(f.stop.max(now + 1));
             if chip.core.jit_lean()
                 && limit == end
                 && end < f.stop
                 && !chip.core.irq_ready()
-                && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                && matches!(
+                    chip.core.pc(),
+                    0x0B80..=0x0B83 | 0x0B8D..=0x0B90 | 0x0B99..=0x0B9C
+                )
                 && chip.core.read_dm16_fast(0xF78C) == 0
             {
                 chip.core.idle_until(end);
@@ -2190,7 +2253,10 @@ impl DspRunner {
                                 && stop_ok
                                 && end < f.timer_stop_cycle
                                 && !chip.core.irq_ready()
-                                && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                                && matches!(
+                                    chip.core.pc(),
+                                    0x0B80..=0x0B83 | 0x0B8D..=0x0B90 | 0x0B99..=0x0B9C
+                                )
                                 && chip.core.read_dm16_fast(0xF78C) == 0
                             {
                                 chip.core.idle_until(end);
@@ -2294,11 +2360,122 @@ impl DspRunner {
                                 }
                                 Some((None, None, 28))
                             }
-                            0x127E if mosi != 0 && mosi != 8 => {
+                            0x127E => {
                                 chip.core.write_dm16_fast(0xF78B, 0x1254);
-                                let val = chip.core.read_dm16_fast(0xF705u16.wrapping_add(m));
-                                chip.core.write_dm16_fast(0xF746, val >> 8);
-                                Some((Some(val & 0xFF), None, 35))
+                                if mosi == 0 || mosi == 8 {
+                                    let osc2 = mosi == 8;
+                                    let (
+                                        flag_e,
+                                        flag_c,
+                                        dac_buf,
+                                        dac_out,
+                                        rng_out,
+                                        rng_in,
+                                        per_lo_a,
+                                        per_hi_a,
+                                        io_base,
+                                        hooks,
+                                    ) = if !osc2 {
+                                        (
+                                            0xF79Eu16,
+                                            0xF79Cu16,
+                                            0xF79Au16,
+                                            0xF705u16,
+                                            0xF7A0u16,
+                                            0xF7A3u16,
+                                            0xF793u16,
+                                            0xF794u16,
+                                            0x0204u16,
+                                            [0x128Eu32, 0x1290, 0x1292],
+                                        )
+                                    } else {
+                                        (
+                                            0xF79Fu16,
+                                            0xF79Du16,
+                                            0xF79Bu16,
+                                            0xF70Du16,
+                                            0xF7A1u16,
+                                            0xF7A4u16,
+                                            0xF798u16,
+                                            0xF799u16,
+                                            0x020Cu16,
+                                            [0x12B0u32, 0x12B2, 0x12B4],
+                                        )
+                                    };
+                                    if chip.core.read_dm16_fast(0xF73E) == 0 {
+                                        if chip.core.read_dm16_fast(flag_e) != 0 {
+                                            chip.core.write_dm16_fast(flag_e, 0);
+                                            chip.core.write_dm16_fast(flag_c, 0);
+                                            let v = chip.core.read_dm16_fast(dac_buf);
+                                            chip.core.write_dm16_fast(dac_out, v);
+                                            let r = chip.core.read_dm16_fast(rng_in);
+                                            chip.core.write_dm16_fast(rng_out, r);
+                                        } else if chip.core.read_dm16_fast(flag_c) == 0 {
+                                            let lo = chip.core.read_dm16_fast(per_lo_a);
+                                            let hi = chip.core.read_dm16_fast(per_hi_a);
+                                            let c_wr = chip.core.cycles() + 26;
+                                            let saved_ar = chip.core.regs().ar;
+                                            for (k, (io_a, val)) in [
+                                                (io_base, lo),
+                                                (io_base + 1, hi),
+                                                (io_base + 2, 0x00F0),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            {
+                                                chip.core.regs_mut().ar = val;
+                                                let _ = chip.core.run_hook(hooks[k]);
+                                                match chip
+                                                    .io
+                                                    .periph
+                                                    .timers
+                                                    .classify_write(io_a, val)
+                                                {
+                                                    Some(true) => {}
+                                                    Some(false) => {
+                                                        chip.io
+                                                            .periph
+                                                            .timers
+                                                            .write(io_a, val, c_wr);
+                                                    }
+                                                    None => {
+                                                        timers_to(
+                                                            f,
+                                                            &mut chip.io.periph,
+                                                            &mut chip.io.board,
+                                                            c_wr,
+                                                        );
+                                                        chip.io.periph.io_write(5, io_a, val, c_wr);
+                                                        let n = usize::from((io_a - 0x200) / 8);
+                                                        let src = match n {
+                                                            0 => Source::Timer0,
+                                                            1 => Source::Timer1,
+                                                            _ => Source::Timer2,
+                                                        };
+                                                        if (io_a & 7) != 6
+                                                            || f.heard(src)
+                                                            || chip.io.periph.timers.irq_enabled(n)
+                                                        {
+                                                            f.stale = true;
+                                                            f.src_dirty = true;
+                                                            f.timer_stop_dirty = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            chip.core.regs_mut().ar = saved_ar;
+                                            let r = chip.core.read_dm16_fast(rng_in);
+                                            chip.core.write_dm16_fast(rng_out, r);
+                                        }
+                                    }
+                                    let val = chip.core.read_dm16_fast(dac_out);
+                                    chip.core.write_dm16_fast(0xF746, val >> 8);
+                                    Some((Some(val & 0xFF), None, 40))
+                                } else {
+                                    let val = chip.core.read_dm16_fast(0xF705u16.wrapping_add(m));
+                                    chip.core.write_dm16_fast(0xF746, val >> 8);
+                                    Some((Some(val & 0xFF), None, 35))
+                                }
                             }
                             0x1254 => {
                                 chip.core.write_dm16_fast(0xF78B, 0x1250);
