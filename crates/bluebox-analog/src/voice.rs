@@ -633,6 +633,7 @@ impl Voice {
             phase_edges: Vec::new(),
             phase_sync: Vec::new(),
         };
+        v.conv_a.set_precision(params.precision);
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
         v.vca.set_headroom(params.headroom);

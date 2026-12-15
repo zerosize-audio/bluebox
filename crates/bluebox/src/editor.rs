@@ -32,7 +32,7 @@ use nih_plug_egui::{EguiState, create_egui_editor};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
-use crate::settings::{GateMode, SeqMode, Settings};
+use crate::settings::{GateMode, OversamplingMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 
 // Palette.
@@ -2714,7 +2714,7 @@ impl Gui {
 
         cx.hline(280.0);
         cx.caption(pos2(48.0, 300.0), "EXTENSIONS", INK);
-        let row = |i: f32| 350.0 + i * 64.0;
+        let row = |i: f32| 342.0 + i * 54.0;
         cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
@@ -2755,9 +2755,23 @@ impl Gui {
         ) {
             settings.math_osc = i == 1;
         }
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "HOST CLOCK", INK2);
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "OVERSAMPLING", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(4.0)),
+            &["2×", "4×", "8×"],
+            settings.oversampling as usize,
+            13.0,
+            "s-os",
+        ) {
+            settings.oversampling = [
+                OversamplingMode::X2,
+                OversamplingMode::X4,
+                OversamplingMode::X8,
+            ][i];
+        }
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "HOST CLOCK", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(5.0)),
             &["OFF", "SYNC"],
             usize::from(settings.host_sync),
             13.0,
@@ -2768,12 +2782,13 @@ impl Gui {
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, the core and the osc 3/4 mode restart the\nemulator (a second or two of silence). The VCA gate and\nthe host clock switch at once.",
+            "Thru-zero FM, the core, osc 3/4 and oversampling restart\nthe emulator (a second or two of silence). The VCA gate\nand the host clock switch at once.",
             14.0,
             INK2,
             false,
             0.0,
         );
+        let os_factor = settings.oversampling.factor();
         self.apply_settings(settings);
 
         cx.hline(690.0);
@@ -2789,7 +2804,7 @@ impl Gui {
                 "UNDERRUNS     {}",
                 self.shared.dropouts.load(Ordering::Relaxed)
             ),
-            "ENGINE        FAST (CYCLE-EXACT DSP, BLOCKED ANALOG)".to_owned(),
+            format!("ENGINE        FAST (CYCLE-EXACT DSP, {os_factor}× BLOCKED ANALOG)"),
         ];
         for (i, l) in lines.iter().enumerate() {
             cx.text(
@@ -3818,7 +3833,7 @@ mod tests {
         ("MOD", 13_022_179_386_929_159_886),
         ("SEQ", 14_012_492_368_110_184_123),
         ("FX", 16_686_938_464_097_844_201),
-        ("SETUP", 6_942_240_726_676_301_879),
+        ("SETUP", 8_054_748_128_461_925_065),
     ];
 
     #[test]
@@ -4008,6 +4023,29 @@ mod tests {
             [Control::Main(engine::MAIN_MIDI_CLOCK, 2)]
         ));
         assert!(h.shared.host_sync.load(Ordering::Relaxed));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn oversampling_defaults_to_2x_and_restarts_on_change() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        h.gui.page = Page::Setup;
+        assert_eq!(h.params.settings().oversampling, OversamplingMode::X2);
+        h.click_text("8×");
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert_eq!(s.oversampling, OversamplingMode::X8),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.params.settings().oversampling, OversamplingMode::X8);
+        assert_eq!(Settings::load().oversampling, OversamplingMode::X8);
+        h.click_text("4×");
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert_eq!(s.oversampling, OversamplingMode::X4),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(Settings::load().oversampling, OversamplingMode::X4);
         std::fs::remove_dir_all(&data).unwrap();
     }
 

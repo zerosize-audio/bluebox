@@ -462,6 +462,12 @@ impl Machine {
         self.dsp_mut().side_mut().codec.take_audio()
     }
 
+    /// Takes the codec's output samples that have already completed without flushing
+    /// partial DAC batches or waiting for the DAC worker.
+    pub fn poll_audio(&mut self) -> Vec<AudioFrame> {
+        self.dsp_mut().side_mut().codec.poll_audio()
+    }
+
     /// Oscillator-reset pulse edges (DSP timer pins).
     #[must_use]
     pub fn timer_edges(&self) -> &[TimerEdge] {

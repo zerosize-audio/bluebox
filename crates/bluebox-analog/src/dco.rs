@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use crate::bjt::{BjtModel, Q2N3904};
 use crate::physics::{ELEMENTARY_CHARGE, exprel, softplus};
+use crate::precision::Precision;
 use crate::reset::{self, OracleTolerance, ResetNetwork, State, Step};
 use crate::reset_table::{Plan, T_HOLD, T_KERNEL, UnitTables, W_QUANTUM};
 use crate::tolerance::Draw;
@@ -260,6 +261,10 @@ impl ResetSolver {
         v: 1e-13,
         vb: 1e-10,
     };
+
+    /// Direct-integration tolerances used in [`Precision::Fast`] while a table cell is
+    /// still being built in the background (error ≪ 1e-7 V, no voice-thread stalls).
+    const FAST_FALLBACK: OracleTolerance = OracleTolerance { v: 1e-9, vb: 1e-7 };
 }
 
 /// Charging-current changes remembered within one reset.
@@ -304,6 +309,7 @@ pub struct WaveConverter {
     /// The reset network at the present temperature.
     net: ResetNetwork,
     solver: ResetSolver,
+    precision: Precision,
     /// Reset tables for the present network and the expected pulse width.
     tables: Option<Arc<UnitTables>>,
     /// Expected pulse width (that of the last pulse, on the table grid), s.
@@ -331,6 +337,7 @@ impl WaveConverter {
             shaper: Shaper::new(&p),
             net: ResetNetwork::new(p.q_reset, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0),
             solver: ResetSolver::Tabulated,
+            precision: Precision::Reference,
             tables: None,
             w_expected: 3e-6,
             range_sw: (0.0, 0.0),
@@ -401,6 +408,11 @@ impl WaveConverter {
     /// Selects how resets are integrated.
     pub fn set_reset_solver(&mut self, solver: ResetSolver) {
         self.solver = solver;
+    }
+
+    /// Selects the numerics (see [`Precision`]); the reference by default.
+    pub const fn set_precision(&mut self, precision: Precision) {
+        self.precision = precision;
     }
 
     fn set_v(&mut self, v: f64) {
@@ -552,13 +564,23 @@ impl WaveConverter {
                 {
                     self.tables = Some(UnitTables::get(&self.net, self.w_expected));
                 }
-                self.tables
-                    .as_ref()
-                    .and_then(|tb| tb.plan(v0, i0))
-                    .map_or_else(
-                        || direct(ResetSolver::FALLBACK),
-                        |p| ResetMode::Table(Box::new(p)),
-                    )
+                if self.precision == Precision::Fast {
+                    self.tables
+                        .as_ref()
+                        .and_then(|tb| tb.plan_nonblocking(v0, i0))
+                        .map_or_else(
+                            || direct(ResetSolver::FAST_FALLBACK),
+                            |p| ResetMode::Table(Box::new(p)),
+                        )
+                } else {
+                    self.tables
+                        .as_ref()
+                        .and_then(|tb| tb.plan(v0, i0))
+                        .map_or_else(
+                            || direct(ResetSolver::FALLBACK),
+                            |p| ResetMode::Table(Box::new(p)),
+                        )
+                }
             }
         };
         let mut i_steps = [(0.0, 0.0); MAX_STEPS_I];
@@ -579,7 +601,13 @@ impl WaveConverter {
         let net = self.net;
         let tol = match self.solver {
             ResetSolver::Direct(tol) => tol,
-            ResetSolver::Tabulated => ResetSolver::FALLBACK,
+            ResetSolver::Tabulated => {
+                if self.precision == Precision::Fast {
+                    ResetSolver::FAST_FALLBACK
+                } else {
+                    ResetSolver::FALLBACK
+                }
+            }
         };
         let Some(r) = &mut self.reset else { return };
         if matches!(r.mode, ResetMode::Direct { .. }) {
