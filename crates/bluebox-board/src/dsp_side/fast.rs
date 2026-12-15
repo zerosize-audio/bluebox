@@ -276,6 +276,36 @@ impl FastDsp {
         self.origin + self.cclk.time_of(cycle.saturating_sub(self.base))
     }
 
+    #[inline]
+    fn deferred_swap_due(&self) -> Option<Time> {
+        if !self.batch.armed
+            || self.batch.count != 0
+            || self.batch.tx_pos != 0
+            || self.idle_refill.is_some()
+            || self.sport0_isr_state != 1
+            || self.heard(Source::Sport0Rx)
+            || !self.heard(Source::Sport0Tx)
+            || self.sport.tx_chan_mask() != 0x0F0F
+            || self.sport.rx_chan_mask() != 0x0F0F
+            || self.batch.my1 != 0x00B0
+            || self.batch.i1 != 0xF608
+            || (self.batch.l1 != 0
+                && u32::from(self.batch.b1) + u32::from(self.batch.l1) <= 0xF60D)
+            || self.batch.i2 != 0xF600
+            || self.batch.l2 != 8
+            || self.batch.b2 != 0xF600
+        {
+            return None;
+        }
+        let g = self.grid?;
+        let frame = match self.moment {
+            0 => self.frame,
+            25 | 32 => self.frame + 1,
+            _ => return None,
+        };
+        Some(g.edge_time(Self::index(&g, frame, 24)))
+    }
+
     fn set_sport_due(&mut self, t: Time) {
         self.sport_due = t;
         self.sport_due_cycle = if t == Time::ZERO {
@@ -359,6 +389,58 @@ impl FastBus<'_> {
     fn now(&self) -> Time {
         self.f.time_of(self.cycle)
     }
+
+    fn fast_deadline_with_core(
+        &mut self,
+        cycle: u64,
+        core: Option<&mut adsp219x::core::Core>,
+    ) -> Option<(u16, u64)> {
+        let f = &mut *self.f;
+        let clock = &self.periph.clock;
+        if cycle >= self.end
+            || self.pll_write
+            || clock.soft_reset_pending()
+            || (clock.read(0x200), clock.locking()) != f.pll
+            || f.lock_end.is_some_and(|l| l <= cycle)
+        {
+            return None;
+        }
+        let s = &mut f.stats;
+        if cycle < f.stop {
+            s.other += 1;
+        } else {
+            *match f.cause {
+                Cause::SportTx => &mut s.sport_tx,
+                Cause::SportRx => &mut s.sport_rx,
+                Cause::Timer => &mut s.timer,
+                Cause::Select => &mut s.select,
+                Cause::Comparator => &mut s.comparator,
+                Cause::Lock => &mut s.lock,
+                Cause::None => &mut s.other,
+            } += 1;
+        }
+        self.cycle = cycle;
+        let t = f.time_of(cycle);
+        self.board.now = t;
+        if f.cause != Cause::SportTx
+            || f.timer_stop_dirty
+            || cycle >= f.timer_stop_cycle
+            || self.periph.timers.may_watch_input(2)
+        {
+            timers_to(f, self.periph, self.board, cycle);
+        }
+        catch_up_sport(f, self.periph, self.board, core, t);
+        if self.board.ss.pending_len() > 0 {
+            apply_select(f, self.periph, self.board, t);
+        }
+        let bits = deliver(f, self.periph);
+        if f.stale {
+            refresh_stop(f, self.periph, self.board, cycle);
+        } else {
+            f.stop = f.stop.max(cycle);
+        }
+        Some((bits, self.end.min(f.stop.max(cycle + 1))))
+    }
 }
 
 impl Bus for FastBus<'_> {
@@ -388,7 +470,7 @@ impl Bus for FastBus<'_> {
                 }
                 let t = self.now();
                 self.board.now = t;
-                catch_up_sport(self.f, self.periph, self.board, t);
+                catch_up_sport(self.f, self.periph, self.board, None, t);
                 self.f.sport.read(addr - 0x200)
             }
             (5, 0x200..=0x217) => {
@@ -453,7 +535,7 @@ impl Bus for FastBus<'_> {
                 }
                 let t = self.now();
                 self.board.now = t;
-                catch_up_sport(self.f, self.periph, self.board, t);
+                catch_up_sport(self.f, self.periph, self.board, None, t);
                 let f = &mut *self.f;
                 if addr == 0x202
                     && !f.stale
@@ -702,7 +784,7 @@ impl Bus for FastBus<'_> {
         let t = f.time_of(cycle);
         self.board.now = t;
         timers_to(f, self.periph, self.board, cycle);
-        catch_up_sport(f, self.periph, self.board, t);
+        catch_up_sport(f, self.periph, self.board, None, t);
         apply_select(f, self.periph, self.board, t);
         let bits = deliver(f, self.periph);
         refresh_stop(f, self.periph, self.board, cycle);
@@ -710,51 +792,7 @@ impl Bus for FastBus<'_> {
     }
 
     fn fast_deadline(&mut self, cycle: u64) -> Option<(u16, u64)> {
-        let f = &mut *self.f;
-        let clock = &self.periph.clock;
-        if cycle >= self.end
-            || self.pll_write
-            || clock.soft_reset_pending()
-            || (clock.read(0x200), clock.locking()) != f.pll
-            || f.lock_end.is_some_and(|l| l <= cycle)
-        {
-            return None;
-        }
-        let s = &mut f.stats;
-        if cycle < f.stop {
-            s.other += 1;
-        } else {
-            *match f.cause {
-                Cause::SportTx => &mut s.sport_tx,
-                Cause::SportRx => &mut s.sport_rx,
-                Cause::Timer => &mut s.timer,
-                Cause::Select => &mut s.select,
-                Cause::Comparator => &mut s.comparator,
-                Cause::Lock => &mut s.lock,
-                Cause::None => &mut s.other,
-            } += 1;
-        }
-        self.cycle = cycle;
-        let t = f.time_of(cycle);
-        self.board.now = t;
-        if f.cause != Cause::SportTx
-            || f.timer_stop_dirty
-            || cycle >= f.timer_stop_cycle
-            || self.periph.timers.may_watch_input(2)
-        {
-            timers_to(f, self.periph, self.board, cycle);
-        }
-        catch_up_sport(f, self.periph, self.board, t);
-        if self.board.ss.pending_len() > 0 {
-            apply_select(f, self.periph, self.board, t);
-        }
-        let bits = deliver(f, self.periph);
-        if f.stale {
-            refresh_stop(f, self.periph, self.board, cycle);
-        } else {
-            f.stop = f.stop.max(cycle);
-        }
-        Some((bits, self.end.min(f.stop.max(cycle + 1))))
+        self.fast_deadline_with_core(cycle, None)
     }
 
     fn fast_deadline_core(&mut self, core: &mut adsp219x::core::Core) -> Option<(u16, u64)> {
@@ -763,7 +801,7 @@ impl Bus for FastBus<'_> {
         }
         loop {
             let cycle = core.cycles();
-            let Some((bits, next_lim)) = self.fast_deadline(cycle) else {
+            let Some((bits, next_lim)) = self.fast_deadline_with_core(cycle, Some(core)) else {
                 flush_sport_batch(self.f, core);
                 return None;
             };
@@ -918,9 +956,11 @@ impl Bus for FastBus<'_> {
                 && f.heard(Source::Sport0Tx)
                 && let Some(g) = f.grid
             {
-                let edge = next_sport_tx_stop(f, &g);
-                if let Some(i) = edge {
-                    let c = f.cycle_at(g.edge_time(i));
+                let stop_t = f
+                    .deferred_swap_due()
+                    .or_else(|| next_sport_tx_stop(f, &g).map(|i| g.edge_time(i)));
+                if let Some(st) = stop_t {
+                    let c = f.cycle_at(st);
                     if c < f.stop {
                         f.stop = c;
                         f.cause = Cause::SportTx;
@@ -1026,8 +1066,14 @@ fn flush_sport_batch(f: &mut FastDsp, core: &mut adsp219x::core::Core) {
 }
 
 /// Applies every SPORT0 moment up to board time `t` (frames of the codec included).
-#[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
-fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)] // f(ast state), g(rid), i(ndex), t(ime), …
+fn catch_up_sport(
+    f: &mut FastDsp,
+    periph: &mut Peripherals,
+    board: &mut DspSide,
+    mut core: Option<&mut adsp219x::core::Core>,
+    t: Time,
+) {
     if board.codec.epochs == f.epoch && t < f.sport_due {
         return;
     }
@@ -1040,83 +1086,113 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
         return;
     };
     loop {
-        // Fast-path: unroll TDM channels `0..6` (`Start(0)..=Rx(5)`) in one shot when
-        // all 6 slots are already due and `SportBatch` handles every TX pulse.
-        #[allow(clippy::cast_possible_wrap)]
+        // Whole-frame `0x0F0F` TDM fast-path (`Start(0)..=Start(12)`, plus inactive
+        // tail `12..=15` -> `Moment::Sync`), executing all 8 active channels and the
+        // `0x00CE` + `0x0FFE` buffer swap in one shot when `core` is available.
         if f.moment == 0
-            && f.batch.armed
-            && f.batch.tx_pos == 0
-            && f.batch.count == 0
-            && f.idle_refill.is_none()
-            && !f.heard(Source::Sport0Rx)
-            && f.heard(Source::Sport0Tx)
-            && (f.batch.my1 as i16) >= 0x0060
+            && let Some(te12) = f.deferred_swap_due()
+            && te12 <= t
+            && let Some(c) = core.as_deref_mut()
+            && c.read_dm16_fast(0xF790) == 0
+            && f.sport0_tx_irq >= 4
+            && c.can_fast_isr(1u16 << f.sport0_tx_irq, 1u16 << f.sport0_tx_irq)
         {
-            let i_end = FastDsp::index(&g, f.frame, 11);
-            if g.edge_time(i_end) <= t {
-                let i0 = FastDsp::index(&g, f.frame, 0);
-                let te0 = g.edge_time(i0);
-                let c_te0 = f.cycle_at(te0);
-                timers_to(f, periph, board, c_te0);
-                board.forward_voice_pins();
-                board.codec.advance_to(te0);
-                if board.codec.epochs != f.epoch {
-                    sync_grid(f, board);
-                    continue;
+            let i0 = FastDsp::index(&g, f.frame, 0);
+            let te0 = g.edge_time(i0);
+            let c_te0 = f.cycle_at(te0);
+            timers_to(f, periph, board, c_te0);
+            board.forward_voice_pins();
+            board.codec.advance_to(te0);
+            if board.codec.epochs != f.epoch {
+                sync_grid(f, board);
+                continue;
+            }
+            let c_te1 = f.cycle_at(g.edge_time(FastDsp::index(&g, f.frame, 2)));
+            let prev1 = c_te1.saturating_sub(f.cycles_per_edge);
+            let c_te12 = f.cycle_at(te12);
+            let rx_raw = [
+                board.codec.rx_channel(0),
+                board.codec.rx_channel(1),
+                board.codec.rx_channel(2),
+                board.codec.rx_channel(3),
+                board.codec.rx_channel(8),
+                board.codec.rx_channel(9),
+                board.codec.rx_channel(10),
+                board.codec.rx_channel(11),
+            ];
+            let tx_f610 = c.read_dm16_fast(0xF610);
+            let tx_f611 = c.read_dm16_fast(0xF611);
+            let batch_tx = f.batch.tx_words;
+            if let Some((tx_out, rx_out)) =
+                f.sport
+                    .step_tdm_frame_0f0f(rx_raw, &batch_tx, tx_f610, tx_f611, prev1, c_te12)
+            {
+                const ACTIVE_CH: [u16; 8] = [0, 1, 2, 3, 8, 9, 10, 11];
+                for (&ch, w) in ACTIVE_CH.iter().zip(tx_out) {
+                    board.codec.tx_channel(ch, w);
                 }
-                let rx_raw = [
-                    board.codec.rx_channel(0),
-                    board.codec.rx_channel(1),
-                    board.codec.rx_channel(2),
-                    board.codec.rx_channel(3),
-                    board.codec.rx_channel(4),
-                    board.codec.rx_channel(5),
-                ];
-                let slot_cycles = 16 * f.cycles_per_edge;
-                let tx_words = f.batch.tx_words;
-                let mut tx_pos = f.batch.tx_pos;
-                let mut count = f.batch.count;
-                let mut rx_words = f.batch.rx_words;
-                if let Some((tx_out, last_ax1, last_ar, last_af_base)) = f.sport.step_tdm_slots6(
-                    rx_raw,
-                    &tx_words,
-                    &mut tx_pos,
-                    &mut rx_words,
-                    &mut count,
-                    c_te0,
-                    slot_cycles,
-                    f.cycles_per_edge,
-                ) {
-                    f.stale = true;
-                    f.pulses |= Source::Sport0Rx.bit();
-                    if count > 0 {
-                        f.batch.tx_pos = tx_pos;
-                        f.batch.count = count;
-                        f.batch.rx_words = rx_words;
-                        f.batch.last_ax1 = last_ax1;
-                        f.batch.last_ar = last_ar;
-                        f.batch.last_af = last_af_base.wrapping_sub(f.batch.my1);
-                    }
-                    for (c, w) in tx_out.into_iter().enumerate() {
-                        #[allow(clippy::cast_possible_truncation)]
-                        board.codec.tx_channel(c as u16, w);
-                    }
-                    f.moment = 12;
-                    continue;
+                for (k, w) in rx_out.into_iter().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let ku = k as u16;
+                    c.write_dm16_fast(0xF600 + ku, w);
+                    c.write_dm16_fast(0xF618 + ku, w);
                 }
+                let mut next_tx = [0u16; 6];
+                for (k, slot) in next_tx.iter_mut().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let ku = k as u16;
+                    let w = c.read_dm16_fast(0xF612 + ku);
+                    c.write_dm16_fast(0xF608 + ku, w);
+                    *slot = w;
+                }
+                f.batch.tx_words = next_tx;
+                let (m5, m6) = {
+                    let d = c.dag_bank(true);
+                    (d.m[5], d.m[6])
+                };
+                {
+                    let d = c.dag_bank_mut(1);
+                    d.i[0] = 0xF60D;
+                    d.i[1] = 0xF608;
+                    d.i[2] = 0xF600;
+                    d.i[3] = 0xF607;
+                }
+                c.write_dm16_fast(0xF790, m6);
+                c.write_dm16_fast(0xF78C, m5);
+                let iopg = c.iopg();
+                let r = c.regs_bank_mut(1);
+                r.ax0 = iopg;
+                r.ay1 = 0x00F0;
+                r.ax1 = rx_out[7];
+                r.ar = rx_out[7];
+                r.af = 0x00C0u16.wrapping_sub(f.batch.my1);
+                c.record_batched_isrs(8, f.sport0_tx_irq);
+                f.pulses |= Source::Sport0Rx.bit();
+                f.stale = true;
+                f.moment = 32;
+                continue;
             }
         }
-        // Fast-skip inactive TDM channels 9..=15 directly to `Moment::Sync` when
-        // neither TX nor RX enables channels >= 8 and the frame sync is already due.
-        if f.moment == 18
-            && f.idle_refill.is_none()
-            && f.sport.tx_chan_mask() <= 0x00FF
-            && f.sport.rx_chan_mask() <= 0x00FF
-            && f.sport.tx_loaded()
+        // Fast-skip inactive TDM channels 4..=7 (`moments 8..16`) and 12..=15 (`moments 25..32`)
+        // for the 16-channel `0x0F0F` TDM mask.
+        if f.idle_refill.is_none()
+            && f.sport.tx_chan_mask() == 0x0F0F
+            && f.sport.rx_chan_mask() == 0x0F0F
         {
-            let i_sync = FastDsp::index(&g, f.frame, 32);
-            if g.edge_time(i_sync) <= t {
-                f.moment = 32;
+            if f.moment == 8 {
+                let i16 = FastDsp::index(&g, f.frame, 16);
+                if g.edge_time(i16) <= t {
+                    f.sport.skip_inactive_rx(8);
+                    f.moment = 16;
+                    continue;
+                }
+            } else if f.moment == 25 {
+                let i32 = FastDsp::index(&g, f.frame, 32);
+                if g.edge_time(i32) <= t {
+                    f.sport.skip_inactive_rx(16);
+                    f.moment = 32;
+                    continue;
+                }
             }
         }
         let i = FastDsp::index(&g, f.frame, f.moment);
@@ -1390,7 +1466,9 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
         // if the request it raises reaches the core (the refill itself is applied
         // whenever the core next touches the port).
         if f.sport.tx_buf_full() && f.heard(Source::Sport0Tx) {
-            if let Some(i) = next_sport_tx_stop(f, &g) {
+            if let Some(te12) = f.deferred_swap_due() {
+                at(f.cycle_at(te12), Cause::SportTx);
+            } else if let Some(i) = next_sport_tx_stop(f, &g) {
                 at(f.cycle_at(g.edge_time(i)), Cause::SportTx);
             }
         }
@@ -1737,6 +1815,7 @@ impl DspRunner {
                 f.stale = true;
             }
         }
+        let mut deferred_tail = false;
         loop {
             let Some(f) = self.fast_dsp.as_deref_mut() else {
                 return;
@@ -1764,7 +1843,20 @@ impl DspRunner {
                 timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
             }
             if chip.io.board.codec.epochs != f.epoch || t_now >= f.sport_due {
-                catch_up_sport(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+                let defer = chip.core.jit_lean()
+                    && !chip.core.irq_ready()
+                    && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                    && chip.core.read_dm16_fast(0xF78C) == 0
+                    && f.deferred_swap_due().is_some_and(|te12| t_now < te12);
+                if !defer {
+                    catch_up_sport(
+                        f,
+                        &mut chip.io.periph,
+                        &mut chip.io.board,
+                        Some(&mut chip.core),
+                        t_now,
+                    );
+                }
             }
             if f.batch.count != 0 {
                 flush_sport_batch(f, &mut chip.core);
@@ -1810,6 +1902,37 @@ impl DspRunner {
                 break;
             }
             let chip = &mut self.chip;
+            if chip.core.jit_lean()
+                && !chip.core.irq_ready()
+                && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                && chip.core.read_dm16_fast(0xF78C) == 0
+                && matches!(f.cause, Cause::SportTx)
+                && end < f.timer_stop_cycle
+                && !chip.io.periph.timers.may_watch_input(2)
+                && chip.io.board.ss.pending_len() == 0
+                && f.lock_end.is_none()
+                && let Some(te12) = f.deferred_swap_due()
+            {
+                let c12 = f.cycle_at(te12);
+                if end < c12 {
+                    chip.core.idle_until(end);
+                    self.steps += end - now;
+                    deferred_tail = !sync_codec_tail;
+                    break;
+                }
+                if c12 > now {
+                    chip.core.idle_until(c12);
+                    self.steps += c12 - now;
+                }
+                catch_up_sport(
+                    f,
+                    &mut chip.io.periph,
+                    &mut chip.io.board,
+                    Some(&mut chip.core),
+                    te12,
+                );
+                continue;
+            }
             let limit = end.min(f.stop.max(now + 1));
             if chip.core.jit_lean()
                 && limit == end
@@ -1861,8 +1984,18 @@ impl DspRunner {
         let chip = &mut self.chip;
         let io = &mut chip.io;
         if let Some(f) = self.fast_dsp.as_deref_mut() {
-            if io.board.codec.epochs != f.epoch || until >= f.sport_due {
-                catch_up_sport(f, &mut io.periph, &mut io.board, until);
+            let defer_end = deferred_tail
+                || (!sync_codec_tail
+                    && chip.core.jit_lean()
+                    && f.deferred_swap_due().is_some_and(|te12| until < te12));
+            if !defer_end && (io.board.codec.epochs != f.epoch || until >= f.sport_due) {
+                catch_up_sport(
+                    f,
+                    &mut io.periph,
+                    &mut io.board,
+                    Some(&mut chip.core),
+                    until,
+                );
             }
             if f.batch.count != 0 {
                 flush_sport_batch(f, &mut chip.core);
@@ -1943,8 +2076,14 @@ impl DspRunner {
                 let mut fast_idled = false;
                 if let Some(f) = self.fast_dsp.as_deref_mut() {
                     let chip = &mut self.chip;
+                    let deferred_due = if mosi != 0xFD && mosi != 0xFE {
+                        f.deferred_swap_due()
+                    } else {
+                        None
+                    };
+                    let due_t = deferred_due.unwrap_or(f.sport_due);
                     if chip.io.board.codec.epochs == f.epoch
-                        && t < f.sport_due
+                        && t < due_t
                         && f.lock_end.is_none()
                         && f.batch.count == 0
                         && !chip.io.periph.timers.may_watch_input(2)
@@ -1957,8 +2096,10 @@ impl DspRunner {
                         if !f.stale && !f.src_dirty && f.pulses == 0 && !f.timer_stop_dirty {
                             let end = f.cycle_at(t);
                             let now = chip.core.cycles();
+                            let stop_ok = end < f.stop
+                                || (deferred_due.is_some() && matches!(f.cause, Cause::SportTx));
                             if now < end
-                                && end < f.stop
+                                && stop_ok
                                 && end < f.timer_stop_cycle
                                 && !chip.core.irq_ready()
                                 && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
@@ -1998,7 +2139,11 @@ impl DspRunner {
                 if f.stale {
                     refresh_stop(f, &chip.io.periph, &chip.io.board, chip.core.cycles());
                 }
-                if chip.core.cycles() + 40 < f.stop {
+                let can_bypass_stop = chip.core.cycles() + 40 < f.stop
+                    || (matches!(f.cause, Cause::SportTx)
+                        && chip.core.cycles() + 40 < f.timer_stop_cycle
+                        && f.deferred_swap_due().is_some_and(|te12| t < te12));
+                if can_bypass_stop {
                     if f.src_dirty {
                         f.src_dirty = false;
                         f.src_levels = chip.io.periph.sources();

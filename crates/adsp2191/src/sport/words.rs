@@ -431,94 +431,71 @@ impl WordPort {
         kept
     }
 
-    /// Fast-path advancing TDM channels `0..6` (`Start(0)..=Rx(5)`) in one shot when
-    /// channels `0..6` are enabled on both TX and RX and every TX interrupt pulse is
-    /// serviced in-place from `batch_tx` into `batch_rx`.
+    /// Fast-path advancing an entire 16-channel `0x0F0F` TDM frame (`Start(0)..=Start(12)`,
+    /// active channels `0,1,2,3,8,9,10,11`) in one shot when `tx_next` and `tx_buf` are
+    /// loaded, `rx_fifo` is empty, and all 8 TX pulses are handled in-place (`take_slot`
+    /// on channels `1,2,3,4,9,10`, `0x00CE` on channel `11`, `0x0FFE` swap on channel `12`).
     ///
-    /// Returns `Some(([tx0..tx5], last_ax1, last_ar, last_af))` on success, or `None` if
-    /// preconditions do not hold (caller falls back to moment-by-moment stepping).
+    /// Returns `Some(([tx0, tx1, tx2, tx3, tx8, tx9, tx10, tx11], [rx0, rx1, rx2, rx3, rx8, rx9, rx10, rx11]))`
+    /// on success, leaving `tx_next = Some(fmt(tx_f610))`, `tx_buf = Some(fmt(tx_f611))`,
+    /// `tx_busy = false`, `rx_fifo = []`, `rx_last = rx11`, `rx_chan = 16`, `rx_in_frame = false`.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_tdm_slots6(
+    pub fn step_tdm_frame_0f0f(
         &mut self,
-        rx_raw: [u16; 6],
+        rx_raw: [u16; 8],
         batch_tx: &[u16; 6],
-        batch_tx_pos: &mut u8,
-        batch_rx: &mut [u16; 6],
-        batch_count: &mut u8,
-        c_te0: u64,
-        slot_cycles: u64,
-        cycles_per_edge: u64,
-    ) -> Option<([u16; 6], u16, u16, u16)> {
+        tx_f610: u16,
+        tx_f611: u16,
+        prev1: u64,
+        c_te12: u64,
+    ) -> Option<([u16; 8], [u16; 8])> {
         if !self.tx_enabled()
             || !self.rx_enabled()
             || !self.tx_in_frame
             || !self.rx_in_frame
             || self.rx_chan != 0
-            || (self.tx_mask & 0x003F) != 0x003F
-            || (self.rx_mask & 0x003F) != 0x003F
-            || self.frame_chans() < 6
+            || self.tx_mask != 0x0F0F
+            || self.rx_mask != 0x0F0F
+            || self.frame_chans() != 16
+            || self.tx_next.is_none()
+            || self.tx_buf.is_none()
+            || self.tx_buf_at > prev1
+            || !self.rx_fifo.is_empty()
         {
             return None;
         }
-        let mut tx_out = [0u16; 6];
-        let mut last_ax1 = 0u16;
-        let mut last_ar = 0u16;
-        let mut last_af_base = 0u16;
-        for (c, &raw) in rx_raw.iter().enumerate() {
-            let c_te = c_te0 + (c as u64) * slot_cycles;
-            let prev = c_te.saturating_sub(cycles_per_edge);
-            self.tx_busy = false;
-            let pulse = self.tx_next.is_none() && self.tx_buf.is_some() && self.tx_buf_at <= prev;
-            if pulse {
-                self.tx_next = self.tx_buf.take();
-            }
-            self.tx_busy = true;
-            let w = if let Some(w) = self.tx_next.take() {
-                self.tx_last = w;
-                w
-            } else {
-                self.tuvf = true;
-                self.tx_last
-            };
-            tx_out[c] = w;
-            if pulse {
-                let ar = (self.rx_chan.min(127) & 0x7F) << 4;
-                let rx_pop = if let Some(rw) = self.rx_fifo.pop_front() {
-                    self.rx_last = rw;
-                    rw
-                } else {
-                    self.rx_last
-                };
-                let rx_idx = usize::from(*batch_count);
-                let tx_idx = usize::from(*batch_tx_pos);
-                batch_rx[rx_idx] = rx_pop;
-                let tx = batch_tx[tx_idx];
-                let fw = self.regs.format_tx(tx);
-                if self.tx_buf.is_none() {
-                    self.tx_buf_at = c_te + 21;
-                }
-                self.tx_buf = Some(fw);
-                last_ax1 = tx;
-                last_ar = ar;
-                last_af_base = ar;
-                *batch_count += 1;
-                *batch_tx_pos += 1;
-            }
-            let w_rx = self.regs.format_rx(raw);
-            if self.rx_fifo.len() >= CORE_DEPTH {
-                self.rovf = true;
-                self.rx_fifo.pop_back();
-            }
-            self.rx_fifo.push_back(w_rx);
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                self.rx_chan = (c + 1) as u16;
-            }
-        }
-        if self.rx_chan >= self.frame_chans() {
-            self.rx_in_frame = false;
-        }
+        let tx0 = self.tx_next.take()?;
+        let tx1 = self.tx_buf.take()?;
+        let t2 = self.regs.format_tx(batch_tx[0]);
+        let t3 = self.regs.format_tx(batch_tx[1]);
+        let t8 = self.regs.format_tx(batch_tx[2]);
+        let t9 = self.regs.format_tx(batch_tx[3]);
+        let t10 = self.regs.format_tx(batch_tx[4]);
+        let t11 = self.regs.format_tx(batch_tx[5]);
+        let tx_out = [tx0, tx1, t2, t3, t8, t9, t10, t11];
+        self.tx_last = t11;
+        self.tx_next = Some(self.regs.format_tx(tx_f610));
+        self.tx_buf = Some(self.regs.format_tx(tx_f611));
+        self.tx_buf_at = c_te12 + 25;
+        self.tx_busy = false;
+
+        let rx_out = rx_raw.map(|w| self.regs.format_rx(w));
+        self.rx_last = rx_out[7];
+        self.rx_chan = 16;
+        self.rx_in_frame = false;
         self.rx_pulse = false;
-        Some((tx_out, last_ax1, last_ar, last_af_base))
+        Some((tx_out, rx_out))
+    }
+
+    /// Advances `rx_chan` over inactive channels when no RX channel in the skipped range
+    /// is enabled.
+    #[inline]
+    pub fn skip_inactive_rx(&mut self, to: u16) {
+        if self.rx_enabled() && self.rx_in_frame {
+            self.rx_chan = to;
+            if self.rx_chan >= self.frame_chans() {
+                self.rx_in_frame = false;
+            }
+        }
     }
 }
