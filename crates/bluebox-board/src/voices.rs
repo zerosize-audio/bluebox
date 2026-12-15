@@ -969,7 +969,10 @@ impl Half {
             .voice
             .tzfm()
             .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
-        t.active = engaged || tz.iter().any(|s| s.d[own] != 0.0 || s.d[cross] != 0.0);
+        t.active = engaged
+            || tz
+                .iter()
+                .any(|s| s.d[own] != 0.0 || s.cross_dig[m] != 0.0 || s.d[cross] != 0.0);
         t.cross = tz.iter().any(|s| s.d[cross] != 0.0);
         t.gate.clear();
         t.samples.clear();
@@ -979,9 +982,13 @@ impl Half {
             return;
         }
         for s in tz {
-            let (a, b) = (s.d[own], s.d[cross]);
-            t.gate.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 });
-            t.samples.push(a * s.m[m]);
+            let (a, c_dig, b) = (s.d[own], s.cross_dig[m], s.d[cross]);
+            t.gate.push(if a != 0.0 || c_dig != 0.0 || b != 0.0 {
+                1.0
+            } else {
+                0.0
+            });
+            t.samples.push(a.mul_add(s.m[m], c_dig * s.m[1 - m]));
             t.other.push(b);
             t.f0.push(s.f0[m]);
         }

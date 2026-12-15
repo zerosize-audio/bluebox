@@ -25,8 +25,10 @@ pub enum Fmt {
     LfoShape,
     /// LFO frequency (151–160 are synced to the sequencer).
     LfoFreq,
-    /// Modulation destination.
+    /// Sequencer modulation destination (0–68 plus sequencer-only 69–75).
     Dest,
+    /// Non-sequencer modulation destination (0–68 plus TZFM 69–74).
+    ModDest,
     /// Modulation source.
     Source,
     /// Trigger select 0–13.
@@ -80,7 +82,7 @@ const fn p(name: &'static str, short: &'static str, min: u8, max: u8, fmt: Fmt) 
 
 use Fmt::{
     AnalogShape, Bipolar, ClockDiv, Dest, EnvCurve, ExtMode, Fine, Glide, InOut, KeyMode, LfoFreq,
-    LfoShape, Pan, Plain, Poles, ShapeMod, Source, Switch, Transpose, Trigger, Wave,
+    LfoShape, ModDest, Pan, Plain, Poles, ShapeMod, Source, Switch, Transpose, Trigger, Wave,
 };
 
 /// Parameters 0–127.
@@ -132,14 +134,14 @@ pub const PROGRAM: [Spec; 128] = [
     p("LFO 1 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 1 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 1 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 1 Destination", "DEST", 0, 68, Dest),
+    p("LFO 1 Destination", "DEST", 0, 74, ModDest),
     p("LFO 2 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 2 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 2 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 2 Destination", "DEST", 0, 68, Dest),
+    p("LFO 2 Destination", "DEST", 0, 74, ModDest),
     // 48
     p("Env 3 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Env 3 Destination", "DEST", 0, 68, Dest),
+    p("Env 3 Destination", "DEST", 0, 74, ModDest),
     p("Env 3 Attack", "ATTACK", 0, 110, Plain),
     p("Env 3 Decay", "DECAY", 0, 110, Plain),
     p("Env 3 Sustain", "SUSTAIN", 0, 100, Plain),
@@ -181,20 +183,20 @@ pub const PROGRAM: [Spec; 128] = [
     p("Highpass", "HIGHPASS", 0, 199, InOut),
     p("Mod 1 Source", "SOURCE", 0, 26, Source),
     p("Mod 1 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 1 Destination", "DEST", 0, 68, Dest),
+    p("Mod 1 Destination", "DEST", 0, 74, ModDest),
     // 88
     p("Envelope Curve", "CURVE", 0, 1, EnvCurve),
     p("VCA Env Velocity", "VELO", 0, 100, Plain),
     p("Mod 2 Source", "SOURCE", 0, 26, Source),
     p("Mod 2 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 2 Destination", "DEST", 0, 68, Dest),
+    p("Mod 2 Destination", "DEST", 0, 74, ModDest),
     p("Mod 3 Source", "SOURCE", 0, 26, Source),
     p("Mod 3 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 3 Destination", "DEST", 0, 68, Dest),
+    p("Mod 3 Destination", "DEST", 0, 74, ModDest),
     // 96
     p("Mod 4 Source", "SOURCE", 0, 26, Source),
     p("Mod 4 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 4 Destination", "DEST", 0, 68, Dest),
+    p("Mod 4 Destination", "DEST", 0, 74, ModDest),
     p("Delay 2 Time", "TIME 2", 0, 166, Plain),
     p("Delay 2 Level", "TAP 2", 0, 100, Plain),
     p("Delay 3 Time", "TIME 3", 0, 166, Plain),
@@ -204,29 +206,29 @@ pub const PROGRAM: [Spec; 128] = [
     p("LFO 3 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 3 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 3 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 3 Destination", "DEST", 0, 68, Dest),
+    p("LFO 3 Destination", "DEST", 0, 74, ModDest),
     p("LFO 4 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 4 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 4 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 4 Destination", "DEST", 0, 68, Dest),
+    p("LFO 4 Destination", "DEST", 0, 74, ModDest),
     // 112
     p("Env 3 Delay", "DELAY", 0, 100, Plain),
     p("Env 3 Velocity", "VELO", 0, 100, Plain),
     p("Ext Peak Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Ext Peak Destination", "DEST", 0, 68, Dest),
+    p("Ext Peak Destination", "DEST", 0, 74, ModDest),
     p("Ext Follower Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Ext Follower Destination", "DEST", 0, 68, Dest),
+    p("Ext Follower Destination", "DEST", 0, 74, ModDest),
     p("Velocity Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Velocity Destination", "DEST", 0, 68, Dest),
+    p("Velocity Destination", "DEST", 0, 74, ModDest),
     // 120
     p("Mod Wheel Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod Wheel Destination", "DEST", 0, 68, Dest),
+    p("Mod Wheel Destination", "DEST", 0, 74, ModDest),
     p("Pressure Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Pressure Destination", "DEST", 0, 68, Dest),
+    p("Pressure Destination", "DEST", 0, 74, ModDest),
     p("Breath Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Breath Destination", "DEST", 0, 68, Dest),
+    p("Breath Destination", "DEST", 0, 74, ModDest),
     p("Foot Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Foot Destination", "DEST", 0, 68, Dest),
+    p("Foot Destination", "DEST", 0, 74, ModDest),
 ];
 
 /// Sequencer step value: reset (the track restarts at step 1).
@@ -313,6 +315,16 @@ pub const DESTS: [&str; 76] = [
     "MIDI PRESS OUT",
     "MIDI BREATH OUT",
     "MIDI FOOT OUT",
+];
+
+/// Thru-zero FM destinations 69–74 for non-sequencer modulation routing (`Fmt::ModDest`).
+pub const TZFM_DESTS: [&str; 6] = [
+    "TZFM 3→1",
+    "TZFM 4→2",
+    "TZFM 4→3",
+    "TZFM 3→4",
+    "TZFM 2→1",
+    "TZFM 1→2",
 ];
 
 /// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26.
@@ -419,6 +431,11 @@ pub fn format(fmt: Fmt, v: i32) -> String {
             _ => format!("{}/STEP", 1 << (v - 156).min(4)),
         },
         Fmt::Dest => pick(&DESTS),
+        Fmt::ModDest => match usize::try_from(v) {
+            Ok(i) if i < 69 => DESTS[i].to_owned(),
+            Ok(i) if i < 69 + TZFM_DESTS.len() => TZFM_DESTS[i - 69].to_owned(),
+            _ => v.to_string(),
+        },
         Fmt::Source => pick(&SOURCES),
         Fmt::Trigger => pick(&TRIGGERS),
         Fmt::Transpose => {
@@ -563,7 +580,7 @@ mod tests {
         assert_eq!(fnv(&dump), PROGRAM_FINGERPRINT, "{dump}");
     }
 
-    const PROGRAM_FINGERPRINT: u64 = 7_913_934_023_735_351_562;
+    const PROGRAM_FINGERPRINT: u64 = 17_269_096_583_333_137_886;
 
     #[test]
     fn every_parameter_has_a_sane_range_and_name() {
@@ -581,6 +598,17 @@ mod tests {
     fn table_formats_cover_their_ranges() {
         // Every value a table-backed parameter can take reads as a name, not a number.
         for (n, s) in PROGRAM.iter().enumerate() {
+            if s.fmt == Fmt::ModDest {
+                for v in s.min..=s.max {
+                    let want = if v < 69 {
+                        DESTS[usize::from(v)]
+                    } else {
+                        TZFM_DESTS[usize::from(v - 69)]
+                    };
+                    assert_eq!(format(s.fmt, i32::from(v)), want, "{n} {v}");
+                }
+                continue;
+            }
             let table: &[&str] = match s.fmt {
                 Fmt::Pan => &PANS,
                 Fmt::LfoShape => &LFO_SHAPES,
@@ -689,6 +717,9 @@ mod tests {
             (Fmt::LfoFreq, 160, "16/STEP"),
             (Fmt::LfoFreq, 200, "16/STEP"),
             (Fmt::Dest, 0, "OFF"),
+            (Fmt::ModDest, 69, "TZFM 3→1"),
+            (Fmt::ModDest, 73, "TZFM 2→1"),
+            (Fmt::ModDest, 74, "TZFM 1→2"),
             (Fmt::Source, 23, "OSC 3"),
             (Fmt::Trigger, 13, "KEY HIT ONCE"),
             (Fmt::Transpose, 1, "-36"),

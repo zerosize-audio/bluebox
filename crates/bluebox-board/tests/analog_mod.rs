@@ -104,3 +104,75 @@ fn osc1_and_osc2_modulate_through_the_dsp_mod_matrix() {
         "OSC 1 and OSC 2 (at different pitches) should modulate differently (diff {d12})"
     );
 }
+
+#[test]
+fn osc_to_osc_freq_redirects_to_tzfm_when_enabled() {
+    let mut params = BoardParams::default();
+    params.extensions.tzfm = true;
+    let Some(mut b) = Machine::from_private(params).expect("firmware parses") else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    b.connect_voices(VoiceLinkParams::default());
+    b.run_until(Time::from_ms(1500.0));
+    // Mod 1: OSC 2 (26) -> OSC 1 FREQ (1), amount +50 (149) => TZFM 2->1 (lane 4)
+    // Mod 2: OSC 1 (25) -> OSC 2 FREQ (2), amount +50 (149) => TZFM 1->2 (lane 5)
+    // Mod 3: OSC 4 (24) -> OSC 1 FREQ (1), amount +30 (129) => cross-side TZFM 4->1
+    let edits: &[(u8, u8)] = &[
+        (0, 24),
+        (2, 1), // Osc 1 tri
+        (3, 100),
+        (4, 31),
+        (6, 1), // Osc 2 tri
+        (7, 100),
+        (16, 140),
+        (25, 100),
+        (28, 100),
+        (31, 100),
+        (54, 2),
+        (55, 37),
+        (85, 26),
+        (86, 149),
+        (87, 1),
+        (90, 25),
+        (91, 149),
+        (92, 2),
+        (93, 24),
+        (94, 129),
+        (95, 1),
+    ];
+    let mut end = b.now();
+    for &(n, v) in edits {
+        end = b.midi_send(&param_msg(n, v));
+    }
+    b.run_until(end + Time::from_ms(80.0));
+    let routed_before = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    b.midi_send(&[0x90, 48, 100]);
+    b.run_for(Time::from_ms(60.0));
+
+    let routed_after = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        routed_after - routed_before,
+        0,
+        "osc->osc freq must bypass 12 kHz analog_mod when TZFM is on"
+    );
+    let rec = b.codec().tz_tap.as_ref().expect("tz tap").record();
+    assert!(
+        rec.depth[4] > 1000 && rec.depth[5] > 1000,
+        "OSC 1 <-> OSC 2 freq should populate TZFM 2->1 and 1->2 depths: {:?}",
+        rec.depth
+    );
+    assert!(
+        rec.cross_dig[0] > 500,
+        "OSC 4 -> OSC 1 freq should populate cross-side TZFM depth: {:?}",
+        rec.cross_dig
+    );
+}

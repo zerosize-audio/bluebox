@@ -27,7 +27,7 @@ pub const SOURCE_PARAMS: [usize; 4] = [85, 90, 93, 96];
 
 /// DSP 3.5 addresses for mod-slot source dispatch.
 pub mod addr {
-    /// Indirect jump through `I0` into the 2-word source table (`AR = source`, `I1`
+    /// Indirect jump through `I0` into the 2-word source table (`AR = source`, `I5`
     /// already pointing at the slot's amount parameter).
     pub const SOURCE_JUMP: u32 = 0x166F;
     /// Common tail reached by NOISE / OSC 3 / OSC 4 with the signed source sample in
@@ -150,6 +150,23 @@ pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, patch_tzfm_limits: bool
         addr::SOURCE_JUMP,
         Box::new(move |c: &mut Core| {
             let src = c.regs().ar;
+            if patch_tzfm_limits && t.firmware_ok(c) {
+                let i5 = u32::from(c.dag().i[5]);
+                let is_mod_slot = tzfm::SLOTS
+                    .iter()
+                    .any(|&(_, amt, _)| i5 == tzfm::addr::PARAMS + amt);
+                if is_mod_slot {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let dst = (c.mem()[(i5 + 1) as usize] & 0xFFFF) as u16;
+                    if !tzfm::osc_freq_redirect(src, dst).is_empty() {
+                        // Redirected to thru-zero FM in TzTap::swap; suppress the 12 kHz
+                        // exponential DSP dispatch by feeding 0 into SOURCE_AFTER.
+                        c.regs_mut().my0 = 0;
+                        c.dag_mut().i[0] = addr::SOURCE_AFTER;
+                        return HookAction::Continue;
+                    }
+                }
+            }
             if (src == FIRST_SOURCE || src == FIRST_SOURCE + 1) && t.firmware_ok(c) {
                 let k = usize::from(src - FIRST_SOURCE);
                 #[allow(clippy::cast_sign_loss)]
