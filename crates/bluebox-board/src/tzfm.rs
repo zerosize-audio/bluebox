@@ -627,12 +627,13 @@ pub struct TzUpsampler {
 }
 
 impl TzUpsampler {
-    /// An upsampler to `l` (2, 4 or 8) analog samples per frame.
+    /// An upsampler to `l` (2, 4, 8 or 16) analog samples per frame.
     #[must_use]
     pub fn new(l: usize) -> Self {
         let os = match l {
             2 => Oversampling::X2,
             4 => Oversampling::X4,
+            16 => Oversampling::X16,
             _ => Oversampling::X8,
         };
         Self {
@@ -661,12 +662,12 @@ impl TzUpsampler {
     pub fn frame(&mut self, rec: &TzFrame, out: &mut Vec<TzSample>) {
         let l = self.l;
         let idle = self.idle_with(rec);
-        let mut tmp = [0.0f64; 8];
+        let mut tmp = [0.0f64; 16];
         for k in 0..2 {
             let x = f64::from(rec.osc[k]) / 32768.0;
             if idle {
                 self.interp[k].push_history(x);
-                tmp = [0.0; 8];
+                tmp = [0.0; 16];
             } else {
                 self.interp[k].push(x, &mut tmp[..l]);
             }

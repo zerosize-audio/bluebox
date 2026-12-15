@@ -15,13 +15,18 @@ pub mod table;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
 
-use engine::{CODEC_RATE, Engine, LATENCY, MidiEvent, Shared};
+use engine::{CODEC_RATE, Engine, LATENCY, MidiEvent, Shared, Status};
 use params::BlueboxParams;
 use settings::SeqMode;
+
+/// Safety cap for blocking waits in offline mode (including 16× board boot) so a
+/// stopped/failed worker can never hang the host.
+const OFFLINE_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// The plugin.
 pub struct Bluebox {
@@ -48,6 +53,9 @@ pub struct Bluebox {
     last_boot_gen: u32,
     last_host_sync: bool,
     last_seq_mode: SeqMode,
+    /// Whether the host is rendering offline (pull waits for the engine instead of
+    /// returning silence on underrun).
+    offline: bool,
 }
 
 impl Default for Bluebox {
@@ -69,6 +77,7 @@ impl Default for Bluebox {
             last_boot_gen: 0,
             last_host_sync: false,
             last_seq_mode: SeqMode::default(),
+            offline: false,
         }
     }
 }
@@ -129,6 +138,47 @@ enum ClockPlan {
 }
 
 impl Bluebox {
+    /// Updates whether the host is rendering offline and notifies the engine thread.
+    fn set_offline(&mut self, offline: bool) {
+        if self.offline != offline {
+            self.offline = offline;
+            self.shared.offline.store(offline, Ordering::Release);
+            if let Some(e) = &self.engine {
+                e.wake();
+            }
+        }
+    }
+
+    /// Whether offline rendering still needs to wait for the engine to finish booting
+    /// (or finish switching oversampling to the configured offline ratio).
+    fn needs_offline_wait(&self) -> bool {
+        if !self.offline {
+            return false;
+        }
+        match self.shared.status() {
+            Status::NoFirmware | Status::Failed => false,
+            Status::Idle | Status::Booting => true,
+            Status::Running => {
+                self.shared.active_oversampling() != Some(self.shared.desired_oversampling(true))
+            }
+        }
+    }
+
+    /// Blocks (allocation-free) until the engine finishes booting at the configured
+    /// offline oversampling ratio, fails, or times out.
+    fn wait_for_ready(&self) {
+        let start = Instant::now();
+        while self.needs_offline_wait() {
+            if let Some(e) = &self.engine {
+                e.wake();
+            }
+            if start.elapsed() >= OFFLINE_WAIT_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Queues one MIDI message `offset` host samples into the current block.
     fn queue_midi(&mut self, offset: u32, bytes: &[u8]) {
         let Some(e) = self.engine.as_mut() else {
@@ -141,11 +191,32 @@ impl Bluebox {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let stamp = consumed + (f64::from(offset) * self.step) as u64 + LATENCY;
         #[allow(clippy::cast_possible_truncation)]
-        let _ = e.midi.push(MidiEvent {
+        let mut ev = MidiEvent {
             stamp,
             data,
             len: len as u8,
-        });
+        };
+        if !self.offline {
+            let _ = e.midi.push(ev);
+            return;
+        }
+        let mut spins = 0u32;
+        let start = Instant::now();
+        while let Err(rtrb::PushError::Full(returned)) = e.midi.push(ev) {
+            ev = returned;
+            if matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
+                || start.elapsed() >= OFFLINE_WAIT_LIMIT
+            {
+                break;
+            }
+            e.wake();
+            if spins < 8 {
+                spins += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
     }
 
     /// MIDI clock from the host transport, 24 ticks per quarter note.
@@ -511,20 +582,55 @@ impl Bluebox {
         }
     }
 
-    /// The next codec sample, or silence when the engine is late.
+    /// The next codec sample, or silence when the engine is late (in realtime mode).
+    /// In offline mode, waits (allocation-free) for the engine thread to produce the
+    /// next sample so faster-than-realtime DAW renders never drop audio.
     fn pull(&mut self) -> [f32; 2] {
-        match self.engine.as_mut().map(|e| e.audio.pop()) {
-            Some(Ok(s)) => {
+        let Some(e) = self.engine.as_mut() else {
+            return [0.0; 2];
+        };
+        if let Ok(s) = e.audio.pop() {
+            let consumed = self.shared.consumed.fetch_add(1, Ordering::Release) + 1;
+            if self.offline && consumed.is_multiple_of(128) {
+                e.wake();
+            }
+            return s;
+        }
+        if !self.offline {
+            if self.shared.status() != Status::Booting {
+                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
+            }
+            return [0.0; 2];
+        }
+        self.pull_offline()
+    }
+
+    /// Blocking (allocation-free) sample pull used during offline rendering.
+    fn pull_offline(&mut self) -> [f32; 2] {
+        let Some(e) = self.engine.as_mut() else {
+            return [0.0; 2];
+        };
+        let mut spins = 0u32;
+        let start = Instant::now();
+        loop {
+            e.wake();
+            if let Ok(s) = e.audio.pop() {
                 self.shared.consumed.fetch_add(1, Ordering::Release);
-                s
+                return s;
             }
-            Some(Err(_)) => {
-                if self.shared.status() != engine::Status::Booting {
-                    self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
-                }
-                [0.0; 2]
+            if matches!(self.shared.status(), Status::NoFirmware | Status::Failed) {
+                return [0.0; 2];
             }
-            None => [0.0; 2],
+            if start.elapsed() >= OFFLINE_WAIT_LIMIT {
+                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
+                return [0.0; 2];
+            }
+            if spins < 8 {
+                spins += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
     }
 }
@@ -585,7 +691,12 @@ impl Plugin for Bluebox {
             .host_sync
             .store(settings.host_sync, Ordering::Relaxed);
         self.shared.set_seq_mode(settings.seq_mode);
+        self.shared
+            .set_oversampling(settings.oversampling, settings.offline_oversampling);
         self.last_seq_mode = settings.seq_mode;
+        let offline = buffer_config.process_mode == ProcessMode::Offline;
+        self.offline = offline;
+        self.shared.offline.store(offline, Ordering::Release);
         if self.engine.is_none() {
             // Parameter callbacks from the state restore are already queued; the engine
             // boots with the whole program, so they are dropped.
@@ -595,6 +706,11 @@ impl Plugin for Bluebox {
                 settings,
                 self.params.program(),
             ));
+        } else if let Some(e) = &self.engine {
+            e.wake();
+        }
+        if self.offline {
+            self.wait_for_ready();
         }
         true
     }
@@ -614,6 +730,12 @@ impl Plugin for Bluebox {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let frames = buffer.samples();
+        self.set_offline(context.process_mode() == ProcessMode::Offline);
+        if self.needs_offline_wait() {
+            // Wait for boot or realtime->offline oversampling switch before stamping
+            // block 0's MIDI so Worker::boot's stale-MIDI flush cannot discard it.
+            self.wait_for_ready();
+        }
         let mut woke = false;
         let host_sync = self.shared.host_sync.load(Ordering::Relaxed);
         let seq_mode = self.shared.seq_mode();
@@ -649,7 +771,7 @@ impl Plugin for Bluebox {
 
         if frames > 0
             && let Some(e) = &self.engine
-            && e.audio.slots() < frames
+            && (self.offline || e.audio.slots() < frames)
         {
             e.wake();
         }
@@ -1240,5 +1362,63 @@ mod tests {
         b.reset();
         assert!(b.phase.abs() < f64::EPSILON);
         assert_eq!(b.hist, [[0.0; 2]; 4]);
+    }
+
+    #[test]
+    fn offline_pull_waits_for_slow_producer_without_dropouts() {
+        let (mut b, _midi, mut audio_tx) = wired();
+        b.shared.set_status(Status::Running);
+        b.set_offline(true);
+        assert!(b.shared.offline.load(Ordering::Acquire));
+
+        let producer = std::thread::spawn(move || {
+            for chunk in 0..8usize {
+                std::thread::sleep(Duration::from_millis(2));
+                for j in 0..64usize {
+                    #[allow(clippy::cast_precision_loss)]
+                    let v = (chunk * 64 + j + 1) as f32;
+                    audio_tx.push([v, -v]).expect("room in ring");
+                }
+            }
+        });
+
+        for i in 0..512usize {
+            #[allow(clippy::cast_precision_loss)]
+            let want = (i + 1) as f32;
+            assert_eq!(b.pull(), [want, -want]);
+        }
+        producer.join().expect("producer thread");
+        assert_eq!(b.shared.dropouts.load(Ordering::Relaxed), 0);
+        assert_eq!(b.shared.consumed.load(Ordering::Acquire), 512);
+
+        // Missing/failed firmware must bail immediately instead of stalling offline renders.
+        b.shared.set_status(Status::NoFirmware);
+        let t0 = Instant::now();
+        assert_eq!(b.pull(), [0.0; 2]);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn offline_queue_midi_waits_instead_of_dropping() {
+        let (mut b, mut midi_rx, _audio_tx) = wired();
+        b.shared.set_status(Status::Running);
+        b.set_offline(true);
+        for i in 0..4096u16 {
+            b.queue_midi(0, &[0x90, (i & 0x7F) as u8, 100]);
+        }
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            let mut count = 0usize;
+            while count < 4097 {
+                if midi_rx.pop().is_ok() {
+                    count += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            count
+        });
+        b.queue_midi(0, &[0x90, 60, 127]);
+        assert_eq!(consumer.join().expect("consumer thread"), 4097);
     }
 }

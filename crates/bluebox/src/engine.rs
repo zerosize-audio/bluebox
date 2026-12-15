@@ -23,7 +23,7 @@ use bluebox_board::{
 };
 use crossbeam_queue::ArrayQueue;
 
-use crate::settings::{GateMode, SeqMode, Settings};
+use crate::settings::{GateMode, OversamplingMode, SeqMode, Settings};
 
 /// The codec's sample rate.
 pub const CODEC_RATE: f64 = 48_000.0;
@@ -31,6 +31,9 @@ pub const CODEC_RATE: f64 = 48_000.0;
 pub const LATENCY: u64 = 1536;
 /// Board time simulated per scheduling step, in codec samples.
 const CHUNK: u64 = 128;
+/// Capacity of the engine-to-audio ring buffer, in codec samples.
+#[allow(clippy::cast_possible_truncation)]
+const AUDIO_RING_CAPACITY: usize = 4 * LATENCY as usize;
 /// AD1836 DAC full scale: 2.0 V rms differential.
 const DAC_FULL_SCALE_PEAK: f64 = 2.0 * std::f64::consts::SQRT_2;
 /// Output AC-coupling corner frequency (Hz), matching the hardware's DC-blocking output caps.
@@ -124,6 +127,14 @@ pub struct Shared {
     /// Incremented each time the board finishes booting (lets the audio thread re-sync
     /// transport state after a boot or restart).
     pub boot_gen: AtomicU32,
+    /// Whether the host is currently rendering offline (faster than real time).
+    pub offline: AtomicBool,
+    /// Configured realtime oversampling (`OversamplingMode` as `u8`).
+    realtime_oversampling: AtomicU8,
+    /// Configured offline-render oversampling (`OversamplingMode` as `u8`).
+    offline_oversampling: AtomicU8,
+    /// Oversampling mode of the currently running board (`u8::MAX` if not booted).
+    active_oversampling: AtomicU8,
     /// Control changes for the engine.
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
@@ -142,6 +153,10 @@ impl Shared {
             host_sync: AtomicBool::new(false),
             seq_mode: AtomicU8::new(SeqMode::default() as u8),
             boot_gen: AtomicU32::new(0),
+            offline: AtomicBool::new(false),
+            realtime_oversampling: AtomicU8::new(OversamplingMode::X2 as u8),
+            offline_oversampling: AtomicU8::new(OversamplingMode::X16 as u8),
+            active_oversampling: AtomicU8::new(u8::MAX),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
@@ -168,6 +183,37 @@ impl Shared {
     /// Updates the sequencer run mode (lock-free).
     pub fn set_seq_mode(&self, mode: SeqMode) {
         self.seq_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// Updates the configured realtime and offline oversampling ratios (lock-free).
+    pub fn set_oversampling(&self, realtime: OversamplingMode, offline: OversamplingMode) {
+        self.realtime_oversampling
+            .store(realtime as u8, Ordering::Release);
+        self.offline_oversampling
+            .store(offline as u8, Ordering::Release);
+    }
+
+    /// Desired oversampling ratio for realtime (`offline == false`) or offline rendering.
+    #[must_use]
+    pub fn desired_oversampling(&self, offline: bool) -> OversamplingMode {
+        let raw = if offline {
+            self.offline_oversampling.load(Ordering::Acquire)
+        } else {
+            self.realtime_oversampling.load(Ordering::Acquire)
+        };
+        OversamplingMode::from_u8(raw)
+    }
+
+    /// Oversampling ratio the currently booted board is running at, if any.
+    #[must_use]
+    pub fn active_oversampling(&self) -> Option<OversamplingMode> {
+        let raw = self.active_oversampling.load(Ordering::Acquire);
+        (raw != u8::MAX).then(|| OversamplingMode::from_u8(raw))
+    }
+
+    fn set_active_oversampling(&self, mode: Option<OversamplingMode>) {
+        self.active_oversampling
+            .store(mode.map_or(u8::MAX, |m| m as u8), Ordering::Release);
     }
 
     /// Wakes the engine thread if it is parked (lock-free, allocation-free).
@@ -207,9 +253,10 @@ impl Engine {
     pub fn start(shared: Arc<Shared>, settings: Settings, program: [u8; 192]) -> Self {
         shared.stop.store(false, Ordering::Release);
         shared.consumed.store(0, Ordering::Release);
+        shared.set_oversampling(settings.oversampling, settings.offline_oversampling);
+        shared.set_active_oversampling(None);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
-        let (audio_tx, audio_rx) =
-            rtrb::RingBuffer::new(usize::try_from(4 * LATENCY).expect("small"));
+        let (audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
         let sh = shared.clone();
         let thread = std::thread::Builder::new()
             .name("bluebox-engine".into())
@@ -242,8 +289,7 @@ impl Engine {
         shared: Arc<Shared>,
     ) -> (Self, rtrb::Consumer<MidiEvent>, rtrb::Producer<[f32; 2]>) {
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
-        let (audio_tx, audio_rx) =
-            rtrb::RingBuffer::new(usize::try_from(4 * LATENCY).expect("small"));
+        let (audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
         let e = Self {
             shared,
             midi: midi_tx,
@@ -374,6 +420,7 @@ struct Worker {
     sched: u64,
     dec: [Decimator; 2],
     dc: [DcBlocker; 2],
+    active_os: Option<OversamplingMode>,
 }
 
 impl Worker {
@@ -398,6 +445,7 @@ impl Worker {
                 DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
                 DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             ],
+            active_os: None,
         }
     }
 
@@ -405,10 +453,16 @@ impl Worker {
         self.shared.stop.load(Ordering::Acquire)
     }
 
+    fn desired_os(&self) -> OversamplingMode {
+        let offline = self.shared.offline.load(Ordering::Acquire);
+        self.shared.desired_oversampling(offline)
+    }
+
     fn run(mut self, mut settings: Settings, program: [u8; 192]) {
         bluebox_board::pipeline::promote_thread();
         let mut program = program;
-        self.boot(&settings, &program);
+        let initial_os = self.desired_os();
+        self.boot(&settings, &program, initial_os);
         let mut window = (Instant::now(), self.sched, Duration::ZERO);
         while !self.stopping() {
             // Parameter changes are gathered: a burst (a program loaded, a randomise) goes to
@@ -420,7 +474,10 @@ impl Worker {
                 match c {
                     Control::Restart(s) => {
                         settings = *s;
-                        self.boot(&settings, &program);
+                        self.shared
+                            .set_oversampling(settings.oversampling, settings.offline_oversampling);
+                        let want_os = self.desired_os();
+                        self.boot(&settings, &program, want_os);
                         dirty = [false; 192];
                         load = false;
                         seq_cmd = None;
@@ -443,6 +500,14 @@ impl Worker {
                     }
                     c => self.apply(c),
                 }
+            }
+            let want_os = self.desired_os();
+            if self.board.is_some() && self.active_os != Some(want_os) {
+                settings.oversampling = self.shared.desired_oversampling(false);
+                settings.offline_oversampling = self.shared.desired_oversampling(true);
+                self.boot(&settings, &program, want_os);
+                window = (Instant::now(), self.sched, Duration::ZERO);
+                continue;
             }
             if let Some(cmd) = seq_cmd {
                 match cmd {
@@ -499,8 +564,14 @@ impl Worker {
     /// moving promptly).
     fn wait(&self, timeout: Duration) {
         self.shared.parked.store(true, Ordering::SeqCst);
+        let offline_starved = self.shared.offline.load(Ordering::Acquire)
+            && self.board.is_some()
+            && self.queued_audio() == 0;
+        let os_changed = self.board.is_some() && self.active_os != Some(self.desired_os());
         let more_work = self.stopping()
             || !self.shared.controls.is_empty()
+            || offline_starved
+            || os_changed
             || self.sched < self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if !more_work {
             std::thread::park_timeout(timeout);
@@ -508,21 +579,23 @@ impl Worker {
         self.shared.parked.store(false, Ordering::Relaxed);
     }
 
-    /// Builds and boots the board, then loads `program`.
-    fn boot(&mut self, settings: &Settings, program: &[u8; 192]) {
+    /// Builds and boots the board at `os_mode`, then loads `program`.
+    fn boot(&mut self, settings: &Settings, program: &[u8; 192], os_mode: OversamplingMode) {
         self.board = None;
+        self.active_os = None;
+        self.shared.set_active_oversampling(None);
         self.shared.set_status(Status::Booting);
         let Some(dir) = firmware_dir(settings) else {
             self.shared.set_status(Status::NoFirmware);
             return;
         };
+        let oversampling = os_mode.to_codec();
         let board = (|| -> Result<Machine, String> {
             let hex = std::fs::read(dir.join(files::PIC_HEX)).map_err(|e| e.to_string())?;
             let syx = std::fs::read(dir.join(files::DSP_SYX)).map_err(|e| e.to_string())?;
             let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
                 .map_err(|e| format!("{e:?}"))?;
             let os = bluebox_os::DspOs::parse(&syx).map_err(|e| format!("{e:?}"))?;
-            let oversampling = settings.oversampling.to_codec();
             let mut params = BoardParams {
                 engine: BoardEngine::Fast,
                 extensions: Extensions {
@@ -576,8 +649,7 @@ impl Worker {
         // 300 ms post-boot settle window so the AD1836 DAC's 55 mV offset starts at 0.
         let _ = b.take_audio();
         b.run_until(end + Time::from_ms(300.0));
-        let os = settings.oversampling.to_codec();
-        self.dec = [Decimator::new(os), Decimator::new(os)];
+        self.dec = [Decimator::new(oversampling), Decimator::new(oversampling)];
         self.dc = [
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
@@ -591,17 +663,15 @@ impl Worker {
                 let _ = self.dc[1].process(r);
             }
         }
-        // Continue the host's sample count where it is now, with the latency's worth of
-        // silence ahead of it.
+        // Continue the host's sample count where it is now, topping the ring buffer up to
+        // one latency window of audio ahead of `consumed` so PDC stays exact across reboots.
         let consumed = self.shared.consumed.load(Ordering::Acquire);
-        let ahead = self
-            .audio
-            .slots()
-            .min(usize::try_from(LATENCY).expect("small"));
-        for _ in 0..ahead {
+        let target = usize::try_from(LATENCY).expect("small");
+        let need = target.saturating_sub(self.queued_audio());
+        for _ in 0..need {
             let _ = self.audio.push([0.0; 2]);
         }
-        self.sched = consumed + ahead as u64;
+        self.sched = consumed + self.queued_audio() as u64;
         self.base = self.sched;
         self.t0 = b.now();
         while self.midi.pop().is_ok() {}
@@ -609,6 +679,8 @@ impl Worker {
             .seq_running
             .store(b.panel().start_stop, Ordering::Relaxed);
         self.board = Some(b);
+        self.active_os = Some(os_mode);
+        self.shared.set_active_oversampling(Some(os_mode));
         self.shared.dropouts.store(0, Ordering::Relaxed);
         self.shared.boot_gen.fetch_add(1, Ordering::Release);
         self.shared.set_status(Status::Running);
@@ -668,10 +740,55 @@ impl Worker {
         }
     }
 
+    /// Codec samples currently waiting in the audio ring buffer for the host to pop.
+    fn queued_audio(&self) -> usize {
+        AUDIO_RING_CAPACITY.saturating_sub(self.audio.slots())
+    }
+
+    /// Drains codec output into the audio ring buffer, flushing any partial DAC batch
+    /// when `flush` is set.
+    fn drain_audio(&mut self, flush: bool) {
+        let Some(board) = self.board.as_mut() else {
+            return;
+        };
+        let frames = if flush {
+            board.take_audio()
+        } else {
+            board.poll_audio()
+        };
+        for f in frames {
+            let l = self.dec[0].push_fast(f.main[0]);
+            let r = self.dec[1].push_fast(f.main[1]);
+            if let (Some(l), Some(r)) = (l, r) {
+                let l = self.dc[0].process(l);
+                let r = self.dc[1].process(r);
+                #[allow(clippy::cast_possible_truncation)]
+                let s = [
+                    (l / DAC_FULL_SCALE_PEAK) as f32,
+                    (r / DAC_FULL_SCALE_PEAK) as f32,
+                ];
+                if self.audio.push(s).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Runs one chunk if the host leaves room; false if there was nothing to do.
     fn step(&mut self) -> bool {
         let limit = self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if self.sched >= limit {
+            if self.shared.offline.load(Ordering::Acquire)
+                && self.board.is_some()
+                && self.queued_audio() < usize::try_from(CHUNK).expect("small")
+            {
+                // Offline render: flush any in-flight DAC worker frames before parking
+                // so a blocking host pull can never stall on a partial DAC batch.
+                self.drain_audio(true);
+                if self.queued_audio() == 0 {
+                    let _ = self.audio.push([0.0; 2]);
+                }
+            }
             return false;
         }
         let Some(board) = self.board.as_mut() else {
@@ -699,22 +816,7 @@ impl Worker {
         self.shared
             .seq_running
             .store(board.panel().start_stop, Ordering::Relaxed);
-        for f in board.poll_audio() {
-            let l = self.dec[0].push_fast(f.main[0]);
-            let r = self.dec[1].push_fast(f.main[1]);
-            if let (Some(l), Some(r)) = (l, r) {
-                let l = self.dc[0].process(l);
-                let r = self.dc[1].process(r);
-                #[allow(clippy::cast_possible_truncation)]
-                let s = [
-                    (l / DAC_FULL_SCALE_PEAK) as f32,
-                    (r / DAC_FULL_SCALE_PEAK) as f32,
-                ];
-                if self.audio.push(s).is_err() {
-                    break;
-                }
-            }
-        }
+        self.drain_audio(false);
         true
     }
 }

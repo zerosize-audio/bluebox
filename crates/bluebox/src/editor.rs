@@ -1230,6 +1230,8 @@ impl Gui {
             .host_sync
             .store(new.host_sync, Ordering::Relaxed);
         self.shared.set_seq_mode(new.seq_mode);
+        self.shared
+            .set_oversampling(new.oversampling, new.offline_oversampling);
         if old.needs_restart(&new) {
             self.shared.send(Control::Restart(Box::new(new)));
             return;
@@ -2838,7 +2840,7 @@ impl Gui {
 
         cx.hline(280.0);
         cx.caption(pos2(48.0, 300.0), "EXTENSIONS", INK);
-        let row = |i: f32| 342.0 + i * 54.0;
+        let row = |i: f32| 340.0 + i * 48.0;
         cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
@@ -2879,23 +2881,35 @@ impl Gui {
         ) {
             settings.math_osc = i == 1;
         }
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "OVERSAMPLING", INK2);
+        let os_modes = [
+            OversamplingMode::X2,
+            OversamplingMode::X4,
+            OversamplingMode::X8,
+            OversamplingMode::X16,
+        ];
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "REALTIME OS", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(4.0)),
-            &["2×", "4×", "8×"],
+            &["2×", "4×", "8×", "16×"],
             settings.oversampling as usize,
             13.0,
             "s-os",
         ) {
-            settings.oversampling = [
-                OversamplingMode::X2,
-                OversamplingMode::X4,
-                OversamplingMode::X8,
-            ][i];
+            settings.oversampling = os_modes[i];
         }
-        cx.caption(pos2(48.0, row(5.0) - 8.0), "HOST CLOCK", INK2);
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "OFFLINE OS", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(5.0)),
+            &["2×", "4×", "8×", "16×"],
+            settings.offline_oversampling as usize,
+            13.0,
+            "s-os-off",
+        ) {
+            settings.offline_oversampling = os_modes[i];
+        }
+        cx.caption(pos2(48.0, row(6.0) - 8.0), "HOST CLOCK", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(6.0)),
             &["OFF", "SYNC"],
             usize::from(settings.host_sync),
             13.0,
@@ -2906,13 +2920,14 @@ impl Gui {
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, the core, osc 3/4 and oversampling restart\nthe emulator (a second or two of silence). The VCA gate\nand the host clock switch at once.",
+            "Thru-zero FM, the core, osc 3/4 and realtime oversampling\nrestart the emulator (a second or two of silence).\nOffline oversampling engages automatically during DAW\nrenders. VCA gate and host clock switch at once.",
             14.0,
             INK2,
             false,
             0.0,
         );
-        let os_factor = settings.oversampling.factor();
+        let rt_os = settings.oversampling.factor();
+        let off_os = settings.offline_oversampling.factor();
         self.apply_settings(settings);
 
         cx.hline(690.0);
@@ -2928,7 +2943,7 @@ impl Gui {
                 "UNDERRUNS     {}",
                 self.shared.dropouts.load(Ordering::Relaxed)
             ),
-            format!("ENGINE        FAST (CYCLE-EXACT DSP, {os_factor}× BLOCKED ANALOG)"),
+            format!("ENGINE        FAST (CYCLE-EXACT DSP, {rt_os}× RT / {off_os}× OFFLINE)"),
         ];
         for (i, l) in lines.iter().enumerate() {
             cx.text(
@@ -4093,7 +4108,7 @@ mod tests {
         ("MOD", 9_664_103_519_370_375_716),
         ("SEQ", 13_514_458_178_341_538_981),
         ("FX", 1_208_913_721_590_940_383),
-        ("SETUP", 9_845_456_655_918_060_815),
+        ("SETUP", 1_400_044_181_739_142_849),
     ];
 
     #[test]
@@ -4287,12 +4302,17 @@ mod tests {
     }
 
     #[test]
-    fn oversampling_defaults_to_2x_and_restarts_on_change() {
+    fn oversampling_defaults_to_2x_realtime_16x_offline_and_saves() {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
         let _ = std::fs::remove_dir_all(&data);
         h.gui.page = Page::Setup;
         assert_eq!(h.params.settings().oversampling, OversamplingMode::X2);
+        assert_eq!(
+            h.params.settings().offline_oversampling,
+            OversamplingMode::X16
+        );
+        // First "8×" is REALTIME OS: restarts the board immediately.
         h.click_text("8×");
         match &h.controls()[..] {
             [Control::Restart(s)] => assert_eq!(s.oversampling, OversamplingMode::X8),
@@ -4300,12 +4320,28 @@ mod tests {
         }
         assert_eq!(h.params.settings().oversampling, OversamplingMode::X8);
         assert_eq!(Settings::load().oversampling, OversamplingMode::X8);
-        h.click_text("4×");
+        h.click_text("16×");
         match &h.controls()[..] {
-            [Control::Restart(s)] => assert_eq!(s.oversampling, OversamplingMode::X4),
+            [Control::Restart(s)] => assert_eq!(s.oversampling, OversamplingMode::X16),
             other => panic!("{other:?}"),
         }
-        assert_eq!(Settings::load().oversampling, OversamplingMode::X4);
+        assert_eq!(Settings::load().oversampling, OversamplingMode::X16);
+        // Last "8×" is OFFLINE OS: updates shared/settings without restarting realtime playback.
+        let texts = h.settle();
+        let off_8x = texts
+            .iter()
+            .rfind(|d| d.text == "8×")
+            .expect("OFFLINE OS 8×")
+            .rect
+            .center();
+        h.click(off_8x);
+        assert!(h.controls().is_empty());
+        assert_eq!(
+            h.params.settings().offline_oversampling,
+            OversamplingMode::X8
+        );
+        assert_eq!(Settings::load().offline_oversampling, OversamplingMode::X8);
+        assert_eq!(h.shared.desired_oversampling(true), OversamplingMode::X8);
         std::fs::remove_dir_all(&data).unwrap();
     }
 

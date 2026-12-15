@@ -287,6 +287,7 @@ fn dac_frame_produces_oversampled_output_per_frame() {
         (Oversampling::X2, 2),
         (Oversampling::X4, 4),
         (Oversampling::X8, 8),
+        (Oversampling::X16, 16),
     ] {
         assert_eq!(os.factor(), l);
         let mut c = Ad1836::new(Config {

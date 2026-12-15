@@ -257,7 +257,7 @@ fn pipeline_matches_codec_for_2x_and_4x_oversampling() {
     use ad1836::Oversampling;
     let clock = clock();
     let n = 3 * BLOCK + 3;
-    for os in [Oversampling::X2, Oversampling::X4] {
+    for os in [Oversampling::X2, Oversampling::X4, Oversampling::X16] {
         let cfg = Config {
             oversampling: os,
             ..Config::default()
