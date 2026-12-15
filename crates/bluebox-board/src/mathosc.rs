@@ -219,7 +219,17 @@ impl WavetableBank {
         if abs_inc <= WT_BASE_INC {
             return Self::sample_table(self.table(wave, 0), phase);
         }
-        let pos = (abs_inc / WT_BASE_INC).log2() * WT_PER_OCT;
+        // Fast IEEE-754 `log2(abs_inc / WT_BASE_INC)` (cubic minimax on m in [1, 2),
+        // max error < 1.5e-4 octaves, zero `libm::log2` calls).
+        let ratio = abs_inc * (1.0 / WT_BASE_INC);
+        let bits = ratio.to_bits();
+        #[allow(clippy::cast_possible_wrap)]
+        let exp = ((bits >> 52) as i64) - 1023;
+        let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
+        let u = m - 1.0;
+        let frac_log2 = u * u.mul_add(u.mul_add(0.164_042_561_3, -0.605_426_361_0), 1.441_383_799_7);
+        #[allow(clippy::cast_precision_loss)]
+        let pos = (exp as f64 + frac_log2) * WT_PER_OCT;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let m0 = (pos as usize).min(WT_MIPS - 1);
         let m1 = (m0 + 1).min(WT_MIPS - 1);

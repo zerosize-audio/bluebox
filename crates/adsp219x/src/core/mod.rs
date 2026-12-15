@@ -634,6 +634,7 @@ impl Core {
             && (bits & mask) == tx_bit
             && (self.irptl & mask) == 0
             && self.in_service == 0
+            && (self.eff.get(effects::EffReg::Mstat) & crate::units::Mstat::SEC_REG) == 0
             && self.ds_left == 0
             && self.bubbles == 0
             && self.stall == 0

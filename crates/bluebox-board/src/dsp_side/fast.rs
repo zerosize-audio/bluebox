@@ -1093,12 +1093,14 @@ fn flush_sport_batch(f: &mut FastDsp, core: &mut adsp219x::core::Core) {
         d.i[1] = i1;
         d.i[2] = i2;
     }
-    let r = core.regs_bank_mut(1);
-    r.ax0 = iopg;
-    r.ay1 = 0x00F0;
-    r.ax1 = f.batch.last_ax1;
-    r.ar = f.batch.last_ar;
-    r.af = f.batch.last_af;
+    if core.mstat_effective() & adsp219x::units::Mstat::SEC_REG == 0 {
+        let r = core.regs_bank_mut(1);
+        r.ax0 = iopg;
+        r.ay1 = 0x00F0;
+        r.ax1 = f.batch.last_ax1;
+        r.ar = f.batch.last_ar;
+        r.af = f.batch.last_af;
+    }
     f.batch.i1 = i1;
     f.batch.i2 = i2;
     f.batch.count = 0;
@@ -2063,7 +2065,7 @@ impl DspRunner {
                 if end < c12 {
                     chip.core.idle_until(end);
                     self.steps += end - now;
-                    deferred_tail = !sync_codec_tail;
+                    deferred_tail = true;
                     break;
                 }
                 if c12 < f.timer_stop_cycle {
@@ -2156,8 +2158,14 @@ impl DspRunner {
                 apply_select(f, &mut io.periph, &mut io.board, until);
             }
             f.ss_left = io.board.ss.pending_len();
-        }
-        if sync_codec_tail {
+            if sync_codec_tail {
+                if defer_end {
+                    timers_to(f, &mut io.periph, &mut io.board, f.cycle_at(until));
+                    io.board.forward_voice_pins();
+                }
+                io.board.codec.advance_to(until);
+            }
+        } else if sync_codec_tail {
             io.board.codec.advance_to(until);
         }
         self.t = until;
@@ -2349,7 +2357,7 @@ impl DspRunner {
                                     chip.core.write_dm16_fast(0xF7A6, lo.wrapping_add(m << 8));
                                 } else {
                                     chip.core.write_dm16_fast(0xF622u16.wrapping_add(p), m);
-                                    let m1 = chip.core.dag().m[1];
+                                    let m1 = chip.core.dag_bank(true).m[1];
                                     if p == 0x0A {
                                         chip.core.write_dm16_fast(0xF7AA, m1);
                                         chip.core.write_dm16_fast(0xF7FD, m);

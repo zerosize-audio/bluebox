@@ -1193,24 +1193,52 @@ impl WaveConverter {
         const SUB_FAST: usize = 4;
         const SUB: usize = 16;
         if self.precision == Precision::Fast {
-            let (i_cur, _) = self.net.i_src(self.i0, self.v);
-            let c_cur = self.collector_charge(self.v).1;
-            let dv_est = (i_cur / c_cur) * (b - a);
+            let dt = b - a;
+            let i_cur = self.net.i_src_fast(self.i0, self.v);
+            let inv_c = self.inv_c_ct;
+            let dv_est = i_cur * inv_c * dt;
+            let dark_above = self.shaper.edges()[5].max(v_pw) + 0.5;
+            if self.v > dark_above && (self.v + dv_est) > dark_above {
+                // Above both the shaper's return-to-zero and pulse comparator: both
+                // slope and pulse moments are identically zero; only track `v`.
+                if dv_est.abs() < 1e-4 {
+                    let vp = self.v + dv_est;
+                    let i1 = self.net.i_src_fast(self.i0, vp);
+                    let v1 = self.v + 0.5 * dt * (i_cur + i1) * inv_c;
+                    self.set_v(v1);
+                } else {
+                    let hs = 0.5 * dt;
+                    let mut v = self.v;
+                    for _ in 0..2 {
+                        let i0 = self.net.i_src_fast(self.i0, v);
+                        let vp = v + hs * i0 * inv_c;
+                        let i1 = self.net.i_src_fast(self.i0, vp);
+                        v += 0.5 * hs * (i0 + i1) * inv_c;
+                    }
+                    self.set_v(v);
+                }
+                return;
+            }
             if dv_est.abs() < 1e-7 {
                 let v1 = self.v + dv_est;
                 let vm = 0.5 * (self.v + v1);
-                m.add_const(self.shaper.eval(vm), f64::from(u8::from(vm < v_pw)), a, b);
+                m.add_const(
+                    self.shaper.eval_fast(vm),
+                    f64::from(u8::from(vm < v_pw)),
+                    a,
+                    b,
+                );
                 self.set_v(v1);
                 return;
             }
-            let hs = (b - a) / SUB_FAST as f64;
+            let hs = dt / SUB_FAST as f64;
             for k in 0..SUB_FAST {
                 let t0 = (k as f64).mul_add(hs, a);
                 let v0 = self.v;
                 let c = self.collector_charge(v0).1;
-                let (i0, _) = self.net.i_src(self.i0, v0);
+                let i0 = self.net.i_src_fast(self.i0, v0);
                 let vp = v0 + hs * i0 / c;
-                let (i1, _) = self.net.i_src(self.i0, vp);
+                let i1 = self.net.i_src_fast(self.i0, vp);
                 let v1 = v0 + 0.5 * hs * (i0 + i1) / c;
                 trap_moments(&self.shaper, t0, t0 + hs, v0, v1, v_pw, m);
                 self.v = v1;

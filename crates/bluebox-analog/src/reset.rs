@@ -247,6 +247,16 @@ impl ResetNetwork {
         (i, di)
     }
 
+    /// Fast charging current at `v` for [`crate::precision::Precision::Fast`] (uses
+    /// [`crate::physics::fast_logistic`] with no `libm::exp` call).
+    #[inline]
+    #[must_use]
+    pub(crate) fn i_src_fast(&self, i0: f64, v: f64) -> f64 {
+        let k = 1.0 + v / self.va;
+        let comp = crate::physics::fast_logistic((self.v_comp - v) * 20.0);
+        (i0 * k).mul_add(comp, self.i_os)
+    }
+
     /// Base–collector depletion charge at junction voltage `vbc`, C.
     #[must_use]
     pub fn q_bc_depletion(&self, vbc: f64) -> f64 {
