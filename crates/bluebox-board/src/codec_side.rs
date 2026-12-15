@@ -230,6 +230,13 @@ impl CodecSide {
         self.audio.drain(..).collect()
     }
 
+    /// Takes whatever audio frames have already arrived from the workers without
+    /// flushing partial batches or waiting.
+    pub fn poll_audio(&mut self) -> Vec<AudioFrame> {
+        self.poll_frame_output();
+        self.audio.drain(..).collect()
+    }
+
     /// Must be called after driving any control or reset net.
     pub fn refresh(&mut self) {
         self.next_ctl = [

@@ -35,6 +35,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::dco::Shaper;
@@ -542,13 +543,24 @@ pub(crate) struct Cell {
 
 impl Cell {
     fn build(net: &ResetNetwork, w: f64, v0: (f64, f64), i0: (f64, f64)) -> Option<Self> {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self::build_capped(net, w, v0, i0, threads)
+    }
+
+    fn build_capped(
+        net: &ResetNetwork,
+        w: f64,
+        v0: (f64, f64),
+        i0: (f64, f64),
+        max_threads: usize,
+    ) -> Option<Self> {
         let at = |lo: f64, hi: f64, k: usize| {
             (0.5 * (hi - lo)).mul_add(cheb_node(k, N), 0.5 * (lo + hi))
         };
         let jobs: Vec<(usize, f64, f64)> = (0..NN)
             .map(|n| (n, at(v0.0, v0.1, n / N), at(i0.0, i0.1, n % N)))
             .collect();
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let threads = max_threads.max(1);
         let chunk = jobs.len().div_ceil(threads);
         let mut nodes: Vec<Option<Vec<f64>>> = vec![None; NN];
         std::thread::scope(|scope| {
@@ -599,11 +611,37 @@ pub(crate) struct UnitTables {
     net: ResetNetwork,
     w: f64,
     cells: Vec<OnceLock<Option<Arc<Cell>>>>,
+    queued: Vec<AtomicBool>,
 }
 
 /// Every unit's tables built so far.
 static CACHE: LazyLock<Mutex<HashMap<String, Arc<UnitTables>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Dedicated low-contention background worker for populating reset-table cells in
+/// [`crate::precision::Precision::Fast`] without stalling real-time voice threads.
+static BG_BUILDER: LazyLock<std::sync::mpsc::SyncSender<(Arc<UnitTables>, usize, usize)>> =
+    LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Arc<UnitTables>, usize, usize)>(256);
+        let _ = std::thread::Builder::new()
+            .name("reset-table-bg".into())
+            .spawn(move || {
+                while let Ok((tables, iv, ii)) = rx.recv() {
+                    let idx = iv * (I0_EDGES.len() - 1) + ii;
+                    let _ = tables.cells[idx].get_or_init(|| {
+                        Cell::build_capped(
+                            &tables.net,
+                            tables.w,
+                            (V0_EDGES[iv], V0_EDGES[iv + 1]),
+                            (I0_EDGES[ii], I0_EDGES[ii + 1]),
+                            1,
+                        )
+                        .map(Arc::new)
+                    });
+                }
+            });
+        tx
+    });
 
 impl UnitTables {
     /// The (shared, lazily filled) tables of the network `net` for pulse width `w`.
@@ -614,12 +652,12 @@ impl UnitTables {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(cache.entry(key).or_insert_with(|| {
+            let n = (V0_EDGES.len() - 1) * (I0_EDGES.len() - 1);
             Arc::new(Self {
                 net: *net,
                 w,
-                cells: (0..(V0_EDGES.len() - 1) * (I0_EDGES.len() - 1))
-                    .map(|_| OnceLock::new())
-                    .collect(),
+                cells: (0..n).map(|_| OnceLock::new()).collect(),
+                queued: (0..n).map(|_| AtomicBool::new(false)).collect(),
             })
         }))
     }
@@ -647,6 +685,23 @@ impl UnitTables {
             })
             .as_ref()?;
         Some(Plan::new(Arc::clone(cell), v0, i0, self.w))
+    }
+
+    /// Non-blocking version of [`Self::plan`] for real-time fast mode: returns a plan
+    /// immediately if the cell is already cached, otherwise queues a background build and
+    /// returns `None` so the caller can run a fast direct reset without stalling.
+    pub(crate) fn plan_nonblocking(self: &Arc<Self>, v0: f64, i0: f64) -> Option<Plan> {
+        let iv = V0_EDGES.windows(2).position(|e| v0 >= e[0] && v0 <= e[1])?;
+        let ii = I0_EDGES.windows(2).position(|e| i0 >= e[0] && i0 <= e[1])?;
+        let idx = iv * (I0_EDGES.len() - 1) + ii;
+        if let Some(cell_opt) = self.cells[idx].get() {
+            let cell = cell_opt.as_ref()?;
+            return Some(Plan::new(Arc::clone(cell), v0, i0, self.w));
+        }
+        if !self.queued[idx].swap(true, Ordering::AcqRel) {
+            let _ = BG_BUILDER.try_send((Arc::clone(self), iv, ii));
+        }
+        None
     }
 }
 

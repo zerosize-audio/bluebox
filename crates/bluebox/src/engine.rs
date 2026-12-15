@@ -353,8 +353,8 @@ impl Worker {
             base: 0,
             sched: 0,
             dec: [
-                Decimator::new(Oversampling::X8),
-                Decimator::new(Oversampling::X8),
+                Decimator::new(Oversampling::X2),
+                Decimator::new(Oversampling::X2),
             ],
         }
     }
@@ -480,6 +480,7 @@ impl Worker {
             let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
                 .map_err(|e| format!("{e:?}"))?;
             let os = bluebox_os::DspOs::parse(&syx).map_err(|e| format!("{e:?}"))?;
+            let oversampling = settings.oversampling.to_codec();
             let mut params = BoardParams {
                 engine: BoardEngine::Fast,
                 extensions: Extensions {
@@ -490,6 +491,7 @@ impl Worker {
                 log_limit: 0,
                 ..BoardParams::default()
             };
+            params.codec.oversampling = oversampling;
             params.dsp.lean_jit = true;
             params.dsp.pc_sample_cycles = 0;
             let mut b = Machine::new(&fw, &os.image, params);
@@ -530,10 +532,8 @@ impl Worker {
         let end = b.midi_send(&program_message(program));
         b.run_until(end + Time::from_ms(300.0));
         let _ = b.take_audio();
-        self.dec = [
-            Decimator::new(Oversampling::X8),
-            Decimator::new(Oversampling::X8),
-        ];
+        let os = settings.oversampling.to_codec();
+        self.dec = [Decimator::new(os), Decimator::new(os)];
         // Continue the host's sample count where it is now, with the latency's worth of
         // silence ahead of it.
         let consumed = self.shared.consumed.load(Ordering::Acquire);
@@ -620,26 +620,29 @@ impl Worker {
         let Some(board) = self.board.as_mut() else {
             return false;
         };
-        // Events due now.
-        while let Ok(ev) = self.midi.peek().copied() {
-            if ev.stamp > self.sched {
-                break;
+        let chunk_end = (self.sched + CHUNK).min(limit);
+        while self.sched < chunk_end {
+            // Events due now.
+            while let Ok(ev) = self.midi.peek().copied() {
+                if ev.stamp > self.sched {
+                    break;
+                }
+                let _ = self.midi.pop();
+                board.midi_send(&ev.data[..usize::from(ev.len)]);
             }
-            let _ = self.midi.pop();
-            board.midi_send(&ev.data[..usize::from(ev.len)]);
+            let mut target = chunk_end;
+            if let Ok(ev) = self.midi.peek() {
+                target = target.min(ev.stamp.max(self.sched + 1));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let t = self.t0 + Time::from_secs((target - self.base) as f64 / CODEC_RATE);
+            board.run_until(t);
+            self.sched = target;
         }
-        let mut target = (self.sched + CHUNK).min(limit);
-        if let Ok(ev) = self.midi.peek() {
-            target = target.min(ev.stamp.max(self.sched + 1));
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let t = self.t0 + Time::from_secs((target - self.base) as f64 / CODEC_RATE);
-        board.run_until(t);
         self.shared
             .seq_running
             .store(board.panel().start_stop, Ordering::Relaxed);
-        self.sched = target;
-        for f in board.take_audio() {
+        for f in board.poll_audio() {
             let l = self.dec[0].push_fast(f.main[0]);
             let r = self.dec[1].push_fast(f.main[1]);
             if let (Some(l), Some(r)) = (l, r) {

@@ -86,7 +86,7 @@ fn reference(
             source = s;
         }
         if h > 0 {
-            for t in clock.instants(h) {
+            for t in clock.instants_for(h, l) {
                 let inp = source.sample(t);
                 if let Some(tc) = cmp.eval(t, inp.voice_iv) {
                     edges.push((tc, cmp.out));
@@ -250,4 +250,33 @@ fn register_changes_reach_the_dac_worker_in_frame_order() {
     let (done, out) = p.finish();
     assert_eq!(out, want);
     assert_eq!(done.dac.registers(), &quiet);
+}
+
+#[test]
+fn pipeline_matches_codec_for_2x_and_4x_oversampling() {
+    use ad1836::Oversampling;
+    let clock = clock();
+    let n = 3 * BLOCK + 3;
+    for os in [Oversampling::X2, Oversampling::X4] {
+        let cfg = Config {
+            oversampling: os,
+            ..Config::default()
+        };
+        let codec = Ad1836::new(cfg);
+        let src = Tones { dc: 0.0 };
+        let want = reference(&clock, &codec, n, Box::new(src), None);
+        let mut p = Pipeline::start(clock, &codec, Box::new(src), Comparator::default(), None);
+        let mut adc = Vec::new();
+        for h in 0..n {
+            adc.push(p.adc_words(h));
+            p.frame(h, words(h), None);
+        }
+        assert_eq!(adc, want.adc, "{os:?}");
+        let out = p.take_output();
+        let samples: Vec<Vec<[f64; 6]>> = out.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(samples, want.dac, "{os:?}");
+        assert!(samples.iter().all(|s| s.len() == os.factor()));
+        let (_done, rest) = p.finish();
+        assert!(rest.is_empty());
+    }
 }

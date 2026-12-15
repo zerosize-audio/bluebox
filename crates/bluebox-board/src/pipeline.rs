@@ -99,9 +99,16 @@ impl FrameClock {
     /// (`h` ≥ 1): the half periods `i` in `[start(h − 1), start(h))` that complete an
     /// instant (`(i + 1)` a multiple of [`INSTANT_EDGES`]), as times.
     pub fn instants(&self, h: u64) -> impl Iterator<Item = Time> + '_ {
+        self.instants_for(h, PER_FRAME)
+    }
+
+    /// The analog sample instants converted by the ADC at the start of frame `h`
+    /// (`h` ≥ 1) for `per_frame` (2, 4 or 8) oversampled samples per frame.
+    pub fn instants_for(&self, h: u64, per_frame: usize) -> impl Iterator<Item = Time> + '_ {
+        let step = FRAME_EDGES / per_frame as u64;
         let lo = self.frame_edge(h - 1);
-        let first = (lo + 1).next_multiple_of(INSTANT_EDGES) - 1;
-        (0..PER_FRAME as u64).map(move |k| self.edge_time(first + k * INSTANT_EDGES))
+        let first = (lo + 1).next_multiple_of(step) - 1;
+        (0..per_frame as u64).map(move |k| self.edge_time(first + k * step))
     }
 }
 
@@ -307,6 +314,7 @@ impl Pipeline {
         } else {
             (None, None)
         };
+        let per_frame = codec.config().oversampling.factor();
         let mut dac = codec.clone();
         let dac_handle = std::thread::Builder::new()
             .name("codec-dac".into())
@@ -315,7 +323,7 @@ impl Pipeline {
                 for block in dac_jobs {
                     let frames = block.len();
                     debug_assert!(frames <= BLOCK_FRAMES);
-                    let mut samples = Vec::with_capacity(frames * PER_FRAME);
+                    let mut samples = Vec::with_capacity(frames * per_frame);
                     let mut counts = [0u16; BLOCK_FRAMES];
                     for (idx, f) in block.into_iter().enumerate() {
                         if let Some(r) = f.regs {
@@ -360,7 +368,7 @@ impl Pipeline {
         // Voice worker.
         let (voice, voice_adc1) = match voices {
             Some(link) => {
-                let (s, a) = VoiceSide::start(clock, link, dac2_rx.expect("DAC2 queue"));
+                let (s, a) = VoiceSide::start(clock, per_frame, link, dac2_rx.expect("DAC2 queue"));
                 (Some(s), Some(a))
             }
             None => (None, None),
@@ -670,6 +678,7 @@ impl Drop for Pipeline {
 impl VoiceSide {
     fn start(
         clock: FrameClock,
+        per_frame: usize,
         link: Box<VoiceLink>,
         dac2: Receiver<Dac2Block>,
     ) -> (Self, Receiver<Vec<[f64; 2]>>) {
@@ -707,7 +716,7 @@ impl VoiceSide {
                         };
                         // As on the board: the frame's DAC2 samples arrive after the
                         // first sample instant of the frame.
-                        let mut it = clock.instants(h + 1);
+                        let mut it = clock.instants_for(h + 1, per_frame);
                         if let Some(t) = it.next() {
                             v.instant(t);
                         }
@@ -826,7 +835,7 @@ fn adc_worker(
             }
             let mut covered = Time::ZERO;
             if h > 0 {
-                for t in clock.instants(h) {
+                for t in clock.instants_for(h, l) {
                     let inp = source.sample(t);
                     let mut ci = inp.codec_in();
                     if let Some(rx) = &voice_rx {

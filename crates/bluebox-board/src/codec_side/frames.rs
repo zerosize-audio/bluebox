@@ -283,7 +283,7 @@ impl CodecSide {
         }
     }
 
-    fn poll_frame_output(&mut self) {
+    pub(super) fn poll_frame_output(&mut self) {
         let Some(mut fm) = self.frame_mode.take() else {
             return;
         };
@@ -327,7 +327,7 @@ impl CodecSide {
     /// start, earlier samples one sample period apart).
     fn push_frame_samples(&mut self, clock: &FrameClock, h: u64, samples: &[[f64; 6]]) {
         let i = clock.frame_edge(h);
-        let first = (i + 1).next_multiple_of(crate::pipeline::INSTANT_EDGES) - 1;
+        let first = (i + 1).next_multiple_of(self.edges_per_sample) - 1;
         let t = clock.edge_time(first);
         self.queue_audio(t, samples);
     }
