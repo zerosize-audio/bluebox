@@ -168,7 +168,7 @@ impl<B: Board> Pic18<B> {
             cke,
             smp,
         };
-        let rx = self.board.spi_byte(&xfer);
+        let (rx, need_refresh) = self.board.spi_byte_refresh(&xfer);
         xfer.miso = rx;
         // SCK toggles 16 times; SDO ends on bit 0.
         self.mssp.sdo = self.mssp.tx & 1 != 0;
@@ -179,6 +179,8 @@ impl<B: Board> Pic18<B> {
         self.ram[SSPSTAT as usize] |= SSPSTAT_BF;
         self.set_flag(PIR1, PIR1_SSPIF);
         self.board.spi_transfer(&xfer);
-        self.refresh_board_event();
+        if need_refresh {
+            self.refresh_board_event();
+        }
     }
 }

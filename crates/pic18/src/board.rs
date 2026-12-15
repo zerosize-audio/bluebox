@@ -100,6 +100,13 @@ pub trait Board {
         let _ = ev;
     }
 
+    /// Handles a port output change and returns whether [`Self::next_input_change`] may
+    /// have changed as a result.
+    fn pin_event_refresh(&mut self, ev: &PinEvent) -> bool {
+        self.pin_event(ev);
+        true
+    }
+
     /// An SPI master transfer completed (also visible bit by bit through [`Self::pin_event`]).
     fn spi_transfer(&mut self, xfer: &SpiTransfer) {
         let _ = xfer;
@@ -120,6 +127,12 @@ pub trait Board {
     fn spi_byte(&mut self, xfer: &SpiTransfer) -> u8 {
         let _ = xfer;
         0xFF
+    }
+
+    /// Like [`Self::spi_byte`], also returning whether [`Self::next_input_change`] may
+    /// have changed as a result.
+    fn spi_byte_refresh(&mut self, xfer: &SpiTransfer) -> (u8, bool) {
+        (self.spi_byte(xfer), true)
     }
 
     /// The USART started sending a frame at Fosc time `t` (start-bit edge). `data` holds 8

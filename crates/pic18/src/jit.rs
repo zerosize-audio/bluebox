@@ -389,9 +389,10 @@ impl PicJit {
         );
         priv_mod.names += 1;
         let name = format!("pp{}", priv_mod.names);
-        let Ok(id) = priv_mod
-            .module
-            .declare_function(&name, Linkage::Local, &self.ctx.func.signature)
+        let Ok(id) =
+            priv_mod
+                .module
+                .declare_function(&name, Linkage::Local, &self.ctx.func.signature)
         else {
             return false;
         };
@@ -2316,6 +2317,9 @@ fn build_ir(
 unsafe extern "C" fn h_read_sfr<B: Board>(pic: *mut c_void, ea: u16, now: u64) -> u8 {
     // SAFETY: `pic` is valid for the duration of `Pic18::run_jit`.
     let pic = unsafe { &mut *(pic.cast::<Pic18<B>>()) };
+    if ea == crate::sfr::SSPBUF {
+        return pic.read_sspbuf();
+    }
     pic.now = now;
     pic.ctx_t = now;
     pic.read_sfr(ea)
@@ -2327,7 +2331,21 @@ unsafe extern "C" fn h_write_sfr<B: Board>(st: *mut JitState, ea: u16, val: u8) 
     let pic = unsafe { &mut *(st.pic.cast::<Pic18<B>>()) };
     pic.now = st.now;
     pic.ctx_t = st.now;
-    pic.write(ea, val);
+    if ea == crate::sfr::SSPBUF {
+        pic.stats.sfr_writes[(crate::sfr::SSPBUF - 0xF80) as usize] += 1;
+        pic.write_sspbuf(val);
+    } else if (LATA..=LATE).contains(&ea) {
+        pic.stats.sfr_writes[(ea - 0xF80) as usize] += 1;
+        pic.write_lat(crate::board::Port::ALL[(ea - LATA) as usize], val);
+    } else if (crate::sfr::PORTA..=crate::sfr::PORTE).contains(&ea) {
+        pic.stats.sfr_writes[(ea - 0xF80) as usize] += 1;
+        pic.write_lat(
+            crate::board::Port::ALL[(ea - crate::sfr::PORTA) as usize],
+            val,
+        );
+    } else {
+        pic.write(ea, val);
+    }
     let stop = pic.jit_end.min(pic.next_event);
     st.stop = stop;
     u8::from(pic.jit_dirty || pic.irq_pending || pic.state != CpuState::Running)
@@ -2362,7 +2380,8 @@ unsafe extern "C" fn h_fast_fwd<B: Board>(st: *mut JitState) -> u8 {
     // SAFETY: `st` and `st.pic` are valid for the duration of `Pic18::run_jit`.
     let st = unsafe { &mut *st };
     let pic = unsafe { &mut *(st.pic.cast::<Pic18<B>>()) };
-    pic.pc = st.pc;
+    let saved_pc = st.pc;
+    pic.pc = saved_pc;
     pic.w = st.w;
     pic.status = st.status;
     pic.bsr = st.bsr;
@@ -2370,7 +2389,7 @@ unsafe extern "C" fn h_fast_fwd<B: Board>(st: *mut JitState) -> u8 {
     pic.now = st.now;
     pic.stats.instructions = st.instructions;
     pic.ctx_t = pic.now;
-    pic.fast_forward();
+    pic.fast_forward_and_service();
     st.pc = pic.pc;
     st.w = pic.w;
     st.status = pic.status;
@@ -2380,7 +2399,13 @@ unsafe extern "C" fn h_fast_fwd<B: Board>(st: *mut JitState) -> u8 {
     st.instructions = pic.stats.instructions;
     let stop = pic.jit_end.min(pic.next_event);
     st.stop = stop;
-    u8::from(pic.jit_dirty || pic.irq_pending || pic.state != CpuState::Running || pic.now >= stop)
+    u8::from(
+        pic.pc != saved_pc
+            || pic.jit_dirty
+            || pic.irq_pending
+            || pic.state != CpuState::Running
+            || pic.now >= stop,
+    )
 }
 
 impl<B: Board> Pic18<B> {
@@ -2407,9 +2432,9 @@ impl<B: Board> Pic18<B> {
         if w >= FLASH_WORDS || self.now >= stop {
             return false;
         }
-        let jit = self
-            .jit
-            .get_or_insert_with(|| Box::new(PicJit::for_firmware(&self.flash_words, self.ff_enabled)));
+        let jit = self.jit.get_or_insert_with(|| {
+            Box::new(PicJit::for_firmware(&self.flash_words, self.ff_enabled))
+        });
         let mut slot = jit.dispatch[w];
         if slot.func == 0 {
             jit.sync_shared();

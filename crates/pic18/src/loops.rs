@@ -185,12 +185,156 @@ impl<B: Board> Pic18<B> {
         self.invalidate_jit();
     }
 
+    #[inline(always)]
+    fn ff_peek(&self, ea: u16) -> u8 {
+        if ea < 0xF80 {
+            return self.ram[ea as usize];
+        }
+        match ea {
+            SSPSTAT | SSPCON1 | PIR1 | PIR2 | INTCON | INTCON3 | EECON1 | PRODL | PRODH => {
+                self.ram[ea as usize]
+            }
+            FSR0L => self.fsr[0] as u8,
+            FSR0H => (self.fsr[0] >> 8) as u8,
+            FSR1L => self.fsr[1] as u8,
+            FSR1H => (self.fsr[1] >> 8) as u8,
+            FSR2L => self.fsr[2] as u8,
+            FSR2H => (self.fsr[2] >> 8) as u8,
+            _ => self.peek_sfr(ea),
+        }
+    }
+
     /// Writes a counter register as an instruction would (FSR halves, statistics).
+    #[inline]
     fn ff_write(&mut self, ea: u16, v: u8, times: u64) {
+        if ea < 0x80 {
+            self.ram[ea as usize] = v;
+            return;
+        }
         if ea >= 0xF80 {
-            self.stats.sfr_writes[(ea - 0xF80) as usize] += times - 1;
+            self.stats.sfr_writes[(ea - 0xF80) as usize] += times;
+            match ea {
+                FSR0L => {
+                    self.fsr[0] = (self.fsr[0] & 0xF00) | u16::from(v);
+                    return;
+                }
+                FSR0H => {
+                    self.fsr[0] = (self.fsr[0] & 0xFF) | u16::from(v & 0x0F) << 8;
+                    return;
+                }
+                FSR1L => {
+                    self.fsr[1] = (self.fsr[1] & 0xF00) | u16::from(v);
+                    return;
+                }
+                FSR1H => {
+                    self.fsr[1] = (self.fsr[1] & 0xFF) | u16::from(v & 0x0F) << 8;
+                    return;
+                }
+                FSR2L => {
+                    self.fsr[2] = (self.fsr[2] & 0xF00) | u16::from(v);
+                    return;
+                }
+                FSR2H => {
+                    self.fsr[2] = (self.fsr[2] & 0xFF) | u16::from(v & 0x0F) << 8;
+                    return;
+                }
+                PRODL | PRODH => {
+                    self.ram[ea as usize] = v;
+                    return;
+                }
+                _ => {}
+            }
+            self.stats.sfr_writes[(ea - 0xF80) as usize] -= 1;
         }
         self.write(ea, v);
+    }
+
+    /// Like [`Self::fast_forward`], plus for `Poll` / `PollCount` loops that land within
+    /// one iteration of `next_event < jit_end` (e.g. `Ev::Spi`), executes the final
+    /// bridging iteration in pure arithmetic and services `next_event` inline so `PicJit`
+    /// never exits to `run_until`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn fast_forward_and_service(&mut self) {
+        self.fast_forward();
+        if self.irq_pending
+            || self.jit_dirty
+            || self.state != crate::chip::CpuState::Running
+            || self.next_event >= self.jit_end
+        {
+            return;
+        }
+        if self.next_event <= self.now {
+            self.service(self.now);
+            return;
+        }
+        let i = (self.pc >> 1) as usize;
+        if i >= FLASH_SIZE / 2 {
+            return;
+        }
+        match self.loops[i] {
+            Loop::Poll { f, mask, level } => {
+                if self.next_event - self.now <= 12 && (self.ff_peek(f) & mask != 0) == level {
+                    self.now += 4;
+                    self.stats.instructions += 1;
+                    if self.next_event <= self.now {
+                        self.service(self.now);
+                        if self.irq_pending
+                            || self.jit_dirty
+                            || self.state != crate::chip::CpuState::Running
+                        {
+                            self.pc = self.pc.wrapping_add(2) & crate::chip::PC_MASK;
+                            return;
+                        }
+                    }
+                    self.now += 8;
+                    self.stats.instructions += 1;
+                    if self.next_event <= self.now && self.now < self.jit_end {
+                        self.service(self.now);
+                    }
+                }
+            }
+            Loop::PollCount { f, mask, level, c } => {
+                if self.next_event - self.now <= 20 && (self.ff_peek(f) & mask != 0) == level {
+                    let c0 = self.ff_peek(c);
+                    if c0 > 1 {
+                        // BTFSx skips exit (+8 Fosc, 1 instr)
+                        self.now += 8;
+                        self.stats.instructions += 1;
+                        if self.next_event <= self.now {
+                            self.service(self.now);
+                            if self.irq_pending
+                                || self.jit_dirty
+                                || self.state != crate::chip::CpuState::Running
+                            {
+                                self.pc = self.pc.wrapping_add(4) & crate::chip::PC_MASK;
+                                return;
+                            }
+                        }
+                        // DECFSZ c, F (c0 > 1 -> non-zero, +4 Fosc, 1 instr)
+                        self.ff_write(c, c0.wrapping_sub(1), 1);
+                        self.now += 4;
+                        self.stats.instructions += 1;
+                        if self.next_event <= self.now {
+                            self.service(self.now);
+                            if self.irq_pending
+                                || self.jit_dirty
+                                || self.state != crate::chip::CpuState::Running
+                            {
+                                self.pc = self.pc.wrapping_add(6) & crate::chip::PC_MASK;
+                                return;
+                            }
+                        }
+                        // BRA head (+8 Fosc, 1 instr)
+                        self.now += 8;
+                        self.stats.instructions += 1;
+                        if self.next_event <= self.now && self.now < self.jit_end {
+                            self.service(self.now);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// At a loop head reached by a backward branch: skips every iteration that ends by
@@ -218,17 +362,17 @@ impl<B: Board> Pic18<B> {
         match kind {
             Loop::Unknown | Loop::None => {}
             Loop::Poll { f, mask, level } => {
-                if (self.peek_sfr(f) & mask != 0) == level {
+                if (self.ff_peek(f) & mask != 0) == level {
                     let k = room / 12;
                     self.now += 12 * k;
                     self.stats.instructions += 2 * k;
                 }
             }
             Loop::PollCount { f, mask, level, c } => {
-                if (self.peek_sfr(f) & mask != 0) != level {
+                if (self.ff_peek(f) & mask != 0) != level {
                     return;
                 }
-                let c0 = self.peek_sfr(c);
+                let c0 = self.ff_peek(c);
                 let k = u64::from(c0.wrapping_sub(1)).min(room / 20);
                 if k > 0 {
                     self.ff_write(c, c0.wrapping_sub(k as u8), k);
@@ -237,7 +381,7 @@ impl<B: Board> Pic18<B> {
                 }
             }
             Loop::CountUp { a, c } => {
-                let (av, c0) = (self.peek_sfr(a), self.peek_sfr(c));
+                let (av, c0) = (self.ff_peek(a), self.ff_peek(c));
                 let k = u64::from(av.saturating_sub(c0)).min(room / 28);
                 if k > 0 {
                     // The last iteration's W and flags, as it computed them.
