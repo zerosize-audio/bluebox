@@ -404,17 +404,11 @@ fn prescan_hot_slots(
         }
     }
 
-    if !has_loop && visited.len() < 8 {
+    if !has_loop {
         return DEFERRED_LEAN.to_vec();
     }
-    let min_uses = if has_loop { 2 } else { 4 };
-    let cap = if has_loop {
-        if has_calls > 0 { 8 } else { 10 }
-    } else if has_calls > 0 {
-        4
-    } else {
-        6
-    };
+    let min_uses = 2;
+    let cap = if has_calls > 0 { 8 } else { 10 };
     let mut ranked: Vec<(usize, u32)> = counts
         .into_iter()
         .filter(|&(off, c)| c >= min_uses && !DEFERRED_LEAN.contains(&off))
@@ -1028,7 +1022,6 @@ struct Em<'a, 'c> {
     mem: Value,
     dm16: Value,
     stale: Value,
-    poll: Value,
     vars: HashMap<usize, (Variable, SlotTy)>,
     fields: Fields,
     dirty: BTreeSet<usize>,
@@ -1129,7 +1122,11 @@ pub(super) fn build(
         step: b.import_signature(sig(cc, &[ptr, ptr, I32, I32], Some(I32))),
         bus: b.import_signature(sig(cc, &[ptr, ptr, I32, I64], Some(I32))),
         rti: b.import_signature(sig(cc, &[ptr, ptr, I64, I64], Some(I64))),
-        region: b.import_signature(sig(region_cc, &[ptr, ptr, I64, I32], Some(I64))),
+        region: b.import_signature(sig(
+            region_cc,
+            &[ptr, ptr, I64, I32, I64, I32, ptr, ptr],
+            Some(I64),
+        )),
     };
     let shout = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
@@ -1143,24 +1140,12 @@ pub(super) fn build(
     let p_ctx = b.block_params(entry)[1];
     let p_lim = b.block_params(entry)[2];
     let p_idx = b.block_params(entry)[3];
+    let p_cyc = b.block_params(entry)[4];
+    let p_ast = b.block_params(entry)[5];
+    let dm16 = b.block_params(entry)[6];
+    let mem = b.block_params(entry)[7];
     let v_lim = b.declare_var(I64);
     b.def_var(v_lim, p_lim);
-    let mem = b.ins().load(
-        ptr,
-        fx(),
-        p_ctx,
-        i32::try_from(offset_of!(Ctx, mem)).expect("offset"),
-    );
-    let dm16 = if lean {
-        b.ins().load(
-            ptr,
-            fx(),
-            p_ctx,
-            i32::try_from(offset_of!(Ctx, dm16)).expect("offset"),
-        )
-    } else {
-        b.ins().iconst(ptr, 0)
-    };
     let stale = if lean {
         b.ins().iconst(ptr, 0)
     } else {
@@ -1171,12 +1156,6 @@ pub(super) fn build(
             i32::try_from(offset_of!(Ctx, stale)).expect("offset"),
         )
     };
-    let poll = b.ins().load(
-        ptr,
-        fx(),
-        p_ctx,
-        i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
-    );
     let max_nodes = if lean { MAX_NODES_LEAN } else { MAX_NODES };
     let deferred: Vec<usize> = if lean {
         prescan_hot_slots(core, &key, elsewhere, max_nodes)
@@ -1197,19 +1176,23 @@ pub(super) fn build(
         }
         let o = i32::try_from(off).expect("offset");
         if off == ASTAT {
-            let f = fields.flags(b.func, off);
-            let val = b.ins().uload16(I32, f, p_core, o);
-            let alu = b.ins().band_imm_s(val, 0xF);
-            let mv = b.ins().band_imm_s(val, i64::from(Astat::MV));
-            let sv = b.ins().band_imm_s(val, i64::from(Astat::SV));
+            let alu = b.ins().band_imm_s(p_ast, 0xF);
+            let mv = b.ins().band_imm_s(p_ast, i64::from(Astat::MV));
+            let sv = b.ins().band_imm_s(p_ast, i64::from(Astat::SV));
             let rest = b
                 .ins()
-                .band_imm_s(val, !i64::from(0xF | Astat::MV | Astat::SV) & 0xFFFF);
+                .band_imm_s(p_ast, !i64::from(0xF | Astat::MV | Astat::SV) & 0xFFFF);
             b.def_var(v_af_alu, alu);
             b.def_var(v_af_mv, mv);
             b.def_var(v_af_sv, sv);
             b.def_var(v_af_rest, rest);
             vars.insert(off, (v_af_alu, ty));
+            continue;
+        }
+        if off == CYCLE {
+            let var = b.declare_var(I64);
+            b.def_var(var, p_cyc);
+            vars.insert(off, (var, ty));
             continue;
         }
         let (var, val) = match ty {
@@ -1242,7 +1225,6 @@ pub(super) fn build(
         mem,
         dm16,
         stale,
-        poll,
         vars,
         fields,
         dirty: BTreeSet::new(),
@@ -2792,10 +2774,16 @@ impl Em<'_, '_> {
                     self.b.switch_to_block(cont);
                 } else {
                     // A loop head known not to poll only clears the watch (as in `finish`).
+                    let poll = self.b.ins().load(
+                        self.ptr,
+                        fx(),
+                        self.p_ctx,
+                        i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
+                    );
                     let p = self.b.ins().uload8(
                         I32,
                         trusted(),
-                        self.poll,
+                        poll,
                         i32::try_from(t).expect("o"),
                     );
                     let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
@@ -3035,7 +3023,7 @@ impl Em<'_, '_> {
         let c = self.b.block_params(self.exit_blk)[1];
         for i in 0..self.deferred.len() {
             let off = self.deferred[i];
-            if !self.dirty.contains(&off) {
+            if off != CYCLE && off != ASTAT && !self.dirty.contains(&off) {
                 continue;
             }
             self.store_slot(off);
@@ -3047,29 +3035,38 @@ impl Em<'_, '_> {
         self.b.ins().return_(&[c]);
         if let Some(cb) = self.chain_blk {
             self.b.switch_to_block(cb);
-            let pcv = self.b.block_params(cb)[0];
+            let _pcv = self.b.block_params(cb)[0];
             let fv = self.b.block_params(cb)[1];
             let iv = self.b.block_params(cb)[2];
             for i in 0..self.deferred.len() {
                 let off = self.deferred[i];
-                if !self.dirty.contains(&off) {
+                if off == CYCLE || off == ASTAT || !self.dirty.contains(&off) {
                     continue;
                 }
                 self.store_slot(off);
             }
-            let fl = self.fco(PC);
-            self.b
-                .ins()
-                .store(fl, pcv, self.p_core, i32::try_from(PC).expect("offset"));
-            let cho = i32::try_from(offset_of!(Ctx, chained)).expect("offset");
-            let ch = self.b.ins().load(I64, fx(), self.p_ctx, cho);
-            let ch1 = self.b.ins().iadd_imm_s(ch, 1);
-            self.b.ins().store(fx(), ch1, self.p_ctx, cho);
+            if !self.lean {
+                let cho = i32::try_from(offset_of!(Ctx, chained)).expect("offset");
+                let ch = self.b.ins().load(I64, fx(), self.p_ctx, cho);
+                let ch1 = self.b.ins().iadd_imm_s(ch, 1);
+                self.b.ins().store(fx(), ch1, self.p_ctx, cho);
+            }
             let lim = self.b.use_var(self.v_lim);
+            let cyc = self.get(CYCLE);
+            let ast = self.assemble_astat();
             self.b.ins().return_call_indirect(
                 self.sigs.region,
                 fv,
-                &[self.p_core, self.p_ctx, lim, iv],
+                &[
+                    self.p_core,
+                    self.p_ctx,
+                    lim,
+                    iv,
+                    cyc,
+                    ast,
+                    self.dm16,
+                    self.mem,
+                ],
             );
         }
     }
@@ -3198,13 +3195,14 @@ impl Em<'_, '_> {
             || on_bus(&instr)
             || self.core.hooks.has(addr)
             || self.key.loop_end.wrapping_sub(addr) < words
-            || matches!(
-                instr,
-                Instr::BranchRel { .. }
-                    | Instr::BranchInd { .. }
-                    | Instr::LongBranch { .. }
-                    | Instr::Return { .. }
-            );
+            || match instr {
+                Instr::BranchRel { offset, call, .. } => call || offset <= 0,
+                Instr::LongBranch {
+                    addr: tgt, call, ..
+                } => call || tgt <= addr,
+                Instr::BranchInd { .. } | Instr::Return { .. } => true,
+                _ => false,
+            };
         let stop = if needs_lim {
             let stop = self.stop_block(addr, ds);
             self.b.set_cold_block(stop);
@@ -3657,31 +3655,39 @@ impl Em<'_, '_> {
             self.pc_push(r)
         });
         // A subroutine is followed with its return address predicted (nested up to
-        // `RET_DEPTH`); deeper ones are regions of their own.
+        // `RET_DEPTH`); deeper ones chain directly to their own region instead of
+        // bouncing back through `jit_dispatch`.
         let saved = self.cur_ret;
         let pushed = match call_ret {
             Some(r) if !delayed => self.cur_ret.push(r),
             _ => Some(self.cur_ret),
         };
-        let force = match pushed {
-            Some(p) => {
-                self.cur_ret = p;
-                force
-            }
-            None => Some(self.c32(1)),
-        };
-        self.sequence(
-            node,
-            now,
-            words,
-            Fl::Jump(target, delayed),
-            None,
-            node.mstat,
-            node.l_mask,
-            node.l_uncertain,
-            force,
-        );
-        self.cur_ret = saved;
+        if let Some(p) = pushed {
+            self.cur_ret = p;
+            self.sequence(
+                node,
+                now,
+                words,
+                Fl::Jump(target, delayed),
+                None,
+                node.mstat,
+                node.l_mask,
+                node.l_uncertain,
+                force,
+            );
+            self.cur_ret = saved;
+        } else {
+            self.sequence_no_inline(
+                node,
+                now,
+                words,
+                Fl::Jump(target, delayed),
+                node.mstat,
+                node.l_mask,
+                node.l_uncertain,
+                force,
+            );
+        }
     }
 
     /// `Core::pc_push` of `v` (I32): the `h_push` result (I32, IRPTL changed). Pushes
@@ -4051,6 +4057,35 @@ impl Em<'_, '_> {
         self.finish(addr, next, ds2, ms2, l_mask2, l_uncertain2, force);
     }
 
+    /// Like [`Self::sequence`] for a nested non-delayed `CALL` past `RET_DEPTH`:
+    /// chains directly to the callee's region instead of inlining it or exiting to Rust.
+    #[allow(clippy::too_many_arguments)]
+    fn sequence_no_inline(
+        &mut self,
+        node: Node,
+        now: Value,
+        words: u32,
+        flow: Fl,
+        ms2: u16,
+        l_mask2: u16,
+        l_uncertain2: u16,
+        force: Option<Value>,
+    ) {
+        let addr = node.addr;
+        let Fl::Jump(next, false) = flow else {
+            self.sequence(node, now, words, flow, None, ms2, l_mask2, l_uncertain2, force);
+            return;
+        };
+        let next = match next {
+            Pc::S(a) => Pc::S(a & 0xFF_FFFF),
+            Pc::D(v) => Pc::D(self.b.ins().band_imm_s(v, 0xFF_FFFF)),
+        };
+        let cost = i64::from(words) + i64::from(BRANCH_BUBBLES);
+        let c = self.b.ins().iadd_imm_s(now, cost);
+        self.set(CYCLE, c);
+        self.finish_inner(addr, next, Ds::None, ms2, l_mask2, l_uncertain2, force, false);
+    }
+
     /// The loop-end test (`Core::sequential_next`) through `h_loop_end`.
     #[allow(clippy::too_many_arguments)]
     fn loop_end(
@@ -4126,6 +4161,21 @@ impl Em<'_, '_> {
         l_uncertain2: u16,
         force: Option<Value>,
     ) {
+        self.finish_inner(addr, next, ds2, ms2, l_mask2, l_uncertain2, force, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_inner(
+        &mut self,
+        addr: u32,
+        next: Pc,
+        ds2: Ds,
+        ms2: u16,
+        l_mask2: u16,
+        l_uncertain2: u16,
+        force: Option<Value>,
+        allow_inline: bool,
+    ) {
         let after = EXIT_AFTER | u64::from(addr);
         let force = match (force, self.hook_force) {
             (Some(a), Some(b)) => Some(self.b.ins().bor(a, b)),
@@ -4148,7 +4198,12 @@ impl Em<'_, '_> {
             }
             return;
         };
-        let Some(blk) = self.goto(t, ms2, l_mask2, l_uncertain2, ds2) else {
+        let blk = if allow_inline {
+            self.goto(t, ms2, l_mask2, l_uncertain2, ds2)
+        } else {
+            None
+        };
+        let Some(blk) = blk else {
             if ds2 == Ds::None && l_uncertain2 == 0 {
                 self.chain(after, next, Tag::S(pack_tag(ms2, l_mask2)), Some(addr));
             } else {
@@ -4173,10 +4228,16 @@ impl Em<'_, '_> {
             }
             // The polling check: a loop head known not to poll only clears the watch;
             // anything else is left to the interpreter's check.
+            let poll = self.b.ins().load(
+                self.ptr,
+                fx(),
+                self.p_ctx,
+                i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
+            );
             let p = self
                 .b
                 .ins()
-                .uload8(I32, trusted(), self.poll, i32::try_from(t).expect("o"));
+                .uload8(I32, trusted(), poll, i32::try_from(t).expect("o"));
             let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
             let cont = self.b.create_block();
             let leave = self.b.create_block();
