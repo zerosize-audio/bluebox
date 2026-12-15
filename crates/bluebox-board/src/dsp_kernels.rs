@@ -6,9 +6,24 @@
 //! different firmware revision), the hook transparently falls back to `HookAction::Continue`.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
+
+use crate::mathosc::MathOsc;
+
+const AUDIO_0200_PC: u32 = 0x0200;
+const AUDIO_0200_LEN: usize = 430;
+const AUDIO_0200_HASH: u64 = 0xd439_6de0_412b_34e2;
+
+const OSC34_1024_PC: u32 = 0x1024;
+const OSC34_1024_LEN: usize = 245;
+const OSC34_1024_HASH: u64 = 0x1273_9c7f_2fd5_6dfa;
+
+const PITCH_1220_PC: u32 = 0x1220;
+const PITCH_1220_LEN: usize = 48;
+const PITCH_1220_HASH: u64 = 0xdc69_3f29_8f43_0a35;
 
 const HPF_0886_PC: u32 = 0x0886;
 const HPF_0886_LEN: usize = 121;
@@ -117,6 +132,19 @@ fn mul_uu(x: u16, y: u16) -> i64 {
 #[inline]
 fn add_sat16(x: u16, y: u16) -> u16 {
     let s = i32::from(x as i16) + i32::from(y as i16);
+    if s > 0x7FFF {
+        0x7FFF
+    } else if s < -0x8000 {
+        0x8000
+    } else {
+        (s as i16) as u16
+    }
+}
+
+/// 16-bit saturating signed subtract (`ENA AR_SAT`: `AR = x - y`).
+#[inline]
+fn sub_sat16(x: u16, y: u16) -> u16 {
+    let s = i32::from(x as i16) - i32::from(y as i16);
     if s > 0x7FFF {
         0x7FFF
     } else if s < -0x8000 {
@@ -274,9 +302,7 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
 
         let new_m0 = mr0(sr);
         let new_m1 = mr1(sr);
-        mr = wrap40(
-            (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
-        );
+        mr = wrap40((i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0));
         // 0x0959..0x095E: AR is 0, so MR + 0 * MY0 = MR; SAT MR; store MR0, MR1
         mr = sat_mr(mr);
         mx1 = mr1(mr);
@@ -401,9 +427,7 @@ fn run_hpf_0886(c: &mut Core) -> u64 {
         let s1 = shift40(i64::from(m1v as i16), 4);
         let s2 = or40(s1, shift40(i64::from(m1v), -12));
         let mr_sat = sat_mr(wrap40(
-            (i64::from(mr1(s2) as i16) << 32)
-                | (i64::from(mr0(s2)) << 16)
-                | i64::from(mr0(mr_v)),
+            (i64::from(mr1(s2) as i16) << 32) | (i64::from(mr0(s2)) << 16) | i64::from(mr0(mr_v)),
         ));
         c.write_dm16_fast(0xF749, c.dag().i[0]);
         c.write_dm16_any(i3, mr1(mr_sat));
@@ -437,9 +461,7 @@ fn run_hpf_0886(c: &mut Core) -> u64 {
         let s1 = shift40(i64::from(m1v as i16), 4);
         let s2 = or40(s1, shift40(i64::from(m1v), -12));
         let mr_sat = sat_mr(wrap40(
-            (i64::from(mr1(s2) as i16) << 32)
-                | (i64::from(mr0(s2)) << 16)
-                | i64::from(mr0(mr_v)),
+            (i64::from(mr1(s2) as i16) << 32) | (i64::from(mr0(s2)) << 16) | i64::from(mr0(mr_v)),
         ));
         c.write_dm16_fast(0xF756, c.dag().i[0]);
         c.write_dm16_any(i3, mr1(mr_sat));
@@ -629,10 +651,342 @@ fn run_delay_056c(c: &mut Core) -> u64 {
     220
 }
 
+/// Executes the verified shared pitch calculation (`0x1220..=0x124F`) returning final pitch `AR`.
+#[inline]
+fn calc_osc_pitch_1220(
+    c: &Core,
+    sr0_in: u16,
+    fine_param: u16,
+    glide_param: u16,
+    pitch_mod: u16,
+    slop_byte: u16,
+) -> u16 {
+    let fine_t = c.read_dm16_any(0x1A72u16.wrapping_add(fine_param));
+    let ax1 = add_sat16(sr0_in, fine_t);
+    let global_fine = c.read_dm16_any(0x1A72u16.wrapping_add(c.read_dm16_fast(0xF6E7)));
+    let mut ar = clamp_nonneg(sub_sat16(add_sat16(ax1, global_fine), 0x0100));
+    let bend_val = c.read_dm16_fast(0xF7A6);
+    let bend_rng = c.read_dm16_fast(0xF668);
+    let mr_b = mul_uu(bend_val, bend_rng);
+    let bend_sr0 = ((mr_b >> 6) & 0xFFFF) as u16;
+    ar = add_sat16(ar, bend_sr0);
+    ar = clamp_nonneg(sub_sat16(ar, bend_rng << 8));
+    ar = add_sat16(ar, glide_param);
+    ar = clamp_nonneg(add_sat16(ar, pitch_mod));
+    let slop_sext = i16::from(slop_byte as i8) as u16;
+    clamp_nonneg(add_sat16(ar, slop_sext))
+}
+
+/// Computes Osc 3 or Osc 4 `(fm, pitch)` for `MathOsc` (`0x1024..0x1060` / `0x109D..0x10DA`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn calc_dig_osc_ctl(
+    c: &mut Core,
+    mod_base: u16,
+    fm_mod_off: u16,
+    pitch_mod_off: u16,
+    freq_addr: u16,
+    note_addr: u16,
+    fm_param_addr: u16,
+    fine_addr: u16,
+    glide_addr: u16,
+    slop_addr: u16,
+) -> (f64, f64) {
+    let fm_mod = c.read_dm16_any(fm_mod_off.wrapping_add(mod_base));
+    let pitch_mod = ((c.read_dm16_any(pitch_mod_off.wrapping_add(mod_base)) as i16) >> 1) as u16;
+    c.write_dm16_fast(0xF7B7, pitch_mod);
+
+    let freq = c.read_dm16_fast(freq_addr);
+    let note = c.read_dm16_fast(note_addr);
+    let mut ar = freq
+        .wrapping_add(note)
+        .wrapping_add(c.read_dm16_fast(0xF6F6));
+    let mut ay1 = c.read_dm16_fast(0xF659);
+    if note == 0 {
+        ay1 = 0;
+    }
+    ar = ar.wrapping_add(ay1);
+    let sub = if ay1 == 0 { 0x24 } else { 0x49 };
+    ar = ar.wrapping_sub(sub);
+    if (ar as i16) < 0 {
+        ar = 0;
+    }
+    while (ar as i16) >= 0x79 {
+        ar = ar.wrapping_sub(12);
+    }
+    let sr0 = clamp_nonneg(ar << 8);
+
+    let fm_base = mr0(mul_uu(c.read_dm16_fast(fm_param_addr), 0x00A3));
+    let fm_raw = clamp_nonneg(add_sat16(fm_base, fm_mod));
+    let fm = f64::from(fm_raw as i16).max(0.0);
+
+    let slop = c.read_dm16_fast(slop_addr);
+    c.write_dm16_fast(0xF7B8, slop);
+    let fine = c.read_dm16_fast(fine_addr);
+    let glide = c.read_dm16_fast(glide_addr);
+    let pitch = calc_osc_pitch_1220(c, sr0, fine, glide, pitch_mod, slop);
+    (fm, f64::from(pitch))
+}
+
+/// Executes the unified 48 kHz DSP audio frame (`0x0200..=0x03AD`) with `MathOsc`.
+///
+/// Returns `Some(cycles)` on success, or `None` if an uncommon path (active distortion,
+/// external audio input, wrap-mode DAC2 hack, or firmware mismatch) requires fallback.
+fn run_audio_0200(c: &mut Core, math: &Arc<Mutex<MathOsc>>) -> Option<u64> {
+    // Fast pre-checks BEFORE mutating any DSP memory or registers.
+    let dist = c.read_dm16_fast(0xF689);
+    if dist != 0 && (dist as i16) < 0x64 {
+        return None;
+    }
+    let ext_lv = c.read_dm16_fast(0xF65F);
+    let ext_mode = c.read_dm16_fast(0xF658) as i16;
+    if ext_lv != 0 || ext_mode == 12 || (6..=9).contains(&ext_mode) {
+        return None;
+    }
+    if c.read_dm16_fast(0xF644) & 1 != 0 {
+        return None;
+    }
+
+    let mod_base = c.read_dm16_fast(0xF813);
+
+    // 1. Stereo output pan (`0x0200..0x0220`)
+    let pan_ptr = 0x2002u16.wrapping_add(c.read_dm16_fast(0xF640).wrapping_shl(1));
+    let pan_mod = c.read_dm16_any(0x0019u16.wrapping_add(mod_base));
+    let my0 = clamp_nonneg(add_sat16(c.read_dm16_any(pan_ptr), pan_mod));
+    let my1 = clamp_nonneg(sub_sat16(c.read_dm16_any(pan_ptr.wrapping_add(1)), pan_mod));
+    let adc_l = c.read_dm16_fast(0xF618);
+    let adc_r = c.read_dm16_fast(0xF61C);
+    let pan_l = wrap40(mul_ss(adc_l, my0) + mul_ss(adc_r, my1));
+    let pan_r = wrap40(mul_ss(adc_r, my0) + mul_ss(adc_l, my1));
+    c.write_dm16_fast(0xF610, mr1(pan_l));
+    c.write_dm16_fast(0xF611, 0);
+    c.write_dm16_fast(0xF614, mr1(pan_r));
+    c.write_dm16_fast(0xF615, 0);
+
+    // 2. Conditional stereo HPF (`0x0221..0x0226` -> `0x0886`)
+    let hpf_param = c.read_dm16_fast(0xF676);
+    if (hpf_param as i16) < 0x64 {
+        c.regs_mut().ar = hpf_param;
+        c.dag_mut().i[3] = 0xF610;
+        let _ = run_hpf_0886(c);
+    }
+
+    // 3. Feedback ring buffer write + delay tap pointer calculation (`0x0227..0x0263`)
+    let mut fb_wr_l = c.read_dm16_fast(0xF7C9);
+    let fb_in_l = c.read_dm16_fast(0xF610);
+    let a_fbl = dag_mod(&mut fb_wr_l, 1, 0x600, 0xEA00);
+    c.write_dm16_any(a_fbl, fb_in_l);
+    c.write_dm16_fast(0xF7C9, fb_wr_l);
+
+    let mut fb_wr_r = c.read_dm16_fast(0xF7CB);
+    let fb_in_r = c.read_dm16_fast(0xF614);
+    let a_fbr = dag_mod(&mut fb_wr_r, 1, 0x600, 0xF000);
+    c.write_dm16_any(a_fbr, fb_in_r);
+    c.write_dm16_fast(0xF7CB, fb_wr_r);
+
+    let fb_freq_mod = ((c.read_dm16_any(0x001Au16.wrapping_add(mod_base)) as i16) >> 1) as u16;
+    let fb_freq_base = c.read_dm16_fast(0xF642) << 8;
+    let mut fb_p = i32::from(fb_freq_mod as i16) + i32::from(fb_freq_base as i16);
+    if fb_p < 0 {
+        fb_p = 0;
+    }
+    while fb_p > 0x3000 {
+        fb_p -= 0x0C00;
+    }
+    let fb_ax1 = fb_p as u16;
+    let fb_tab = 0x19C0u16.wrapping_add(fb_ax1 >> 8);
+    let fb_t0 = c.read_dm16_any(fb_tab);
+    let fb_t1 = c.read_dm16_any(fb_tab.wrapping_add(1));
+    let fb_frac = fb_ax1 & 0xFF;
+    let fb_interp = mr0(mul_uu(fb_frac, fb_t0.wrapping_sub(fb_t1))) >> 9;
+    let fb_del = fb_t0.wrapping_sub(fb_interp);
+
+    let mut fb_rd_l = fb_wr_l.wrapping_sub(fb_del);
+    if i32::from(fb_rd_l as i16) - i32::from(0xEA00u16 as i16) < 0 {
+        fb_rd_l = fb_rd_l.wrapping_add(0x600);
+    }
+    c.write_dm16_fast(0xF7CA, fb_rd_l);
+
+    let mut fb_rd_r = fb_wr_r.wrapping_sub(fb_del);
+    if i32::from(fb_rd_r as i16) - i32::from(0xF000u16 as i16) < 0 {
+        fb_rd_r = fb_rd_r.wrapping_add(0x600);
+    }
+    c.write_dm16_fast(0xF7CC, fb_rd_r);
+
+    // 4. 3-tap stereo delay (`0x0269` -> `0x056C`)
+    let _ = run_delay_056c(c);
+
+    // 5. Output hack bitmask (`0x026A..0x0274`)
+    let mask = c.read_dm16_any(0x2010u16.wrapping_add(c.read_dm16_fast(0xF649)));
+    c.write_dm16_fast(0xF610, c.read_dm16_fast(0xF610) & mask);
+    c.write_dm16_fast(0xF614, c.read_dm16_fast(0xF614) & mask);
+
+    // 6. External input off -> clear DAC2 accumulators (`0x0281..0x0285`)
+    c.write_dm16_fast(0xF612, 0);
+    c.write_dm16_fast(0xF613, 0);
+    c.write_dm16_fast(0xF616, 0);
+    c.write_dm16_fast(0xF617, 0);
+
+    // 7. Osc 3 & Osc 4 pitch + FM control (`0x1024..0x10DA` + `0x1220..0x124F`)
+    let (fm0, pitch0) = calc_dig_osc_ctl(
+        c, mod_base, 0x10, 0x03, 0xF62A, 0xF6FA, 0xF66B, 0xF62B, 0xF6F9, 0xF700,
+    );
+    let (fm1, pitch1) = calc_dig_osc_ctl(
+        c, mod_base, 0x11, 0x04, 0xF62E, 0xF6FC, 0xF66F, 0xF62F, 0xF6FB, 0xF701,
+    );
+
+    // 8. Osc 3 & Osc 4 level + RM (`0x02DF..0x0321`) + direct `MathOsc` synthesis
+    let lv0 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF62D), 0x00A3)),
+        c.read_dm16_any(0x0008u16.wrapping_add(mod_base)),
+    ));
+    let rm0 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF66D), 0x00A3)),
+        c.read_dm16_any(0x0012u16.wrapping_add(mod_base)),
+    ));
+    let prev_osc4 = c.read_dm16_fast(0xF7D2);
+    let lv0_rm = clamp_nonneg(add_sat16(lv0, mr1(mul_ss(rm0, prev_osc4))));
+    c.write_dm16_fast(0xF7CF, lv0_rm);
+
+    let lv1 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF631), 0x00A3)),
+        c.read_dm16_any(0x0009u16.wrapping_add(mod_base)),
+    ));
+    let rm1 = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF671), 0x00A3)),
+        c.read_dm16_any(0x0013u16.wrapping_add(mod_base)),
+    ));
+
+    let dac = {
+        let mut s = math.lock().expect("math osc");
+        s.run_direct(
+            c,
+            [fm0, fm1],
+            [pitch0, pitch1],
+            [
+                f64::from(rm0 as i16).max(0.0),
+                f64::from(rm1 as i16).max(0.0),
+            ],
+            [f64::from(lv0).min(32767.0), f64::from(lv1).min(32767.0)],
+        )?
+    };
+
+    let new_osc3 = c.read_dm16_fast(0xF7D0);
+    let lv1_rm = clamp_nonneg(add_sat16(lv1, mr1(mul_ss(rm1, new_osc3))));
+    c.write_dm16_fast(0xF7D1, lv1_rm);
+
+    // 9. 32-bit LCG noise PRNG (`0x0322..0x0331`)
+    let prng = (u32::from(c.read_dm16_fast(0xF7CD)) << 16) | u32::from(c.read_dm16_fast(0xF7CE));
+    let prng_next = prng.wrapping_mul(0x0019_660D).wrapping_add(0x7FFF);
+    let noise_sample = (prng_next >> 16) as u16;
+    c.write_dm16_fast(0xF7CD, noise_sample);
+    c.write_dm16_fast(0xF7CE, prng_next as u16);
+
+    // 10. Noise & feedback levels (`0x0332..0x034D`)
+    let noise_lv = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF65E), 0x00A3)),
+        c.read_dm16_any(0x000Bu16.wrapping_add(mod_base)),
+    ));
+    c.write_dm16_fast(0xF7D3, noise_lv);
+    let fb_lv = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF643), 0x00A3)),
+        c.read_dm16_any(0x001Bu16.wrapping_add(mod_base)),
+    ));
+    c.write_dm16_fast(0xF7D4, fb_lv);
+
+    // 11. DAC2 Left & Right mix (`0x034E..0x0375` + `0x0376..0x0394`)
+    let del_fb_ptr = 0x1AD7u16.wrapping_add(c.read_dm16_fast(0xF648));
+    let del_fb_gain = clamp_nonneg(add_sat16(
+        c.read_dm16_any(del_fb_ptr),
+        c.read_dm16_any(0x0025u16.wrapping_add(mod_base)),
+    ));
+    let del_sum = c.read_dm16_fast(0xF783);
+    let noise_term = mul_ss(noise_sample, noise_lv);
+    let del_term = mul_ss(del_fb_gain, del_sum);
+
+    // Left
+    {
+        let fb_s = c.read_dm16_any(fb_rd_l);
+        let fb_t = mul_ss(fb_s, fb_lv);
+        let mut mr = sat_mr(wrap40(fb_t));
+        mr = sat_mr(wrap40(mr + fb_t));
+        mr = sat_mr(wrap40(mr + noise_term));
+        mr = sat_mr(wrap40(mr - del_term));
+        #[allow(clippy::cast_possible_truncation)]
+        let osc_add = (dac[0] * 65536.0).round() as i64;
+        mr = sat_mr(wrap40(mr + osc_add));
+        c.write_dm16_fast(0xF613, mr0(mr));
+        c.write_dm16_fast(0xF612, mr1(mr));
+        c.write_dm16_fast(0xF7CA, del_fb_ptr);
+    }
+
+    // Right
+    {
+        let fb_s = c.read_dm16_any(fb_rd_r);
+        let fb_t = mul_ss(fb_s, fb_lv);
+        let mut mr = sat_mr(wrap40(fb_t));
+        mr = sat_mr(wrap40(mr + fb_t));
+        mr = sat_mr(wrap40(mr + noise_term));
+        mr = sat_mr(wrap40(mr - del_term));
+        #[allow(clippy::cast_possible_truncation)]
+        let osc_add = (dac[1] * 65536.0).round() as i64;
+        mr = sat_mr(wrap40(mr + osc_add));
+        c.write_dm16_fast(0xF617, mr0(mr));
+        c.write_dm16_fast(0xF616, mr1(mr));
+        c.write_dm16_fast(0xF7CC, del_fb_ptr);
+    }
+
+    c.dag_mut().l[7] = 0;
+    Some(16)
+}
+
 /// Installs lean-mode clean-room FNV-1a verified DSP fast kernels on `core`.
-pub fn install(core: &mut Core, math_osc_enabled: bool) {
+pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
     if !core.jit_lean() {
         return;
+    }
+
+    // 0. Unified 48 kHz audio frame (`0x0200..=0x03AD`) when `MathOsc` is enabled
+    if let Some(math) = math_osc {
+        let st = AtomicU8::new(0);
+        let math = Arc::clone(math);
+        core.add_hook(
+            AUDIO_0200_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[
+                        (AUDIO_0200_PC as usize, AUDIO_0200_LEN, AUDIO_0200_HASH),
+                        (OSC34_1024_PC as usize, OSC34_1024_LEN, OSC34_1024_HASH),
+                        (PITCH_1220_PC as usize, PITCH_1220_LEN, PITCH_1220_HASH),
+                        (HPF_0886_PC as usize, HPF_0886_LEN, HPF_0886_HASH),
+                        (BIQUAD_093F_PC as usize, BIQUAD_093F_LEN, BIQUAD_093F_HASH),
+                        (DELAY_056C_PC as usize, DELAY_056C_LEN, DELAY_056C_HASH),
+                        (
+                            DELAY_TAP_05D8_PC as usize,
+                            DELAY_TAP_05D8_LEN,
+                            DELAY_TAP_05D8_HASH,
+                        ),
+                    ],
+                ) {
+                    return HookAction::Continue;
+                }
+                if let Some(cyc) = run_audio_0200(c, &math) {
+                    let ret = c.pop_pc_stack();
+                    HookAction::Jump {
+                        pc: ret,
+                        cycles: cyc,
+                    }
+                } else {
+                    HookAction::Continue
+                }
+            }),
+        );
     }
 
     // 1. Stereo high-pass filter (`0x0886..=0x08FE`)
@@ -728,7 +1082,7 @@ pub fn install(core: &mut Core, math_osc_enabled: bool) {
     }
 
     // 4. Dead stock Osc 3 & Osc 4 wavetable synthesis skip when `MathOsc` replaces them
-    if math_osc_enabled {
+    if math_osc.is_some() {
         let st3 = AtomicU8::new(0);
         core.add_hook(
             OSC3_WT_1061_PC,

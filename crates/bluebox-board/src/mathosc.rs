@@ -607,6 +607,30 @@ impl MathOsc {
             self.busy_ns += u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
     }
+
+    /// Direct per-sample entry point for verified lean-mode DSP audio kernels,
+    /// bypassing the 7 per-sample PC hooks.
+    #[inline]
+    pub(crate) fn run_direct(
+        &mut self,
+        core: &mut Core,
+        fm: [f64; 2],
+        pitch: [f64; 2],
+        rm: [f64; 2],
+        level: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        if !self.firmware_ok(core) {
+            return None;
+        }
+        self.ctl = Controls {
+            pitch,
+            fm,
+            rm,
+            level,
+        };
+        self.synthesize(core);
+        Some(self.dac)
+    }
 }
 
 /// The firmware's oscillator gain with ring modulation (`level + rm·M/32768`, saturated,
