@@ -20,18 +20,15 @@ level.
 
 ## Listen
 
-These three renders come from `cargo run --release -p bluebox --example demos`, which uses
-the same engine path as the plugin. The patches are programmed from scratch in
-[`examples/common`](crates/bluebox/examples/common/mod.rs); no factory programs are used.
+Three renders exported directly from the Bluebox plugin:
 
-| Demo | What it is |
-|------|------------|
-| [analog-bass.mp3](docs/audio/analog-bass.mp3) | Osc 1 saw over osc 2 pulse an octave down, 4-pole filter envelope |
-| [hybrid-pad.mp3](docs/audio/hybrid-pad.mp3) | Two detuned analog saws with the digital osc 3/4, LFO on cutoff, delay |
-| [tzfm-sequence.mp3](docs/audio/tzfm-sequence.mp3) | A-minor 16th-note sequence at 140 BPM, thru-zero FM on osc 1 (an emulator extension) swept by envelope 3 on every note |
-| [evil-drone.mp3](docs/audio/evil-drone.mp3) | Saw and pulse a tritone apart, cross-modulated digital oscillators, full output distortion, feedback and output hack |
+| Demo | File |
+|------|------|
+| Demo 1 | [demo-1.mp3](docs/audio/demo-1.mp3) |
+| Demo 2 | [demo-2.mp3](docs/audio/demo-2.mp3) |
+| Demo 3 | [demo-3.mp3](docs/audio/demo-3.mp3) |
 
-The files are peak-normalised and otherwise unprocessed.
+The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 
 ## Screens
 
