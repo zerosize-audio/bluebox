@@ -1,0 +1,106 @@
+//! Analog oscillators (osc 1 and osc 2) as modulation-matrix sources 25 and 26 on the
+//! full board (PIC + DSP + analog voice board). Skips without the private firmware.
+
+use bluebox_board::{BoardParams, Machine, Time, VoiceLinkParams};
+
+fn board() -> Option<Machine> {
+    let mut b = Machine::from_private(BoardParams::default()).expect("firmware parses")?;
+    b.connect_voices(VoiceLinkParams::default());
+    Some(b)
+}
+
+fn param_msg(n: u8, v: u8) -> [u8; 9] {
+    [0xF0, 0x01, 0x20, 0x01, 0x01, n, v & 0x0F, v >> 4, 0xF7]
+}
+
+fn run_with_source(source: u8) -> Option<(Vec<[f64; 2]>, u32)> {
+    let mut b = board()?;
+    b.run_until(Time::from_ms(1500.0));
+    // Key on (no transpose), MIDI triggers, open filter, osc 1 & 2 at low audible pitch
+    // with level 0 (so audio output comes purely from osc 3), osc 3 sine at level 100,
+    // Mod 1: source -> Osc 3 Freq (dest 3) with full positive amount (+99 = 198).
+    let edits: &[(u8, u8)] = &[
+        (0, 24),   // Osc 1 freq (C)
+        (2, 0),    // Osc 1 saw
+        (3, 100),  // Osc 1 level
+        (4, 31),   // Osc 2 freq (G)
+        (6, 1),    // Osc 2 tri
+        (7, 100),  // Osc 2 level
+        (8, 60),   // Osc 3 freq
+        (10, 0),   // Osc 3 sine (math osc wave 1)
+        (11, 100), // Osc 3 level 100
+        (15, 0),   // Osc 4 level 0
+        (16, 140), // Filter cutoff open
+        (25, 100), // VCA env amt
+        (26, 0),   // VCA attack
+        (28, 100), // VCA sustain
+        (31, 100), // Volume
+        (54, 2),   // MIDI trigger
+        (55, 37),  // Keys on, transpose 0
+        (85, source),
+        (86, 198), // Mod 1 amount +99
+        (87, 3),   // Mod 1 dest = OSC 3 FREQ
+    ];
+    let mut end = b.now();
+    for &(n, v) in edits {
+        end = b.midi_send(&param_msg(n, v));
+    }
+    b.run_until(end + Time::from_ms(120.0));
+    b.midi_send(&[0x90, 48, 100]);
+    b.run_for(Time::from_ms(80.0));
+    let _ = b.take_audio();
+    b.run_for(Time::from_ms(100.0));
+    let audio: Vec<[f64; 2]> = b.take_audio().into_iter().map(|f| f.main).collect();
+    let routed = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    Some((audio, routed))
+}
+
+#[test]
+fn osc1_and_osc2_modulate_through_the_dsp_mod_matrix() {
+    let Some((base, base_routed)) = run_with_source(0) else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    let (m1, r1) = run_with_source(25).expect("firmware present");
+    let (m2, r2) = run_with_source(26).expect("firmware present");
+
+    assert_eq!(base_routed, 0, "source 0 should not invoke analog mod hook");
+    assert!(
+        r1 > 500,
+        "OSC 1 (source 25) should route at 12 kHz, got {r1}"
+    );
+    assert!(
+        r2 > 500,
+        "OSC 2 (source 26) should route at 12 kHz, got {r2}"
+    );
+
+    let rms_diff = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+        let n = a.len().min(b.len());
+        let sum: f64 = a[..n]
+            .iter()
+            .zip(&b[..n])
+            .map(|(x, y)| (x[0] - y[0]).powi(2))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        (sum / n as f64).sqrt()
+    };
+    let d1 = rms_diff(&base, &m1);
+    let d2 = rms_diff(&base, &m2);
+    let d12 = rms_diff(&m1, &m2);
+    assert!(
+        d1 > 0.05,
+        "OSC 1 modulation had no audible effect (diff {d1})"
+    );
+    assert!(
+        d2 > 0.05,
+        "OSC 2 modulation had no audible effect (diff {d2})"
+    );
+    assert!(
+        d12 > 0.02,
+        "OSC 1 and OSC 2 (at different pitches) should modulate differently (diff {d12})"
+    );
+}

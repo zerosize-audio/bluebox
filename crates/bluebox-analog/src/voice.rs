@@ -300,6 +300,8 @@ pub struct VoiceOutput {
     pub adc1: Vec<f64>,
     /// I/V converter output (comparator input), V.
     pub iv_out: Vec<f64>,
+    /// Converter A's pre-level oscillator output (normalised `−1..=1`).
+    pub osc_a: Vec<f64>,
 }
 
 /// Optional internal signals for inspection.
@@ -561,6 +563,8 @@ struct Staged {
     mix: f64,
     /// Converter A's normalised slope.
     slope: f64,
+    /// Converter A's pre-level oscillator output (slope or pulse, `−1..=1`).
+    osc_a: f64,
     /// Filter-output pin voltage (filled by the filter pass).
     vcf: f64,
 }
@@ -909,8 +913,10 @@ impl Voice {
         assert!(inputs.len_ok(n), "input streams shorter than the block");
         out.adc1.clear();
         out.iv_out.clear();
+        out.osc_a.clear();
         out.adc1.reserve(n);
         out.iv_out.reserve(n);
+        out.osc_a.reserve(n);
         if let Some(p) = probes {
             p.clear();
         }
@@ -1050,6 +1056,18 @@ impl Voice {
             .filter
             .pin15(self.band_limit.step(mix), inputs.dac2.at(i), i_n15);
         let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
+        let pulse_bi = (ma.pulse[0] / h).mul_add(2.0, -1.0);
+        let v_pw = cv.pulse_width_a.at(i) + self.conv_a.params().pw_offset;
+        // When wave-select disables the slope (`ea < 0.5`) and pulse width is inside the
+        // ramp, converter A is in pulse mode; otherwise (saw/tri/saw+tri, or muted at
+        // level 0 where the firmware parks both wave-select and pulse-width), expose the
+        // live slope waveform so Osc 1/2 stay active as pre-level modulation sources.
+        let osc_a = if ea < 0.5 && v_pw < self.conv_a.params().v_peak {
+            pulse_bi
+        } else {
+            fm
+        }
+        .clamp(-1.0, 1.0);
         let control = self.filter.control(
             cv.frequency.at(i),
             cv.resonance.at(i),
@@ -1063,6 +1081,7 @@ impl Voice {
             ct,
             mix,
             slope: fm,
+            osc_a,
             vcf: 0.0,
         });
         fm
@@ -1187,6 +1206,7 @@ impl Voice {
             let o = self.out.step(-vo.left);
             out.adc1.push(o.adc_diff);
             out.iv_out.push(o.v_iv);
+            out.osc_a.push(st.osc_a);
             if let Some(p) = probes.as_deref_mut() {
                 p.ct.push(st.ct);
                 p.mix.push(st.mix);

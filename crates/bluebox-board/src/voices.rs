@@ -1019,6 +1019,7 @@ pub struct VoiceLink {
     dac2_last: [f64; 2],
     dac2_right: Vec<f64>,
     adc1: Vec<[f64; 2]>,
+    osc_a: Vec<[f64; 2]>,
     comparator: Vec<(Time, bool)>,
     cmp_buf: Vec<LogicEdge>,
     capture: Option<Vec<[f64; 2]>>,
@@ -1109,6 +1110,7 @@ impl VoiceLink {
             dac2_last: [0.0; 2],
             dac2_right: Vec::new(),
             adc1: Vec::new(),
+            osc_a: Vec::new(),
             comparator: Vec::new(),
             cmp_buf: Vec::new(),
             capture: None,
@@ -1366,6 +1368,12 @@ impl VoiceLink {
         self.adc1.drain(..)
     }
 
+    /// Takes the pre-level analog oscillator outputs `[osc 1, osc 2]` (normalised `−1..=1`)
+    /// of the samples computed since the last call.
+    pub fn take_osc_a(&mut self) -> std::vec::Drain<'_, [f64; 2]> {
+        self.osc_a.drain(..)
+    }
+
     /// Takes the comparator output edges `(time, level)` produced since the last call.
     pub fn take_comparator(&mut self) -> std::vec::Drain<'_, (Time, bool)> {
         self.comparator.drain(..)
@@ -1466,6 +1474,8 @@ impl VoiceLink {
             c.extend(adc1.clone());
         }
         self.adc1.extend(adc1);
+        self.osc_a
+            .extend(sl.osc_a.iter().zip(&sr.osc_a).map(|(&l, &r)| [l, r]));
         if let Some(pl) = &left.probes {
             let pr = right.probes.as_deref().expect("probes on both voices");
             for (ct, p) in self.ct.iter_mut().zip([&**pl, pr]) {

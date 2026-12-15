@@ -204,11 +204,20 @@ enum AdcJob {
     Source(u64, Box<dyn AnalogSource + Send>),
 }
 
+/// Per-block analog outputs sent from the voice worker to the ADC worker.
+struct VoiceSamples {
+    adc1: Vec<[f64; 2]>,
+    /// One averaged `[osc 1, osc 2]` sample (±32767) per codec frame in the block.
+    osc_a: Vec<[i16; 2]>,
+}
+
 /// Output of the ADC worker for a run of frames.
 struct AdcDone {
     first: u64,
     /// Per frame: the words and the peak detectors' magnitudes over the frame.
     words: Vec<([i32; 4], [f64; 4])>,
+    /// Per frame: averaged `[osc 1, osc 2]` samples (±32767) for analog mod sources.
+    osc_a: Vec<[i16; 2]>,
     /// Comparator edges of the source (`time`, level), with the time up to which the
     /// source has been evaluated.
     comparator: Vec<(Time, bool)>,
@@ -251,6 +260,8 @@ pub struct Pipeline {
     adc_rx: Receiver<AdcDone>,
     adc_handle: Option<JoinHandle<AdcState>>,
     adc_words: VecDeque<([i32; 4], [f64; 4])>,
+    adc_osc: VecDeque<[i16; 2]>,
+    last_osc: [i16; 2],
     adc_base: u64,
     adc_committed: u64,
     adc_regs: Option<(u64, Registers)>,
@@ -402,6 +413,8 @@ impl Pipeline {
             adc_rx,
             adc_handle: Some(adc_handle),
             adc_words: VecDeque::new(),
+            adc_osc: VecDeque::new(),
+            last_osc: [0; 2],
             adc_base: 0,
             adc_committed: 0,
             adc_regs: None,
@@ -487,9 +500,19 @@ impl Pipeline {
         }
         while self.adc_base + 1 < h && self.adc_words.len() > 1 {
             self.adc_words.pop_front();
+            let _ = self.adc_osc.pop_front();
             self.adc_base += 1;
         }
-        self.adc_words[usize::try_from(h - self.adc_base).unwrap_or(usize::MAX)]
+        let idx = usize::try_from(h - self.adc_base).unwrap_or(usize::MAX);
+        self.last_osc = self.adc_osc.get(idx).copied().unwrap_or([0; 2]);
+        self.adc_words[idx]
+    }
+
+    /// The `[osc 1, osc 2]` analog oscillator samples (±32767) aligned with the last
+    /// [`Pipeline::adc_words`] frame.
+    #[must_use]
+    pub const fn analog_osc(&self) -> [i16; 2] {
+        self.last_osc
     }
 
     fn recv_adc(&mut self) {
@@ -499,6 +522,7 @@ impl Pipeline {
         }
         debug_assert_eq!(d.first, self.adc_base + self.adc_words.len() as u64);
         self.adc_words.extend(d.words);
+        self.adc_osc.extend(d.osc_a);
         self.source_comparator.extend(d.comparator);
         self.source_covered = d.covered;
     }
@@ -681,9 +705,9 @@ impl VoiceSide {
         per_frame: usize,
         link: Box<VoiceLink>,
         dac2: Receiver<Dac2Block>,
-    ) -> (Self, Receiver<Vec<[f64; 2]>>) {
+    ) -> (Self, Receiver<VoiceSamples>) {
         let (tx, jobs) = sync_channel::<VoiceBlock>(DEPTH);
-        let (adc1_tx, adc1_rx) = channel::<Vec<[f64; 2]>>();
+        let (adc1_tx, adc1_rx) = channel::<VoiceSamples>();
         let (cmp_tx, rx_cmp) = channel::<(u64, Vec<(Time, bool)>)>();
         let link = Arc::new(Mutex::new(link));
         let shared = Arc::clone(&link);
@@ -732,10 +756,27 @@ impl VoiceSide {
                     }
                     v.flush();
                     let adc1: Vec<[f64; 2]> = v.take_adc1().collect();
+                    let osc_raw: Vec<[f64; 2]> = v.take_osc_a().collect();
+                    #[allow(clippy::cast_precision_loss)]
+                    let inv = 1.0 / (per_frame as f64);
+                    let mut osc_a = Vec::with_capacity(osc_raw.len() / per_frame.max(1));
+                    for chunk in osc_raw.chunks_exact(per_frame) {
+                        let (mut l, mut r) = (0.0, 0.0);
+                        for s in chunk {
+                            l += s[0];
+                            r += s[1];
+                        }
+                        osc_a.push([
+                            crate::analog_mod::norm_to_i16(l * inv),
+                            crate::analog_mod::norm_to_i16(r * inv),
+                        ]);
+                    }
                     let cmp: Vec<(Time, bool)> = v.take_comparator().collect();
                     drop(v);
                     let upto = block.first + block.n;
-                    if adc1_tx.send(adc1).is_err() || cmp_tx.send((upto, cmp)).is_err() {
+                    if adc1_tx.send(VoiceSamples { adc1, osc_a }).is_err()
+                        || cmp_tx.send((upto, cmp)).is_err()
+                    {
                         return;
                     }
                 }
@@ -807,18 +848,20 @@ fn adc_worker(
     mut comparator: Comparator,
     jobs: &Receiver<AdcJob>,
     out: &Sender<AdcDone>,
-    voice_adc1: Option<Receiver<Vec<[f64; 2]>>>,
+    voice_adc1: Option<Receiver<VoiceSamples>>,
 ) -> (Ad1836, Box<dyn AnalogSource + Send>, Comparator) {
     let mut committed = 0u64;
     let mut h = 0u64;
     let mut regs: VecDeque<(u64, Registers)> = VecDeque::new();
     let mut sources: VecDeque<(u64, Box<dyn AnalogSource + Send>)> = VecDeque::new();
     let mut words = Vec::with_capacity(BLOCK_FRAMES);
+    let mut osc_frames = Vec::with_capacity(BLOCK_FRAMES);
     let mut edges = Vec::new();
     let mut first = 0u64;
     let l = codec.config().oversampling.factor();
     // Voice ADC1 samples, after VOICE_DELAY frames of the source's own.
     let mut adc1: VecDeque<[f64; 2]> = VecDeque::new();
+    let mut osc_q: VecDeque<[i16; 2]> = VecDeque::new();
     let mut voice_rx = voice_adc1;
     let voice_from = VOICE_DELAY + 1;
     loop {
@@ -834,6 +877,7 @@ fn adc_worker(
                 }
             }
             let mut covered = Time::ZERO;
+            let mut frame_osc = [0i16; 2];
             if h > 0 {
                 for t in clock.instants_for(h, l) {
                     let inp = source.sample(t);
@@ -842,7 +886,8 @@ fn adc_worker(
                         if h >= voice_from {
                             while adc1.is_empty() {
                                 if let Ok(v) = rx.recv() {
-                                    adc1.extend(v);
+                                    adc1.extend(v.adc1);
+                                    osc_q.extend(v.osc_a);
                                 } else {
                                     voice_rx = None;
                                     break;
@@ -860,17 +905,24 @@ fn adc_worker(
                     }
                     covered = t;
                 }
+                if h >= voice_from
+                    && let Some(o) = osc_q.pop_front()
+                {
+                    frame_osc = o;
+                }
             }
             if words.is_empty() {
                 first = h;
             }
             let w = codec.adc_frame();
             words.push((w, codec.take_peaks()));
+            osc_frames.push(frame_osc);
             h += 1;
             if words.len() as u64 >= BLOCK || h == committed {
                 let done = AdcDone {
                     first,
                     words: std::mem::replace(&mut words, Vec::with_capacity(BLOCK_FRAMES)),
+                    osc_a: std::mem::replace(&mut osc_frames, Vec::with_capacity(BLOCK_FRAMES)),
                     comparator: std::mem::take(&mut edges),
                     covered,
                 };

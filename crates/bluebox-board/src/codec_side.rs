@@ -75,6 +75,9 @@ pub struct CodecSide {
     /// Thru-zero FM state from the DSP hooks: a record goes to the voice board at every
     /// frame start.
     pub tz_tap: Option<std::sync::Arc<crate::tzfm::TzTap>>,
+    /// Analog oscillator samples (`[osc 1, osc 2]`) fed back to the DSP mod matrix
+    /// (sources 25 and 26).
+    pub analog_mod: Option<std::sync::Arc<crate::analog_mod::AnalogModTap>>,
     /// The math oscillators' state ([`crate::mathosc`]), if on.
     pub math_osc: Option<std::sync::Arc<std::sync::Mutex<crate::mathosc::MathOsc>>>,
     /// x-gate VCA onsets ([`crate::xgate`]), if on, and the count passed on so far.
@@ -146,6 +149,7 @@ impl CodecSide {
             frame_mode: None,
             epochs: 0,
             tz_tap: None,
+            analog_mod: None,
             math_osc: None,
             xgate: None,
             xgate_seen: 0,
@@ -401,6 +405,14 @@ impl CodecSide {
                 if self.codec.adc_backlog() < l {
                     self.codec.adc_in(std::iter::once(ci));
                 }
+            }
+            if let Some(last) = v.take_osc_a().next_back()
+                && let Some(tap) = &self.analog_mod
+            {
+                tap.set_osc([
+                    crate::analog_mod::norm_to_i16(last[0]),
+                    crate::analog_mod::norm_to_i16(last[1]),
+                ]);
             }
             for (tc, level) in v.take_comparator() {
                 self.comp_out.drive(tc, level);

@@ -425,7 +425,7 @@ pub const FINGERPRINT_35: u64 = 0xd9aa_3028_b84f_cbb8;
 
 /// Raises the DSP's maximum of the destination parameters to [`MAX_DEST`] where it
 /// holds the stock value; returns how many were raised.
-fn patch_dsp_limits(core: &mut Core) -> usize {
+pub(crate) fn patch_dsp_limits(core: &mut Core) -> usize {
     let mut n = 0;
     for p in DEST_PARAMS {
         let a = addr::MAX_TABLE as usize + p;

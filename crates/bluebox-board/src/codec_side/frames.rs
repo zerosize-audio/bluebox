@@ -246,6 +246,9 @@ impl CodecSide {
         };
         let h = fm.next;
         let (adc, peaks) = fm.pipeline.adc_words(h);
+        if let Some(tap) = &self.analog_mod {
+            tap.set_osc(fm.pipeline.analog_osc());
+        }
         self.codec.merge_peaks(peaks);
         let prev: [u32; 8] = std::array::from_fn(|s| {
             let hi = fm.tx[2 * s].unwrap_or(0);
