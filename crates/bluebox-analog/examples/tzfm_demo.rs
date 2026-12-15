@@ -205,7 +205,11 @@ fn voice(seed: u64, core: TzCore) -> Voice {
         TzCore::Circuit => TzfmParams::draw(seed, Tolerances::typical()),
         _ => TzfmParams::ideal(),
     };
-    v.set_tzfm(Some(TzfmConfig { core, params }));
+    v.set_tzfm(Some(TzfmConfig {
+        core,
+        params,
+        thru_zero: true,
+    }));
     v
 }
 

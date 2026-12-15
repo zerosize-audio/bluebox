@@ -128,10 +128,12 @@ pub fn norm_to_i16(x: f64) -> i16 {
 
 /// Installs the analog mod-source hooks on the DSP core.
 ///
-/// If `patch_tzfm_limits` is `true`, the shared `LOAD_CHECK` hook raises both the TZFM
-/// destination limits (68 → 74) and the mod-source limits (24 → 26), since `adsp219x`
-/// keeps a single hook per PC.
-pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, patch_tzfm_limits: bool) {
+/// If `tz_tap` is `Some`, the shared `LOAD_CHECK` hook raises both the FM destination
+/// limits (68 → 74) and the mod-source limits (24 → 26), since `adsp219x` keeps a single
+/// hook per PC, and redirects `OSC → OSC FREQ` mod slots to TZFM while `tz_tap.thru_zero()`
+/// is enabled.
+pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, tz_tap: Option<&Arc<tzfm::TzTap>>) {
+    let patch_tzfm_limits = tz_tap.is_some();
     let t = Arc::clone(tap);
     core.add_hook(
         tzfm::addr::LOAD_CHECK,
@@ -146,11 +148,12 @@ pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, patch_tzfm_limits: bool
         }),
     );
     let t = Arc::clone(tap);
+    let tz = tz_tap.cloned();
     core.add_hook(
         addr::SOURCE_JUMP,
         Box::new(move |c: &mut Core| {
             let src = c.regs().ar;
-            if patch_tzfm_limits && t.firmware_ok(c) {
+            if tz.as_ref().is_some_and(|z| z.thru_zero()) && t.firmware_ok(c) {
                 let i5 = u32::from(c.dag().i[5]);
                 let is_mod_slot = tzfm::SLOTS
                     .iter()

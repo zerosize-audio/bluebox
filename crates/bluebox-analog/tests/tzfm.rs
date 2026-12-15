@@ -58,7 +58,11 @@ impl Run {
         Self {
             f0,
             shape,
-            cfg: Some(TzfmConfig { core, params }),
+            cfg: Some(TzfmConfig {
+                core,
+                params,
+                thru_zero: true,
+            }),
             seed: 3,
             tol: Tolerances::nominal(),
             n: 38_400,

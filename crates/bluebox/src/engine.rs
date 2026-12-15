@@ -599,7 +599,9 @@ impl Worker {
             let mut params = BoardParams {
                 engine: BoardEngine::Fast,
                 extensions: Extensions {
-                    tzfm: settings.tzfm,
+                    // Always keep FM destinations 69–74 active; `settings.tzfm` selects
+                    // thru-zero vs non-thru-zero linear FM (and osc->osc freq redirect).
+                    tzfm: true,
                     math_osc: settings.math_osc,
                 },
                 // Diagnostic logs are not needed and would grow.
@@ -610,6 +612,9 @@ impl Worker {
             params.dsp.lean_jit = true;
             params.dsp.pc_sample_cycles = 0;
             let mut b = Machine::new(&fw, &os.image, params);
+            if let Some(tap) = &b.codec().tz_tap {
+                tap.set_thru_zero(settings.tzfm);
+            }
             if let Some(m) = &b.codec().math_osc {
                 m.lock().expect("math osc").fast = true;
             }
@@ -620,6 +625,7 @@ impl Worker {
             } else {
                 TzCore::Circuit
             };
+            link.tz_thru_zero = settings.tzfm;
             b.connect_voices(link);
             Ok(b)
         })();

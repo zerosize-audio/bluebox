@@ -530,6 +530,7 @@ impl MathOsc {
             [0, 1]
         };
         let mutual = modulated[0] && modulated[1];
+        let thru_zero = self.tap.as_ref().is_none_or(|t| t.thru_zero());
         for _ in 0..OS {
             let mut v = [0.0; 2];
             let mut out = [0.0; 2];
@@ -542,7 +543,8 @@ impl MathOsc {
                     Self::increment(mem, c.fm[k].mul_add(mo, c.pitch[k]))
                 };
                 if tz[k] != 0.0 {
-                    inc *= (4.0 * tz[k]).mul_add(mo, 1.0);
+                    let scale = (4.0 * tz[k]).mul_add(mo, 1.0);
+                    inc *= if thru_zero { scale } else { scale.max(0.0) };
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();

@@ -143,6 +143,7 @@ fn tz_cfg(core: TzCore) -> TzfmConfig {
     TzfmConfig {
         core,
         params: TzfmParams::ideal(),
+        thru_zero: true,
     }
 }
 

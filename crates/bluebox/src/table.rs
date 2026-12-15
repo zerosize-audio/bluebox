@@ -317,15 +317,8 @@ pub const DESTS: [&str; 76] = [
     "MIDI FOOT OUT",
 ];
 
-/// Thru-zero FM destinations 69–74 for non-sequencer modulation routing (`Fmt::ModDest`).
-pub const TZFM_DESTS: [&str; 6] = [
-    "TZFM 3→1",
-    "TZFM 4→2",
-    "TZFM 4→3",
-    "TZFM 3→4",
-    "TZFM 2→1",
-    "TZFM 1→2",
-];
+/// Linear / thru-zero FM destinations 69–74 for non-sequencer modulation routing (`Fmt::ModDest`).
+pub const FM_DESTS: [&str; 6] = ["FM 3→1", "FM 4→2", "FM 4→3", "FM 3→4", "FM 2→1", "FM 1→2"];
 
 /// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26.
 pub const SOURCES: [&str; 27] = [
@@ -433,7 +426,7 @@ pub fn format(fmt: Fmt, v: i32) -> String {
         Fmt::Dest => pick(&DESTS),
         Fmt::ModDest => match usize::try_from(v) {
             Ok(i) if i < 69 => DESTS[i].to_owned(),
-            Ok(i) if i < 69 + TZFM_DESTS.len() => TZFM_DESTS[i - 69].to_owned(),
+            Ok(i) if i < 69 + FM_DESTS.len() => FM_DESTS[i - 69].to_owned(),
             _ => v.to_string(),
         },
         Fmt::Source => pick(&SOURCES),
@@ -603,7 +596,7 @@ mod tests {
                     let want = if v < 69 {
                         DESTS[usize::from(v)]
                     } else {
-                        TZFM_DESTS[usize::from(v - 69)]
+                        FM_DESTS[usize::from(v - 69)]
                     };
                     assert_eq!(format(s.fmt, i32::from(v)), want, "{n} {v}");
                 }
@@ -717,9 +710,9 @@ mod tests {
             (Fmt::LfoFreq, 160, "16/STEP"),
             (Fmt::LfoFreq, 200, "16/STEP"),
             (Fmt::Dest, 0, "OFF"),
-            (Fmt::ModDest, 69, "TZFM 3→1"),
-            (Fmt::ModDest, 73, "TZFM 2→1"),
-            (Fmt::ModDest, 74, "TZFM 1→2"),
+            (Fmt::ModDest, 69, "FM 3→1"),
+            (Fmt::ModDest, 73, "FM 2→1"),
+            (Fmt::ModDest, 74, "FM 1→2"),
             (Fmt::Source, 23, "OSC 3"),
             (Fmt::Trigger, 13, "KEY HIT ONCE"),
             (Fmt::Transpose, 1, "-36"),

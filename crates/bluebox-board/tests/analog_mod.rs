@@ -175,4 +175,38 @@ fn osc_to_osc_freq_redirects_to_tzfm_when_enabled() {
         "OSC 4 -> OSC 1 freq should populate cross-side TZFM depth: {:?}",
         rec.cross_dig
     );
+
+    // Turning thru_zero OFF keeps explicit FM 69..=74 active while returning
+    // OSC -> OSC FREQ mod slots to the DSP mod matrix.
+    b.codec()
+        .tz_tap
+        .as_ref()
+        .expect("tz tap")
+        .set_thru_zero(false);
+    // Mod 4: Source OFF (0), Amount +50 (149), Dest 73 (FM 2->1) stays active.
+    let end2 = b.midi_send(&param_msg(96, 0));
+    let end2 = b.midi_send(&param_msg(97, 149)).max(end2);
+    let end2 = b.midi_send(&param_msg(98, 73)).max(end2);
+    b.run_until(end2 + Time::from_ms(40.0));
+    let routed_off_before = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    b.run_for(Time::from_ms(40.0));
+    let routed_off_after = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        routed_off_after > routed_off_before + 100,
+        "OSC -> OSC FREQ should use DSP mod matrix when thru_zero is OFF"
+    );
+    let rec_off = b.codec().tz_tap.as_ref().expect("tz tap").record();
+    assert!(
+        rec_off.depth[4] > 1000 && rec_off.depth[5] == 0,
+        "explicit FM 2->1 (dest 73) must stay active when thru_zero is OFF, while redirected 1->2 clears: {:?}",
+        rec_off.depth
+    );
 }

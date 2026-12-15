@@ -291,6 +291,7 @@ fn run_voice_once(o: &Options, cfg: Config) -> (f64, Vec<f64>) {
     voice.set_tzfm(o.tzfm.map(|core| TzfmConfig {
         core,
         params: TzfmParams::draw(o.seed, Tolerances::typical()),
+        thru_zero: true,
     }));
     let fs = voice.sample_rate();
     let blocks = (o.seconds * fs / BLOCK as f64) as usize;
@@ -349,6 +350,7 @@ fn run_board(o: &Options, pitch: f64) -> f64 {
         board.voices_mut()[0].set_tzfm(Some(TzfmConfig {
             core,
             params: TzfmParams::draw(o.seed, Tolerances::typical()),
+            thru_zero: true,
         }));
     }
     let start = Instant::now();

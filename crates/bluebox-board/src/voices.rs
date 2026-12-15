@@ -91,9 +91,12 @@ pub struct VoiceLinkParams {
     pub analog: AnalogParams,
     /// Most samples handed to the analog model in one call.
     pub block: usize,
-    /// Oscillator core of the thru-zero FM add-on on converter A ([`crate::tzfm`]):
+    /// Oscillator core of the FM/TZFM add-on on converter A ([`crate::tzfm`]):
     /// the component-level circuit (default) or the ideal phase core.
     pub tz_core: TzCore,
+    /// When `true` (default), FM destinations 69–74 run through zero; when `false`,
+    /// frequency clamps at 0 Hz (non-thru-zero linear FM).
+    pub tz_thru_zero: bool,
 }
 
 impl Default for VoiceLinkParams {
@@ -102,6 +105,7 @@ impl Default for VoiceLinkParams {
             analog: AnalogParams::default(),
             block: 64,
             tz_core: TzCore::Circuit,
+            tz_thru_zero: true,
         }
     }
 }
@@ -1287,6 +1291,7 @@ impl VoiceLink {
             v.set_tzfm(Some(TzfmConfig {
                 core: p.tz_core,
                 params: TzfmParams::draw(vp.seed, vp.tolerances),
+                thru_zero: p.tz_thru_zero,
             }));
         }
         let channels = |side: Side| {
