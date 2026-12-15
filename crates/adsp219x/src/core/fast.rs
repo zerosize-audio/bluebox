@@ -40,7 +40,7 @@ use super::{
     Access, BRANCH_BUBBLES, Bus, Core, DB_BUBBLES, ExtRead, IDLE_WAKE_BUBBLES, INTERNAL_WORDS,
     LoopEntry, icntl,
 };
-use crate::decode::{Instr, Reg};
+use crate::decode::{Instr, Reg, XOperand, YOperand};
 
 /// Why [`Core::run_fast`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +354,91 @@ impl Core {
         }
     }
 
+    /// Whether `head..=tail` is a stateless memory-polling loop whose body writes every
+    /// register and status flag it reads on every pass, reads only constant internal DM
+    /// addresses, has no side effects or hooks, and branches back to `head` at `tail`.
+    /// When the backward jump at `tail` is taken, every subsequent iteration is guaranteed
+    /// to repeat identically until an external event (interrupt/deadline) arrives.
+    pub(super) fn is_pure_mem_poll(&mut self, head: u32, tail: u32) -> bool {
+        if head > tail || tail - head >= POLL_SPAN || (tail as usize) >= INTERNAL_WORDS {
+            return false;
+        }
+        let mut written_dreg = 0u16;
+        let mut written_astat = false;
+        let mut a = head;
+        while a <= tail {
+            if self.hooks.has(a) {
+                return false;
+            }
+            let instr = self.instr_at(a as usize);
+            if instr.words() != 1 {
+                return false;
+            }
+            match instr {
+                Instr::Nop => {}
+                Instr::DirectDm {
+                    reg, write: false, ..
+                } if reg.group == 0 => {
+                    written_dreg |= 1u16 << (reg.code & 15);
+                }
+                Instr::AluStatus(c) => {
+                    if c.is_mac() || matches!(c.amf, 0x12 | 0x16 | 0x19 | 0x1A) {
+                        return false;
+                    }
+                    let x_ok = match c.x {
+                        XOperand::Reg(r) => written_dreg & (1u16 << (r & 15)) != 0,
+                        XOperand::Xop(k) => match k & 7 {
+                            0 => written_dreg & (1u16 << 0) != 0,  // AX0
+                            1 => written_dreg & (1u16 << 1) != 0,  // AX1
+                            2 => written_dreg & (1u16 << 10) != 0, // AR
+                            _ => false,
+                        },
+                    };
+                    let y_ok = match c.y {
+                        YOperand::Zero | YOperand::Const(_) => true,
+                        YOperand::Reg(r) => written_dreg & (1u16 << (r & 15)) != 0,
+                        YOperand::Yop(k) => match k & 3 {
+                            0 => written_dreg & (1u16 << 4) != 0, // AY0
+                            1 => written_dreg & (1u16 << 5) != 0, // AY1
+                            _ => false,
+                        },
+                        YOperand::Square => false,
+                    };
+                    if !x_ok || !y_ok {
+                        return false;
+                    }
+                    written_astat = true;
+                }
+                Instr::Return {
+                    rti: false,
+                    delayed: false,
+                    single_step: false,
+                    cond,
+                } if a < tail && written_astat && (cond.0 & 0xF) <= 9 => {}
+                Instr::BranchRel {
+                    call: false,
+                    delayed: false,
+                    offset,
+                    cond,
+                } => {
+                    let tgt = a.wrapping_add_signed(offset) & 0xFF_FFFF;
+                    if a < tail {
+                        if (head..=tail).contains(&tgt) || !written_astat || (cond.0 & 0xF) > 9 {
+                            return false;
+                        }
+                    } else if tgt != head
+                        || (!cond.is_always() && (!written_astat || (cond.0 & 0xF) > 9))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            a += 1;
+        }
+        true
+    }
+
     /// Executes instructions until the cycle counter reaches `limit` (or a lower limit
     /// the bus sets through [`Bus::fast_sync`]), the core enters IDLE, or a polling loop
     /// is skipped. See the module documentation for the timing model.
@@ -367,10 +452,12 @@ impl Core {
     pub fn run_fast<B: Bus>(&mut self, bus: &mut B, limit: u64) -> FastExit {
         let mut lim = limit;
         let mask = self.irq_mask();
-        self.fast.mask_seen = mask;
-        let (bits, l) = bus.fast_mask(self.cycle, mask);
-        self.raise_irq(bits);
-        lim = lim.min(l);
+        if mask != self.fast.mask_seen {
+            self.fast.mask_seen = mask;
+            let (bits, l) = bus.fast_mask(self.cycle, mask);
+            self.raise_irq(bits);
+            lim = lim.min(l);
+        }
         loop {
             let exit = self.run_fast_pass(bus, lim);
             if exit == FastExit::Idle {
@@ -389,11 +476,12 @@ impl Core {
                     self.raise_irq(bits);
                 }
             }
-            let now = self.cycle;
-            match bus.fast_deadline(now) {
+            match bus.fast_deadline_core(self) {
                 Some((bits, l)) => {
-                    self.raise_irq(bits);
-                    lim = l.max(now + 1);
+                    if bits != 0 {
+                        self.raise_irq(bits);
+                    }
+                    lim = l.max(self.cycle + 1);
                 }
                 None => return exit,
             }
@@ -630,19 +718,20 @@ impl Core {
     ) -> u32 {
         if let Instr::Io { dreg, addr, write } = instr {
             let page = self.iopg as u8;
-            tap.bus.fast_at(now);
-            if write {
+            let (bits, l) = if write {
                 let v = self.dreg(dreg);
-                tap.bus.io_write(page, addr, v);
+                tap.bus.fast_io_write(now, page, addr, v)
             } else {
-                let v = tap.bus.io_read(page, addr);
+                let (v, bits, l) = tap.bus.fast_io_read(now, page, addr);
                 self.set_dreg(dreg, v);
-            }
-            let (bits, l) = tap.bus.fast_sync();
+                (bits, l)
+            };
             if bits != 0 {
                 self.raise_irq(bits);
             }
-            *lim = (*lim).min(l);
+            if l < *lim {
+                *lim = l;
+            }
             self.fast.watch_head = NO_WATCH;
             return 0;
         }

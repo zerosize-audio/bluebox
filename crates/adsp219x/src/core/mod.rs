@@ -315,6 +315,9 @@ const INTERLOCK: u64 = 3;
 #[derive(Debug, Clone)]
 pub struct Core {
     mem: Box<[u32]>,
+    /// 16-bit DM view of all 64K internal words (`mem[a] >> 8` for `a < 0x8000`,
+    /// `mem[a] as u16` for `a >= 0x8000`) so lean JIT `dm_read` is a single `uload16`.
+    dm16: Box<[u16]>,
     decoded: Box<[Instr]>,
     /// Words whose predecoded instruction must be redone before it is used (stores
     /// by the program mark them; decoding is left to the first fetch).
@@ -405,6 +408,7 @@ impl Core {
     pub fn new(image: &[u32; INTERNAL_WORDS]) -> Self {
         let mut core = Self {
             mem: vec![0; INTERNAL_WORDS].into_boxed_slice(),
+            dm16: vec![0; INTERNAL_WORDS].into_boxed_slice(),
             decoded: vec![Instr::Nop; INTERNAL_WORDS].into_boxed_slice(),
             stale: vec![false; INTERNAL_WORDS].into_boxed_slice(),
             ext_fetch: None,
@@ -473,6 +477,7 @@ impl Core {
     #[must_use]
     pub fn state_fingerprint(&self) -> String {
         let mut c = self.clone();
+        c.dm16 = Box::new([]);
         c.decoded = Box::new([]);
         c.stale = Box::new([]);
         c.acc = [MemAcc::default(); 2];
@@ -484,12 +489,22 @@ impl Core {
     /// Replaces internal memory with `image` (masked to 24 bits in blocks 0–1 and 16 bits
     /// in blocks 2–3) and re-predecodes it.
     pub fn load_internal(&mut self, image: &[u32; INTERNAL_WORDS]) {
-        for (a, (dst, &w)) in self.mem.iter_mut().zip(image.iter()).enumerate() {
-            *dst = if a < DM16_BASE as usize {
-                w & 0xFF_FFFF
+        for (a, ((dst, dst16), &w)) in self
+            .mem
+            .iter_mut()
+            .zip(self.dm16.iter_mut())
+            .zip(image.iter())
+            .enumerate()
+        {
+            if a < DM16_BASE as usize {
+                let v = w & 0xFF_FFFF;
+                *dst = v;
+                *dst16 = (v >> 8) as u16;
             } else {
-                w & 0xFFFF
-            };
+                let v = w & 0xFFFF;
+                *dst = v;
+                *dst16 = v as u16;
+            }
         }
         for a in 0..INTERNAL_WORDS {
             self.redecode(a);
@@ -560,6 +575,73 @@ impl Core {
         self.pc
     }
 
+    /// I/O page register (`IOPG`).
+    #[must_use]
+    pub const fn iopg(&self) -> u16 {
+        self.iopg
+    }
+
+    /// Direct mutable access to computational register bank `bank` (`0` = primary, `1` = secondary).
+    #[inline]
+    pub const fn regs_bank_mut(&mut self, bank: usize) -> &mut DataRegs {
+        &mut self.d[bank]
+    }
+
+    /// Direct mutable access to DAG register bank `bank` (`0` = primary, `1` = secondary).
+    #[inline]
+    pub const fn dag_bank_mut(&mut self, bank: usize) -> &mut DagRegs {
+        &mut self.dag[bank]
+    }
+
+    /// Whether `tx_bit` is the sole enabled interrupt in `bits` (in `IRPTL` bit positions
+    /// 4..=15) and can be taken immediately in lean fast mode with clean core state.
+    #[inline]
+    #[must_use]
+    pub fn can_fast_isr(&self, tx_bit: u16, bits: u16) -> bool {
+        let mask = self.irq_mask();
+        self.jit_lean()
+            && tx_bit != 0
+            && (bits & mask) == tx_bit
+            && (self.irptl & mask) == 0
+            && self.in_service == 0
+            && self.ds_left == 0
+            && self.bubbles == 0
+            && self.stall == 0
+            && self.dmpg1 == 0
+            && self.dmpg2 == 0
+            && self.eff.is_empty()
+            && self.cycle >= self.irq_ok_at
+            && !self.idle
+    }
+
+    /// Fast read of a 16-bit internal DM word (`addr >= 0x8000`).
+    #[inline]
+    #[must_use]
+    pub fn read_dm16_fast(&self, addr: u16) -> u16 {
+        debug_assert!(addr >= 0x8000);
+        self.dm16[usize::from(addr)]
+    }
+
+    /// Fast write of a 16-bit internal DM word (`addr >= 0x8000`) in lean mode.
+    #[inline]
+    pub fn write_dm16_fast(&mut self, addr: u16, val: u16) {
+        debug_assert!(addr >= 0x8000);
+        let a = usize::from(addr);
+        self.mem[a] = u32::from(val);
+        self.dm16[a] = val;
+    }
+
+    /// Accounts for an in-place fast-path ISR that consumed `cycles` core cycles for
+    /// interrupt `irq_num` (0..16).
+    #[inline]
+    pub fn finish_fast_isr(&mut self, cycles: u64, irq_num: u8) {
+        self.cycle += cycles;
+        self.irq_ok_at = self.cycle;
+        self.fast.watch_head = fast::NO_WATCH;
+        self.stats.interrupts += 1;
+        self.irq_taken[usize::from(irq_num & 15)] += 1;
+    }
+
     /// Cycles executed so far.
     #[must_use]
     pub const fn cycles(&self) -> u64 {
@@ -607,7 +689,9 @@ impl Core {
         let a = usize::from(addr);
         self.mem_writes += 1;
         if u32::from(addr) < DM16_BASE {
-            self.mem[a] = value & 0xFF_FFFF;
+            let v = value & 0xFF_FFFF;
+            self.mem[a] = v;
+            self.dm16[a] = (v >> 8) as u16;
             self.redecode(a);
             if let Some(prev) = a.checked_sub(1) {
                 self.redecode(prev);
@@ -615,7 +699,9 @@ impl Core {
             self.fast.invalidate(a);
             self.jit_invalidate(a);
         } else {
-            self.mem[a] = value & 0xFFFF;
+            let v = value & 0xFFFF;
+            self.mem[a] = v;
+            self.dm16[a] = v as u16;
             // Defer decoding of 16-bit data memory until fetched; JIT never compiles
             // addresses >= 0x8000, so only a two-word instruction starting at 0x7FFF
             // can be affected.

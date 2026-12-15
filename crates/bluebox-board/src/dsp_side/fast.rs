@@ -194,7 +194,39 @@ pub(super) struct FastDsp {
     cause: Cause,
     /// Slave-select changes pending when the last run returned.
     ss_left: usize,
+    /// Verified DSP 3.5 SPORT0 TDM ISR at `0x00C0..=0x00D8` and `0x0FFE..=0x1023`.
+    sport0_isr_state: u8,
+    /// Cached `IRPTL` bit position (4..=15) for `Source::Sport0Tx` when mapped.
+    sport0_tx_irq: u8,
     pub(super) stats: FastStats,
+}
+
+/// Exact 25-word SPORT0 TDM ISR at `0x00C0..=0x00D8` in DSP OS 3.5.
+const SPORT0_ISR_35: [u32; 25] = [
+    0x0C_0030, 0x0C_000C, 0x0D_030A, 0x10_002A, 0x40_0F05, 0x06_C031, 0x09_1019, 0x06_C08A,
+    0x23_8A0F, 0x26_EA27, 0x18_00A4, 0x8F_790A, 0x2A_7AAA, 0x18_F311, 0xBF_790D, 0x8F_610A,
+    0x06_D02A, 0x0D_0CA0, 0x00_0000, 0x0A_40F0, 0x09_0015, 0x06_D021, 0x0D_0CA0, 0x00_0000,
+    0x0A_40F0,
+];
+
+/// Exact 38-word SPORT0 frame-swap tail at `0x0FFE..=0x1023` in DSP OS 3.5.
+const SPORT0_SWAP_35: [u32; 38] = [
+    0xBF_790E, 0x8F_611A, 0x06_D02A, 0x5F_6080, 0x8F_612A, 0x09_9012, 0x8F_613A, 0x09_9012,
+    0x8F_614A, 0x09_9012, 0x8F_615A, 0x09_9012, 0x8F_616A, 0x09_9012, 0x8F_617A, 0x08_9002,
+    0x5F_6081, 0x5F_6003, 0x0D_0CA0, 0x09_801E, 0x9F_618A, 0x09_801E, 0x9F_619A, 0x09_801E,
+    0x9F_61AA, 0x09_801E, 0x9F_61BA, 0x09_801E, 0x9F_61CA, 0x09_801E, 0x9F_61DA, 0x09_801E,
+    0x9F_61EA, 0x09_800E, 0x9F_61FA, 0x5F_6002, 0xBF_78CD, 0x0A_40F0,
+];
+
+#[inline]
+const fn dag_inc(i: &mut u16, l: u16, b: u16) -> u16 {
+    let cur = *i;
+    let mut next = cur.wrapping_add(1);
+    if l != 0 && (cur as u32) + 1 >= (b as u32) + (l as u32) {
+        next = next.wrapping_sub(l);
+    }
+    *i = next;
+    cur
 }
 
 impl FastDsp {
@@ -237,6 +269,7 @@ impl FastDsp {
             }
         }
         self.heard_mask = h;
+        self.sport0_tx_irq = sic.level(Source::Sport0Tx).map_or(0, |l| l + 4);
     }
 
     /// Whether the core could recognise a request from `src` now (requires
@@ -503,6 +536,71 @@ impl Bus for FastBus<'_> {
         self.periph.clock.syscr() & adsp2191::clock::syscr::RMODE != 0
     }
 
+    fn fast_io_read(&mut self, cycle: u64, page: u8, addr: u16) -> (u16, u16, u64) {
+        self.cycle = cycle;
+        match (page, addr) {
+            (2, 0x200..=0x21A)
+                if self.board.codec.epochs == self.f.epoch && cycle < self.f.sport_due_cycle =>
+            {
+                let v = self.f.sport.read(addr - 0x200);
+                (v, 0, u64::MAX)
+            }
+            (4, 0x004) if self.board.ss.pending_len() == 0 && !self.f.src_dirty => {
+                // Reading SPI0 RDBR clears RXS: update `sic` with the falling edge so the
+                // next SPI byte raises a fresh rising edge, without a full `sources()` scan
+                // or `refresh_stop()`.
+                let v = self.periph.io_read(page, addr, cycle);
+                if !self.periph.spi[0].irq() {
+                    self.f.src_levels &= !Source::Sport2RxSpi0.bit();
+                    let _ = self.periph.sic.update(self.f.src_levels);
+                }
+                (v, 0, u64::MAX)
+            }
+            _ => {
+                let v = self.io_read(page, addr);
+                let (bits, l) = self.fast_sync();
+                (v, bits, l)
+            }
+        }
+    }
+
+    fn fast_io_write(&mut self, cycle: u64, page: u8, addr: u16, value: u16) -> (u16, u64) {
+        self.cycle = cycle;
+        if page == 2
+            && addr == 0x202
+            && self.board.codec.epochs == self.f.epoch
+            && cycle < self.f.sport_due_cycle
+            && !self.f.stale
+            && !self.f.heard_dirty
+            && !self.f.timer_stop_dirty
+            && self.f.idle_refill.is_none()
+            && self.f.sport.tx_enabled()
+            && self.f.sport.tx_busy()
+            && !self.f.src_dirty
+            && self.f.pulses == 0
+            && !self.pll_write
+        {
+            let f = &mut *self.f;
+            let was_full = f.sport.tx_buf_full();
+            f.sport.write(2, value, cycle);
+            if !was_full
+                && f.sport.tx_buf_full()
+                && f.heard(Source::Sport0Tx)
+                && let Some(g) = f.grid
+                && let Some(i) = next_tx_refill(f, &g)
+            {
+                let c = f.cycle_at(g.edge_time(i));
+                if c < f.stop {
+                    f.stop = c;
+                    f.cause = Cause::SportTx;
+                }
+            }
+            return (0, f.stop.max(cycle));
+        }
+        self.io_write(page, addr, value);
+        self.fast_sync()
+    }
+
     fn fast_at(&mut self, cycle: u64) {
         self.cycle = cycle;
     }
@@ -595,6 +693,166 @@ impl Bus for FastBus<'_> {
             f.stop = f.stop.max(cycle);
         }
         Some((bits, self.end.min(f.stop.max(cycle + 1))))
+    }
+
+    fn fast_deadline_core(&mut self, core: &mut adsp219x::core::Core) -> Option<(u16, u64)> {
+        if !core.jit_lean() {
+            return self.fast_deadline(core.cycles());
+        }
+        loop {
+            let cycle = core.cycles();
+            let Some((bits, next_lim)) = self.fast_deadline(cycle) else {
+                return None;
+            };
+            let f = &mut *self.f;
+            let tx_irq = f.sport0_tx_irq;
+            let tx_bit = if tx_irq >= 4 { 1u16 << tx_irq } else { 0 };
+            if bits == 0 || !core.can_fast_isr(tx_bit, bits) {
+                return Some((bits, next_lim));
+            }
+            if f.sport0_isr_state == 0 {
+                let mem = core.mem();
+                let ok = mem[0x00C0..0x00C0 + SPORT0_ISR_35.len()] == SPORT0_ISR_35
+                    && mem[0x0FFE..0x0FFE + SPORT0_SWAP_35.len()] == SPORT0_SWAP_35;
+                f.sport0_isr_state = if ok { 1 } else { 2 };
+            }
+            if f.sport0_isr_state != 1
+                || f.stale
+                || f.heard_dirty
+                || f.timer_stop_dirty
+                || f.idle_refill.is_some()
+                || !f.sport.tx_enabled()
+            {
+                return Some((bits, next_lim));
+            }
+            let dag1 = core.dag_bank(true);
+            if dag1.i[1] < 0x8000 || dag1.i[2] < 0x8000 {
+                return Some((bits, next_lim));
+            }
+            let stat = f.sport.peek(8);
+            let ar = stat & 0x00F0;
+            let my1 = core.regs_bank_mut(1).my1;
+            #[allow(clippy::cast_possible_wrap)]
+            let take_slot = (ar as i16) < (my1 as i16);
+            // Latch any masked interrupt bits (e.g. Sport0Rx) that arrived alongside Sport0Tx.
+            let masked_other = bits & !tx_bit;
+            if masked_other != 0 {
+                core.raise_irq(masked_other);
+            }
+            // Execute the verified SPORT0 TDM ISR (`0x00C0..=0x00D8` + `0x0FFE..=0x1023`) in place.
+            let rx = f.sport.read(3);
+            let i2_addr = {
+                let d = core.dag_bank_mut(1);
+                dag_inc(&mut d.i[2], d.l[2], d.b[2])
+            };
+            core.write_dm16_fast(i2_addr, rx);
+            let iopg = core.iopg();
+            let (tx_val, tx_write_off, isr_cycles, woke_f78c) = if take_slot {
+                let i1_addr = {
+                    let d = core.dag_bank_mut(1);
+                    dag_inc(&mut d.i[1], d.l[1], d.b[1])
+                };
+                let ax1 = core.read_dm16_fast(i1_addr);
+                let r = core.regs_bank_mut(1);
+                r.ax0 = iopg;
+                r.ay1 = 0x00F0;
+                r.ax1 = ax1;
+                r.ar = ar;
+                r.af = ar.wrapping_sub(my1);
+                (ax1, 21u64, 29u64, false)
+            } else if core.read_dm16_fast(0xF790) == 0 {
+                let m5 = core.dag_bank(true).m[5];
+                core.write_dm16_fast(0xF790, m5);
+                let tx_word = core.read_dm16_fast(0xF610);
+                let r = core.regs_bank_mut(1);
+                r.ax0 = iopg;
+                r.ay1 = 0x00F0;
+                r.ax1 = rx;
+                r.ar = tx_word;
+                r.af = ar.wrapping_sub(my1);
+                (tx_word, 21u64, 29u64, false)
+            } else {
+                // `0x00CD: IF NE JUMP 0x0FFE` — frame buffer swap + `DM(0xF78C) = M5`!
+                let (m5, m6) = {
+                    let d = core.dag_bank(true);
+                    (d.m[5], d.m[6])
+                };
+                core.write_dm16_fast(0xF790, m6);
+                let tx_word = core.read_dm16_fast(0xF611);
+                // Copy DM(0xF612..=0xF617) -> DM(0xF608..=0xF60D) via I0 = 0xF608 (linear L0=0).
+                for k in 0..6u16 {
+                    let w = core.read_dm16_fast(0xF612 + k);
+                    core.write_dm16_fast(0xF608 + k, w);
+                }
+                // Copy DM(0xF600..=0xF607) -> DM(0xF618..=0xF61F) via I3 = 0xF600 (linear L3=0).
+                let mut last_ar = 0u16;
+                for k in 0..8u16 {
+                    let w = core.read_dm16_fast(0xF600 + k);
+                    core.write_dm16_fast(0xF618 + k, w);
+                    last_ar = w;
+                }
+                {
+                    let d = core.dag_bank_mut(1);
+                    d.i[0] = 0xF60D;
+                    d.i[1] = 0xF608;
+                    d.i[2] = 0xF600;
+                    d.i[3] = 0xF607;
+                }
+                core.write_dm16_fast(0xF78C, m5);
+                let r = core.regs_bank_mut(1);
+                r.ax0 = iopg;
+                r.ay1 = 0x00F0;
+                r.ax1 = rx;
+                r.ar = last_ar;
+                r.af = ar.wrapping_sub(my1);
+                // 5 (enter) + 14 (0x00C0..0x00CD) + 4 (taken JUMP) + 38 (0x0FFE..0x1023) + 4 (RTI) = 65
+                (tx_word, 25u64, 65u64, m5 != 0)
+            };
+            let tx_write_cycle = cycle + tx_write_off;
+            let was_full = f.sport.tx_buf_full();
+            f.sport.write(2, tx_val, tx_write_cycle);
+            if !f.sport.tx_busy() {
+                plan_idle_refill(f, f.time_of(tx_write_cycle));
+            }
+            if (!was_full || f.idle_refill.is_some())
+                && f.sport.tx_buf_full()
+                && f.heard(Source::Sport0Tx)
+                && let Some(g) = f.grid
+            {
+                let edge = match (f.idle_refill, next_tx_refill(f, &g)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(i) = edge {
+                    let c = f.cycle_at(g.edge_time(i));
+                    if c < f.stop {
+                        f.stop = c;
+                        f.cause = Cause::SportTx;
+                    }
+                }
+            }
+            core.finish_fast_isr(isr_cycles, tx_irq);
+            let after = core.cycles();
+            if after >= self.end {
+                return None;
+            }
+            let new_lim = self.end.min(f.stop.max(after + 1));
+            // If the core is spinning in the `0x0B80`/`0x0B8D`/`0x0B99` pure-wait loop
+            // on `DM(0xF78C) == 0` and this ISR did not wake it, skip straight to the next
+            // deadline right here instead of bouncing back into JIT.
+            if !woke_f78c
+                && matches!(core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                && i2_addr != 0xF78C
+                && core.read_dm16_fast(0xF78C) == 0
+            {
+                core.idle_until(new_lim);
+                if new_lim >= self.end {
+                    return None;
+                }
+                continue;
+            }
+            return Some((0, new_lim));
+        }
     }
 }
 
@@ -1090,6 +1348,8 @@ impl DspRunner {
             mask: u16::MAX,
             cause: Cause::None,
             ss_left: usize::MAX,
+            sport0_isr_state: 0,
+            sport0_tx_irq: 0,
             stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;
@@ -1182,13 +1442,19 @@ impl DspRunner {
                 f.src_dirty = true;
             }
             let bits = deliver(f, &mut chip.io.periph);
-            chip.core.raise_irq(bits);
+            if bits != 0 {
+                chip.core.raise_irq(bits);
+            }
             if f.stale {
                 refresh_stop(f, &chip.io.periph, &chip.io.board, now);
             } else {
                 f.stop = f.stop.max(now);
             }
-            self.flush_fast_pins();
+            if !self.chip.io.board.pending_timer_pins.is_empty()
+                || !self.chip.io.board.pending_pf.is_empty()
+            {
+                self.flush_fast_pins();
+            }
             let Some(f) = self.fast_dsp.as_deref_mut() else {
                 return;
             };
@@ -1238,12 +1504,18 @@ impl DspRunner {
                 self.sample_pc(t);
             }
         }
-        self.chip.sync_from_core();
+        if !self.chip.core.jit_lean() {
+            self.chip.sync_from_core();
+        }
         let io = &mut self.chip.io;
         if let Some(f) = self.fast_dsp.as_deref_mut() {
-            catch_up_sport(f, &mut io.periph, &mut io.board, until);
+            if io.board.codec.epochs != f.epoch || until >= f.sport_due {
+                catch_up_sport(f, &mut io.periph, &mut io.board, until);
+            }
             // The PIC clocks SPI0 next, with the select as it is by now.
-            apply_select(f, &mut io.periph, &mut io.board, until);
+            if io.board.ss.pending_len() > 0 {
+                apply_select(f, &mut io.periph, &mut io.board, until);
+            }
             f.ss_left = io.board.ss.pending_len();
         }
         io.board.codec.advance_to(until);
@@ -1317,7 +1589,9 @@ impl DspRunner {
         if let Some(f) = self.fast_dsp.as_deref_mut() {
             f.src_dirty = true;
             let bits = deliver(f, &mut chip.io.periph);
-            chip.core.raise_irq(bits);
+            if bits != 0 {
+                chip.core.raise_irq(bits);
+            }
         }
         out.map(|w| (w & 0xFF) as u8)
     }
