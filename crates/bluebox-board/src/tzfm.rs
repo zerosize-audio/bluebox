@@ -81,15 +81,24 @@ use adsp219x::core::{Core, HookAction};
 
 /// First TZFM destination number.
 pub const FIRST_DEST: u16 = 69;
-/// Number of TZFM destinations (69–74).
+/// Number of FM/TZFM destinations (69–74).
 pub const DESTS: usize = 6;
-/// Highest destination the patched PIC accepts.
-pub const MAX_DEST: u8 = 74;
+/// First mod-slot amount destination number (`75 = MOD 1 AMT` .. `78 = MOD 4 AMT`, `79 = MOD ALL AMT`).
+pub const FIRST_MOD_AMT_DEST: u16 = 75;
+/// Number of mod-slot amount destinations (`75..=79`).
+pub const MOD_AMT_DESTS: usize = 5;
+/// Highest destination the patched PIC accepts (`79 = MOD ALL AMT`).
+pub const MAX_DEST: u8 = 79;
 
 /// DSP 3.5 addresses (PM word addresses).
 pub mod addr {
+    /// Mod-slot amount multiply (`MR = MX0 * MY0 (SS)`, with `I5` pointing at the slot's
+    /// destination parameter and `MX0` holding `AMOUNT_CURVE[amount]`).
+    pub const AMOUNT_MUL: u32 = 0x16C6;
     /// The matrix dispatcher's indirect jump (AR = destination, AX0 = value).
     pub const DISPATCH: u32 = 0x16D3;
+    /// Destination 0's `RTS` in the destination jump table (safe no-op jump target).
+    pub const DISPATCH_RTS: u16 = 0x16D4;
     /// Return addresses of the four sequencer routings' calls into the dispatcher.
     pub const SEQ_RETURNS: [u32; 4] = [0x0E48, 0x0E8D, 0x0F24, 0x0F5D];
     /// The matrix buffer swap (start of the clear of the new write buffer).
@@ -251,6 +260,9 @@ pub struct TzTap {
     acc: [AtomicI32; DESTS],
     published: [AtomicI32; DESTS],
     cross_dig: [AtomicI32; 2],
+    /// Accumulated / published 12 kHz modulation deltas for Mod Slots 1–4 amounts (`75..=79`).
+    mod_amt_acc: [AtomicI32; 4],
+    mod_amt_pub: [AtomicI32; 4],
     osc: [AtomicI32; 2],
     /// TMR0/TMR1 period: written (not yet committed) and committed, HCLK cycles.
     prd_written: [AtomicU32; 2],
@@ -274,6 +286,8 @@ impl Default for TzTap {
             acc: std::array::from_fn(|_| AtomicI32::new(0)),
             published: std::array::from_fn(|_| AtomicI32::new(0)),
             cross_dig: std::array::from_fn(|_| AtomicI32::new(0)),
+            mod_amt_acc: std::array::from_fn(|_| AtomicI32::new(0)),
+            mod_amt_pub: std::array::from_fn(|_| AtomicI32::new(0)),
             osc: std::array::from_fn(|_| AtomicI32::new(0)),
             prd_written: std::array::from_fn(|_| AtomicU32::new(0)),
             prd: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -397,6 +411,12 @@ impl TzTap {
         self.published[k].load(Ordering::Relaxed)
     }
 
+    /// The published amount modulation delta (±32767) for mod slot `slot` (`0..4`).
+    #[must_use]
+    pub fn mod_amt(&self, slot: usize) -> i32 {
+        self.mod_amt_pub[slot].load(Ordering::Relaxed)
+    }
+
     /// Whether the running DSP program is the one the addresses belong to (checked
     /// on first use and every [`RECHECK`] calls after).
     pub fn firmware_ok(&self, core: &Core) -> bool {
@@ -411,10 +431,11 @@ impl TzTap {
         ok
     }
 
-    fn dispatch(&self, core: &Core) {
-        let r = core.regs();
-        let d = r.ar.wrapping_sub(FIRST_DEST);
-        if usize::from(d) >= DESTS || !self.firmware_ok(core) {
+    fn dispatch(&self, core: &mut Core) {
+        let dest = core.regs().ar;
+        let is_fm = usize::from(dest.wrapping_sub(FIRST_DEST)) < DESTS;
+        let is_mod_amt = usize::from(dest.wrapping_sub(FIRST_MOD_AMT_DEST)) < MOD_AMT_DESTS;
+        if (!is_fm && !is_mod_amt) || !self.firmware_ok(core) {
             return;
         }
         if core
@@ -425,13 +446,56 @@ impl TzTap {
             return;
         }
         #[allow(clippy::cast_possible_wrap)]
-        let v = i32::from(r.ax0 as i16);
-        let a = &self.acc[usize::from(d)];
-        a.store(
-            (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
-            Ordering::Relaxed,
-        );
+        let v = i32::from(core.regs().ax0 as i16);
+        if is_fm {
+            let a = &self.acc[usize::from(dest - FIRST_DEST)];
+            a.store(
+                (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
+                Ordering::Relaxed,
+            );
+        } else {
+            let idx = usize::from(dest - FIRST_MOD_AMT_DEST);
+            if idx < 4 {
+                let a = &self.mod_amt_acc[idx];
+                a.store(
+                    (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
+                    Ordering::Relaxed,
+                );
+            } else {
+                for a in &self.mod_amt_acc {
+                    a.store(
+                        (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            // Destinations 75–79 sit at/past the end of the firmware's 76-entry table:
+            // redirect the indirect jump to destination 0's RTS (safe no-op return).
+            core.dag_mut().i[0] = addr::DISPATCH_RTS;
+        }
         self.routed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn apply_mod_amt(&self, core: &mut Core) {
+        if !self.firmware_ok(core) {
+            return;
+        }
+        let i5 = u32::from(core.dag().i[5]);
+        let Some(slot) = SLOTS
+            .iter()
+            .position(|&(_, _, dst)| i5 == addr::PARAMS + dst)
+        else {
+            return;
+        };
+        let delta = self.mod_amt_pub[slot].load(Ordering::Relaxed);
+        if delta == 0 {
+            return;
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let base = i32::from(core.regs().mx0 as i16);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let eff = (base + delta).clamp(-32767, 32767) as i16 as u16;
+        core.regs_mut().mx0 = eff;
     }
 
     fn swap(&self, core: &Core) {
@@ -441,9 +505,15 @@ impl TzTap {
         let mem = core.mem();
         let dm = |a: u32| mem[a as usize] & 0xFFFF;
         self.sync.store(dm(addr::SYNC) != 0, Ordering::Relaxed);
+        let mut mod_amt = [0i32; 4];
+        for (slot, (acc, out)) in self.mod_amt_acc.iter().zip(&self.mod_amt_pub).enumerate() {
+            let v = acc.swap(0, Ordering::Relaxed).clamp(-32767, 32767);
+            out.store(v, Ordering::Relaxed);
+            mod_amt[slot] = v;
+        }
         let mut stat = [0i32; DESTS];
         let mut cross_dig = [0i32; 2];
-        for (src, amt, dst) in SLOTS {
+        for (slot_idx, &(src, amt, dst)) in SLOTS.iter().enumerate() {
             let param = |n: u32| dm(addr::PARAMS + n);
             let src_val = param(src);
             let dst_val = param(dst);
@@ -451,20 +521,22 @@ impl TzTap {
             if src_val == 0 && (tz_idx as usize) < DESTS {
                 let amt_idx = param(amt).min(198);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let val = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
-                stat[tz_idx as usize] += i32::from(val);
+                let base = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
+                let val = (i32::from(base) + mod_amt[slot_idx]).clamp(-32767, 32767);
+                stat[tz_idx as usize] += val;
             } else if self.thru_zero() {
                 #[allow(clippy::cast_possible_truncation)]
                 let lanes = osc_freq_redirect(src_val as u16, dst_val as u16);
                 if !lanes.is_empty() {
                     let amt_idx = param(amt).min(198);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    let val = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
+                    let base = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
+                    let val = (i32::from(base) + mod_amt[slot_idx]).clamp(-32767, 32767);
                     for &lane in lanes {
                         if lane < DESTS {
-                            stat[lane] += i32::from(val);
+                            stat[lane] += val;
                         } else {
-                            cross_dig[lane - DESTS] += i32::from(val);
+                            cross_dig[lane - DESTS] += val;
                         }
                     }
                 }
@@ -533,6 +605,14 @@ pub fn install(core: &mut Core, tap: &Arc<TzTap>, osc_hooks: bool) {
             if t.firmware_ok(c) {
                 patch_dsp_limits(c);
             }
+            HookAction::Continue
+        }),
+    );
+    let t = Arc::clone(tap);
+    core.add_hook(
+        addr::AMOUNT_MUL,
+        Box::new(move |c: &mut Core| {
+            t.apply_mod_amt(c);
             HookAction::Continue
         }),
     );

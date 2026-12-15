@@ -27,7 +27,7 @@ pub enum Fmt {
     LfoFreq,
     /// Sequencer modulation destination (0–68 plus sequencer-only 69–75).
     Dest,
-    /// Non-sequencer modulation destination (0–68 plus TZFM 69–74).
+    /// Non-sequencer modulation destination (0–68, FM 69–74, Mod Slot amounts 75–79).
     ModDest,
     /// Modulation source.
     Source,
@@ -134,14 +134,14 @@ pub const PROGRAM: [Spec; 128] = [
     p("LFO 1 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 1 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 1 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 1 Destination", "DEST", 0, 74, ModDest),
+    p("LFO 1 Destination", "DEST", 0, 79, ModDest),
     p("LFO 2 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 2 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 2 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 2 Destination", "DEST", 0, 74, ModDest),
+    p("LFO 2 Destination", "DEST", 0, 79, ModDest),
     // 48
     p("Env 3 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Env 3 Destination", "DEST", 0, 74, ModDest),
+    p("Env 3 Destination", "DEST", 0, 79, ModDest),
     p("Env 3 Attack", "ATTACK", 0, 110, Plain),
     p("Env 3 Decay", "DECAY", 0, 110, Plain),
     p("Env 3 Sustain", "SUSTAIN", 0, 100, Plain),
@@ -183,20 +183,20 @@ pub const PROGRAM: [Spec; 128] = [
     p("Highpass", "HIGHPASS", 0, 199, InOut),
     p("Mod 1 Source", "SOURCE", 0, 26, Source),
     p("Mod 1 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 1 Destination", "DEST", 0, 74, ModDest),
+    p("Mod 1 Destination", "DEST", 0, 79, ModDest),
     // 88
     p("Envelope Curve", "CURVE", 0, 1, EnvCurve),
     p("VCA Env Velocity", "VELO", 0, 100, Plain),
     p("Mod 2 Source", "SOURCE", 0, 26, Source),
     p("Mod 2 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 2 Destination", "DEST", 0, 74, ModDest),
+    p("Mod 2 Destination", "DEST", 0, 79, ModDest),
     p("Mod 3 Source", "SOURCE", 0, 26, Source),
     p("Mod 3 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 3 Destination", "DEST", 0, 74, ModDest),
+    p("Mod 3 Destination", "DEST", 0, 79, ModDest),
     // 96
     p("Mod 4 Source", "SOURCE", 0, 26, Source),
     p("Mod 4 Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod 4 Destination", "DEST", 0, 74, ModDest),
+    p("Mod 4 Destination", "DEST", 0, 79, ModDest),
     p("Delay 2 Time", "TIME 2", 0, 166, Plain),
     p("Delay 2 Level", "TAP 2", 0, 100, Plain),
     p("Delay 3 Time", "TIME 3", 0, 166, Plain),
@@ -206,29 +206,29 @@ pub const PROGRAM: [Spec; 128] = [
     p("LFO 3 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 3 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 3 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 3 Destination", "DEST", 0, 74, ModDest),
+    p("LFO 3 Destination", "DEST", 0, 79, ModDest),
     p("LFO 4 Frequency", "FREQ", 0, 160, LfoFreq),
     p("LFO 4 Shape", "SHAPE", 0, 4, LfoShape),
     p("LFO 4 Amount", "AMOUNT", 0, 200, Plain),
-    p("LFO 4 Destination", "DEST", 0, 74, ModDest),
+    p("LFO 4 Destination", "DEST", 0, 79, ModDest),
     // 112
     p("Env 3 Delay", "DELAY", 0, 100, Plain),
     p("Env 3 Velocity", "VELO", 0, 100, Plain),
     p("Ext Peak Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Ext Peak Destination", "DEST", 0, 74, ModDest),
+    p("Ext Peak Destination", "DEST", 0, 79, ModDest),
     p("Ext Follower Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Ext Follower Destination", "DEST", 0, 74, ModDest),
+    p("Ext Follower Destination", "DEST", 0, 79, ModDest),
     p("Velocity Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Velocity Destination", "DEST", 0, 74, ModDest),
+    p("Velocity Destination", "DEST", 0, 79, ModDest),
     // 120
     p("Mod Wheel Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Mod Wheel Destination", "DEST", 0, 74, ModDest),
+    p("Mod Wheel Destination", "DEST", 0, 79, ModDest),
     p("Pressure Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Pressure Destination", "DEST", 0, 74, ModDest),
+    p("Pressure Destination", "DEST", 0, 79, ModDest),
     p("Breath Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Breath Destination", "DEST", 0, 74, ModDest),
+    p("Breath Destination", "DEST", 0, 79, ModDest),
     p("Foot Amount", "AMOUNT", 0, 198, Bipolar),
-    p("Foot Destination", "DEST", 0, 74, ModDest),
+    p("Foot Destination", "DEST", 0, 79, ModDest),
 ];
 
 /// Sequencer step value: reset (the track restarts at step 1).
@@ -317,8 +317,21 @@ pub const DESTS: [&str; 76] = [
     "MIDI FOOT OUT",
 ];
 
-/// Linear / thru-zero FM destinations 69–74 for non-sequencer modulation routing (`Fmt::ModDest`).
-pub const FM_DESTS: [&str; 6] = ["FM 3→1", "FM 4→2", "FM 4→3", "FM 3→4", "FM 2→1", "FM 1→2"];
+/// Extended non-sequencer modulation destinations 69–79 (`Fmt::ModDest`):
+/// linear/thru-zero FM (69–74) and mod-slot amounts (75–79).
+pub const EXT_DESTS: [&str; 11] = [
+    "FM 3→1",
+    "FM 4→2",
+    "FM 4→3",
+    "FM 3→4",
+    "FM 2→1",
+    "FM 1→2",
+    "MOD 1 AMT",
+    "MOD 2 AMT",
+    "MOD 3 AMT",
+    "MOD 4 AMT",
+    "MOD ALL AMT",
+];
 
 /// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26.
 pub const SOURCES: [&str; 27] = [
@@ -426,7 +439,7 @@ pub fn format(fmt: Fmt, v: i32) -> String {
         Fmt::Dest => pick(&DESTS),
         Fmt::ModDest => match usize::try_from(v) {
             Ok(i) if i < 69 => DESTS[i].to_owned(),
-            Ok(i) if i < 69 + FM_DESTS.len() => FM_DESTS[i - 69].to_owned(),
+            Ok(i) if i < 69 + EXT_DESTS.len() => EXT_DESTS[i - 69].to_owned(),
             _ => v.to_string(),
         },
         Fmt::Source => pick(&SOURCES),
@@ -573,7 +586,7 @@ mod tests {
         assert_eq!(fnv(&dump), PROGRAM_FINGERPRINT, "{dump}");
     }
 
-    const PROGRAM_FINGERPRINT: u64 = 17_269_096_583_333_137_886;
+    const PROGRAM_FINGERPRINT: u64 = 6_852_130_188_614_747_986;
 
     #[test]
     fn every_parameter_has_a_sane_range_and_name() {
@@ -596,7 +609,7 @@ mod tests {
                     let want = if v < 69 {
                         DESTS[usize::from(v)]
                     } else {
-                        FM_DESTS[usize::from(v - 69)]
+                        EXT_DESTS[usize::from(v - 69)]
                     };
                     assert_eq!(format(s.fmt, i32::from(v)), want, "{n} {v}");
                 }
@@ -713,6 +726,9 @@ mod tests {
             (Fmt::ModDest, 69, "FM 3→1"),
             (Fmt::ModDest, 73, "FM 2→1"),
             (Fmt::ModDest, 74, "FM 1→2"),
+            (Fmt::ModDest, 75, "MOD 1 AMT"),
+            (Fmt::ModDest, 78, "MOD 4 AMT"),
+            (Fmt::ModDest, 79, "MOD ALL AMT"),
             (Fmt::Source, 23, "OSC 3"),
             (Fmt::Trigger, 13, "KEY HIT ONCE"),
             (Fmt::Transpose, 1, "-36"),
