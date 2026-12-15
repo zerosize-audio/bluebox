@@ -25,7 +25,7 @@ pub enum Fmt {
     LfoShape,
     /// LFO frequency (151–160 are synced to the sequencer).
     LfoFreq,
-    /// Sequencer modulation destination (0–68 plus sequencer-only 69–75).
+    /// Sequencer modulation destination (0–68, sequencer-only 69–75, Mod Slot amounts 76–80).
     Dest,
     /// Non-sequencer modulation destination (0–68, FM 69–74, Mod Slot amounts 75–79).
     ModDest,
@@ -149,10 +149,10 @@ pub const PROGRAM: [Spec; 128] = [
     p("Trigger Select", "TRIGGER", 0, 13, Trigger),
     p("Key Off / Transpose", "TRANSPOSE", 0, 73, Transpose),
     // 56
-    p("Seq 1 Destination", "DEST", 0, 75, Dest),
-    p("Seq 2 Destination", "DEST", 0, 75, Dest),
-    p("Seq 3 Destination", "DEST", 0, 75, Dest),
-    p("Seq 4 Destination", "DEST", 0, 75, Dest),
+    p("Seq 1 Destination", "DEST", 0, 80, Dest),
+    p("Seq 2 Destination", "DEST", 0, 80, Dest),
+    p("Seq 3 Destination", "DEST", 0, 80, Dest),
+    p("Seq 4 Destination", "DEST", 0, 80, Dest),
     p("Noise Volume", "NOISE", 0, 100, Plain),
     p("External Input Volume", "EXT IN", 0, 100, Plain),
     p("External Input Mode", "EXT MODE", 0, 3, ExtMode),
@@ -236,9 +236,10 @@ pub const STEP_RESET: u8 = 101;
 /// Sequencer step value: rest (track 1 only: the step does not trigger the envelopes).
 pub const STEP_REST: u8 = 102;
 
-/// Modulation destinations 0–68, then the sequencer-only 69–75. With the thru-zero FM
-/// extension, 69–74 in the mod matrix are the TZFM destinations instead.
-pub const DESTS: [&str; 76] = [
+/// Modulation destinations 0–68, sequencer-only 69–75, and sequencer mod-slot amounts
+/// 76–80. With the thru-zero FM extension, 69–79 in the non-sequencer mod matrix use
+/// [`EXT_DESTS`] instead.
+pub const DESTS: [&str; 81] = [
     "OFF",
     "OSC 1 FREQ",
     "OSC 2 FREQ",
@@ -315,6 +316,11 @@ pub const DESTS: [&str; 76] = [
     "MIDI PRESS OUT",
     "MIDI BREATH OUT",
     "MIDI FOOT OUT",
+    "MOD 1 AMT",
+    "MOD 2 AMT",
+    "MOD 3 AMT",
+    "MOD 4 AMT",
+    "MOD ALL AMT",
 ];
 
 /// Extended non-sequencer modulation destinations 69–79 (`Fmt::ModDest`):
@@ -586,7 +592,7 @@ mod tests {
         assert_eq!(fnv(&dump), PROGRAM_FINGERPRINT, "{dump}");
     }
 
-    const PROGRAM_FINGERPRINT: u64 = 6_852_130_188_614_747_986;
+    const PROGRAM_FINGERPRINT: u64 = 13_203_960_995_415_262_994;
 
     #[test]
     fn every_parameter_has_a_sane_range_and_name() {
@@ -638,11 +644,20 @@ mod tests {
 
     #[test]
     fn name_lists_are_unchanged() {
-        assert_eq!(DESTS.len(), 76);
+        assert_eq!(DESTS.len(), 81);
         assert_eq!(SOURCES.len(), 27);
         assert_eq!(
-            (DESTS[0], DESTS[20], DESTS[68], DESTS[75]),
-            ("OFF", "FILTER CUTOFF", "DISTORTION", "MIDI FOOT OUT")
+            (
+                DESTS[0], DESTS[20], DESTS[68], DESTS[75], DESTS[76], DESTS[80]
+            ),
+            (
+                "OFF",
+                "FILTER CUTOFF",
+                "DISTORTION",
+                "MIDI FOOT OUT",
+                "MOD 1 AMT",
+                "MOD ALL AMT"
+            )
         );
         assert_eq!(
             (
@@ -672,13 +687,13 @@ mod tests {
         );
     }
 
-    const NAMES_FINGERPRINT: u64 = 6_320_631_541_333_494_749;
+    const NAMES_FINGERPRINT: u64 = 4_042_064_010_822_353_536;
 
     #[test]
     fn table_formats_fall_back_to_the_number_outside_their_lists() {
         assert_eq!(format(Fmt::Pan, 7), "7");
         assert_eq!(format(Fmt::Pan, -1), "-1");
-        assert_eq!(format(Fmt::Dest, 76), "76");
+        assert_eq!(format(Fmt::Dest, 81), "81");
         assert_eq!(format(Fmt::Source, 27), "27");
         assert_eq!(format(Fmt::LfoShape, 5), "5");
         assert_eq!(format(Fmt::Trigger, 14), "14");
@@ -723,6 +738,10 @@ mod tests {
             (Fmt::LfoFreq, 160, "16/STEP"),
             (Fmt::LfoFreq, 200, "16/STEP"),
             (Fmt::Dest, 0, "OFF"),
+            (Fmt::Dest, 75, "MIDI FOOT OUT"),
+            (Fmt::Dest, 76, "MOD 1 AMT"),
+            (Fmt::Dest, 79, "MOD 4 AMT"),
+            (Fmt::Dest, 80, "MOD ALL AMT"),
             (Fmt::ModDest, 69, "FM 3→1"),
             (Fmt::ModDest, 73, "FM 2→1"),
             (Fmt::ModDest, 74, "FM 1→2"),

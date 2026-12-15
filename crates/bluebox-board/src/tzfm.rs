@@ -85,10 +85,14 @@ pub const FIRST_DEST: u16 = 69;
 pub const DESTS: usize = 6;
 /// First mod-slot amount destination number (`75 = MOD 1 AMT` .. `78 = MOD 4 AMT`, `79 = MOD ALL AMT`).
 pub const FIRST_MOD_AMT_DEST: u16 = 75;
-/// Number of mod-slot amount destinations (`75..=79`).
+/// First sequencer mod-slot amount destination number (`76 = MOD 1 AMT` .. `79 = MOD 4 AMT`, `80 = MOD ALL AMT`).
+pub const FIRST_SEQ_MOD_AMT_DEST: u16 = 76;
+/// Number of mod-slot amount destinations (`75..=79` non-seq, `76..=80` seq).
 pub const MOD_AMT_DESTS: usize = 5;
-/// Highest destination the patched PIC accepts (`79 = MOD ALL AMT`).
+/// Highest non-sequencer destination the patched PIC accepts (`79 = MOD ALL AMT`).
 pub const MAX_DEST: u8 = 79;
+/// Highest sequencer destination the patched PIC accepts (`80 = MOD ALL AMT`).
+pub const MAX_SEQ_DEST: u8 = 80;
 
 /// DSP 3.5 addresses (PM word addresses).
 pub mod addr {
@@ -199,14 +203,19 @@ pub const fn osc_freq_redirect(src: u16, dst: u16) -> &'static [usize] {
 pub const DEST_PARAMS: [usize; 16] = [
     43, 47, 49, 87, 92, 95, 98, 107, 111, 115, 117, 119, 121, 123, 125, 127,
 ];
+/// PIC parameters holding a sequencer destination (their max is raised from 75 to 80).
+pub const SEQ_DEST_PARAMS: [usize; 4] = [56, 57, 58, 59];
 /// Address of the PIC's per-parameter maximum table (one byte per parameter).
 pub const PIC_MAX_TABLE: usize = 0x0CD6;
-/// The stock maximum of the destination parameters.
+/// The stock maximum of the non-sequencer destination parameters.
 pub const STOCK_MAX: u8 = 68;
+/// The stock maximum of the sequencer destination parameters.
+pub const STOCK_SEQ_MAX: u8 = 75;
 
-/// Raises the PIC's maximum for the 16 destination parameters from 68 to 74 in `flash`
-/// (the emulator's copy of the PIC image). Bytes that do not hold the stock value are
-/// left alone (another firmware); returns how many were raised.
+/// Raises the PIC's maximum for the 16 non-sequencer destination parameters (68 → 79)
+/// and the 4 sequencer destination parameters (75 → 80) in `flash` (the emulator's copy
+/// of the PIC image). Bytes that do not hold the stock value are left alone (another
+/// firmware); returns how many were raised.
 pub fn patch_pic_limits(flash: &mut [u8]) -> usize {
     let mut n = 0;
     for p in DEST_PARAMS {
@@ -214,6 +223,14 @@ pub fn patch_pic_limits(flash: &mut [u8]) -> usize {
             && *b == STOCK_MAX
         {
             *b = MAX_DEST;
+            n += 1;
+        }
+    }
+    for p in SEQ_DEST_PARAMS {
+        if let Some(b) = flash.get_mut(PIC_MAX_TABLE + p)
+            && *b == STOCK_SEQ_MAX
+        {
+            *b = MAX_SEQ_DEST;
             n += 1;
         }
     }
@@ -433,16 +450,18 @@ impl TzTap {
 
     fn dispatch(&self, core: &mut Core) {
         let dest = core.regs().ar;
-        let is_fm = usize::from(dest.wrapping_sub(FIRST_DEST)) < DESTS;
-        let is_mod_amt = usize::from(dest.wrapping_sub(FIRST_MOD_AMT_DEST)) < MOD_AMT_DESTS;
-        if (!is_fm && !is_mod_amt) || !self.firmware_ok(core) {
-            return;
-        }
-        if core
+        let is_seq = core
             .pc_stack()
             .last()
-            .is_some_and(|ret| addr::SEQ_RETURNS.contains(ret))
-        {
+            .is_some_and(|ret| addr::SEQ_RETURNS.contains(ret));
+        let is_fm = !is_seq && usize::from(dest.wrapping_sub(FIRST_DEST)) < DESTS;
+        let mod_base = if is_seq {
+            FIRST_SEQ_MOD_AMT_DEST
+        } else {
+            FIRST_MOD_AMT_DEST
+        };
+        let is_mod_amt = usize::from(dest.wrapping_sub(mod_base)) < MOD_AMT_DESTS;
+        if (!is_fm && !is_mod_amt) || !self.firmware_ok(core) {
             return;
         }
         #[allow(clippy::cast_possible_wrap)]
@@ -454,7 +473,7 @@ impl TzTap {
                 Ordering::Relaxed,
             );
         } else {
-            let idx = usize::from(dest - FIRST_MOD_AMT_DEST);
+            let idx = usize::from(dest - mod_base);
             if idx < 4 {
                 let a = &self.mod_amt_acc[idx];
                 a.store(
@@ -469,8 +488,9 @@ impl TzTap {
                     );
                 }
             }
-            // Destinations 75–79 sit at/past the end of the firmware's 76-entry table:
-            // redirect the indirect jump to destination 0's RTS (safe no-op return).
+            // Destinations 75–79 (non-seq) and 76–80 (seq) sit at/past the end of the
+            // firmware's 76-entry table: redirect the indirect jump to destination 0's
+            // RTS (safe no-op return).
             core.dag_mut().i[0] = addr::DISPATCH_RTS;
         }
         self.routed.fetch_add(1, Ordering::Relaxed);
@@ -579,8 +599,9 @@ pub fn firmware_fingerprint(mem: &[u32]) -> u64 {
 /// [`firmware_fingerprint`] of DSP OS 3.5.
 pub const FINGERPRINT_35: u64 = 0xd9aa_3028_b84f_cbb8;
 
-/// Raises the DSP's maximum of the destination parameters to [`MAX_DEST`] where it
-/// holds the stock value; returns how many were raised.
+/// Raises the DSP's maximum of the non-sequencer destination parameters to [`MAX_DEST`]
+/// and the sequencer destination parameters to [`MAX_SEQ_DEST`] where they hold the stock
+/// values; returns how many were raised.
 pub(crate) fn patch_dsp_limits(core: &mut Core) -> usize {
     let mut n = 0;
     for p in DEST_PARAMS {
@@ -589,6 +610,15 @@ pub(crate) fn patch_dsp_limits(core: &mut Core) -> usize {
         if (w >> 8) & 0xFF == u32::from(STOCK_MAX) {
             #[allow(clippy::cast_possible_truncation)]
             core.write_mem(a as u16, (w & !0xFF00) | u32::from(MAX_DEST) << 8);
+            n += 1;
+        }
+    }
+    for p in SEQ_DEST_PARAMS {
+        let a = addr::MAX_TABLE as usize + p;
+        let w = core.mem()[a];
+        if (w >> 8) & 0xFF == u32::from(STOCK_SEQ_MAX) {
+            #[allow(clippy::cast_possible_truncation)]
+            core.write_mem(a as u16, (w & !0xFF00) | u32::from(MAX_SEQ_DEST) << 8);
             n += 1;
         }
     }
@@ -895,12 +925,60 @@ mod tests {
         for p in DEST_PARAMS {
             f[PIC_MAX_TABLE + p] = STOCK_MAX;
         }
-        f[PIC_MAX_TABLE + 56] = 75;
+        for p in SEQ_DEST_PARAMS {
+            f[PIC_MAX_TABLE + p] = STOCK_SEQ_MAX;
+        }
+        f[PIC_MAX_TABLE + 57] = 70;
         f[PIC_MAX_TABLE + 87] = 50;
-        assert_eq!(patch_pic_limits(&mut f), 15);
+        assert_eq!(patch_pic_limits(&mut f), 15 + 3);
         assert_eq!(f[PIC_MAX_TABLE + 43], MAX_DEST);
         assert_eq!(f[PIC_MAX_TABLE + 87], 50);
-        assert_eq!(f[PIC_MAX_TABLE + 56], 75);
+        assert_eq!(f[PIC_MAX_TABLE + 56], MAX_SEQ_DEST);
+        assert_eq!(f[PIC_MAX_TABLE + 57], 70);
+        assert_eq!(f[PIC_MAX_TABLE + 59], MAX_SEQ_DEST);
+    }
+
+    #[test]
+    fn seq_mod_slot_amt_dispatch_and_isolation() {
+        let image = vec![0u32; 65536];
+        let mut core = Core::new(image.as_slice().try_into().expect("64K"));
+        let tap = TzTap::new();
+        // Force firmware_ok = GOOD for unit testing without private firmware.
+        tap.check.store(GOOD, Ordering::Relaxed);
+        tap.calls.store(1, Ordering::Relaxed);
+
+        // Sequencer destination 75 (MIDI FOOT OUT) must NOT be intercepted.
+        core.push_pc_stack(addr::SEQ_RETURNS[0]);
+        core.regs_mut().ar = 75;
+        core.regs_mut().ax0 = 0x4000;
+        core.dag_mut().i[0] = 0x16D4 + 75;
+        tap.dispatch(&mut core);
+        assert_eq!(core.dag().i[0], 0x16D4 + 75);
+        assert_eq!(tap.routed.load(Ordering::Relaxed), 0);
+
+        // Sequencer destination 76 (MOD 1 AMT) accumulates into slot 0 and redirects to RTS.
+        core.regs_mut().ar = 76;
+        core.regs_mut().ax0 = 0x2000;
+        core.dag_mut().i[0] = 0x16D4 + 76;
+        tap.dispatch(&mut core);
+        assert_eq!(core.dag().i[0], addr::DISPATCH_RTS);
+        assert_eq!(tap.routed.load(Ordering::Relaxed), 1);
+
+        // Sequencer destination 80 (MOD ALL AMT) accumulates into all 4 slots.
+        core.regs_mut().ar = 80;
+        core.regs_mut().ax0 = 0x1000;
+        core.dag_mut().i[0] = 0x16D4 + 80;
+        tap.dispatch(&mut core);
+        assert_eq!(core.dag().i[0], addr::DISPATCH_RTS);
+        assert_eq!(tap.routed.load(Ordering::Relaxed), 2);
+        let _ = core.pop_pc_stack();
+
+        // Swap publishes the accumulated deltas and clears the accumulators.
+        tap.swap(&core);
+        assert_eq!(tap.mod_amt(0), 0x3000);
+        assert_eq!(tap.mod_amt(1), 0x1000);
+        assert_eq!(tap.mod_amt(2), 0x1000);
+        assert_eq!(tap.mod_amt(3), 0x1000);
     }
 
     #[test]
