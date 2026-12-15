@@ -6,7 +6,23 @@ rust-version.workspace = true
 license.workspace = true
 description = "Cycle-accurate PIC18F452 emulator (core, timers, USART, MSSP/SPI, ports, EEPROM/flash) with a pin-level board interface"
 
+[features]
+default = ["jit"]
+# Translates PIC18 flash code to native code with Cranelift.
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
 [dependencies]
+cranelift-codegen = { version = "=0.138.1", optional = true }
+cranelift-frontend = { version = "=0.138.1", optional = true }
+cranelift-jit = { version = "=0.138.1", optional = true }
+cranelift-module = { version = "=0.138.1", optional = true }
+cranelift-native = { version = "=0.138.1", optional = true }
 
 [dev-dependencies]
 bluebox-os = { path = "../bluebox-os" }

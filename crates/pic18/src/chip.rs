@@ -217,6 +217,14 @@ pub struct Pic18<B: Board> {
     pub(crate) ff_end: u64,
     /// Fast-forwarding is allowed ([`Self::set_fast_forward`]).
     pub(crate) ff_enabled: bool,
+    #[cfg(feature = "jit")]
+    pub(crate) jit: Option<Box<crate::jit::PicJit>>,
+    #[cfg(feature = "jit")]
+    pub(crate) jit_enabled: bool,
+    #[cfg(feature = "jit")]
+    pub(crate) jit_dirty: bool,
+    #[cfg(feature = "jit")]
+    pub(crate) jit_end: u64,
 }
 
 impl<B: Board> Pic18<B> {
@@ -285,6 +293,14 @@ impl<B: Board> Pic18<B> {
             back_branch: false,
             ff_end: 0,
             ff_enabled: true,
+            #[cfg(feature = "jit")]
+            jit: None,
+            #[cfg(feature = "jit")]
+            jit_enabled: true,
+            #[cfg(feature = "jit")]
+            jit_dirty: false,
+            #[cfg(feature = "jit")]
+            jit_end: 0,
         };
         pic.reset(ResetKind::PowerOn);
         pic
@@ -471,8 +487,12 @@ impl<B: Board> Pic18<B> {
     /// The result is the same either way: the iterations skipped are those that the
     /// interpreter would have executed, with the same state, time and instruction count
     /// (see the `loops` module); turning it off only makes runs slower.
-    pub const fn set_fast_forward(&mut self, on: bool) {
-        self.ff_enabled = on;
+    pub fn set_fast_forward(&mut self, on: bool) {
+        if self.ff_enabled != on {
+            self.ff_enabled = on;
+            #[cfg(feature = "jit")]
+            self.invalidate_jit();
+        }
     }
 
     /// Starts recording every [`PinEvent`] (in addition to passing it to the board).
@@ -1042,6 +1062,14 @@ impl<B: Board> Pic18<B> {
             if self.state == CpuState::Running && !self.irq_pending && !self.irq_hold {
                 let mut stop = t_end.min(self.next_event);
                 while self.now < stop {
+                    #[cfg(feature = "jit")]
+                    if self.jit_enabled && self.run_jit(t_end, stop) {
+                        if self.irq_pending || self.state != CpuState::Running {
+                            break;
+                        }
+                        stop = t_end.min(self.next_event);
+                        continue;
+                    }
                     self.execute();
                     if self.irq_pending || self.state != CpuState::Running {
                         break;
