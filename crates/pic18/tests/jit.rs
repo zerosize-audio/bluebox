@@ -94,7 +94,7 @@ fn jit_matches_interpreter_on_alu_indirect_banked_movff_and_calls() {
         asm::movff(sfr::PRODL, sfr::POSTINC0).into(),
         asm::movff(sfr::PRODH, sfr::INDF0).into(),
         asm::movlw(0xFF).into(), // -1 signed for PLUSW0 -> 0x0100
-        asm::addwf(sfr::PLUSW0 as u8, asm::W, asm::ACCESS).into(),
+        asm::addwf((sfr::PLUSW0 & 0xFF) as u8, asm::W, asm::ACCESS).into(),
         asm::movwf(0x23, asm::ACCESS).into(),
         // RCALL small helper at +4 words
         asm::rcall(4).into(),

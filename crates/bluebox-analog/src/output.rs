@@ -455,6 +455,7 @@ impl OutputStage {
     }
 
     #[inline]
+    #[allow(clippy::too_many_lines)]
     fn step_fast(&mut self, i_chip: f64) -> OutputSample {
         let u0 = self.u_chip;
         let du = i_chip - u0;

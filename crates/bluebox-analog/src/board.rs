@@ -97,6 +97,7 @@ impl AnalogBoard {
         let mut dc = Draw::new(Rng::stream(p.seed, "board.comparator"), p.tolerances);
         let mut cp = ComparatorParams::draw(&mut dc);
         cp.v_ref_supply = supplies.v5a;
+        #[allow(clippy::large_stack_arrays)]
         Self {
             voices: [voice("voice.left"), voice("voice.right")],
             comparator: Comparator::new(

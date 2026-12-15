@@ -178,7 +178,11 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
                 vfmaq_f64(
                     p0,
                     s0,
-                    vfmaq_f64(p1, s0, vfmaq_f64(p2, s0, vfmaq_f64(p3, s0, vfmaq_f64(p4, s0, p5)))),
+                    vfmaq_f64(
+                        p1,
+                        s0,
+                        vfmaq_f64(p2, s0, vfmaq_f64(p3, s0, vfmaq_f64(p4, s0, p5))),
+                    ),
                 ),
             );
             let r1 = vmulq_f64(
@@ -186,7 +190,11 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
                 vfmaq_f64(
                     p0,
                     s1,
-                    vfmaq_f64(p1, s1, vfmaq_f64(p2, s1, vfmaq_f64(p3, s1, vfmaq_f64(p4, s1, p5)))),
+                    vfmaq_f64(
+                        p1,
+                        s1,
+                        vfmaq_f64(p2, s1, vfmaq_f64(p3, s1, vfmaq_f64(p4, s1, p5))),
+                    ),
                 ),
             );
             let mut out = [0.0; 4];
@@ -625,9 +633,11 @@ pub struct Filter<C: Cell = BipolarPair> {
     inv_e_23: [f64; 2],
     /// Precomputed `t = 0.5` (`a <= 1.0`) coefficients for cells 0..2 (`[2-pole, 4-pole]`):
     /// `(inv_den, alpha, e, ht_gs, ht_gs_vs)`.
+    #[allow(clippy::type_complexity)]
     half_01: [[(f64, f64, f64, f64, f64); 2]; 2],
     /// Precomputed fused linear coefficients when all 4 cells have `a <= 1.0` and `g_clamp == 0`:
     /// `(alpha, beta_w, beta_c, r_w, r_c)` for cells 0..2 (`[2-pole, 4-pole]`).
+    #[allow(clippy::type_complexity)]
     half_fast: [[(f64, f64, f64, f64, f64); 2]; 2],
     /// Effective capacitances `e[0..4]` when all 4 cells have `a <= 1.0` (`[2-pole, 4-pole]`).
     e_half: [[f64; 4]; 2],

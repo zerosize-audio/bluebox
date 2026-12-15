@@ -131,10 +131,16 @@ struct SharedCache {
 // behind `Mutex` when accessed through `&SharedCache` (or wrapped in `Mutex<Sender>`).
 unsafe impl Sync for SharedCache {}
 
-fn shared_caches() -> &'static Mutex<HashMap<(u64, bool), Arc<SharedCache>>> {
-    static CACHES: OnceLock<Mutex<HashMap<(u64, bool), Arc<SharedCache>>>> = OnceLock::new();
+type SharedCacheMap = HashMap<(u64, bool), Arc<SharedCache>>;
+
+fn shared_caches() -> &'static Mutex<SharedCacheMap> {
+    static CACHES: OnceLock<Mutex<SharedCacheMap>> = OnceLock::new();
     CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+// SAFETY: `JITModule` is moved exclusively into the `'static` worker thread and never freed.
+struct SendMod(JITModule);
+unsafe impl Send for SendMod {}
 
 fn flash_hash(words: &[u16]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -176,9 +182,6 @@ fn get_shared_cache(words: &[u16], ff_enabled: bool) -> Arc<SharedCache> {
     });
     let worker_cache = Arc::clone(&cache);
     let flash_copy: Box<[u16]> = words.to_vec().into_boxed_slice();
-    // SAFETY: `JITModule` is moved exclusively into the `'static` worker thread and never freed.
-    struct SendMod(JITModule);
-    unsafe impl Send for SendMod {}
     let mut smod = SendMod(module);
     std::thread::Builder::new()
         .name("pic-jit".into())
@@ -514,9 +517,9 @@ fn compile_enter_trampoline(
 /// Discovers reachable word addresses from `start_w` without overlapping existing regions.
 fn discover(words: &[u16], start_w: usize, dispatch: &[DispatchSlot]) -> Vec<usize> {
     let mut out = Vec::with_capacity(64);
-    let mut seen = HashMap::with_capacity(64);
+    let mut seen = std::collections::HashSet::with_capacity(64);
     let mut q = VecDeque::new();
-    seen.insert(start_w, ());
+    seen.insert(start_w);
     q.push_back(start_w);
 
     while let Some(w) = q.pop_front() {
@@ -537,9 +540,9 @@ fn discover(words: &[u16], start_w: usize, dispatch: &[DispatchSlot]) -> Vec<usi
             if target < FLASH_WORDS
                 && dispatch[target].func == 0
                 && seen.len() < MAX_NODES * 2
-                && !seen.contains_key(&target)
+                && !seen.contains(&target)
             {
-                seen.insert(target, ());
+                seen.insert(target);
                 q.push_back(target);
             }
         };
@@ -734,7 +737,7 @@ fn is_native_op(words: &[u16], w: usize) -> bool {
             loc if is_helper_sfr(loc) && op_writes_file(op) && op_is_write_skip(op) => false,
             _ => true,
         },
-        0x08..=0x0F => true,
+        0x08..=0x0F | 0xD0..=0xE7 | 0xEC | 0xEF | 0xF0..=0xFF => true,
         0xC0..=0xCF => {
             let src = classify_abs(op & 0xFFF);
             let dst = classify_abs(if w + 1 < FLASH_WORDS {
@@ -757,7 +760,6 @@ fn is_native_op(words: &[u16], w: usize) -> bool {
             !(src_uses_fsr && dst_uses_fsr)
         }
         0xEE => op & 0xC0 == 0 && op & 0x30 != 0x30,
-        0xD0..=0xE7 | 0xEC | 0xEF | 0xF0..=0xFF => true,
         _ => false,
     }
 }
@@ -841,7 +843,7 @@ struct Emitter<'a> {
     pending_sfr_stop: Option<Value>,
 }
 
-impl<'a> Emitter<'a> {
+impl Emitter<'_> {
     fn pack_regs(&mut self) -> Value {
         let w = self.b.use_var(self.v_w);
         let s = self.b.use_var(self.v_status);
@@ -1370,6 +1372,7 @@ impl<'a> Emitter<'a> {
         self.b.ins().store(mem_stack(), next, ptr, off);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn store_file(&mut self, loc: FileLoc, dyn_ptr: Option<Value>, v: Value, flags: u8) {
         match loc {
             FileLoc::DirectRam(ea) => {
@@ -1518,6 +1521,7 @@ impl<'a> Emitter<'a> {
 
 /// Builds Cranelift IR for `nodes` and returns the list of leader word indices registered
 /// as region entry points.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_ir(
     func: &mut ir::Function,
     fctx: &mut FunctionBuilderContext,
@@ -1652,10 +1656,7 @@ fn build_ir(
         }
         let mut cur_w = w0;
         let mut sum = 0u64;
-        loop {
-            let Some(&ci) = node_set.get(&cur_w) else {
-                break;
-            };
+        while let Some(&ci) = node_set.get(&cur_w) {
             if ci != idx && is_leader[ci] {
                 break;
             }
@@ -2538,7 +2539,7 @@ impl<B: Board> Pic18<B> {
             stack: stack_ptr,
             fsr: fsr_ptr,
             sfr_writes: sfr_ptr,
-            pic: (self as *mut Self).cast::<c_void>(),
+            pic: std::ptr::from_mut::<Self>(self).cast::<c_void>(),
             fallback: h_fallback::<B>,
             fast_fwd: h_fast_fwd::<B>,
             read_sfr: h_read_sfr::<B>,
@@ -2553,7 +2554,7 @@ impl<B: Board> Pic18<B> {
         let _ = unsafe {
             enter(
                 slot.func,
-                &mut st,
+                &raw mut st,
                 slot.entry,
                 packed,
                 self.now,

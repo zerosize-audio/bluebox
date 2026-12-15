@@ -429,6 +429,7 @@ impl OversampledLimit {
     /// Fast variant of [`OversampledLimit::process`] for [`Precision::Fast`]: uses
     /// [`fast_exp_m1`], NEON 4-phase simultaneous interpolation, and NEON symmetric folded decimation.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn process_fast(&mut self, x: f64) -> f64 {
         let pos = if self.hist_pos == 0 {
             HIST_RING - 1
@@ -479,7 +480,9 @@ impl OversampledLimit {
         self.decim_left -= 1;
         // `self.h` has even length (LIMIT_TAPS - 1 = 56) and is symmetric (`h[k] == h[N-1-k]`),
         // so folding cuts the multiplies in half.
+        #[allow(clippy::items_after_statements)]
         const LEN: usize = LIMIT_TAPS - 1;
+        #[allow(clippy::items_after_statements)]
         const HALF: usize = LEN / 2;
         #[cfg(target_arch = "aarch64")]
         {
@@ -487,7 +490,10 @@ impl OversampledLimit {
                 vaddq_f64, vaddvq_f64, vdupq_n_f64, vextq_f64, vfmaq_f64, vld1q_f64,
             };
             let hp = self.h.as_ptr();
-            let vp = self.rho.as_ptr().wrapping_add(rpos + LIMIT_OVERSAMPLING - 1);
+            let vp = self
+                .rho
+                .as_ptr()
+                .wrapping_add(rpos + LIMIT_OVERSAMPLING - 1);
             // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `HALF == 28` is a
             // multiple of 4 and `vp..vp+LEN` fits in the doubled `rho` ring.
             let sum = unsafe {
@@ -507,7 +513,7 @@ impl OversampledLimit {
                 }
                 vaddvq_f64(vaddq_f64(s0, s1))
             };
-            return delayed + sum;
+            delayed + sum
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

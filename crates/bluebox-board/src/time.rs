@@ -267,9 +267,9 @@ impl ClockDomain {
     }
 
     /// Start of cycle `n`, relative to the origin.
+    #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
     #[inline(always)]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub const fn time_of(self, n: u64) -> Time {
         if self.den == 1 {
             return Time(n.wrapping_mul(self.num as u64));
@@ -307,9 +307,9 @@ impl ClockDomain {
     }
 
     /// The first cycle starting strictly after `t` (relative to the origin).
+    #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
     #[inline(always)]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {
@@ -356,9 +356,9 @@ impl ClockDomain {
     }
 
     /// The first cycle starting at or after `t`.
+    #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
     #[inline(always)]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {

@@ -561,6 +561,7 @@ impl CvBank {
         while m != 0 {
             let idx = m.trailing_zeros() as usize;
             m &= m - 1;
+            #[allow(clippy::cast_possible_truncation)]
             self.resegment(t, idx >> 3, (idx & 7) as u8, CvCause::Source);
         }
     }
@@ -629,6 +630,7 @@ impl CvBank {
     }
 
     /// Switch `(side, ch)` opens at `t`: charge injection, then hold.
+    #[allow(clippy::many_single_char_names)]
     pub fn disconnect(&mut self, t: Time, side: Side, ch: u8) {
         let p = self.p;
         let target = 2.0 * p.vref * f64::from(self.code) / 65_536.0 - p.vref;

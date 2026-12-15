@@ -212,6 +212,7 @@ impl PicSide {
     }
 
     /// Board time of Fosc cycle `n`.
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     #[must_use]
     pub const fn time_of(&self, n: u64) -> Time {
@@ -219,6 +220,7 @@ impl PicSide {
     }
 
     /// The first Fosc cycle at or after board time `t`.
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     #[must_use]
     pub const fn fosc_at_or_after(&self, t: Time) -> u64 {

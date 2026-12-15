@@ -285,6 +285,7 @@ const fn dag_inc(i: &mut u16, l: u16, b: u16) -> u16 {
 }
 
 impl FastDsp {
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn time_of(&self, cycle: u64) -> Time {
         self.origin + self.cclk.time_of(cycle.saturating_sub(self.base))
@@ -322,6 +323,7 @@ impl FastDsp {
         };
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn cycle_at(&self, t: Time) -> u64 {
         self.base
@@ -358,11 +360,13 @@ impl FastDsp {
         self.heard_mask & src.bit() != 0
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn hclk_at(&self, cycle: u64) -> u64 {
         self.h0 + cycle.saturating_sub(self.hc0) / self.div
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn hclk_cycle(&self, h: u64) -> u64 {
         self.hc0 + (h - self.h0) * self.div
@@ -834,6 +838,7 @@ impl Bus for FastBus<'_> {
         self.fast_deadline_with_core(cycle, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn fast_deadline_core(&mut self, core: &mut adsp219x::core::Core) -> Option<(u16, u64)> {
         if !core.jit_lean() {
             return self.fast_deadline(core.cycles());
@@ -1787,6 +1792,7 @@ fn next_sport_tx_stop(f: &FastDsp, grid: &FrameClock) -> Option<u64> {
                 return None;
             }
         };
+        #[allow(clippy::cast_possible_truncation)]
         let chan = (tm / 2) as u16;
         let ar = (chan & 0x0F) << 4;
         #[allow(clippy::cast_possible_wrap)]
@@ -1989,6 +1995,7 @@ impl DspRunner {
         self.run_fast_impl(until, true);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_fast_impl(&mut self, until: Time, sync_codec_tail: bool) {
         let pc_every = u64::from(self.params.dsp.pc_sample_cycles);
         if let Some(f) = self.fast_dsp.as_deref_mut() {
@@ -2114,8 +2121,7 @@ impl DspRunner {
                     } else if chip.io.periph.clock.spi_mode()
                         && f.heard(Source::Sport2RxSpi0)
                         && chip.io.periph.spi[0].select_may_raise()
-                        && let Some((ts, _)) =
-                            chip.io.board.ss.pending().find(|&(_, level)| !level)
+                        && let Some((ts, _)) = chip.io.board.ss.pending().find(|&(_, level)| !level)
                     {
                         safe_end = safe_end.min(f.cycle_at(ts));
                     }
@@ -2307,6 +2313,7 @@ impl DspRunner {
     /// last sampling edge, and the received word reaches RXS and the interrupt
     /// controller a few HCLK edges later, as in the bit-level port. Returns the bits
     /// the DSP drove on MISO, or `None` if it did not drive the line.
+    #[allow(clippy::too_many_lines)]
     pub fn spi_word(&mut self, last_edge: [Time; 2], mosi: u8, sck_rest: bool) -> Option<u8> {
         let cpol = self.chip.io.periph.spi[0].ctl() & adsp2191::spi::ctl::CPOL != 0;
         // The leading edge (away from CPOL) samples with clock phase 0.
@@ -2344,8 +2351,7 @@ impl DspRunner {
                             && (f.pulses & f.heard_mask) == 0
                             && !f.timer_stop_dirty
                             && (!f.stale
-                                || (deferred_due.is_some()
-                                    && chip.io.board.ss.pending_len() == 0))
+                                || (deferred_due.is_some() && chip.io.board.ss.pending_len() == 0))
                         {
                             let end = t_cycle.unwrap_or_else(|| f.cycle_at(t));
                             let now = chip.core.cycles();
@@ -2427,7 +2433,12 @@ impl DspRunner {
                     if f.spi0_isr_state == 1 && chip.core.can_fast_isr(spi_bit, spi_bit) {
                         let st = chip.core.read_dm16_fast(0xF78B);
                         let m = u16::from(mosi);
-                        let handled: Option<(Option<u16>, Option<(u16, u16)>, u64)> = match st {
+                        #[allow(clippy::type_complexity)]
+                        let handled: Option<(
+                            Option<u16>,
+                            Option<(u16, u16)>,
+                            u64,
+                        )> = match st {
                             0x13EE => match mosi {
                                 0xF2 => {
                                     chip.core.write_dm16_fast(0xF78B, 0x127E);
@@ -2489,20 +2500,7 @@ impl DspRunner {
                                         per_hi_a,
                                         io_base,
                                         hooks,
-                                    ) = if !osc2 {
-                                        (
-                                            0xF79Eu16,
-                                            0xF79Cu16,
-                                            0xF79Au16,
-                                            0xF705u16,
-                                            0xF7A0u16,
-                                            0xF7A3u16,
-                                            0xF793u16,
-                                            0xF794u16,
-                                            0x0204u16,
-                                            [0x128Eu32, 0x1290, 0x1292],
-                                        )
-                                    } else {
+                                    ) = if osc2 {
                                         (
                                             0xF79Fu16,
                                             0xF79Du16,
@@ -2514,6 +2512,19 @@ impl DspRunner {
                                             0xF799u16,
                                             0x020Cu16,
                                             [0x12B0u32, 0x12B2, 0x12B4],
+                                        )
+                                    } else {
+                                        (
+                                            0xF79Eu16,
+                                            0xF79Cu16,
+                                            0xF79Au16,
+                                            0xF705u16,
+                                            0xF7A0u16,
+                                            0xF7A3u16,
+                                            0xF793u16,
+                                            0xF794u16,
+                                            0x0204u16,
+                                            [0x128Eu32, 0x1290, 0x1292],
                                         )
                                     };
                                     if chip.core.read_dm16_fast(0xF73E) == 0 {

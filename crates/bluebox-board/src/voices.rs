@@ -1057,6 +1057,7 @@ impl ReconstructionFilter {
     pub fn step_slice(&mut self, input: &[f64], out: &mut Vec<f64>) {
         out.clear();
         out.reserve(input.len());
+        #[allow(clippy::float_cmp)]
         if self.u == 0.0 && self.x == [0.0; 4] && input.iter().all(|&v| v == 0.0) {
             out.resize(input.len(), 0.0);
             return;
@@ -1107,7 +1108,6 @@ impl ReconstructionFilter {
                 vst1q_f64(self.x.as_mut_ptr().add(2), x23);
             }
             self.u = prev_u;
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -2137,6 +2137,7 @@ impl VoiceLink {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
+    #[allow(clippy::too_many_lines)]
     fn chunk(&mut self, n: usize) {
         // The samples' spans and DAC2 values (one per sample, the last one held).
         let left = &mut self.left;

@@ -102,7 +102,9 @@ impl CodecSide {
         let target_cycle = self
             .half
             .first_cycle_after(end_t.saturating_sub(self.mclk.origin()));
-        let count = target_cycle.saturating_sub(self.mclk.cycle()).min(max_quiet);
+        let count = target_cycle
+            .saturating_sub(self.mclk.cycle())
+            .min(max_quiet);
         (count > 1).then_some(count)
     }
 

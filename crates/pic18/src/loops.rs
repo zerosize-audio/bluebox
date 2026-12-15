@@ -185,6 +185,7 @@ impl<B: Board> Pic18<B> {
         self.invalidate_jit();
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn ff_peek(&self, ea: u16) -> u8 {
         if ea < 0xF80 {
@@ -254,6 +255,7 @@ impl<B: Board> Pic18<B> {
     /// bridging iteration in pure arithmetic and services `next_event` inline so `PicJit`
     /// never exits to `run_until`.
     #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn fast_forward_and_service(&mut self) {
         let i = (self.pc >> 1) as usize;
         if i < FLASH_SIZE / 2
@@ -334,43 +336,43 @@ impl<B: Board> Pic18<B> {
                     }
                 }
             }
-            Loop::PollCount { f, mask, level, c } => {
-                if self.next_event - self.now <= 20 && (self.ff_peek(f) & mask != 0) == level {
-                    let c0 = self.ff_peek(c);
-                    if c0 > 1 {
-                        // BTFSx skips exit (+8 Fosc, 1 instr)
-                        self.now += 8;
-                        self.stats.instructions += 1;
-                        if self.next_event <= self.now {
-                            self.service(self.now);
-                            if self.irq_pending
-                                || self.jit_dirty
-                                || self.state != crate::chip::CpuState::Running
-                            {
-                                self.pc = self.pc.wrapping_add(4) & crate::chip::PC_MASK;
-                                return;
-                            }
+            Loop::PollCount { f, mask, level, c }
+                if self.next_event - self.now <= 20 && (self.ff_peek(f) & mask != 0) == level =>
+            {
+                let c0 = self.ff_peek(c);
+                if c0 > 1 {
+                    // BTFSx skips exit (+8 Fosc, 1 instr)
+                    self.now += 8;
+                    self.stats.instructions += 1;
+                    if self.next_event <= self.now {
+                        self.service(self.now);
+                        if self.irq_pending
+                            || self.jit_dirty
+                            || self.state != crate::chip::CpuState::Running
+                        {
+                            self.pc = self.pc.wrapping_add(4) & crate::chip::PC_MASK;
+                            return;
                         }
-                        // DECFSZ c, F (c0 > 1 -> non-zero, +4 Fosc, 1 instr)
-                        self.ff_write(c, c0.wrapping_sub(1), 1);
-                        self.now += 4;
-                        self.stats.instructions += 1;
-                        if self.next_event <= self.now {
-                            self.service(self.now);
-                            if self.irq_pending
-                                || self.jit_dirty
-                                || self.state != crate::chip::CpuState::Running
-                            {
-                                self.pc = self.pc.wrapping_add(6) & crate::chip::PC_MASK;
-                                return;
-                            }
+                    }
+                    // DECFSZ c, F (c0 > 1 -> non-zero, +4 Fosc, 1 instr)
+                    self.ff_write(c, c0.wrapping_sub(1), 1);
+                    self.now += 4;
+                    self.stats.instructions += 1;
+                    if self.next_event <= self.now {
+                        self.service(self.now);
+                        if self.irq_pending
+                            || self.jit_dirty
+                            || self.state != crate::chip::CpuState::Running
+                        {
+                            self.pc = self.pc.wrapping_add(6) & crate::chip::PC_MASK;
+                            return;
                         }
-                        // BRA head (+8 Fosc, 1 instr)
-                        self.now += 8;
-                        self.stats.instructions += 1;
-                        if self.next_event <= self.now && self.now < self.jit_end {
-                            self.service(self.now);
-                        }
+                    }
+                    // BRA head (+8 Fosc, 1 instr)
+                    self.now += 8;
+                    self.stats.instructions += 1;
+                    if self.next_event <= self.now && self.now < self.jit_end {
+                        self.service(self.now);
                     }
                 }
             }
