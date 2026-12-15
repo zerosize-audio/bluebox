@@ -2,8 +2,6 @@
 //! PIC's shared SPI bus, reset from the DSP reset net, the serial port on DSP SPORT0
 //! and the analog inputs and outputs.
 
-use std::collections::VecDeque;
-
 use ad1836::Ad1836;
 
 use crate::analog::{AnalogSource, AudioFrame, Comparator, Silence};
@@ -52,7 +50,7 @@ pub struct CodecSide {
     comp_delay: Time,
     /// Comparator output (`COMPOUT`, into DSP TMR2), delay included.
     pub comp_out: Net,
-    audio: VecDeque<AudioFrame>,
+    audio: Vec<AudioFrame>,
     audio_limit: usize,
     /// Audio frames dropped because nobody drained them.
     pub audio_dropped: u64,
@@ -136,7 +134,7 @@ impl CodecSide {
             comparator: Comparator::default(),
             comp_delay,
             comp_out: Net::new(false),
-            audio: VecDeque::new(),
+            audio: Vec::new(),
             audio_limit: 1 << 20,
             audio_dropped: 0,
             main_energy: [0.0; 2],
@@ -231,14 +229,16 @@ impl CodecSide {
     /// Takes the audio frames produced so far.
     pub fn take_audio(&mut self) -> Vec<AudioFrame> {
         self.collect_output();
-        self.audio.drain(..).collect()
+        let cap = self.audio.capacity().min(8192);
+        std::mem::replace(&mut self.audio, Vec::with_capacity(cap))
     }
 
     /// Takes whatever audio frames have already arrived from the workers without
     /// flushing partial batches or waiting.
     pub fn poll_audio(&mut self) -> Vec<AudioFrame> {
         self.poll_frame_output();
-        self.audio.drain(..).collect()
+        let cap = self.audio.capacity().min(8192);
+        std::mem::replace(&mut self.audio, Vec::with_capacity(cap))
     }
 
     /// Must be called after driving any control or reset net.

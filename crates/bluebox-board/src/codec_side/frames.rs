@@ -436,21 +436,59 @@ impl CodecSide {
 
     /// Appends output samples ending at `t` to the audio queue.
     pub(super) fn queue_audio(&mut self, t: Time, samples: &[[f64; 6]]) {
-        let n = samples.len() as u64;
-        for (i, &f) in (0u64..).zip(samples) {
-            let ts = Time(t.0.saturating_sub((n - 1 - i) * self.sample_period.0));
+        let len = samples.len();
+        if len == 0 {
+            return;
+        }
+        let n = len as u64;
+        self.dac_samples += n;
+        let limit = self.audio_limit;
+        if limit == 0 {
+            for &f in samples {
+                self.main_energy[0] += f[0] * f[0];
+                self.main_energy[1] += f[1] * f[1];
+            }
+            self.audio_dropped += n;
+            return;
+        }
+        let total = self.audio.len() + len;
+        if total > limit {
+            let excess = total - limit;
+            let drop_existing = excess.min(self.audio.len());
+            if drop_existing > 0 {
+                self.audio.drain(..drop_existing);
+            }
+            let skip_new = excess - drop_existing;
+            self.audio_dropped += excess as u64;
+            for &f in &samples[..skip_new] {
+                self.main_energy[0] += f[0] * f[0];
+                self.main_energy[1] += f[1] * f[1];
+            }
+            self.audio.reserve(len - skip_new);
+            for (i, &f) in ((skip_new as u64)..).zip(&samples[skip_new..]) {
+                let ts = Time(t.0.saturating_sub((n - 1 - i) * self.sample_period.0));
+                self.main_energy[0] += f[0] * f[0];
+                self.main_energy[1] += f[1] * f[1];
+                self.audio.push(AudioFrame {
+                    t: ts,
+                    main: [f[0], f[1]],
+                    to_filter: [f[2], f[3]],
+                });
+            }
+            return;
+        }
+        self.audio.reserve(len);
+        let sp = self.sample_period.0;
+        let mut ts = t.0.saturating_sub((n - 1) * sp);
+        for &f in samples {
             self.main_energy[0] += f[0] * f[0];
             self.main_energy[1] += f[1] * f[1];
-            self.dac_samples += 1;
-            if self.audio.len() >= self.audio_limit {
-                self.audio.pop_front();
-                self.audio_dropped += 1;
-            }
-            self.audio.push_back(AudioFrame {
-                t: ts,
+            self.audio.push(AudioFrame {
+                t: Time(ts),
                 main: [f[0], f[1]],
                 to_filter: [f[2], f[3]],
             });
+            ts = ts.saturating_add(sp);
         }
     }
 }
