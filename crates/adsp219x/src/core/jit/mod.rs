@@ -491,7 +491,8 @@ impl Core {
     }
 }
 
-/// Entry address of a compiled region (`CallConv::Tail`: `(*mut Core, *mut Ctx, u64, u32) -> u64`).
+/// Entry address of a compiled region (`CallConv::Tail`:
+/// `(*mut Core, *mut Ctx, u64, u32, u64, u32, *mut u16, *mut u32) -> u64`).
 /// Stored as a non-zero pointer so `Option<RegionFn>` uses null for `None` and is `Send + Sync`.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -876,10 +877,14 @@ fn region_signature(m: &dyn Module) -> ir::Signature {
     let ptr = m.target_config().pointer_type();
     let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
     sig.params = vec![
-        ir::AbiParam::new(ptr),
-        ir::AbiParam::new(ptr),
-        ir::AbiParam::new(ir::types::I64),
-        ir::AbiParam::new(ir::types::I32),
+        ir::AbiParam::new(ptr),            // 0: core
+        ir::AbiParam::new(ptr),            // 1: ctx
+        ir::AbiParam::new(ir::types::I64), // 2: lim
+        ir::AbiParam::new(ir::types::I32), // 3: idx
+        ir::AbiParam::new(ir::types::I64), // 4: cycle
+        ir::AbiParam::new(ir::types::I32), // 5: astat
+        ir::AbiParam::new(ptr),            // 6: dm16
+        ir::AbiParam::new(ptr),            // 7: mem
     ];
     sig.returns = vec![ir::AbiParam::new(ir::types::I64)];
     sig
@@ -891,7 +896,7 @@ fn compile_enter_trampoline(
     ctx: &mut Context,
     fctx: &mut FunctionBuilderContext,
 ) -> EnterFn {
-    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_codegen::ir::{InstBuilder, MemFlagsData};
     use cranelift_frontend::FunctionBuilder;
 
     let ptr = module.target_config().pointer_type();
@@ -925,9 +930,36 @@ fn compile_enter_trampoline(
             b.block_params(entry)[3],
             b.block_params(entry)[4],
         ];
-        let call = b
-            .ins()
-            .call_indirect(tail_sig, callee, &[core, run_ctx, lim, idx]);
+        let f = MemFlagsData::trusted();
+        let cyc = b.ins().load(
+            ir::types::I64,
+            f,
+            core,
+            i32::try_from(std::mem::offset_of!(Core, cycle)).expect("offset"),
+        );
+        let ast = b.ins().uload16(
+            ir::types::I32,
+            f,
+            core,
+            i32::try_from(std::mem::offset_of!(Core, astat)).expect("offset"),
+        );
+        let dm16 = b.ins().load(
+            ptr,
+            f,
+            run_ctx,
+            i32::try_from(std::mem::offset_of!(Ctx, dm16)).expect("offset"),
+        );
+        let mem = b.ins().load(
+            ptr,
+            f,
+            run_ctx,
+            i32::try_from(std::mem::offset_of!(Ctx, mem)).expect("offset"),
+        );
+        let call = b.ins().call_indirect(
+            tail_sig,
+            callee,
+            &[core, run_ctx, lim, idx, cyc, ast, dm16, mem],
+        );
         let r = b.inst_results(call)[0];
         b.ins().return_(&[r]);
         b.finalize(target_cfg);
