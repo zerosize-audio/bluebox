@@ -75,6 +75,18 @@ impl<T: Copy + PartialEq> Net<T> {
         self.level
     }
 
+    /// Pops and applies the next pending change at or before `t`, if any.
+    #[inline]
+    pub fn pop_change_before(&mut self, t: Time) -> Option<(Time, T)> {
+        let &(tc, l) = self.pending.front()?;
+        if tc > t {
+            return None;
+        }
+        self.pending.pop_front();
+        self.level = l;
+        Some((tc, l))
+    }
+
     /// The level as last consumed.
     #[must_use]
     pub const fn current(&self) -> T {

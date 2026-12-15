@@ -214,7 +214,7 @@ impl Default for BoardParams {
             flash: FlashParams::default(),
             cv: CvParams::default(),
             codec: ad1836::Config::default(),
-            quantum: Time::from_us(500.0),
+            quantum: Time::from_ms(2.0),
             log_limit: 1 << 20,
             engine: Engine::Fast,
             extensions: Extensions::default(),

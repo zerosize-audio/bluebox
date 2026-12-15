@@ -39,7 +39,7 @@ use crate::sfr::{
 
 const FLASH_WORDS: usize = FLASH_SIZE / 2;
 /// Maximum instructions discovered per compiled region.
-const MAX_NODES: usize = 256;
+const MAX_NODES: usize = 128;
 /// Visits before a PC is queued for background compilation.
 const HOT: u8 = 16;
 
@@ -155,7 +155,7 @@ fn get_shared_cache(words: &[u16], ff_enabled: bool) -> Arc<SharedCache> {
     if let Some(c) = map.get(&key) {
         return Arc::clone(c);
     }
-    let isa = make_isa("speed");
+    let isa = make_isa("none");
     let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
     let target_cfg = module.target_config();
     let mut ctx = module.make_context();
@@ -307,7 +307,7 @@ impl PicJit {
     pub(crate) fn clear(&mut self) {
         // Flash was modified at runtime: detach from the process-wide immutable cache.
         self.shared = None;
-        let isa = make_isa("speed");
+        let isa = make_isa("none");
         let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
         self.isa = isa;
         self.target_cfg = module.target_config();

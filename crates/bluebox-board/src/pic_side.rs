@@ -294,6 +294,9 @@ impl PicSide {
     /// Must run before the DSP side (which clocks the voices) passes their start.
     #[inline]
     fn feed_voices(&mut self) {
+        if !self.cv.has_tap_events() {
+            return;
+        }
         let codec = &mut self.dsp.side_mut().codec;
         if codec.has_voices() {
             self.cv.drain_tap(|e| codec.voice_cv(e));
@@ -380,9 +383,13 @@ impl PicSide {
         let cv = self.p.cv;
         for (side, bit) in [(0u8, ra::SH_LEFT), (1, ra::SH_RIGHT)] {
             let en_n = self.pins[0] & bit != 0;
+            let s = usize::from(side);
+            if en_n && self.mux[s].is_idle() {
+                continue;
+            }
             let mut scheduled = [(Time::ZERO, MuxAction::Open(0), 0u64); 2];
             let mut len = 0usize;
-            self.mux[usize::from(side)].inputs_into(t, en_n, addr, &cv, |ta, a, g| {
+            self.mux[s].inputs_into(t, en_n, addr, &cv, |ta, a, g| {
                 scheduled[len] = (ta, a, g);
                 len += 1;
             });
@@ -743,14 +750,23 @@ impl Board for PicSide {
         }
         let t = self.time_of(ev.t);
         self.pins[i] = new;
-        // Fast path for the hottest pin toggle on the board: `RA2` (`DSP_SS_N`) alone
-        // never touches `glue_q`, codec latch, muxes, decoder, or panel LEDs.
+        // Fast path for the hottest pin toggles on the board:
+        // 1) `RA2` (`DSP_SS_N`) alone never touches `glue_q`, codec latch, muxes, decoder, or LEDs.
         if ev.port == Port::A && (old ^ new) == ra::DSP_SS_N {
             let inv = self.p.gates.lvc04;
             self.dsp
                 .side_mut()
                 .ss
                 .drive(t + inv, new & ra::DSP_SS_N == 0);
+            return;
+        }
+        // 2) `RC5` (`SDO`) alone in fast byte-mode while codec is deselected is a no-op
+        // (`spi_byte_edges` already delivered all byte edges; `port_c` ignores SDO alone).
+        if ev.port == Port::C
+            && (old ^ new) == rc::SDO
+            && self.dsp.is_fast()
+            && self.pins[0] & ra::CLATCH_N == 0
+        {
             return;
         }
         self.drain(t);

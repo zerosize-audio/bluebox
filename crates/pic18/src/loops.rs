@@ -339,7 +339,7 @@ impl<B: Board> Pic18<B> {
 
     /// At a loop head reached by a backward branch: skips every iteration that ends by
     /// the next event and the end of the run without leaving the loop.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn fast_forward(&mut self) {
         let head = self.pc;
         let i = (head >> 1) as usize;

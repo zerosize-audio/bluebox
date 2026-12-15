@@ -75,8 +75,107 @@ impl CodecSide {
                 if self.next_edge > t {
                     return;
                 }
+                if let Some(n) = self.quiet_skip_count(t)
+                    && n > 1
+                {
+                    self.skip_quiet_edges(n);
+                    continue;
+                }
                 self.edge(self.next_edge);
                 self.next_edge = self.mclk.advance();
+            }
+        }
+    }
+
+    /// Number of quiet MCLK half-edges (codec in reset or initialising, so no serial
+    /// transitions or converter frames occur) that can be skipped in one batch up to `t`.
+    fn quiet_skip_count(&self, t: Time) -> Option<u64> {
+        let max_quiet = match self.codec.quiet_steps() {
+            None => u64::MAX,
+            Some(0) => return None,
+            Some(n) => n,
+        };
+        let end_t = t.min(self.next_ctl.saturating_sub(Time(1)));
+        if end_t < self.next_edge {
+            return None;
+        }
+        let target_cycle = self
+            .half
+            .first_cycle_after(end_t.saturating_sub(self.mclk.origin()));
+        let count = target_cycle.saturating_sub(self.mclk.cycle()).min(max_quiet);
+        (count > 1).then_some(count)
+    }
+
+    /// Fast-forwards `n` quiet MCLK half-edges, batching analog voice flushes into chunks
+    /// instead of flushing 1 sample at a time.
+    fn skip_quiet_edges(&mut self, n: u64) {
+        let old_edges = self.edges;
+        let new_edges = old_edges + n;
+        self.codec.skip_steps(n);
+        self.edges = new_edges;
+        self.prev_fs = self.codec.pins.alrclk;
+        self.next_edge = self.mclk.advance_by(n);
+
+        let eps = self.edges_per_sample;
+        let first_s = old_edges / eps + 1;
+        let last_s = new_edges / eps;
+        if first_s > last_s {
+            return;
+        }
+        let l = self.codec.config().oversampling.factor();
+        let origin = self.mclk.origin();
+        let half = self.half;
+        if self.voices.is_some() {
+            const CHUNK: u64 = 64;
+            let mut s = first_s;
+            while s <= last_s {
+                let chunk_end = (s + CHUNK - 1).min(last_s);
+                {
+                    let v = self.voices.as_deref_mut().expect("checked");
+                    for k in s..=chunk_end {
+                        let ts = origin + half.time_of(k * eps - 1);
+                        v.instant(ts);
+                    }
+                    v.flush();
+                }
+                let need = l.saturating_sub(self.codec.adc_backlog());
+                let mut taken = 0usize;
+                let last_osc = {
+                    let v = self.voices.as_deref_mut().expect("checked");
+                    for (idx, adc1) in v.take_adc1().enumerate() {
+                        if taken < need {
+                            let ts = origin + half.time_of((s + idx as u64) * eps - 1);
+                            let mut ci = self.source.sample(ts).codec_in();
+                            ci.adc1 = adc1;
+                            self.codec.adc_in(std::iter::once(ci));
+                            taken += 1;
+                        }
+                    }
+                    let last = v.take_osc_a().next_back();
+                    for (tc, level) in v.take_comparator() {
+                        self.comp_out.drive(tc, level);
+                    }
+                    last
+                };
+                if let (Some(last), Some(tap)) = (last_osc, &self.analog_mod) {
+                    tap.set_osc([
+                        crate::analog_mod::norm_to_i16(last[0]),
+                        crate::analog_mod::norm_to_i16(last[1]),
+                    ]);
+                }
+                s = chunk_end + 1;
+            }
+        } else {
+            for k in first_s..=last_s {
+                let ts = origin + half.time_of(k * eps - 1);
+                let inp = self.source.sample(ts);
+                if self.codec.adc_backlog() < l {
+                    self.codec.adc_in(std::iter::once(inp.codec_in()));
+                }
+                if let Some(tc) = self.comparator.eval(ts, inp.voice_iv) {
+                    self.comp_out
+                        .drive(tc + self.comp_delay, self.comparator.out);
+                }
             }
         }
     }

@@ -105,6 +105,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Recomputes a port's outputs, emitting a [`PinEvent`] on change.
+    #[inline]
     pub(crate) fn update_port(&mut self, p: Port) {
         let i = p.index();
         let (level, oe) = self.port_drive(p);
@@ -197,6 +198,7 @@ impl<B: Board> Pic18<B> {
         }
     }
 
+    #[inline]
     pub(crate) fn write_lat(&mut self, p: Port, v: u8) {
         let i = p.index();
         if v == self.ports.lat[i] {

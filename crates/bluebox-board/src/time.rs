@@ -191,11 +191,15 @@ const fn gcd(mut a: u128, mut b: u128) -> u128 {
 /// let t = fast.time_of(12_288_000).as_secs();
 /// assert!((t - 1.0 / 1.000_02).abs() < 1e-9);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClockDomain {
     num: u128,
     den: u128,
+    period: f64,
+    inv_period: f64,
 }
+
+impl Eq for ClockDomain {}
 
 impl ClockDomain {
     /// A clock of `hz` (nominal) running `ppm` parts per million fast (negative = slow).
@@ -222,12 +226,17 @@ impl ClockDomain {
     /// # Panics
     /// If either term is zero.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub const fn ratio(num: u128, den: u128) -> Self {
         assert!(num > 0 && den > 0, "period must be positive");
         let g = gcd(num, den);
+        let num = num / g;
+        let den = den / g;
         Self {
-            num: num / g,
-            den: den / g,
+            num,
+            den,
+            period: num as f64 / den as f64,
+            inv_period: den as f64 / num as f64,
         }
     }
 
@@ -258,22 +267,46 @@ impl ClockDomain {
     }
 
     /// Start of cycle `n`, relative to the origin.
+    #[inline]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     pub const fn time_of(self, n: u64) -> Time {
         if self.den == 1 {
             return Time(n.wrapping_mul(self.num as u64));
         }
         if self.den == 2 {
-            let p = (n as u128) * self.num;
+            let p = (n as u128) * (self.num as u64 as u128);
             return Time((p >> 1) as u64);
+        }
+        if n < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
+            let num = self.num as u64 as u128;
+            let den = self.den as u64 as u128;
+            let est = ((n as f64) * self.period) as u64;
+            let rhs = (n as u128) * num;
+            let mut t = est;
+            while (t as u128) * den > rhs {
+                t -= 1;
+            }
+            while ((t as u128) + 1) * den <= rhs {
+                t += 1;
+            }
+            return Time(t);
         }
         Time(mul_div_floor(n as u128, self.num, self.den) as u64)
     }
 
     /// The first cycle starting strictly after `t` (relative to the origin).
+    #[inline]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {
@@ -291,13 +324,31 @@ impl ClockDomain {
                 _ => mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64,
             };
         }
+        if t.0 < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
+            let num = self.num as u64 as u128;
+            let den = self.den as u64 as u128;
+            let rhs = (t.0 as u128 + 1) * den;
+            let mut n = (((t.0 + 1) as f64) * self.inv_period) as u64;
+            while (n as u128) * num < rhs {
+                n += 1;
+            }
+            while n > 0 && ((n - 1) as u128) * num >= rhs {
+                n -= 1;
+            }
+            return n;
+        }
         // floor(n·num/den) ≥ t+1  ⟺  n ≥ ceil((t+1)·den / num)
         mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64
     }
 
     /// The first cycle starting at or after `t`.
+    #[inline]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {
@@ -314,6 +365,19 @@ impl ClockDomain {
                 n if n <= u64::MAX as u128 => num2.div_ceil(n as u64),
                 _ => mul_div_ceil(t.0 as u128, self.den, self.num) as u64,
             };
+        }
+        if t.0 < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
+            let num = self.num as u64 as u128;
+            let den = self.den as u64 as u128;
+            let rhs = (t.0 as u128) * den;
+            let mut n = ((t.0 as f64) * self.inv_period) as u64;
+            while (n as u128) * num < rhs {
+                n += 1;
+            }
+            while n > 0 && ((n - 1) as u128) * num >= rhs {
+                n -= 1;
+            }
+            return n;
         }
         mul_div_ceil(t.0 as u128, self.den, self.num) as u64
     }

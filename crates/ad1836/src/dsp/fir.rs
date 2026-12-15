@@ -276,12 +276,21 @@ impl HalfBandStage {
         // Center sample is `k - 1` samples back from newest (with unity DC gain, `2 * 0.5 = 1.0`).
         let even = self.buf[pos + k - 1];
         // Odd output interpolates symmetrically around `(k - 1) + 0.5`, scaled by 2.
-        let mut acc = 0.0;
-        for j in 0..k {
-            let a = self.buf[pos + k - 1 - j];
-            let b = self.buf[pos + k + j];
-            acc = self.taps[j].mul_add(a + b, acc);
-        }
+        let t = self.taps;
+        let b = &self.buf[pos..pos + n];
+        let acc = match k {
+            4 => t[0]
+                .mul_add(b[3] + b[4], t[1].mul_add(b[2] + b[5], t[2].mul_add(b[1] + b[6], t[3] * (b[0] + b[7])))),
+            3 => t[0].mul_add(b[2] + b[3], t[1].mul_add(b[1] + b[4], t[2] * (b[0] + b[5]))),
+            2 => t[0].mul_add(b[1] + b[2], t[1] * (b[0] + b[3])),
+            _ => {
+                let mut acc = 0.0;
+                for j in 0..k {
+                    acc = t[j].mul_add(b[k - 1 - j] + b[k + j], acc);
+                }
+                acc
+            }
+        };
         [even, 2.0 * acc]
     }
 }
@@ -341,12 +350,29 @@ impl HalfBandDecim {
         self.odd_pos = opos;
         self.odd[opos] = x;
         self.odd[opos + n] = x;
-        let mut acc = 0.5 * center;
-        for j in 0..k {
-            let a = self.odd[opos + k - 1 - j];
-            let b = self.odd[opos + k + j];
-            acc = self.taps[j].mul_add(a + b, acc);
-        }
+        let t = self.taps;
+        let b = &self.odd[opos..opos + n];
+        let acc = match k {
+            4 => 0.5f64.mul_add(
+                center,
+                t[0].mul_add(
+                    b[3] + b[4],
+                    t[1].mul_add(b[2] + b[5], t[2].mul_add(b[1] + b[6], t[3] * (b[0] + b[7]))),
+                ),
+            ),
+            3 => 0.5f64.mul_add(
+                center,
+                t[0].mul_add(b[2] + b[3], t[1].mul_add(b[1] + b[4], t[2] * (b[0] + b[5]))),
+            ),
+            2 => 0.5f64.mul_add(center, t[0].mul_add(b[1] + b[2], t[1] * (b[0] + b[3]))),
+            _ => {
+                let mut acc = 0.5 * center;
+                for j in 0..k {
+                    acc = t[j].mul_add(b[k - 1 - j] + b[k + j], acc);
+                }
+                acc
+            }
+        };
         Some(acc)
     }
 }
@@ -565,36 +591,84 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     tail
 }
 
-/// 8-way unrolled symmetric linear-phase dot product for odd-length symmetric FIR `h`
-/// (`h[i] == h[n - 1 - i]`), halving multiplies and pipelining SIMD FMAs.
+/// Symmetric linear-phase dot product for symmetric FIR `h` (`h[i] == h[n - 1 - i]`),
+/// halving multiplies and pipelining NEON FMAs on aarch64.
 #[inline]
 fn dot_sym(h: &[f64], w: &[f64]) -> f64 {
     debug_assert_eq!(h.len(), w.len());
     let n = h.len();
     let half = n / 2;
-    let mut s = [0.0f64; 8];
-    let mut i = 0;
-    while i + 8 <= half {
-        let j = n - 1 - i;
-        s[0] = h[i].mul_add(w[i] + w[j], s[0]);
-        s[1] = h[i + 1].mul_add(w[i + 1] + w[j - 1], s[1]);
-        s[2] = h[i + 2].mul_add(w[i + 2] + w[j - 2], s[2]);
-        s[3] = h[i + 3].mul_add(w[i + 3] + w[j - 3], s[3]);
-        s[4] = h[i + 4].mul_add(w[i + 4] + w[j - 4], s[4]);
-        s[5] = h[i + 5].mul_add(w[i + 5] + w[j - 5], s[5]);
-        s[6] = h[i + 6].mul_add(w[i + 6] + w[j - 6], s[6]);
-        s[7] = h[i + 7].mul_add(w[i + 7] + w[j - 7], s[7]);
-        i += 8;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_f64, vaddvq_f64, vdupq_n_f64, vextq_f64, vfmaq_f64, vld1q_f64,
+        };
+        let hp = h.as_ptr();
+        let wp = w.as_ptr();
+        // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; all loads stay within `0..n`.
+        unsafe {
+            let mut s0 = vdupq_n_f64(0.0);
+            let mut s1 = vdupq_n_f64(0.0);
+            let mut s2 = vdupq_n_f64(0.0);
+            let mut s3 = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 8 <= half {
+                let lo0 = vld1q_f64(wp.add(i));
+                let hi0 = vld1q_f64(wp.add(n - 2 - i));
+                s0 = vfmaq_f64(s0, vld1q_f64(hp.add(i)), vaddq_f64(lo0, vextq_f64::<1>(hi0, hi0)));
+                let lo1 = vld1q_f64(wp.add(i + 2));
+                let hi1 = vld1q_f64(wp.add(n - 4 - i));
+                s1 = vfmaq_f64(s1, vld1q_f64(hp.add(i + 2)), vaddq_f64(lo1, vextq_f64::<1>(hi1, hi1)));
+                let lo2 = vld1q_f64(wp.add(i + 4));
+                let hi2 = vld1q_f64(wp.add(n - 6 - i));
+                s2 = vfmaq_f64(s2, vld1q_f64(hp.add(i + 4)), vaddq_f64(lo2, vextq_f64::<1>(hi2, hi2)));
+                let lo3 = vld1q_f64(wp.add(i + 6));
+                let hi3 = vld1q_f64(wp.add(n - 8 - i));
+                s3 = vfmaq_f64(s3, vld1q_f64(hp.add(i + 6)), vaddq_f64(lo3, vextq_f64::<1>(hi3, hi3)));
+                i += 8;
+            }
+            while i + 2 <= half {
+                let lo = vld1q_f64(wp.add(i));
+                let hi = vld1q_f64(wp.add(n - 2 - i));
+                s0 = vfmaq_f64(s0, vld1q_f64(hp.add(i)), vaddq_f64(lo, vextq_f64::<1>(hi, hi)));
+                i += 2;
+            }
+            let mut tail = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+            if i < half {
+                tail = (*hp.add(i)).mul_add(*wp.add(i) + *wp.add(n - 1 - i), tail);
+            }
+            if n & 1 == 1 {
+                tail = (*hp.add(half)).mul_add(*wp.add(half), tail);
+            }
+            return tail;
+        }
     }
-    let mut tail = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
-    while i < half {
-        tail = h[i].mul_add(w[i] + w[n - 1 - i], tail);
-        i += 1;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s = [0.0f64; 8];
+        let mut i = 0;
+        while i + 8 <= half {
+            let j = n - 1 - i;
+            s[0] = h[i].mul_add(w[i] + w[j], s[0]);
+            s[1] = h[i + 1].mul_add(w[i + 1] + w[j - 1], s[1]);
+            s[2] = h[i + 2].mul_add(w[i + 2] + w[j - 2], s[2]);
+            s[3] = h[i + 3].mul_add(w[i + 3] + w[j - 3], s[3]);
+            s[4] = h[i + 4].mul_add(w[i + 4] + w[j - 4], s[4]);
+            s[5] = h[i + 5].mul_add(w[i + 5] + w[j - 5], s[5]);
+            s[6] = h[i + 6].mul_add(w[i + 6] + w[j - 6], s[6]);
+            s[7] = h[i + 7].mul_add(w[i + 7] + w[j - 7], s[7]);
+            i += 8;
+        }
+        let mut tail = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+        while i < half {
+            tail = h[i].mul_add(w[i] + w[n - 1 - i], tail);
+            i += 1;
+        }
+        if n & 1 == 1 {
+            tail = h[half].mul_add(w[half], tail);
+        }
+        tail
     }
-    if n & 1 == 1 {
-        tail = h[half].mul_add(w[half], tail);
-    }
-    tail
 }
 
 impl Interpolator {

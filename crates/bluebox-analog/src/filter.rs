@@ -867,7 +867,7 @@ impl<C: Cell> Filter<C> {
     /// `e^−d` (exact to 1e-22), so a slowly moving control voltage costs no
     /// transcendental call at all.
     fn update_expo_fast(&mut self, x_volts: f64) {
-        const SMALL: f64 = 1e-4;
+        const SMALL: f64 = 3e-3;
         let p = &self.p;
         let x = (x_volts + p.expo_vos) * self.inv_vt;
         let rv = self.rv_vt;
@@ -891,6 +891,7 @@ impl<C: Cell> Filter<C> {
         self.i_f = e;
     }
 
+    #[inline]
     fn update_res(&mut self, v_res: f64) {
         if v_res.to_bits() == self.res_key {
             return;
@@ -911,6 +912,7 @@ impl<C: Cell> Filter<C> {
         self.k = 4.0 * self.p.res_scale * law / self.res_law_4;
     }
 
+    #[inline]
     fn update_mod(&mut self, v_mod: f64) {
         if v_mod.to_bits() == self.mod_key {
             return;
@@ -981,6 +983,7 @@ impl<C: Cell> Filter<C> {
     /// The control laws of one sample: resonance loop gain, FM depth and the expo
     /// solve (which depends only on the previous solution), as [`Filter::step`] applies
     /// them. A caller may run these ahead of the signal path.
+    #[inline]
     pub(crate) fn control(&mut self, v_freq: f64, v_res: f64, v_mod: f64, fm: f64) -> Control {
         self.update_res(v_res);
         self.update_mod(v_mod);
@@ -997,6 +1000,7 @@ impl<C: Cell> Filter<C> {
 
     /// The signal path of one sample under control values `c` from
     /// [`Filter::control`].
+    #[inline]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn step_controlled(
         &mut self,
@@ -1147,6 +1151,7 @@ impl<C: Cell> Filter<C> {
     }
 
     /// Dedicated branch-free [`Precision::Fast`] path for [`Filter::step_controlled`].
+    #[inline]
     #[allow(clippy::too_many_lines)]
     fn step_controlled_fast(&mut self, v15: f64, c: Control, four_pole: bool, z: [f64; 4]) -> f64 {
         let i_f = c.i_f;

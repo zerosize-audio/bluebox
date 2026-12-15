@@ -171,8 +171,11 @@ impl<B: Board> Pic18<B> {
         let (rx, need_refresh) = self.board.spi_byte_refresh(&xfer);
         xfer.miso = rx;
         // SCK toggles 16 times; SDO ends on bit 0.
-        self.mssp.sdo = self.mssp.tx & 1 != 0;
-        self.update_port(Port::C);
+        let new_sdo = self.mssp.tx & 1 != 0;
+        if new_sdo != self.mssp.sdo {
+            self.mssp.sdo = new_sdo;
+            self.update_port(Port::C);
+        }
         self.mssp.busy = false;
         self.mssp.rx = rx;
         self.mssp.buf = rx;
