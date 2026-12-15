@@ -1377,6 +1377,8 @@ struct Shared {
     posted: AtomicU64,
     done: AtomicU64,
     exit: AtomicBool,
+    /// Whether the helper thread is currently parked (avoids kernel `unpark` syscalls while spinning).
+    parked: AtomicBool,
     /// The thread waiting for the helper, if it parked.
     waiter: Mutex<Option<Thread>>,
 }
@@ -1439,6 +1441,7 @@ impl Helper {
                 posted: AtomicU64::new(0),
                 done: AtomicU64::new(0),
                 exit: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
                 waiter: Mutex::new(None),
             }),
             thread: None,
@@ -1455,7 +1458,7 @@ impl Helper {
             // pauses in case a chunk is already queued, then park immediately instead of
             // burning an idle CPU core.
             let mut ready = false;
-            for _ in 0..32 {
+            for _ in 0..128 {
                 if posted() != seen || exit() {
                     ready = true;
                     break;
@@ -1463,9 +1466,11 @@ impl Helper {
                 std::hint::spin_loop();
             }
             if !ready {
+                shared.parked.store(true, Ordering::Release);
                 while posted() == seen && !exit() {
                     std::thread::park();
                 }
+                shared.parked.store(false, Ordering::Relaxed);
             }
             if exit() {
                 return;
@@ -1489,7 +1494,9 @@ impl Helper {
                 .expect("spawning the right voice's thread")
         });
         self.shared.posted.fetch_add(1, Ordering::Release);
-        thread.thread().unpark();
+        if self.shared.parked.load(Ordering::Acquire) {
+            thread.thread().unpark();
+        }
     }
 
     /// Waits for the chunk posted last.

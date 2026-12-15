@@ -608,10 +608,7 @@ impl Core {
         let instr = match self.run_hook(pc) {
             super::HookAction::Continue => instr,
             super::HookAction::Skip => Instr::Nop,
-            super::HookAction::Jump {
-                pc: target,
-                cycles,
-            } => {
+            super::HookAction::Jump { pc: target, cycles } => {
                 self.pc = target & 0xFF_FFFF;
                 self.cycle = now + cycles.max(1);
                 self.irq_ok_at = self.cycle;

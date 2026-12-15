@@ -219,7 +219,8 @@ impl Core {
 
     /// Runs the hook at `pc`, if any, and returns its [`HookAction`].
     #[inline]
-    pub(super) fn run_hook(&mut self, pc: u32) -> HookAction {
+    /// Invokes any hooks registered at `pc`.
+    pub fn run_hook(&mut self, pc: u32) -> HookAction {
         if self.hooks.bits.is_none() || !self.hooks.has(pc) {
             return HookAction::Continue;
         }

@@ -140,11 +140,15 @@ pub fn promote_thread() {
 #[cfg(not(target_os = "macos"))]
 pub fn promote_thread() {}
 
+/// Maximum frames per batch sent to the DAC worker (`ADC_LEAD` when no voices are attached).
+#[allow(clippy::cast_possible_truncation)]
+const MAX_DAC_BATCH: usize = ADC_LEAD as usize;
+
 /// Output of the DAC worker for a block: all frames' output samples packed into one flat
 /// buffer with per-frame sample counts.
 struct DacDone {
     samples: Vec<[f64; 6]>,
-    counts: [u16; BLOCK_FRAMES],
+    counts: [u16; MAX_DAC_BATCH],
     frames: usize,
 }
 
@@ -152,7 +156,7 @@ struct DacDone {
 /// into a single flat buffer.
 struct Dac2Block {
     samples: Vec<[f64; 2]>,
-    counts: [u16; BLOCK_FRAMES],
+    counts: [u16; MAX_DAC_BATCH],
     frames: usize,
 }
 
@@ -333,9 +337,9 @@ impl Pipeline {
                 promote_thread();
                 for block in dac_jobs {
                     let frames = block.len();
-                    debug_assert!(frames <= BLOCK_FRAMES);
+                    debug_assert!(frames <= MAX_DAC_BATCH);
                     let mut samples = Vec::with_capacity(frames * per_frame);
-                    let mut counts = [0u16; BLOCK_FRAMES];
+                    let mut counts = [0u16; MAX_DAC_BATCH];
                     for (idx, f) in block.into_iter().enumerate() {
                         if let Some(r) = f.regs {
                             dac.set_registers(&r);
@@ -452,7 +456,12 @@ impl Pipeline {
         if upto >= self.adc_committed + BLOCK || self.adc_regs.is_some() {
             self.commit_adc(upto);
         }
-        if self.dac_batch.len() as u64 >= BLOCK {
+        let dac_stride = if self.voice.is_some() {
+            BLOCK
+        } else {
+            ADC_LEAD
+        };
+        if self.dac_batch.len() as u64 >= dac_stride {
             self.send_dac();
         }
     }

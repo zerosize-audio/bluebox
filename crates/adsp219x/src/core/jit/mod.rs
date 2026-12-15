@@ -391,10 +391,7 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
     let run = match c.run_hook(pc) {
         super::HookAction::Continue => instr,
         super::HookAction::Skip => Instr::Nop,
-        super::HookAction::Jump {
-            pc: target,
-            cycles,
-        } => {
+        super::HookAction::Jump { pc: target, cycles } => {
             if instr.words() == 2 && !c.jit.lean {
                 c.stats.two_cycle_stalls -= 1;
             }

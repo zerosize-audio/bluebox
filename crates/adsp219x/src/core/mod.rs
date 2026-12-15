@@ -689,6 +689,37 @@ impl Core {
         self.pc_pop() & 0xFF_FFFF
     }
 
+    /// Peeks the top of the PC stack without modifying it.
+    #[inline]
+    #[must_use]
+    pub fn peek_pc_stack(&self) -> Option<u32> {
+        self.pc_sp
+            .checked_sub(1)
+            .map(|i| self.pc_stack[i] & 0xFF_FFFF)
+    }
+
+    /// Pushes a return address onto the PC stack (as `CALL`/`LCALL` does).
+    #[inline]
+    pub fn push_pc_stack(&mut self, pc: u32) {
+        self.pc_push(pc & 0xFF_FFFF);
+    }
+
+    /// Sets `PC` directly for lean-mode kernel dispatch.
+    #[inline]
+    pub fn set_pc_fast(&mut self, pc: u32) {
+        self.pc = pc & 0xFF_FFFF;
+        self.fast.watch_head = fast::NO_WATCH;
+    }
+
+    /// Mutable access to the 64 KiB 16-bit internal DM mirror (`0x0000..=0xFFFF`).
+    /// Callers writing to `addr >= 0x8000` must keep `mem[addr]` in sync; use
+    /// [`Core::dm16_ref`] for read-only access or `write_dm16_fast` for writes.
+    #[inline]
+    #[must_use]
+    pub fn dm16_ref(&self) -> &[u16] {
+        &self.dm16
+    }
+
     /// Updates `MSTAT` bits immediately (both architectural and effective) when no pending
     /// effects exist.
     #[inline]

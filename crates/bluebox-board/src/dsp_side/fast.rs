@@ -130,6 +130,9 @@ enum Cause {
 #[derive(Debug, Clone, Default)]
 struct SportBatch {
     armed: bool,
+    /// True when the armed batch matches the steady-state 16-ch `0x0F0F` TDM frame-swap
+    /// invariants (`my1 == 0xB0`, `i1 == 0xF608`, linear `i1..+6`, `i2 == 0xF600`, `l2 == 8`, `b2 == 0xF600`).
+    fast_0f0f: bool,
     my1: u16,
     tx_words: [u16; 6],
     tx_pos: u8,
@@ -217,6 +220,8 @@ pub(super) struct FastDsp {
     ss_left: usize,
     /// Verified DSP 3.5 SPORT0 TDM ISR at `0x00C0..=0x00D8` and `0x0FFE..=0x1023`.
     sport0_isr_state: u8,
+    /// Verified DSP 3.5 wait+audio dispatch (`0x0B80..0x0B84` and `0x0E02..0x0E0A`).
+    loop_0e02_state: u8,
     /// Cached `IRPTL` bit position (4..=15) for `Source::Sport0Tx` when mapped.
     sport0_tx_irq: u8,
     /// Verified DSP 3.5 SPI0 RXS ISR handlers (`0` = unchecked, `1` = ok, `2` = mismatch).
@@ -234,6 +239,10 @@ const SPORT0_ISR_LEN: usize = 25;
 const SPORT0_ISR_HASH: u64 = 0xcf81_9541_be20_19d3;
 const SPORT0_SWAP_LEN: usize = 38;
 const SPORT0_SWAP_HASH: u64 = 0xa0d1_b86e_aca6_a2c5;
+const WAIT_0B80_LEN: usize = 4;
+const WAIT_0B80_HASH: u64 = 0x5918_08d9_ae03_8571;
+const LOOP_0E02_LEN: usize = 8;
+const LOOP_0E02_HASH: u64 = 0xad5c_9a17_6cb5_a4c2;
 
 /// Clean-room 64-bit FNV-1a integrity hashes of the verified SPI0 RXS ISR fast handlers.
 const SPI0_HASHES: [(usize, usize, u64); 9] = [
@@ -278,22 +287,13 @@ impl FastDsp {
 
     #[inline]
     fn deferred_swap_due(&self) -> Option<Time> {
-        if !self.batch.armed
+        if !self.batch.fast_0f0f
+            || !self.batch.armed
             || self.batch.count != 0
             || self.batch.tx_pos != 0
             || self.idle_refill.is_some()
-            || self.sport0_isr_state != 1
             || self.heard(Source::Sport0Rx)
             || !self.heard(Source::Sport0Tx)
-            || self.sport.tx_chan_mask() != 0x0F0F
-            || self.sport.rx_chan_mask() != 0x0F0F
-            || self.batch.my1 != 0x00B0
-            || self.batch.i1 != 0xF608
-            || (self.batch.l1 != 0
-                && u32::from(self.batch.b1) + u32::from(self.batch.l1) <= 0xF60D)
-            || self.batch.i2 != 0xF600
-            || self.batch.l2 != 8
-            || self.batch.b2 != 0xF600
         {
             return None;
         }
@@ -709,6 +709,37 @@ impl Bus for FastBus<'_> {
 
     fn fast_io_write(&mut self, cycle: u64, page: u8, addr: u16, value: u16) -> (u16, u64) {
         self.cycle = cycle;
+        if page == 5 && (0x200..=0x217).contains(&addr) {
+            match self.periph.timers.classify_write(addr, value) {
+                Some(true) => return (0, u64::MAX),
+                Some(false) => {
+                    self.periph.timers.write(addr, value, cycle);
+                    return (0, u64::MAX);
+                }
+                None => {
+                    timers_to(self.f, self.periph, self.board, cycle);
+                    self.periph.io_write(page, addr, value, cycle);
+                    let n = usize::from((addr - 0x200) / 8);
+                    let src = match n {
+                        0 => Source::Timer0,
+                        1 => Source::Timer1,
+                        _ => Source::Timer2,
+                    };
+                    if (addr & 7) != 6 || self.f.heard(src) || self.periph.timers.irq_enabled(n) {
+                        self.f.stale = true;
+                        self.f.src_dirty = true;
+                        self.f.timer_stop_dirty = true;
+                    } else if !self.f.stale
+                        && !self.f.src_dirty
+                        && self.f.pulses == 0
+                        && !self.pll_write
+                    {
+                        return (0, u64::MAX);
+                    }
+                    return self.fast_sync();
+                }
+            }
+        }
         if page == 2
             && addr == 0x202
             && self.board.codec.epochs == self.f.epoch
@@ -931,6 +962,13 @@ impl Bus for FastBus<'_> {
                     }
                     if ok_addrs {
                         f.batch.armed = true;
+                        f.batch.fast_0f0f = f.sport0_isr_state == 1
+                            && f.sport.tx_chan_mask() == 0x0F0F
+                            && f.sport.rx_chan_mask() == 0x0F0F
+                            && my1 == 0x00B0
+                            && (l1 == 0 || u32::from(b1) + u32::from(l1) > 0xF60D)
+                            && l2 == 8
+                            && b2 == 0xF600;
                         f.batch.my1 = my1;
                         f.batch.tx_pos = 0;
                         f.batch.count = 0;
@@ -1158,7 +1196,6 @@ fn catch_up_sport(
                     d.i[3] = 0xF607;
                 }
                 c.write_dm16_fast(0xF790, m6);
-                c.write_dm16_fast(0xF78C, m5);
                 let iopg = c.iopg();
                 let r = c.regs_bank_mut(1);
                 r.ax0 = iopg;
@@ -1167,6 +1204,56 @@ fn catch_up_sport(
                 r.ar = rx_out[7];
                 r.af = 0x00C0u16.wrapping_sub(f.batch.my1);
                 c.record_batched_isrs(8, f.sport0_tx_irq);
+                // Direct `0x0B80 -> RTS(0x0E03) -> DM(0xF78C)=0 -> LCALL 0x0200 -> JUMP (DM(0xF7A7))`
+                // fast-path: runs the verified 48 kHz audio kernel inline and jumps straight to the
+                // current 12 kHz phase without bouncing through `0x0B80`, `0x0E03..0x0E09`, or `h_hook`.
+                let mut ran_inline_audio = false;
+                if m5 != 0
+                    && m6 == 0
+                    && matches!(c.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                    && c.peek_pc_stack() == Some(0x0E03)
+                    && c.read_dm16_fast(0xF7AC) == 0
+                    && c.eff_mstat()
+                        & (adsp219x::units::Mstat::M_MODE
+                            | adsp219x::units::Mstat::SEC_REG
+                            | adsp219x::units::Mstat::SEC_DAG)
+                        == 0
+                {
+                    if f.loop_0e02_state == 0 {
+                        let mem = c.mem();
+                        let ok = mem
+                            .get(0x0B80..0x0B80 + WAIT_0B80_LEN)
+                            .is_some_and(|s| fnv1a_u32(s) == WAIT_0B80_HASH)
+                            && mem
+                                .get(0x0B8D..0x0B8D + WAIT_0B80_LEN)
+                                .is_some_and(|s| fnv1a_u32(s) == WAIT_0B80_HASH)
+                            && mem
+                                .get(0x0B99..0x0B99 + WAIT_0B80_LEN)
+                                .is_some_and(|s| fnv1a_u32(s) == WAIT_0B80_HASH)
+                            && mem
+                                .get(0x0E02..0x0E02 + LOOP_0E02_LEN)
+                                .is_some_and(|s| fnv1a_u32(s) == LOOP_0E02_HASH);
+                        f.loop_0e02_state = if ok { 1 } else { 2 };
+                    }
+                    if f.loop_0e02_state == 1 {
+                        c.write_dm16_fast(0xF78C, 0);
+                        let _ = c.pop_pc_stack();
+                        c.push_pc_stack(0x0E08);
+                        if let adsp219x::core::HookAction::Jump { pc: 0x0E08, .. } =
+                            c.run_hook(0x0200)
+                        {
+                            let next_phase = c.read_dm16_fast(0xF7A7);
+                            c.dag_mut().i[0] = next_phase;
+                            c.set_pc_fast(u32::from(next_phase));
+                        } else {
+                            c.set_pc_fast(0x0200);
+                        }
+                        ran_inline_audio = true;
+                    }
+                }
+                if !ran_inline_audio {
+                    c.write_dm16_fast(0xF78C, m5);
+                }
                 f.pulses |= Source::Sport0Rx.bit();
                 f.stale = true;
                 f.moment = 32;
@@ -1746,6 +1833,7 @@ impl DspRunner {
             cause: Cause::None,
             ss_left: usize::MAX,
             sport0_isr_state: 0,
+            loop_0e02_state: 0,
             sport0_tx_irq: 0,
             spi0_isr_state: 0,
             spi0_irq: 0,
@@ -2275,21 +2363,31 @@ impl DspRunner {
 /// Applies slave-select changes up to `t` to SPI0 and the flags.
 fn apply_select(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
     let mut changed = false;
+    let watch_flags = f.heard(Source::FlagA) || f.heard(Source::FlagB);
     while let Some(ts) = board.ss.next_change()
         && ts <= t
     {
         let level = board.ss.at(ts);
         let prev_spi = periph.spi[0].irq();
-        let prev_flags = (periph.flags.irq_a(), periph.flags.irq_b());
         periph.spi[0].slave_select(level);
-        update_flags(periph, board, ts);
-        if periph.spi[0].irq() != prev_spi
-            || (periph.flags.irq_a(), periph.flags.irq_b()) != prev_flags
-        {
+        if watch_flags {
+            let prev_flags = (periph.flags.irq_a(), periph.flags.irq_b());
+            update_flags(periph, board, ts);
+            if (periph.flags.irq_a(), periph.flags.irq_b()) != prev_flags {
+                changed = true;
+            }
+        } else {
+            let pf_in = PF_STRAPS | u16::from(level);
+            periph.pins.pf_in = pf_in;
+            if periph.flags.needs_tick(pf_in) {
+                periph.flags.tick(pf_in);
+            }
+        }
+        if periph.spi[0].irq() != prev_spi {
             changed = true;
         }
     }
-    if changed || f.heard(Source::FlagA) || f.heard(Source::FlagB) {
+    if changed || watch_flags {
         f.stale = true;
         f.src_dirty = true;
     }
