@@ -49,6 +49,26 @@ const OSC4_WT_10DB_PC: u32 = 0x10DB;
 const OSC4_WT_10DB_LEN: usize = 61;
 const OSC4_WT_10DB_HASH: u64 = 0xc3da_9c17_6a84_113d;
 
+const LFO_0C86_PC: u32 = 0x0C86;
+const LFO_0C86_LEN: usize = 159;
+const LFO_0C86_HASH: u64 = 0xbb50_77b5_5d67_0a84;
+
+const ENV_071D_PC: u32 = 0x071D;
+const ENV_071D_LEN: usize = 330;
+const ENV_071D_HASH: u64 = 0xccf7_115a_569a_9111;
+
+const CV_151F_PC: u32 = 0x151F;
+const CV_151F_LEN: usize = 172;
+const CV_151F_HASH: u64 = 0xe621_4d61_5b43_dd3b;
+
+const CV_15CB_PC: u32 = 0x15CB;
+const CV_15CB_LEN: usize = 31;
+const CV_15CB_HASH: u64 = 0x18c3_1353_9ac9_6908;
+
+const CV_161D_PC: u32 = 0x161D;
+const CV_161D_LEN: usize = 77;
+const CV_161D_HASH: u64 = 0xb6db_cfb4_30c6_c363;
+
 #[inline]
 fn fnv1a_u32(words: &[u32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -956,6 +976,511 @@ fn run_audio_0200(c: &mut Core, math: &Arc<Mutex<MathOsc>>) -> Option<u64> {
     Some(16)
 }
 
+/// Executes the verified 12 kHz LFO kernel (`0x0C86..=0x0D24`).
+///
+/// Returns `Some((ax0, dst))` to tail-jump into `0x16CE`, or `None` to return via `RTS`.
+fn run_lfo_0c86(c: &mut Core) -> Option<(u16, u16)> {
+    let ar0 = c.regs().ar;
+    let (mut i0, i4, i5, i6) = {
+        let d = c.dag();
+        (d.i[0], d.i[4], d.i[5], d.i[6])
+    };
+    let (inc_lo, inc_hi) = if (ar0 as i16) < 0x97 {
+        let mod_sh = ((i4 as i16) >> 8) as u16;
+        let mut idx = ar0.wrapping_add(mod_sh);
+        if (idx as i16) < 0 {
+            idx = 0;
+        } else if (idx as i16) > 0x96 {
+            idx = 0x96;
+        }
+        let pm24 = c.read_pm24_fast(0x1E8Eu16.wrapping_add(idx));
+        let si = ((pm24 >> 8) & 0xFFFF) as u16;
+        let px = (pm24 & 0xFF) as u16;
+        let inc32 = (u32::from(si) << 10) | (u32::from(px) << 2);
+        (inc32 as u16, (inc32 >> 16) as u16)
+    } else {
+        let ax1 = ar0.wrapping_sub(0x97);
+        let bpm = c.read_dm16_fast(0xF6F1);
+        let pm24 = c.read_pm24_fast(bpm.wrapping_sub(0x1E).wrapping_add(0x1F25));
+        let si = ((pm24 >> 8) & 0xFFFF) as u16;
+        let px = (pm24 & 0xFF) as u16;
+        let mut v32 = (u32::from(si) << 8) | u32::from(px);
+        let clk_div = c.read_dm16_fast(0xF6F2);
+        if clk_div == 0 {
+            v32 >>= 1;
+        } else {
+            v32 = v32.wrapping_mul(u32::from(clk_div));
+        }
+        let sh = i32::from(ax1.wrapping_sub(5) as i8);
+        let sr_h = shift40(i64::from((v32 >> 16) & 0xFFFF), sh + 16);
+        let sr_l = shift40(i64::from(v32 & 0xFFFF), sh);
+        let s = or40(sr_h, sr_l);
+        (mr0(s), mr1(s))
+    };
+
+    // 32-bit phase accumulator with signed overflow wrap to 0
+    let (p0, carry) = c.read_dm16_fast(i6).overflowing_add(inc_lo);
+    let p1_old = c.read_dm16_fast(i6.wrapping_add(1));
+    let sum1 = u32::from(inc_hi) + u32::from(p1_old) + u32::from(carry);
+    let s7 = (u32::from(inc_hi) & 0x7FFF) + (u32::from(p1_old) & 0x7FFF) + u32::from(carry);
+    let av = (((s7 >> 15) ^ (sum1 >> 16)) & 1) != 0;
+    let (ph0, ph1) = if av { (0u16, 0u16) } else { (p0, sum1 as u16) };
+    c.write_dm16_fast(i6, ph0);
+    c.write_dm16_fast(i6.wrapping_add(1), ph1);
+
+    // Waveform shaper
+    let shape = c.read_dm16_fast(i0);
+    i0 = i0.wrapping_add(1);
+    let out_lo_addr = i6.wrapping_add(2);
+    let out_hi_addr = i6.wrapping_add(3);
+    match shape {
+        0 => {
+            // Triangle
+            let (olo, ohi) = if 0x4000i32 - i32::from(ph1 as i16) > 0 {
+                (ph0, ph1)
+            } else {
+                let (lo, b) = 0u16.overflowing_sub(ph0);
+                let hi = 0x7FFFu16.wrapping_sub(ph1).wrapping_sub(u16::from(b));
+                (lo, hi)
+            };
+            c.write_dm16_fast(out_lo_addr, olo);
+            c.write_dm16_fast(out_hi_addr, ohi.wrapping_shl(1).wrapping_sub(0x4000));
+        }
+        1 => {
+            // Reverse saw
+            let (lo, b) = 0u16.overflowing_sub(ph0);
+            let hi = 0x7FFFu16.wrapping_sub(ph1).wrapping_sub(u16::from(b));
+            c.write_dm16_fast(out_lo_addr, lo);
+            c.write_dm16_fast(out_hi_addr, hi);
+        }
+        2 => {
+            // Saw
+            c.write_dm16_fast(out_lo_addr, ph0);
+            c.write_dm16_fast(out_hi_addr, ph1);
+        }
+        3 => {
+            // Square
+            c.write_dm16_fast(out_lo_addr, 0);
+            c.write_dm16_fast(out_hi_addr, if ph1 & 0x4000 != 0 { 0x7FFF } else { 0 });
+        }
+        _ => {
+            // S&H Random
+            c.write_dm16_fast(out_lo_addr, 0);
+            if ph1 == 0 {
+                c.write_dm16_fast(out_hi_addr, c.read_dm16_fast(0xF7CD) >> 1);
+            }
+        }
+    }
+
+    let amt_param = c.read_dm16_fast(i0);
+    i0 = i0.wrapping_add(1);
+    let amt_base = c.read_dm16_any(0x1DC5u16.wrapping_add(amt_param));
+    let amt = clamp_nonneg(add_sat16(i5, amt_base));
+    if amt == 0 {
+        return None;
+    }
+    let lfo_out = c.read_dm16_fast(out_hi_addr);
+    let prod = mr1(mul_ss(lfo_out, amt));
+    if prod == 0 {
+        return None;
+    }
+    let dst = c.read_dm16_fast(i0);
+    Some((prod, dst))
+}
+
+#[inline]
+const fn clamp_0_6e(v: u16) -> u16 {
+    let s = v as i16;
+    if s < 0 {
+        0
+    } else if s > 0x6E {
+        0x6E
+    } else {
+        v
+    }
+}
+
+/// Executes the verified 12 kHz ADSR envelope kernel (`0x071D..=0x0866`).
+#[allow(clippy::too_many_lines)]
+fn run_env_071d(c: &mut Core) {
+    let ar0 = c.regs().ar;
+    if ar0 == 0 {
+        return;
+    }
+    let (i0, i4, i6) = {
+        let d = c.dag();
+        (d.i[0], d.i[4], d.i[6])
+    };
+    let linear = c.read_dm16_fast(0xF67A) != 0;
+    if !linear {
+        // Exponential envelope (`0x0722..=0x07E2`)
+        let do_attack = if ar0 == 0x20 {
+            let fl = (c.read_dm16_fast(i6) | 0x02) & !0x10;
+            c.write_dm16_fast(i6, fl);
+            c.write_dm16_fast(i6.wrapping_add(3), c.read_dm16_fast(i6.wrapping_add(1)));
+            c.write_dm16_fast(i6.wrapping_add(4), c.read_dm16_fast(i6.wrapping_add(2)));
+            true
+        } else if ar0 & 0x20 == 0 {
+            // Release (`0x07B9..0x07E2`)
+            c.write_dm16_fast(i6, 0x10);
+            let rel_p = c.read_dm16_fast(i0.wrapping_add(3));
+            let rel_mod = ((c.read_dm16_fast(0xF811) as i16) >> 8) as u16;
+            let idx = clamp_0_6e(rel_p.wrapping_sub(rel_mod));
+            let pm24 = c.read_pm24_fast(0x1CD6u16.wrapping_add(idx));
+            let sr1_raw = ((pm24 >> 8) & 0xFFFF) as u16;
+            let sr0_raw = ((pm24 & 0xFF) << 8) as u16;
+            let d32 = ((u32::from(sr1_raw) << 16) | u32::from(sr0_raw)) >> 2;
+            let sr1 = (d32 >> 16) as u16;
+            let sr0 = d32 as u16;
+            let ax0 = c.read_dm16_fast(i6.wrapping_add(1));
+            let ax1 = c.read_dm16_fast(i6.wrapping_add(2));
+            let mut mr = mul_uu(ax1, sr0);
+            mr >>= 16;
+            mr = wrap40(mr + mul_su(ax0, sr0));
+            mr = wrap40(mr + mul_us(ax1, sr1));
+            mr >>= 16;
+            mr = wrap40(mr + mul_ss(ax0, sr1));
+            let (lo, b) = ax1.overflowing_sub(mr0(mr));
+            let hi = ax0.wrapping_sub(mr1(mr)).wrapping_sub(u16::from(b));
+            c.write_dm16_fast(i6.wrapping_add(1), hi);
+            c.write_dm16_fast(i6.wrapping_add(2), lo);
+            if hi == 0 {
+                let fl = (c.read_dm16_fast(i6) & !0x04) | 0x08;
+                c.write_dm16_fast(i6, fl);
+            }
+            return;
+        } else if ar0 & 0x02 != 0 {
+            true
+        } else if ar0 & 0x10 != 0 {
+            // Retrigger from release (`0x0738..0x074E`)
+            let ax0 = c.read_dm16_fast(i6.wrapping_add(1));
+            let hi_b = ax0 >> 8;
+            if hi_b != 0 {
+                let mut ptr = 0x1D45u16.wrapping_add(hi_b);
+                loop {
+                    let ay1 = c.read_dm16_any(ptr);
+                    ptr = ptr.wrapping_sub(1);
+                    if i32::from(ay1 as i16) - i32::from(ax0 as i16) <= 0 {
+                        break;
+                    }
+                }
+                let off = ptr.wrapping_add(1).wrapping_sub(0x1D45) << 8;
+                c.write_dm16_fast(i6.wrapping_add(3), off);
+            }
+            let fl = (c.read_dm16_fast(i6) | 0x02) & !0x10;
+            c.write_dm16_fast(i6, fl);
+            true
+        } else if ar0 & 0x04 != 0 {
+            // Decay (`0x078D..0x07B8`)
+            let dec_p = c.read_dm16_fast(i0.wrapping_add(1));
+            let dec_mod = ((c.read_dm16_fast(0xF810) as i16) >> 8) as u16;
+            let idx = clamp_0_6e(dec_p.wrapping_sub(dec_mod));
+            let pm24 = c.read_pm24_fast(0x1CD6u16.wrapping_add(idx));
+            let sr1 = ((pm24 >> 8) & 0xFFFF) as u16;
+            let sr0 = ((pm24 & 0xFF) << 8) as u16;
+            let ax0 = c.read_dm16_fast(i6.wrapping_add(1));
+            let ax1 = c.read_dm16_fast(i6.wrapping_add(2));
+            let sus_p = c.read_dm16_fast(i0.wrapping_add(2));
+            let sus = c.read_dm16_any(0x1AD7u16.wrapping_add(sus_p));
+            let diff = ax0.wrapping_sub(sus);
+            let mut mr = mul_uu(ax1, sr0);
+            mr >>= 16;
+            mr = wrap40(mr + mul_su(diff, sr0));
+            mr = wrap40(mr + mul_us(ax1, sr1));
+            mr >>= 16;
+            mr = wrap40(mr + mul_ss(diff, sr1));
+            let (lo, b) = ax1.overflowing_sub(mr0(mr));
+            let hi = ax0.wrapping_sub(mr1(mr)).wrapping_sub(u16::from(b));
+            c.write_dm16_fast(i6.wrapping_add(1), hi);
+            c.write_dm16_fast(i6.wrapping_add(2), lo);
+            if i32::from(hi as i16) - i32::from(sus as i16) <= 0 {
+                let fl = (c.read_dm16_fast(i6) & !0x04) | 0x08;
+                c.write_dm16_fast(i6, fl);
+            }
+            return;
+        } else {
+            // Sustain (`0x072C..0x0737`)
+            let sus_p = c.read_dm16_fast(i0.wrapping_add(2));
+            let sus = c.read_dm16_any(0x1AD7u16.wrapping_add(sus_p));
+            c.write_dm16_fast(i6.wrapping_add(1), sus);
+            c.write_dm16_fast(i6.wrapping_add(2), 0);
+            return;
+        };
+        if do_attack {
+            let att_p = c.read_dm16_fast(i0);
+            let att_mod = ((i4 as i16) >> 9) as u16;
+            let idx = clamp_0_6e(att_p.wrapping_sub(att_mod));
+            let pm24 = c.read_pm24_fast(0x1C67u16.wrapping_add(idx));
+            let inc32 =
+                (u32::from((pm24 >> 8) as u16) << 12) | (u32::from((pm24 & 0xFF) as u16) << 4);
+            let sr0 = inc32 as u16;
+            let sr1 = (inc32 >> 16) as u16;
+            let old_lo = c.read_dm16_fast(i6.wrapping_add(4));
+            let old_hi = c.read_dm16_fast(i6.wrapping_add(3));
+            let (p_lo, carry) = old_lo.overflowing_add(sr0);
+            let sum_hi = u32::from(sr1) + u32::from(old_hi) + u32::from(carry);
+            let s7 = (u32::from(sr1) & 0x7FFF) + (u32::from(old_hi) & 0x7FFF) + u32::from(carry);
+            let av = (((s7 >> 15) ^ (sum_hi >> 16)) & 1) != 0;
+            let p_hi = sum_hi as u16;
+            c.write_dm16_fast(i6.wrapping_add(4), p_lo);
+            c.write_dm16_fast(i6.wrapping_add(3), p_hi);
+            let hi_b = p_hi >> 8;
+            if av || hi_b == 0x7F {
+                c.write_dm16_fast(i6.wrapping_add(1), 0x7FFF);
+                c.write_dm16_fast(i6.wrapping_add(2), 0xFFFF);
+                let fl = (c.read_dm16_fast(i6) & !0x02) | 0x04;
+                c.write_dm16_fast(i6, fl);
+            } else {
+                let tbl = 0x1D45u16.wrapping_add(hi_b);
+                let y0 = c.read_dm16_any(tbl);
+                let y1 = c.read_dm16_any(tbl.wrapping_add(1));
+                let frac = p_hi & 0xFF;
+                let p = mul_su(y1.wrapping_sub(y0), frac);
+                let interp = ((p >> 9) & 0xFFFF) as u16;
+                c.write_dm16_fast(i6.wrapping_add(1), interp.wrapping_add(y0));
+                c.write_dm16_fast(i6.wrapping_add(2), 0);
+            }
+        }
+    } else {
+        // Linear envelope (`0x07E3..=0x0866`)
+        let do_attack = if ar0 == 0x20 || (ar0 & 0x20 != 0 && ar0 & 0x02 == 0 && ar0 & 0x10 != 0) {
+            let fl = (ar0 | 0x02) & !0x10;
+            c.write_dm16_fast(i6, fl);
+            true
+        } else if ar0 & 0x20 == 0 {
+            // Linear release (`0x0846..0x0866`)
+            c.write_dm16_fast(i6, 0x10);
+            let rel_p = c.read_dm16_fast(i0.wrapping_add(3));
+            let rel_mod = ((c.read_dm16_fast(0xF811) as i16) >> 8) as u16;
+            let idx = clamp_0_6e(rel_p.wrapping_sub(rel_mod));
+            let pm24 = c.read_pm24_fast(0x1C67u16.wrapping_add(idx));
+            let inc32 =
+                (u32::from((pm24 >> 8) as u16) << 10) | (u32::from((pm24 & 0xFF) as u16) << 2);
+            let sr0 = inc32 as u16;
+            let sr1 = (inc32 >> 16) as u16;
+            let old_lo = c.read_dm16_fast(i6.wrapping_add(2));
+            let old_hi = c.read_dm16_fast(i6.wrapping_add(1));
+            let (lo, b) = old_lo.overflowing_sub(sr0);
+            let hi = old_hi.wrapping_sub(sr1).wrapping_sub(u16::from(b));
+            c.write_dm16_fast(i6.wrapping_add(2), lo);
+            c.write_dm16_fast(i6.wrapping_add(1), hi);
+            if hi & 0x8000 != 0 {
+                c.write_dm16_fast(i6.wrapping_add(2), 0);
+                c.write_dm16_fast(i6.wrapping_add(1), 0);
+                c.write_dm16_fast(i6, 0);
+            }
+            return;
+        } else if ar0 & 0x02 != 0 {
+            true
+        } else if ar0 & 0x04 != 0 {
+            // Linear decay (`0x081E..0x0845`)
+            let dec_p = c.read_dm16_fast(i0.wrapping_add(1));
+            let dec_mod = ((c.read_dm16_fast(0xF810) as i16) >> 8) as u16;
+            let idx = clamp_0_6e(dec_p.wrapping_sub(dec_mod));
+            let pm24 = c.read_pm24_fast(0x1C67u16.wrapping_add(idx));
+            let inc32 =
+                (u32::from((pm24 >> 8) as u16) << 12) | (u32::from((pm24 & 0xFF) as u16) << 4);
+            let sr0 = inc32 as u16;
+            let sr1 = (inc32 >> 16) as u16;
+            let old_lo = c.read_dm16_fast(i6.wrapping_add(2));
+            let old_hi = c.read_dm16_fast(i6.wrapping_add(1));
+            let (lo, b) = old_lo.overflowing_sub(sr0);
+            let hi = old_hi.wrapping_sub(sr1).wrapping_sub(u16::from(b));
+            c.write_dm16_fast(i6.wrapping_add(2), lo);
+            c.write_dm16_fast(i6.wrapping_add(1), hi);
+            let sus_p = c.read_dm16_fast(i0.wrapping_add(2));
+            let sus = c.read_dm16_any(0x1AD7u16.wrapping_add(sus_p));
+            if i32::from(hi as i16) - i32::from(sus as i16) <= 0 {
+                c.write_dm16_fast(i6.wrapping_add(2), 0);
+                c.write_dm16_fast(i6.wrapping_add(1), sus);
+                let fl = (c.read_dm16_fast(i6) & !0x04) | 0x08;
+                c.write_dm16_fast(i6, fl);
+            }
+            return;
+        } else {
+            // Linear sustain (`0x07ED..0x07F8`)
+            let sus_p = c.read_dm16_fast(i0.wrapping_add(2));
+            let sus = c.read_dm16_any(0x1AD7u16.wrapping_add(sus_p));
+            c.write_dm16_fast(i6.wrapping_add(1), sus);
+            c.write_dm16_fast(i6.wrapping_add(2), 0);
+            return;
+        };
+        if do_attack {
+            let att_p = c.read_dm16_fast(i0);
+            let att_mod = ((i4 as i16) >> 9) as u16;
+            let idx = clamp_0_6e(att_p.wrapping_sub(att_mod));
+            let pm24 = c.read_pm24_fast(0x1C67u16.wrapping_add(idx));
+            let inc32 =
+                (u32::from((pm24 >> 8) as u16) << 12) | (u32::from((pm24 & 0xFF) as u16) << 4);
+            let sr0 = inc32 as u16;
+            let sr1 = (inc32 >> 16) as u16;
+            let old_lo = c.read_dm16_fast(i6.wrapping_add(2));
+            let old_hi = c.read_dm16_fast(i6.wrapping_add(1));
+            let (lo, carry) = old_lo.overflowing_add(sr0);
+            let sum_hi = u32::from(sr1) + u32::from(old_hi) + u32::from(carry);
+            let s7 = (u32::from(sr1) & 0x7FFF) + (u32::from(old_hi) & 0x7FFF) + u32::from(carry);
+            let av = (((s7 >> 15) ^ (sum_hi >> 16)) & 1) != 0;
+            let hi = sum_hi as u16;
+            c.write_dm16_fast(i6.wrapping_add(2), lo);
+            c.write_dm16_fast(i6.wrapping_add(1), hi);
+            if av {
+                c.write_dm16_fast(i6.wrapping_add(2), 0xFFFF);
+                c.write_dm16_fast(i6.wrapping_add(1), 0x7FFF);
+                let fl = (c.read_dm16_fast(i6) & !0x02) | 0x04;
+                c.write_dm16_fast(i6, fl);
+            }
+        }
+    }
+}
+
+/// Executes the verified 12 kHz Filter Cutoff CV kernel (`0x151F..=0x15CA`).
+fn run_cv_151f(c: &mut Core) {
+    let mut freq = c
+        .read_dm16_fast(0xF632)
+        .wrapping_add(c.read_dm16_fast(0xF6E2));
+    if (freq as i16) > 0xA4 {
+        freq = 0xA4;
+    }
+    if freq != c.read_dm16_fast(0xF73F) {
+        c.write_dm16_fast(0xF73F, freq);
+        let idx = freq >> 4;
+        let frac = freq & 0xF;
+        let p_l = 0xF715u16.wrapping_add(idx);
+        let a_l = c.read_dm16_fast(p_l);
+        let b_l = c.read_dm16_fast(p_l.wrapping_add(1));
+        let d_l = ((mul_uu(a_l.wrapping_sub(b_l), frac) >> 5) & 0xFFFF) as u16;
+        c.write_dm16_fast(0xF740, a_l.wrapping_sub(d_l));
+
+        let p_r = 0xF721u16.wrapping_add(idx);
+        let a_r = c.read_dm16_fast(p_r);
+        let b_r = c.read_dm16_fast(p_r.wrapping_add(1));
+        let d_r = ((mul_uu(a_r.wrapping_sub(b_r), frac) >> 5) & 0xFFFF) as u16;
+        c.write_dm16_fast(0xF741, a_r.wrapping_sub(d_r));
+    }
+
+    // Slew DM(0xF739) toward DM(0xF740) and DM(0xF73B) toward DM(0xF741)
+    for (tgt_a, cur_a) in [(0xF740u16, 0xF739u16), (0xF741u16, 0xF73Bu16)] {
+        let tgt = c.read_dm16_fast(tgt_a);
+        let cur = c.read_dm16_fast(cur_a);
+        if tgt != cur {
+            let diff = i32::from(tgt as i16) - i32::from(cur as i16);
+            let mag = (tgt.wrapping_sub(cur) as i16).wrapping_abs();
+            let step = if mag > 0x400 { 4u16 } else { 1u16 };
+            let next = if diff < 0 {
+                cur.wrapping_sub(step)
+            } else {
+                cur.wrapping_add(step)
+            };
+            c.write_dm16_fast(cur_a, next);
+        }
+    }
+
+    let mod_base = c.read_dm16_fast(0xF813);
+    let env_amt = add_sat16(
+        c.read_dm16_any(0x1B3Cu16.wrapping_add(c.read_dm16_fast(0xF633))),
+        c.read_dm16_any(0x0030u16.wrapping_add(mod_base)),
+    );
+    let env1 = c.read_dm16_fast(0xF802);
+    let mut mr = sat_mr(mul_ss(env1, env_amt));
+    let mod14 = c.read_dm16_any(0x0014u16.wrapping_add(mod_base));
+    mr = sat_mr(wrap40(mr + mul_ss(0x4812, mod14)));
+
+    // Keytrack (`0x157D..0x1595`)
+    let mut kt = add_sat16(c.read_dm16_fast(0xF6ED), c.read_dm16_fast(0xF6F6));
+    kt = clamp_nonneg(sub_sat16(kt, 0x24));
+    if (kt as i16) > 0x7F {
+        kt = 0x7F;
+    }
+    let kt_w = add_sat16(kt << 7, c.read_dm16_fast(0xF6EC) >> 1);
+    let kt_amt = c.read_dm16_any(0x1AD7u16.wrapping_add(c.read_dm16_fast(0xF639)));
+    let kt_prod = mul_ss(kt_amt, kt_w);
+    mr = sat_mr(wrap40(mr + kt_prod));
+    mr = sat_mr(wrap40(mr + kt_prod));
+    let mx1 = mr1(mr);
+
+    // Stereo split + per-side mod (`0x1596..0x15B2`)
+    let split = add_sat16(
+        c.read_dm16_any(0x1AD7u16.wrapping_add(c.read_dm16_fast(0xF675))),
+        c.read_dm16_any(0x0015u16.wrapping_add(mod_base)),
+    );
+    let mut mx0 = add_sat16(mx1, split);
+    let mut my0 = sub_sat16(mx1, split);
+    mx0 = add_sat16(c.read_dm16_any(0x0040u16.wrapping_add(mod_base)), mx0);
+    my0 = add_sat16(c.read_dm16_any(0x0041u16.wrapping_add(mod_base)), my0);
+
+    // Scale by calibrated slopes (`DM(0xF743)` right, `DM(0xF742)` left)
+    let r_mod = mr1(sat_mr(mul_su(my0, c.read_dm16_fast(0xF743))));
+    let l_mod = mr1(sat_mr(mul_su(mx0, c.read_dm16_fast(0xF742))));
+
+    let mut out_r = sub_sat16(c.read_dm16_fast(0xF73B), r_mod);
+    if i32::from(out_r as i16) - 0x2000 < 0 {
+        out_r = 0x2000;
+    }
+    c.write_dm16_fast(0xF711, out_r << 1);
+
+    let mut out_l = sub_sat16(c.read_dm16_fast(0xF739), l_mod);
+    if i32::from(out_l as i16) - 0x2000 < 0 {
+        out_l = 0x2000;
+    }
+    c.write_dm16_fast(0xF709, out_l << 1);
+}
+
+/// Executes the verified 12 kHz VCA CV kernel (`0x15CB..=0x15E9`).
+fn run_cv_15cb(c: &mut Core) {
+    let mod_base = c.read_dm16_fast(0xF813);
+    let env_amt = add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF63B), 0x00A3)),
+        c.read_dm16_any(0x0031u16.wrapping_add(mod_base)),
+    );
+    let base_vca = clamp_nonneg(add_sat16(
+        mr0(mul_uu(c.read_dm16_fast(0xF63A), 0x00A3)),
+        c.read_dm16_any(0x0018u16.wrapping_add(mod_base)),
+    ));
+    let env2 = c.read_dm16_fast(0xF807);
+    let mr0_init = i64::from(base_vca as i16) << 16;
+    let mr = sat_mr(wrap40(mr0_init + mul_ss(env2, env_amt)));
+    c.write_dm16_fast(0xF70C, mr1(mr).wrapping_add(0x8000));
+}
+
+/// Executes the verified 12 kHz Osc 1/2 Shape & Filter Resonance CV kernel (`0x161D..=0x1669`).
+fn run_cv_161d(c: &mut Core) {
+    let mod_base = c.read_dm16_fast(0xF813);
+    // Osc 1 shape -> DM(0xF706)
+    let sh1_idx = c
+        .read_dm16_fast(0xF624)
+        .wrapping_sub(3)
+        .wrapping_add(0x1C03);
+    let sh1_mod = c.read_dm16_any(0x000Du16.wrapping_add(mod_base)) << 1;
+    let sh1 = clamp_nonneg(add_sat16(c.read_dm16_any(sh1_idx), sh1_mod)) | 0x8000;
+    c.write_dm16_fast(0xF706, sh1);
+
+    // Osc 2 shape -> DM(0xF70E)
+    let sh2_idx = c
+        .read_dm16_fast(0xF628)
+        .wrapping_sub(3)
+        .wrapping_add(0x1C03);
+    let sh2_mod = c.read_dm16_any(0x000Eu16.wrapping_add(mod_base)) << 1;
+    let sh2 = clamp_nonneg(add_sat16(c.read_dm16_any(sh2_idx), sh2_mod)) | 0x8000;
+    c.write_dm16_fast(0xF70E, sh2);
+
+    // Filter resonance L/R -> DM(0xF70B), DM(0xF713)
+    let res_base = c.read_dm16_any(0x1AD7u16.wrapping_add(c.read_dm16_fast(0xF638)));
+    let res = clamp_nonneg(add_sat16(
+        res_base,
+        c.read_dm16_any(0x0016u16.wrapping_add(mod_base)),
+    ));
+    let res_l = clamp_nonneg(add_sat16(
+        res,
+        c.read_dm16_any(0x0042u16.wrapping_add(mod_base)),
+    )) | 0x8000;
+    c.write_dm16_fast(0xF70B, res_l);
+    let res_r = clamp_nonneg(add_sat16(
+        res,
+        c.read_dm16_any(0x0043u16.wrapping_add(mod_base)),
+    )) | 0x8000;
+    c.write_dm16_fast(0xF713, res_r);
+}
+
 /// Installs lean-mode clean-room FNV-1a verified DSP fast kernels on `core`.
 pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
     if !core.jit_lean() {
@@ -1139,6 +1664,142 @@ pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
                 HookAction::Jump {
                     pc: ret,
                     cycles: 66,
+                }
+            }),
+        );
+    }
+
+    // 5. 12 kHz LFO engine (`0x0C86..=0x0D24`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            LFO_0C86_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[(LFO_0C86_PC as usize, LFO_0C86_LEN, LFO_0C86_HASH)],
+                ) {
+                    return HookAction::Continue;
+                }
+                if let Some((ax0, dst)) = run_lfo_0c86(c) {
+                    {
+                        let r = c.regs_mut();
+                        r.ax0 = ax0;
+                        r.ar = dst;
+                    }
+                    {
+                        let d = c.dag_mut();
+                        d.m[0] = dst;
+                        d.i[0] = 0x16D4;
+                    }
+                    HookAction::Jump {
+                        pc: 0x16CE,
+                        cycles: 12,
+                    }
+                } else {
+                    let ret = c.pop_pc_stack();
+                    HookAction::Jump {
+                        pc: ret,
+                        cycles: 12,
+                    }
+                }
+            }),
+        );
+    }
+
+    // 6. 12 kHz ADSR envelope engine (`0x071D..=0x0866`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            ENV_071D_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(
+                    &st,
+                    c,
+                    &[(ENV_071D_PC as usize, ENV_071D_LEN, ENV_071D_HASH)],
+                ) {
+                    return HookAction::Continue;
+                }
+                run_env_071d(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: 12,
+                }
+            }),
+        );
+    }
+
+    // 7. 12 kHz Filter cutoff CV (`0x151F..=0x15CA`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            CV_151F_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(&st, c, &[(CV_151F_PC as usize, CV_151F_LEN, CV_151F_HASH)]) {
+                    return HookAction::Continue;
+                }
+                run_cv_151f(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: 12,
+                }
+            }),
+        );
+    }
+
+    // 8. 12 kHz VCA CV (`0x15CB..=0x15E9`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            CV_15CB_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(&st, c, &[(CV_15CB_PC as usize, CV_15CB_LEN, CV_15CB_HASH)]) {
+                    return HookAction::Continue;
+                }
+                run_cv_15cb(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump { pc: ret, cycles: 8 }
+            }),
+        );
+    }
+
+    // 9. 12 kHz Osc 1/2 shape & resonance CV (`0x161D..=0x1669`)
+    {
+        let st = AtomicU8::new(0);
+        core.add_hook(
+            CV_161D_PC,
+            Box::new(move |c: &mut Core| {
+                let ms = c.eff_mstat();
+                if ms & (Mstat::M_MODE | Mstat::SEC_REG | Mstat::SEC_DAG) != 0 {
+                    return HookAction::Continue;
+                }
+                if !check_cached(&st, c, &[(CV_161D_PC as usize, CV_161D_LEN, CV_161D_HASH)]) {
+                    return HookAction::Continue;
+                }
+                run_cv_161d(c);
+                let ret = c.pop_pc_stack();
+                HookAction::Jump {
+                    pc: ret,
+                    cycles: 10,
                 }
             }),
         );

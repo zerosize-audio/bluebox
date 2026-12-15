@@ -508,13 +508,27 @@ impl Bus for FastBus<'_> {
                 }
                 f.stale = true;
             }
-            (5, 0x200..=0x217) => {
-                timers_to(self.f, self.periph, self.board, cycle);
-                self.periph.io_write(page, addr, value, cycle);
-                self.f.stale = true;
-                self.f.src_dirty = true;
-                self.f.timer_stop_dirty = true;
-            }
+            (5, 0x200..=0x217) => match self.periph.timers.classify_write(addr, value) {
+                Some(true) => {}
+                Some(false) => {
+                    self.periph.timers.write(addr, value, cycle);
+                }
+                None => {
+                    timers_to(self.f, self.periph, self.board, cycle);
+                    self.periph.io_write(page, addr, value, cycle);
+                    let n = usize::from((addr - 0x200) / 8);
+                    let src = match n {
+                        0 => Source::Timer0,
+                        1 => Source::Timer1,
+                        _ => Source::Timer2,
+                    };
+                    if (addr & 7) != 6 || self.f.heard(src) || self.periph.timers.irq_enabled(n) {
+                        self.f.stale = true;
+                        self.f.src_dirty = true;
+                        self.f.timer_stop_dirty = true;
+                    }
+                }
+            },
             (6, 0x000..=0x00D) => {
                 let t = self.now();
                 self.board.now = t;

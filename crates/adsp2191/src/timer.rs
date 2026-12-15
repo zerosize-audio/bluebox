@@ -166,6 +166,44 @@ impl Timers {
     }
 
     /// Writes a timer register.
+    /// Whether writing `v` to timer register `addr` (`0x200`–`0x217`) is either a pure
+    /// shadow-register update or a no-op that cannot change active timer state, pins, or
+    /// interrupts. Returns `Some(true)` if the write is a complete no-op, `Some(false)` if
+    /// it only updates shadow registers (call [`Self::write`] directly without catching up
+    /// timers or invalidating deadlines), or `None` if active timer state may change.
+    #[must_use]
+    pub fn classify_write(&self, addr: u16, v: u16) -> Option<bool> {
+        let n = usize::from((addr - 0x200) / 8);
+        match addr & 7 {
+            0 => {
+                // GSR: W1C flags in bits 2:0 (TIMIL) and 6:4 (OVF); enable/disable in 13:8.
+                if (v & 0x0077) != 0 {
+                    return None;
+                }
+                for k in 0..3 {
+                    let en = v & (1 << (8 + 2 * k)) != 0;
+                    let dis = v & (1 << (9 + 2 * k)) != 0;
+                    if dis && self.enabled(k) {
+                        return None;
+                    }
+                    if en && !dis && !self.enabled(k) {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
+            1 => self.enabled(n).then_some(true),
+            2 | 3 => Some(true),
+            4 | 5 | 7 => Some(false),
+            6 => {
+                let t = &self.t[n];
+                let new_w = (t.sh_width & 0xFFFF_0000) | u32::from(v);
+                (t.sh_period == t.period && new_w == t.width).then_some(true)
+            }
+            _ => None,
+        }
+    }
+
     pub fn write(&mut self, addr: u16, v: u16, cycle: u64) {
         self.dirty = true;
         let n = usize::from((addr - 0x200) / 8);
