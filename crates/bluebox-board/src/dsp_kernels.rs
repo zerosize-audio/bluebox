@@ -308,18 +308,34 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
         mx1 = mr1(mr);
         sr0 = mr0(mr);
         let a0 = dag_mod(&mut i0, m1, l0, b0);
-        c.write_dm16_any(a0, sr0);
+        if a0 >= 0x8000 {
+            c.write_dm16_fast(a0, sr0);
+        } else {
+            c.write_dm16_any(a0, sr0);
+        }
         let a1 = dag_mod(&mut i0, m1, l0, b0);
-        c.write_dm16_any(a1, mx1);
+        if a1 >= 0x8000 {
+            c.write_dm16_fast(a1, mx1);
+        } else {
+            c.write_dm16_any(a1, mx1);
+        }
     }
 
     // 0x095F..0x0962
     let _ = dag_mod(&mut i0, m2, l0, b0);
     let a_ax1 = dag_mod(&mut i0, m1, l0, b0);
-    c.write_dm16_any(a_ax1, ax1);
+    if a_ax1 >= 0x8000 {
+        c.write_dm16_fast(a_ax1, ax1);
+    } else {
+        c.write_dm16_any(a_ax1, ax1);
+    }
     m3 = 0xFFFF;
     let a_ax0 = dag_mod(&mut i0, m3, l0, b0);
-    c.write_dm16_any(a_ax0, ax0);
+    if a_ax0 >= 0x8000 {
+        c.write_dm16_fast(a_ax0, ax0);
+    } else {
+        c.write_dm16_any(a_ax0, ax0);
+    }
 
     {
         let d = c.dag_mut();
