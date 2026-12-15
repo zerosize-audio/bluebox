@@ -371,6 +371,11 @@ impl Core {
         let a = addr as usize;
         if self.mem[a] != w {
             self.mem[a] = w;
+            self.dm16[a] = if addr < DM16_BASE {
+                (w >> 8) as u16
+            } else {
+                w as u16
+            };
             self.mem_writes += 1;
             self.stale[a] = true;
             if let Some(prev) = a.checked_sub(1) {

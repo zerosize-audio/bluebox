@@ -169,6 +169,7 @@ pub(super) struct Key {
 #[repr(C)]
 pub(super) struct Ctx {
     pub mem: *mut u32,
+    pub dm16: *mut u16,
     pub stale: *mut bool,
     pub poll: *const u8,
     /// The run's bus (`Tap<B>`) and the interpreter step for it.
@@ -1069,6 +1070,7 @@ impl Core {
         let enter = self.jit.st.as_deref().expect("state").enter;
         let mut ctx = Ctx {
             mem: self.mem.as_mut_ptr(),
+            dm16: self.dm16.as_mut_ptr(),
             stale: self.stale.as_mut_ptr(),
             poll: self.fast.poll.as_ptr(),
             tap: std::ptr::from_mut(tap).cast(),

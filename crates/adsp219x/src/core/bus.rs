@@ -146,6 +146,23 @@ pub trait Bus {
         (0, u64::MAX)
     }
 
+    /// Fast execution: combined `fast_at(cycle)` + `io_read(page, addr)` + `fast_sync()`.
+    /// Buses whose read cannot raise interrupts or shorten the deadline can return
+    /// `(val, 0, u64::MAX)` directly without syncing.
+    fn fast_io_read(&mut self, cycle: u64, page: u8, addr: u16) -> (u16, u16, u64) {
+        self.fast_at(cycle);
+        let v = self.io_read(page, addr);
+        let (bits, l) = self.fast_sync();
+        (v, bits, l)
+    }
+
+    /// Fast execution: combined `fast_at(cycle)` + `io_write(page, addr, value)` + `fast_sync()`.
+    fn fast_io_write(&mut self, cycle: u64, page: u8, addr: u16, value: u16) -> (u16, u64) {
+        self.fast_at(cycle);
+        self.io_write(page, addr, value);
+        self.fast_sync()
+    }
+
     /// Fast execution: the run reached its limit at `cycle` (or skipped a polling loop
     /// or an IDLE wait up to it). A bus that can bring everything outside the core up to
     /// `cycle` without ending the run returns the IRPTL bits (4–15) to latch now and the
@@ -153,6 +170,13 @@ pub trait Bus {
     fn fast_deadline(&mut self, cycle: u64) -> Option<(u16, u64)> {
         let _ = cycle;
         None
+    }
+
+    /// Fast execution: like [`Self::fast_deadline`], with access to `&mut Core` so a bus
+    /// can accelerate verified high-frequency interrupt handlers in place without leaving
+    /// the run loop. Defaults to calling [`Self::fast_deadline`].
+    fn fast_deadline_core(&mut self, core: &mut crate::core::Core) -> Option<(u16, u64)> {
+        self.fast_deadline(core.cycles())
     }
 
     /// Fast execution: the IRPTL bits the core could recognise if they were latched

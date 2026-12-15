@@ -374,17 +374,23 @@ fn prescan_hot_slots(
         }
     }
 
-    let _ = has_calls;
     if !has_loop && visited.len() < 8 {
         return DEFERRED_LEAN.to_vec();
     }
-    let min_uses = if has_loop { 2 } else { 3 };
+    let min_uses = if has_loop { 2 } else { 4 };
+    let cap = if has_loop {
+        if has_calls > 0 { 8 } else { 10 }
+    } else if has_calls > 0 {
+        4
+    } else {
+        6
+    };
     let mut ranked: Vec<(usize, u32)> = counts
         .into_iter()
         .filter(|&(off, c)| c >= min_uses && !DEFERRED_LEAN.contains(&off))
         .collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(18);
+    ranked.truncate(cap);
     let mut out = Vec::with_capacity(DEFERRED_LEAN.len() + ranked.len());
     out.extend_from_slice(&DEFERRED_LEAN);
     out.extend(ranked.into_iter().map(|(off, _)| off));
@@ -500,7 +506,7 @@ struct Ret {
 }
 
 /// Nested calls followed within a region.
-const RET_DEPTH: usize = 8;
+const RET_DEPTH: usize = 3;
 
 impl Ret {
     fn push(self, r: u32) -> Option<Self> {
@@ -599,7 +605,7 @@ fn fx() -> MemFlagsData {
 }
 
 /// Whether `instr` at `addr` can be compiled in context `ds`.
-fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool {
+fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds, lean: bool) -> bool {
     // Hooks run through `h_hook` (never in delay slots).
     if addr as usize >= JIT_WORDS || (ds != Ds::None && core.hooks.has(addr)) {
         return false;
@@ -612,6 +618,7 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
             | Instr::BranchInd { .. }
             | Instr::Return { .. }
             | Instr::LongBranch { .. }
+            | Instr::Do { .. }
     );
     if ds != Ds::None && (control || loop_end) {
         return false;
@@ -619,7 +626,8 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
     let cond_ok = |c: Cond| !matches!(c.0 & 0xF, 0xA | 0xB);
     let reg_w = |r: Reg| match (r.group & 3, r.code) {
         (0, _) => true,
-        (1, 12..=14) | (2, 14) => false,
+        (2, 14) => lean,
+        (1, 12..=14) => false,
         (1 | 2, _) => true,
         (_, 0 | 1 | 4 | 8 | 9) => false,
         _ => true,
@@ -670,7 +678,8 @@ fn compilable(core: &Core, key: &Key, addr: u32, instr: &Instr, ds: Ds) -> bool 
         Instr::Return {
             rti, cond, delayed, ..
         } => cond_ok(cond) && !(rti && (delayed || loop_end)),
-        Instr::Idle(_) | Instr::Do { .. } | Instr::Stack { .. } | Instr::IntCtl { .. } => false,
+        Instr::Do { .. } => lean && !loop_end && ds == Ds::None,
+        Instr::Idle(_) | Instr::Stack { .. } | Instr::IntCtl { .. } => false,
     }
 }
 
@@ -872,6 +881,7 @@ struct Em<'a, 'c> {
     /// The cycle limit (a bus sync inside a stepped instruction can lower it).
     v_lim: Variable,
     mem: Value,
+    dm16: Value,
     stale: Value,
     poll: Value,
     vars: HashMap<usize, (Variable, SlotTy)>,
@@ -937,7 +947,7 @@ pub(super) fn build(
 ) -> Option<Built> {
     let ptr = cfg.pointer_type();
     let entry_instr = core.instr_at(key.pc as usize);
-    if !compilable(core, &key, key.pc, &entry_instr, Ds::None) {
+    if !compilable(core, &key, key.pc, &entry_instr, Ds::None, lean) {
         return None;
     }
     let cc = cfg.default_call_conv;
@@ -992,6 +1002,16 @@ pub(super) fn build(
         p_ctx,
         i32::try_from(offset_of!(Ctx, mem)).expect("offset"),
     );
+    let dm16 = if lean {
+        b.ins().load(
+            ptr,
+            fx(),
+            p_ctx,
+            i32::try_from(offset_of!(Ctx, dm16)).expect("offset"),
+        )
+    } else {
+        b.ins().iconst(ptr, 0)
+    };
     let stale = if lean {
         b.ins().iconst(ptr, 0)
     } else {
@@ -1071,6 +1091,7 @@ pub(super) fn build(
         p_ctx,
         v_lim,
         mem,
+        dm16,
         stale,
         poll,
         vars,
@@ -1478,8 +1499,12 @@ impl Em<'_, '_> {
                     }
                     c => match (g, c) {
                         (1, 15) => self.st16(offset_of!(Core, stacka), v),
+                        (2, 14) => {
+                            self.set(CNTR, v);
+                            self.set(eff_off(EffReg::Cntr), v);
+                        }
                         (2, 15) => self.st16(offset_of!(Core, lpstacka), v),
-                        (1, _) | (2, 14) => unreachable!("not compilable"),
+                        (1, _) => unreachable!("not compilable"),
                         _ => {}
                     },
                 }
@@ -1541,6 +1566,7 @@ impl Em<'_, '_> {
         let circ = self.b.create_block();
         let join = self.b.create_block();
         let r = self.b.append_block_param(join, I32);
+        self.b.set_cold_block(circ);
         self.b.ins().brif(l, circ, &[], join, &[t.into()]);
         self.b.switch_to_block(circ);
         let bv = self.get(Self::dag_reg(ms, 3, i));
@@ -1623,7 +1649,23 @@ impl Em<'_, '_> {
         }
     }
 
+    /// Address of `dm16[a]`.
+    fn dm16_ptr(&mut self, a: Addr) -> (Value, i32) {
+        match a {
+            Addr::S(a) => (self.dm16, i32::try_from(a * 2).expect("offset")),
+            Addr::D(v) => {
+                let w = self.b.ins().uextend(self.ptr, v);
+                let o = self.b.ins().ishl_imm_s(w, 1);
+                (self.b.ins().iadd(self.dm16, o), 0)
+            }
+        }
+    }
+
     fn dm_read(&mut self, a: Addr, acc: &mut Vec<Access>) -> Value {
+        if self.lean {
+            let (p, o) = self.dm16_ptr(a);
+            return self.b.ins().uload16(I32, fm(), p, o);
+        }
         let block = self.block(a);
         acc.push(Access { pm: false, block });
         let (p, o) = self.mem_ptr(a);
@@ -1691,6 +1733,7 @@ impl Em<'_, '_> {
                 let fast = self.b.create_block();
                 let join = self.b.create_block();
                 let flag = self.b.append_block_param(join, I32);
+                self.b.set_cold_block(slow);
                 self.b.ins().brif(lo, slow, &[], fast, &[]);
                 self.b.switch_to_block(slow);
                 let core = self.p_core;
@@ -1717,6 +1760,8 @@ impl Em<'_, '_> {
         let (p, o) = self.mem_ptr(a);
         if self.lean {
             self.b.ins().store(fm(), w, p, o);
+            let (p16, o16) = self.dm16_ptr(a);
+            self.b.ins().istore16(fm(), w, p16, o16);
             return;
         }
         let old = self.b.ins().load(I32, fm(), p, o);
@@ -2280,7 +2325,7 @@ impl Em<'_, '_> {
             return None;
         }
         let instr = self.core.instr_at(addr as usize);
-        if !compilable(self.core, &self.key, addr, &instr, ds) && ds != Ds::None {
+        if !compilable(self.core, &self.key, addr, &instr, ds, self.lean) && ds != Ds::None {
             return None;
         }
         let b = self.b.create_block();
@@ -2491,22 +2536,37 @@ impl Em<'_, '_> {
             return;
         };
         let leave = self.b.create_block();
+        self.b.set_cold_block(leave);
         match (pc, after) {
             (Pc::S(t), Some(a)) if a.wrapping_sub(t) < POLL_SPAN => {
-                // A loop head known not to poll only clears the watch (as in `finish`).
-                let p =
+                if self.lean && self.core.is_pure_mem_poll(t, a) {
+                    let lim = self.b.use_var(self.v_lim);
+                    let bounded = self.b.ins().icmp_imm_s(IntCC::NotEqual, lim, -1);
+                    let skip = self.b.create_block();
+                    let cont = self.b.create_block();
+                    self.b.ins().brif(bounded, skip, &[], cont, &[]);
+                    self.b.switch_to_block(skip);
+                    self.set(CYCLE, lim);
+                    self.exit(3u64 << 32, Pc::S(t), Ds::None);
+                    self.b.switch_to_block(cont);
+                } else {
+                    // A loop head known not to poll only clears the watch (as in `finish`).
+                    let p = self.b.ins().uload8(
+                        I32,
+                        trusted(),
+                        self.poll,
+                        i32::try_from(t).expect("o"),
+                    );
+                    let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
+                    let cont = self.b.create_block();
+                    self.b.ins().brif(no, cont, &[], leave, &[]);
+                    self.b.switch_to_block(cont);
+                    let w = self.c32(i64::from(NO_WATCH));
+                    let fl = self.fco(WATCH);
                     self.b
                         .ins()
-                        .uload8(I32, trusted(), self.poll, i32::try_from(t).expect("o"));
-                let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
-                let cont = self.b.create_block();
-                self.b.ins().brif(no, cont, &[], leave, &[]);
-                self.b.switch_to_block(cont);
-                let w = self.c32(i64::from(NO_WATCH));
-                let fl = self.fco(WATCH);
-                self.b
-                    .ins()
-                    .store(fl, w, self.p_core, i32::try_from(WATCH).expect("o"));
+                        .store(fl, w, self.p_core, i32::try_from(WATCH).expect("o"));
+                }
             }
             (Pc::D(v), Some(a)) => {
                 let ac = self.c32(i64::from(a));
@@ -2552,6 +2612,7 @@ impl Em<'_, '_> {
         let hit_b = self.b.create_block();
         let miss = self.b.create_block();
         let go = self.b.create_block();
+        self.b.set_cold_block(miss);
         let fv = self.b.append_block_param(go, self.ptr);
         let iv = self.b.append_block_param(go, I32);
         self.b.ins().brif(hit, hit_b, &[], miss, &[]);
@@ -2569,6 +2630,7 @@ impl Em<'_, '_> {
         // reach many places), the dispatcher's last entry at `pc`.
         self.b.switch_to_block(miss);
         let other = self.b.create_block();
+        self.b.set_cold_block(other);
         let g = match pc {
             Pc::S(_) => {
                 self.b.ins().jump(other, &[]);
@@ -2614,9 +2676,17 @@ impl Em<'_, '_> {
         self.exit(code, pc, Ds::None);
     }
 
-    /// The entry in [`GSlot`] `g` if it is for this region's loop and MSTAT `ms`: on to
-    /// `go` with it (region, entry index), else to `other`.
-    fn global_entry(&mut self, g: Value, ms: Ms, go: Block, other: Block) {
+    /// The entry in [`GSlot`] `g` if it is for loop `(expect_le, expect_lb)` and MSTAT
+    /// `ms`: on to `go` with it (region, entry index), else to `other`.
+    fn global_entry_for(
+        &mut self,
+        g: Value,
+        ms: Ms,
+        expect_le: u32,
+        expect_lb: u32,
+        go: Block,
+        other: Block,
+    ) {
         let off = |o: usize| i32::try_from(o).expect("offset");
         let gf = self
             .b
@@ -2642,11 +2712,11 @@ impl Em<'_, '_> {
         let h2 = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::Equal, gle, i64::from(self.key.loop_end));
+            .icmp_imm_s(IntCC::Equal, gle, i64::from(expect_le));
         let h3 = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::Equal, glb, i64::from(self.key.loop_begin));
+            .icmp_imm_s(IntCC::Equal, glb, i64::from(expect_lb));
         let h4 = self.b.ins().icmp_imm_s(IntCC::NotEqual, gf, 0);
         let h = self.b.ins().band(h1, h2);
         let h = self.b.ins().band(h, h3);
@@ -2656,6 +2726,57 @@ impl Em<'_, '_> {
         self.b.switch_to_block(ghit);
         let gidx = self.b.ins().load(I32, fx(), g, off(offset_of!(GSlot, idx)));
         self.b.ins().jump(go, &[gf.into(), gidx.into()]);
+    }
+
+    fn global_entry(&mut self, g: Value, ms: Ms, go: Block, other: Block) {
+        self.global_entry_for(g, ms, self.key.loop_end, self.key.loop_begin, go, other);
+    }
+
+    /// Tail-chains directly via `GSlot[target]` for a new loop context `(le, lb)` if
+    /// below `v_lim` and `GSlot[target]` matches; otherwise exits with `EXIT_STOP`.
+    fn chain_loop_ctx(&mut self, target: u32, ms: u16, le: u32, lb: u32) {
+        if target as usize >= JIT_WORDS {
+            self.exit(EXIT_STOP, Pc::S(target), Ds::None);
+            return;
+        }
+        let now = self.get(CYCLE);
+        let lim = self.b.use_var(self.v_lim);
+        let over = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now, lim);
+        let leave = self.b.create_block();
+        let look = self.b.create_block();
+        self.b.set_cold_block(leave);
+        self.b.ins().brif(over, leave, &[], look, &[]);
+        self.b.switch_to_block(look);
+        let g_addr = self.ic.gent + target as usize * size_of::<GSlot>();
+        let g = self.b.ins().iconst(self.ptr, g_addr as i64);
+        let go = self.b.create_block();
+        let fv = self.b.append_block_param(go, self.ptr);
+        let iv = self.b.append_block_param(go, I32);
+        self.global_entry_for(g, Ms::S(ms), le, lb, go, leave);
+        self.b.switch_to_block(go);
+        let off = |o: usize| i32::try_from(o).expect("offset");
+        let lev = self.c32(i64::from(le));
+        let lbv = self.c32(i64::from(lb));
+        self.b
+            .ins()
+            .store(fx(), lev, self.p_ctx, off(offset_of!(Ctx, loop_end)));
+        self.b
+            .ins()
+            .store(fx(), lbv, self.p_ctx, off(offset_of!(Ctx, loop_begin)));
+        let cb = *self.chain_blk.get_or_insert_with(|| {
+            let blk = self.b.create_block();
+            self.b.append_block_param(blk, I32);
+            self.b.append_block_param(blk, self.ptr);
+            self.b.append_block_param(blk, I32);
+            blk
+        });
+        let tv = self.c32(i64::from(target));
+        self.b.ins().jump(cb, &[tv.into(), fv.into(), iv.into()]);
+        self.b.switch_to_block(leave);
+        self.exit(EXIT_STOP, Pc::S(target), Ds::None);
     }
 
     /// The shared exit: stores the dirty deferred slots and the PC, returns the code.
@@ -2768,7 +2889,7 @@ impl Em<'_, '_> {
         } = node;
         self.cur_ret = ret;
         self.cur_addr = addr;
-        if !compilable(self.core, &self.key, addr, &instr, ds) {
+        if !compilable(self.core, &self.key, addr, &instr, ds, self.lean) {
             self.step_node(node, instr);
             return;
         }
@@ -2852,6 +2973,65 @@ impl Em<'_, '_> {
             self.b.switch_to_block(go);
         }
         match instr {
+            Instr::Do { offset, term } => {
+                // Lean-mode inline `DO`: push `LoopEntry` and chain straight to the loop
+                // region via `GSlot` (cold fallback to `h_step` if the loop stack is full).
+                let begin = (addr + 1) & 0xFF_FFFF;
+                let end = (addr + u32::from(offset)) & 0xFF_FFFF;
+                let short_setup =
+                    end.wrapping_sub(begin).wrapping_add(1) < super::super::SHORT_LOOP_LEN;
+                let o = |off: usize| i32::try_from(off).expect("offset");
+                let f_sp = self.fco(LOOP_SP);
+                let sp = self.b.ins().load(I64, f_sp, self.p_core, o(LOOP_SP));
+                let room = self.b.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThan,
+                    sp,
+                    i64::try_from(super::super::LOOP_STACK_DEPTH).expect("small"),
+                );
+                let fast = self.b.create_block();
+                let slow = self.b.create_block();
+                self.b.set_cold_block(slow);
+                self.b.ins().brif(room, fast, &[], slow, &[]);
+                self.b.switch_to_block(slow);
+                self.exit(EXIT_STOP, Pc::S(addr), Ds::None);
+                self.b.switch_to_block(fast);
+                let off_e = self
+                    .b
+                    .ins()
+                    .imul_imm_s(sp, i64::try_from(size_of::<LoopEntry>()).expect("small"));
+                let e = self.b.ins().iadd(self.p_core, off_e);
+                let f_l = self.fco(LOOPS);
+                let at = |f: usize| o(LOOPS + f);
+                let bv = self.c32(i64::from(begin));
+                let ev = self.c32(i64::from(end));
+                let cnt = self.get(CNTR);
+                let tv = self.b.ins().iconst(I8, i64::from(term.0 & 0xF));
+                let sv = self.b.ins().iconst(I8, i64::from(short_setup));
+                self.b
+                    .ins()
+                    .store(f_l, bv, e, at(offset_of!(LoopEntry, begin)));
+                self.b
+                    .ins()
+                    .store(f_l, ev, e, at(offset_of!(LoopEntry, end)));
+                self.b
+                    .ins()
+                    .istore16(f_l, cnt, e, at(offset_of!(LoopEntry, count)));
+                self.b
+                    .ins()
+                    .istore8(f_l, tv, e, at(offset_of!(LoopEntry, term)));
+                self.b
+                    .ins()
+                    .istore8(f_l, sv, e, at(offset_of!(LoopEntry, short_setup)));
+                let sp1 = self.b.ins().iadd_imm_s(sp, 1);
+                let f_sp2 = self.fco(LOOP_SP);
+                self.b.ins().store(f_sp2, sp1, self.p_core, o(LOOP_SP));
+                let le_off = offset_of!(Core, loop_end);
+                let f_le = self.fco(le_off);
+                self.b.ins().store(f_le, ev, self.p_core, o(le_off));
+                let c1 = self.b.ins().iadd_imm_s(now, 1);
+                self.set(CYCLE, c1);
+                self.chain_loop_ctx(begin, ms, end, begin);
+            }
             Instr::Return {
                 rti: true, cond, ..
             } => self.rti(node, now, cond, words),
@@ -3252,6 +3432,7 @@ impl Em<'_, '_> {
         let slow = self.b.create_block();
         let join = self.b.create_block();
         let r = self.b.append_block_param(join, I32);
+        self.b.set_cold_block(slow);
         self.b.ins().brif(fast, fb, &[], slow, &[]);
         self.b.switch_to_block(fb);
         let dec = self.b.ins().iadd_imm_s(n, -1);
@@ -3513,6 +3694,25 @@ impl Em<'_, '_> {
         self.set(CYCLE, c);
         // `cost` is the instruction's length here.
         let seq = (node.addr + u32::try_from(cost).expect("words")) & 0xFF_FFFF;
+        if self.lean {
+            // Fast-path outer loop exit (`loop_sp == 0`): chain straight to `GSlot[seq]`
+            // without returning to `jit_dispatch`.
+            let f_sp = self.fco(LOOP_SP);
+            let sp = self.b.ins().load(
+                I64,
+                f_sp,
+                self.p_core,
+                i32::try_from(LOOP_SP).expect("offset"),
+            );
+            let empty = self.b.ins().icmp_imm_s(IntCC::Equal, sp, 0);
+            let fast_out = self.b.create_block();
+            let slow_out = self.b.create_block();
+            self.b.set_cold_block(slow_out);
+            self.b.ins().brif(empty, fast_out, &[], slow_out, &[]);
+            self.b.switch_to_block(fast_out);
+            self.chain_loop_ctx(seq, ms2, u32::MAX, 0);
+            self.b.switch_to_block(slow_out);
+        }
         self.exit(EXIT_AFTER | u64::from(node.addr), Pc::S(seq), Ds::None);
         self.b.switch_to_block(again);
         let short = self.b.ins().icmp_imm_s(IntCC::Equal, r, 2);
@@ -3534,6 +3734,7 @@ impl Em<'_, '_> {
         if let Some(f) = force {
             let leave = self.b.create_block();
             let stay = self.b.create_block();
+            self.b.set_cold_block(leave);
             self.b.ins().brif(f, leave, &[], stay, &[]);
             self.b.switch_to_block(leave);
             self.exit(after, next, ds2);
@@ -3556,6 +3757,20 @@ impl Em<'_, '_> {
             return;
         };
         if t <= addr && addr - t < POLL_SPAN && ds2 == Ds::None {
+            if self.lean && self.core.is_pure_mem_poll(t, addr) {
+                let lim = self.b.use_var(self.v_lim);
+                let bounded = self.b.ins().icmp_imm_s(IntCC::NotEqual, lim, -1);
+                let skip = self.b.create_block();
+                let cont = self.b.create_block();
+                self.b.set_cold_block(cont);
+                self.b.ins().brif(bounded, skip, &[], cont, &[]);
+                self.b.switch_to_block(skip);
+                self.set(CYCLE, lim);
+                self.exit(3u64 << 32, Pc::S(t), Ds::None);
+                self.b.switch_to_block(cont);
+                self.b.ins().jump(blk, &[]);
+                return;
+            }
             // The polling check: a loop head known not to poll only clears the watch;
             // anything else is left to the interpreter's check.
             let p = self
@@ -3565,6 +3780,7 @@ impl Em<'_, '_> {
             let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
             let cont = self.b.create_block();
             let leave = self.b.create_block();
+            self.b.set_cold_block(leave);
             self.b.ins().brif(no, cont, &[], leave, &[]);
             self.b.switch_to_block(leave);
             self.exit(after, next, ds2);

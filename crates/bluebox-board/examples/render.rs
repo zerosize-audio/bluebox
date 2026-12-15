@@ -99,6 +99,8 @@ struct Args {
     dac2_wav: Option<PathBuf>,
     noise: bool,
     vca_gate: VcaGate,
+    os: Oversampling,
+    hist: bool,
 }
 
 fn usage() -> String {
@@ -193,6 +195,8 @@ fn parse_args() -> Result<Args, String> {
     let mut noise = true;
     let mut vca_gate = VcaGate::Off;
     let mut dac2_wav = None;
+    let mut os = Oversampling::X8;
+    let mut hist = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -236,6 +240,16 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(usage()),
                 };
             }
+            "--os" => {
+                os = match it.next().as_deref() {
+                    Some("2") => Oversampling::X2,
+                    Some("4") => Oversampling::X4,
+                    Some("8") => Oversampling::X8,
+                    Some("16") => Oversampling::X16,
+                    _ => return Err(usage()),
+                };
+            }
+            "--hist" => hist = true,
             _ => pos.push(a),
         }
     }
@@ -262,6 +276,8 @@ fn parse_args() -> Result<Args, String> {
         dac2_wav,
         noise,
         vca_gate,
+        os,
+        hist,
     })
 }
 
@@ -382,9 +398,10 @@ fn run(a: &Args) -> Result<(), String> {
         },
         ..BoardParams::default()
     };
+    board_params.codec.oversampling = a.os;
     board_params.dsp.jit = a.jit;
     board_params.dsp.lean_jit = a.fast;
-    if a.fast {
+    if a.fast && !a.hist {
         board_params.dsp.pc_sample_cycles = 0;
     }
     let mut b = build_board(board_params, a.sine_wave)?;
@@ -409,7 +426,7 @@ fn run(a: &Args) -> Result<(), String> {
     b.set_vca_gate(a.vca_gate);
     if let Some(m) = &b.codec().math_osc {
         let mut m = m.lock().expect("math osc");
-        m.timing = true;
+        m.timing = a.hist;
         m.fast = a.fast;
     }
     let wall = Instant::now();
@@ -494,14 +511,14 @@ fn run(a: &Args) -> Result<(), String> {
     // distortion products and noise into the audio band). The file starts the filter's
     // group delay (≈ 1 ms) late.
     let main: [Vec<f64>; 2] = [0, 1].map(|c| {
-        let mut dec = Decimator::new(Oversampling::X8);
+        let mut dec = Decimator::new(a.os);
         frames.iter().filter_map(|f| dec.push(f.main[c])).collect()
     });
     write_wav(&a.out, &main, DAC_FULL_SCALE_PEAK)
         .map_err(|e| format!("{}: {e}", a.out.display()))?;
     if let Some(p) = &a.dac2_wav {
         let ch: [Vec<f64>; 2] = [0, 1].map(|c| {
-            let mut dec = Decimator::new(Oversampling::X8);
+            let mut dec = Decimator::new(a.os);
             frames
                 .iter()
                 .filter_map(|f| dec.push(f.to_filter[c]))
@@ -549,7 +566,7 @@ fn run(a: &Args) -> Result<(), String> {
         let cap = v.take_capture();
         if let Some(p) = &a.voice_wav {
             let ch: [Vec<f64>; 2] = [0, 1].map(|c| {
-                let mut dec = Decimator::new(Oversampling::X8);
+                let mut dec = Decimator::new(a.os);
                 cap.iter().filter_map(|s| dec.push(s[c])).collect()
             });
             write_wav(p, &ch, ADC_FULL_SCALE_PEAK).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -644,15 +661,53 @@ fn run(a: &Args) -> Result<(), String> {
         #[allow(clippy::cast_precision_loss)]
         let ms = js.compile_ns as f64 / 1e6;
         println!(
-            "  jit: {} regions, {} words ({} KiB, {ms:.0} ms), {} invalidated, {} resets; {} calls, {} instructions",
+            "  jit: {} regions, {} words ({} KiB, {ms:.0} ms), {} invalidated, {} resets; {} calls ({} chained), {} instructions",
             js.compiled,
             js.translated,
             js.code_bytes / 1024,
             js.invalidated,
             js.resets,
             js.calls,
+            js.chained,
             js.instructions
         );
+    }
+    if a.hist {
+        let cs = b.dsp().chip.core.stats();
+        let ps = b.pic().stats();
+        println!(
+            "  dsp core: cycles={}, instr={}, idle={}, irqs={}",
+            b.dsp().chip.core.cycles(),
+            cs.instructions,
+            cs.idle,
+            cs.interrupts
+        );
+        println!(
+            "  pic core: fosc={}, tcy={}, instr={}, irq_hi={}, irq_lo={}",
+            b.pic().now(),
+            b.pic().tcy(),
+            ps.instructions,
+            ps.irq_high,
+            ps.irq_low
+        );
+        let mut dpc: Vec<_> = b.dsp_pc_histogram().iter().map(|(&k, &v)| (v, k)).collect();
+        dpc.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let dtotal: u64 = dpc.iter().map(|x| x.0).sum();
+        println!("  top DSP PCs (total {dtotal} samples):");
+        for &(cnt, pc) in dpc.iter().take(20) {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * cnt as f64 / dtotal.max(1) as f64;
+            println!("    0x{pc:04X}: {cnt} ({pct:.1}%)");
+        }
+        let mut ppc: Vec<_> = b.pic_pc_histogram().iter().map(|(&k, &v)| (v, k)).collect();
+        ppc.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let ptotal: u64 = ppc.iter().map(|x| x.0).sum();
+        println!("  top PIC PCs (total {ptotal} samples):");
+        for &(cnt, pc) in ppc.iter().take(20) {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = 100.0 * cnt as f64 / ptotal.max(1) as f64;
+            println!("    0x{pc:04X}: {cnt} ({pct:.1}%)");
+        }
     }
     println!(
         "  speed ({}): {emulated:.2} s emulated in {wall_total:.2} s wall, real-time factor {:.3}; \
