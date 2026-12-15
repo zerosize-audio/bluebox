@@ -505,6 +505,21 @@ impl Spi {
         (self.ctl & ctl::EMISO != 0).then_some(out)
     }
 
+    /// If this slave port will deterministically return a constant MISO byte (either
+    /// disabled / MISO undriven -> `0xFF`, or `EMISO` set with `tx == tdbr` when active
+    /// -> `tdbr & 0xFF`), returns that byte; `None` if MISO depends on an in-flight word
+    /// different from `tdbr`.
+    #[must_use]
+    pub const fn slave_miso_const(&self) -> Option<u8> {
+        if !self.enabled() || self.master() || (self.ctl & ctl::EMISO == 0) {
+            Some(0xFF)
+        } else if !self.active || self.tx == self.tdbr {
+            Some((self.tdbr & 0xFF) as u8)
+        } else {
+            None
+        }
+    }
+
     /// DMA: takes a received word (receive DMA).
     pub(crate) const fn dma_take(&mut self) -> Option<u16> {
         self.dirty = true;

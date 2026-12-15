@@ -161,8 +161,19 @@ pub struct JitStats {
 pub(super) struct Key {
     pub pc: u32,
     pub mstat: u16,
+    /// Bitmask of non-zero DAG length registers (`L0..L7` primary in bits 0..8,
+    /// secondary in bits 8..16); always `0` in exact mode.
+    pub l_mask: u16,
     pub loop_end: u32,
     pub loop_begin: u32,
+}
+
+impl Key {
+    /// Packed `(mstat, l_mask)` tag stored in [`IcSlot::mstat`] and [`GSlot::mstat`].
+    #[inline]
+    pub(super) const fn tag(self) -> u32 {
+        (self.mstat as u32) | ((self.l_mask as u32) << 16)
+    }
 }
 
 /// Raw pointers compiled code needs besides the core.
@@ -187,6 +198,8 @@ pub(super) struct Ctx {
     /// Set by an exit whose inline cache missed: its slot, for the dispatcher to fill
     /// with the region it enters next ([`NO_IC`] otherwise).
     pub ic: u32,
+    /// Packed `(mstat, l_mask)` tag written by [`Core::step_gone`] for dynamic chains.
+    pub tag: u32,
 }
 
 /// An exit's inline cache: the entry last used from it (`pc` = `u32::MAX` if none).
@@ -329,7 +342,8 @@ unsafe extern "C" fn h_step<B: Bus>(
                 && c.dmpg1 == 0
                 && c.dmpg2 == 0
                 && c.astat == c.eff.get(EffReg::Astat)
-                && u32::from(c.eff.get(EffReg::Mstat)) == expect_ms
+                && (u32::from(c.eff.get(EffReg::Mstat)) | (u32::from(c.jit_l_mask()) << 16))
+                    == expect_ms
                 && c.loop_end == ctx.loop_end
                 && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
                 && (c.irptl == 0 || c.irq_candidate().is_none())
@@ -374,14 +388,31 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
     let now = c.cycle;
     c.acc_n = 0;
     tap.cycle = now;
-    let run = c.hooked(pc, instr);
+    let run = match c.run_hook(pc) {
+        super::HookAction::Continue => instr,
+        super::HookAction::Skip => Instr::Nop,
+        super::HookAction::Jump {
+            pc: target,
+            cycles,
+        } => {
+            if instr.words() == 2 && !c.jit.lean {
+                c.stats.two_cycle_stalls -= 1;
+            }
+            c.pc = target & 0xFF_FFFF;
+            c.cycle = now + cycles.max(1);
+            c.irq_ok_at = c.cycle;
+            c.fast.watch_head = super::fast::NO_WATCH;
+            let code = if c.step_gone(ctx) { STEP_GONE } else { 1 };
+            return code << HOOK_DONE_SHIFT;
+        }
+    };
     let fine = c.ds_left == 0
         && c.bubbles == 0
         && c.eff.is_empty()
         && c.dmpg1 == 0
         && c.dmpg2 == 0
         && c.astat == c.eff.get(EffReg::Astat)
-        && u32::from(c.eff.get(EffReg::Mstat)) == ms
+        && (u32::from(c.eff.get(EffReg::Mstat)) | (u32::from(c.jit_l_mask()) << 16)) == ms
         && !c.mask_changed()
         && c.loop_end == ctx.loop_end
         && c.loop_sp.checked_sub(1).map_or(0, |k| c.loops[k].begin) == ctx.loop_begin
@@ -411,7 +442,7 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
 /// have taken effect).
 pub(super) unsafe extern "C" fn h_rti(core: *mut Core, ctx: *mut Ctx, now: u64, next: u64) -> u64 {
     // SAFETY: as for `h_step`.
-    let (c, ctx) = unsafe { (&mut *core, &*ctx) };
+    let (c, ctx) = unsafe { (&mut *core, &mut *ctx) };
     let saved = std::mem::replace(&mut c.cycle, now);
     let t = c.pc_pop() & 0xFF_FFFF;
     if c.jit.lean && c.eff.is_empty() && c.sts_sp > 0 && next >= now + 4 && next < ctx.lim {
@@ -442,17 +473,21 @@ impl Core {
     /// limit, the effects due, interrupts, the dispatch conditions), and returns
     /// whether all that is left is the lookup of the region to enter (with the same
     /// innermost loop as `ctx`).
-    fn step_gone(&mut self, ctx: &Ctx) -> bool {
+    fn step_gone(&mut self, ctx: &mut Ctx) -> bool {
         let now = self.cycle;
         if now >= ctx.lim {
             return false;
         }
         self.eff.tick(now);
         let k = self.jit_key();
-        (self.irptl == 0 || self.irq_candidate().is_none())
+        let ok = (self.irptl == 0 || self.irq_candidate().is_none())
             && self.jit_ready()
             && k.loop_end == ctx.loop_end
-            && k.loop_begin == ctx.loop_begin
+            && k.loop_begin == ctx.loop_begin;
+        if ok {
+            ctx.tag = k.tag();
+        }
+        ok
     }
 }
 
@@ -770,9 +805,10 @@ impl State {
             .built
             .entries
             .iter()
-            .map(|&(pc, mstat)| Key {
+            .map(|&(pc, mstat, l_mask)| Key {
                 pc,
                 mstat,
+                l_mask,
                 ..job.key
             })
             .collect();
@@ -799,9 +835,10 @@ impl State {
 
     /// The keys a queued region will serve.
     fn job_keys(job: &Pending) -> impl Iterator<Item = Key> + '_ {
-        job.built.entries.iter().map(|&(pc, mstat)| Key {
+        job.built.entries.iter().map(|&(pc, mstat, l_mask)| Key {
             pc,
             mstat,
+            l_mask,
             ..job.key
         })
     }
@@ -1043,10 +1080,28 @@ impl Core {
             && self.astat == self.eff.get(EffReg::Astat)
     }
 
+    #[inline]
+    fn jit_l_mask(&self) -> u16 {
+        if !self.jit.lean {
+            return 0;
+        }
+        let mut m = 0u16;
+        for bank in 0..2 {
+            let l = &self.dag[bank].l;
+            for i in 0..8 {
+                if l[i] != 0 {
+                    m |= 1u16 << (bank * 8 + i);
+                }
+            }
+        }
+        m
+    }
+
     fn jit_key(&self) -> Key {
         Key {
             pc: self.pc,
             mstat: self.eff.get(EffReg::Mstat),
+            l_mask: self.jit_l_mask(),
             loop_end: self.loop_end,
             loop_begin: self
                 .loop_sp
@@ -1082,6 +1137,7 @@ impl Core {
             loop_begin: key.loop_begin,
             chained: 0,
             ic: NO_IC,
+            tag: 0,
         };
         let before = self.stats.instructions;
         let run = loop {
@@ -1133,7 +1189,7 @@ impl Core {
                     {
                         st.ic[site as usize] = IcSlot {
                             pc: key.pc,
-                            mstat: u32::from(key.mstat),
+                            mstat: key.tag(),
                             idx: i,
                             f: Some(g),
                         };
@@ -1173,7 +1229,7 @@ impl Core {
                 });
                 st.gent[pc] = GSlot {
                     f: Some(f),
-                    mstat: u32::from(key.mstat),
+                    mstat: key.tag(),
                     loop_end: key.loop_end,
                     loop_begin: key.loop_begin,
                     idx: e.idx,
@@ -1207,7 +1263,7 @@ impl Core {
                 });
                 st.gent[pc] = GSlot {
                     f: Some(f),
-                    mstat: u32::from(key.mstat),
+                    mstat: key.tag(),
                     loop_end: key.loop_end,
                     loop_begin: key.loop_begin,
                     idx: e.idx,
