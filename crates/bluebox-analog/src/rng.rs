@@ -107,6 +107,21 @@ impl Rng {
         self.gaussian_in(&ZIGGURAT)
     }
 
+    /// Fast branchless unit-variance Gaussian approximation (4-uniform Irwin–Hall from
+    /// one 64-bit RNG word: exact mean 0, exact variance 1, white spectrum, zero LUT
+    /// lookups or transcendentals). Used only in [`crate::precision::Precision::Fast`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn gaussian_fast(&mut self) -> f64 {
+        const SCALE: f64 = 1.732_050_807_568_877_2 / 65_536.0;
+        let x = self.next_u64();
+        let a = (x & 0xFFFF) as f64;
+        let b = ((x >> 16) & 0xFFFF) as f64;
+        let c = ((x >> 32) & 0xFFFF) as f64;
+        let d = (x >> 48) as f64;
+        ((a + b) + (c + d) - 131_070.0) * SCALE
+    }
+
     /// [`Rng::gaussian`] with the tables passed in.
     // Forced inline: the fast path is a handful of instructions in the noise loops.
     #[allow(clippy::inline_always)]
@@ -233,6 +248,23 @@ impl FlickerNoise {
         }
         self.white_sigma
             .mul_add(self.rng.gaussian_in(zig), self.sum)
+    }
+
+    /// Fast branchless variant of [`FlickerNoise::sample`] for
+    /// [`crate::precision::Precision::Fast`].
+    #[inline]
+    pub(crate) fn sample_fast(&mut self) -> f64 {
+        if self.white_sigma == 0.0 {
+            return 0.0;
+        }
+        if self.row_sigma > 0.0 {
+            self.counter = self.counter.wrapping_add(1);
+            let k = (self.counter.trailing_zeros() as usize).min(Self::ROWS - 1);
+            let new = self.row_sigma * self.rng.gaussian_fast();
+            self.sum += new - self.rows[k];
+            self.rows[k] = new;
+        }
+        self.white_sigma.mul_add(self.rng.gaussian_fast(), self.sum)
     }
 }
 

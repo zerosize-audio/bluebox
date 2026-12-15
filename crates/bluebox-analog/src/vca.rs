@@ -61,7 +61,8 @@
 //!   backward Euler.
 
 use crate::physics::{
-    ELEMENTARY_CHARGE, T_REF_CURTIS, logistic, sample_sigma, softplus, thermal_voltage,
+    ELEMENTARY_CHARGE, T_REF_CURTIS, fast_logistic, fast_softplus, logistic, sample_sigma,
+    softplus, thermal_voltage,
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
@@ -235,6 +236,11 @@ fn kaiser_lowpass<const N: usize>() -> [f64; N] {
 /// While the input stays below the onset (with the interpolator's overshoot bound) the
 /// residual is exactly zero, nothing is computed and the output is the delayed input,
 /// bit for bit.
+/// Ring length for [`OversampledLimit`] input history (power of two).
+const HIST_RING: usize = LIMIT_SPAN + 1;
+/// Ring length for [`OversampledLimit`] residual history.
+const RHO_RING: usize = LIMIT_TAPS + LIMIT_OVERSAMPLING - 1;
+
 #[derive(Debug, Clone)]
 pub struct OversampledLimit {
     knee: SoftLimit,
@@ -244,11 +250,12 @@ pub struct OversampledLimit {
     h: [f64; LIMIT_TAPS - 1],
     /// Input below which the oversampled stream cannot pass the onset.
     quiet: f64,
-    /// Input history, newest first (`hist[q]` = input `q` samples back).
-    hist: [f64; LIMIT_SPAN + 1],
-    /// Oversampled residual history, newest first (the decimator's taps start
-    /// `LIMIT_OVERSAMPLING − 1` in).
-    rho: [f64; LIMIT_TAPS + LIMIT_OVERSAMPLING - 1],
+    /// Doubled ring buffer for input history, newest at `hist_pos`.
+    hist: [f64; 2 * HIST_RING],
+    hist_pos: usize,
+    /// Doubled ring buffer for oversampled residual history, newest at `rho_pos`.
+    rho: [f64; 2 * RHO_RING],
+    rho_pos: usize,
     /// Samples left in which the interpolator / the decimator still sees a hot input /
     /// a nonzero residual.
     interp_left: usize,
@@ -277,8 +284,10 @@ impl OversampledLimit {
             phase,
             h: hd,
             quiet: onset / bound,
-            hist: [0.0; LIMIT_SPAN + 1],
-            rho: [0.0; LIMIT_TAPS + LIMIT_OVERSAMPLING - 1],
+            hist: [0.0; 2 * HIST_RING],
+            hist_pos: 0,
+            rho: [0.0; 2 * RHO_RING],
+            rho_pos: 0,
             interp_left: 0,
             decim_left: 0,
         }
@@ -291,17 +300,25 @@ impl OversampledLimit {
     }
 
     /// Oversampled input of phase `p`, `back` input samples ago.
+    #[inline]
     fn interp(&self, p: usize, back: usize) -> f64 {
         let c = &self.phase[p];
-        let x = &self.hist[back..back + LIMIT_SPAN];
+        let start = self.hist_pos + back;
+        let x = &self.hist[start..start + LIMIT_SPAN];
         c.iter().zip(x).fold(0.0, |a, (c, x)| c.mul_add(*x, a))
     }
 
     /// Limits one sample; the output is [`LIMIT_DELAY`] samples late.
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
-        self.hist.copy_within(0..LIMIT_SPAN, 1);
-        self.hist[0] = x;
+        let pos = if self.hist_pos == 0 {
+            HIST_RING - 1
+        } else {
+            self.hist_pos - 1
+        };
+        self.hist_pos = pos;
+        self.hist[pos] = x;
+        self.hist[pos + HIST_RING] = x;
         if x.abs() > self.quiet {
             if self.interp_left == 0 {
                 // Resuming: the ADAA's previous point is the last oversampled input.
@@ -309,23 +326,33 @@ impl OversampledLimit {
             }
             self.interp_left = LIMIT_SPAN;
         }
-        let delayed = self.hist[LIMIT_DELAY];
+        let delayed = self.hist[pos + LIMIT_DELAY];
         if self.interp_left == 0 && self.decim_left == 0 {
             return delayed;
         }
-        self.rho.copy_within(0..LIMIT_TAPS - 1, LIMIT_OVERSAMPLING);
+        let rpos = if self.rho_pos >= LIMIT_OVERSAMPLING {
+            self.rho_pos - LIMIT_OVERSAMPLING
+        } else {
+            self.rho_pos + RHO_RING - LIMIT_OVERSAMPLING
+        };
+        self.rho_pos = rpos;
         if self.interp_left > 0 {
             self.interp_left -= 1;
             for p in 0..LIMIT_OVERSAMPLING {
                 let u = self.interp(p, 0);
                 let r = self.knee.process(u) - u;
-                self.rho[LIMIT_OVERSAMPLING - 1 - p] = r;
+                let idx = rpos + (LIMIT_OVERSAMPLING - 1 - p);
+                self.rho[idx] = r;
+                self.rho[idx + RHO_RING] = r;
                 if r != 0.0 {
                     self.decim_left = LIMIT_SPAN + 1;
                 }
             }
         } else {
-            self.rho[..LIMIT_OVERSAMPLING].fill(0.0);
+            for k in 0..LIMIT_OVERSAMPLING {
+                self.rho[rpos + k] = 0.0;
+                self.rho[rpos + k + RHO_RING] = 0.0;
+            }
         }
         if self.decim_left == 0 {
             return delayed;
@@ -336,7 +363,7 @@ impl OversampledLimit {
         let r = self
             .h
             .iter()
-            .zip(&self.rho[LIMIT_OVERSAMPLING - 1..])
+            .zip(&self.rho[rpos + LIMIT_OVERSAMPLING - 1..])
             .fold(0.0, |a, (c, v)| c.mul_add(*v, a));
         delayed + r
     }
@@ -442,9 +469,13 @@ pub struct Vca {
     decay: f64,
     v_c: f64,
     gain_key: u64,
+    gain_v: f64,
     gain: f64,
     pan_key: u64,
+    pan_v: f64,
     pan_l: f64,
+    inv_r_in: f64,
+    inv_i_lin: f64,
     norm: f64,
     sigma: f64,
     /// `tanh(mismatch)`: the core's output at zero input.
@@ -468,9 +499,13 @@ impl Vca {
             // Start with the coupling capacitor charged to the quiescent difference.
             v_c: 2.6 - p.v_pin,
             gain_key: u64::MAX,
+            gain_v: f64::NAN,
             gain: 0.0,
             pan_key: u64::MAX,
+            pan_v: f64::NAN,
             pan_l: 1.0,
+            inv_r_in: 1.0 / (p.r_couple + p.r_pin),
+            inv_i_lin: 1.0 / p.i_lin,
             norm: 1.0,
             sigma: if noise {
                 sample_sigma(2.0 * ELEMENTARY_CHARGE, fs)
@@ -527,7 +562,9 @@ impl Vca {
         self.norm = 1.0 / self.raw_gain(5.0);
         self.v_closed = self.solve_closed();
         self.gain_key = u64::MAX;
+        self.gain_v = f64::NAN;
         self.pan_key = u64::MAX;
+        self.pan_v = f64::NAN;
     }
 
     /// Selects the numerics (see [`Precision`]); the reference by default.
@@ -564,8 +601,8 @@ impl Vca {
 
     fn raw_gain(&self, v: f64) -> f64 {
         let p = &self.p;
-        let x = self.vt * softplus((v - p.v_onset) / self.vt) / (p.v_full - p.v_onset);
         if self.precision == Precision::Fast {
+            let x = self.vt * fast_softplus((v - p.v_onset) / self.vt) / (p.v_full - p.v_onset);
             let den = if x <= 0.15 {
                 1.0
             } else if x >= 1e10 {
@@ -578,6 +615,7 @@ impl Vca {
             };
             self.norm * x / den
         } else {
+            let x = self.vt * softplus((v - p.v_onset) / self.vt) / (p.v_full - p.v_onset);
             self.norm * x / x.powi(16).ln_1p().mul_add(1.0 / 16.0, 0.0).exp()
         }
     }
@@ -604,22 +642,33 @@ impl Vca {
         v_pan: f64,
         z: f64,
     ) -> VcaOut {
+        let fast = self.precision == Precision::Fast;
         if v_gain.to_bits() != self.gain_key {
             self.gain_key = v_gain.to_bits();
-            self.gain = self.gain(v_gain);
+            if !(fast && (v_gain - self.gain_v).abs() < 1e-5) {
+                self.gain_v = v_gain;
+                self.gain = self.gain(v_gain);
+            }
         }
         if v_pan.to_bits() != self.pan_key {
             self.pan_key = v_pan.to_bits();
-            self.pan_l = logistic(-(v_pan - self.p.pan_center) * self.p.pan_slope / self.vt);
+            if !(fast && (v_pan - self.pan_v).abs() < 1e-5) {
+                self.pan_v = v_pan;
+                let arg = -(v_pan - self.p.pan_center) * self.p.pan_slope / self.vt;
+                self.pan_l = if fast { fast_logistic(arg) } else { logistic(arg) };
+            }
         }
         let p = &self.p;
-        let r = p.r_couple + p.r_pin;
         let target = v_in - p.v_pin;
-        let i_in = (target - self.v_c) / r;
+        let i_in = if fast {
+            (target - self.v_c) * self.inv_r_in
+        } else {
+            (target - self.v_c) / (p.r_couple + p.r_pin)
+        };
         // Coupling capacitor: exact first-order response to the held input.
         self.v_c = target + (self.v_c - target) * self.decay;
         // Predistorted multiplier core.
-        let x = i_in / p.i_lin;
+        let x = if fast { i_in * self.inv_i_lin } else { i_in / p.i_lin };
         let core = if self.limit.is_some() {
             // "extended headroom": the linearising diodes' bias is taken as ample (the core does not
             // saturate within the filter output's swing; see the module docs), with the
