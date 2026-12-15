@@ -9,13 +9,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, offset_of};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, AliasRegion, Block, InstBuilder, MemFlagsData, Signature, Value,
 };
-use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetFrontendConfig};
 use cranelift_codegen::{Context, ir, settings, settings::Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -28,9 +29,10 @@ use crate::hex::FLASH_SIZE;
 use crate::loops::{Loop, decode_loop_words};
 use crate::sfr::{
     BSR, EECON1, EECON2, FSR0H, FSR0L, FSR1H, FSR1L, FSR2H, FSR2L, INDF0, INDF1, INDF2, INTCON,
-    INTCON2, INTCON3, PCL, PIE1, PIE2, PIR1, PIR2, PLUSW0, PLUSW1, PLUSW2, POSTDEC0, POSTDEC1,
-    POSTDEC2, POSTINC0, POSTINC1, POSTINC2, PREINC0, PREINC1, PREINC2, PRODH, PRODL, RCON, RCSTA,
-    SSPCON1, SSPSTAT, STATUS, STATUS_C, STATUS_N, STATUS_Z, STKPTR, TOSH, TOSL, TOSU, TXSTA, WREG,
+    INTCON2, INTCON3, IPR1, IPR2, LATA, LATE, PCL, PIE1, PIE2, PIR1, PIR2, PLUSW0, PLUSW1, PLUSW2,
+    POSTDEC0, POSTDEC1, POSTDEC2, POSTINC0, POSTINC1, POSTINC2, PR2, PREINC0, PREINC1, PREINC2,
+    PRODH, PRODL, RCON, RCSTA, SSPCON1, SSPSTAT, STATUS, STATUS_C, STATUS_N, STATUS_Z, STKPTR,
+    T0CON, T1CON, T2CON, T3CON, TOSH, TOSL, TOSU, TXSTA, WREG,
 };
 
 const FLASH_WORDS: usize = FLASH_SIZE / 2;
@@ -80,20 +82,101 @@ pub(crate) struct JitState {
 /// `extern "C"` trampoline entering a `CallConv::Tail` region from Rust.
 type EnterFn = unsafe extern "C" fn(usize, *mut JitState, u32, u32, u64, u64, u64, *mut u8) -> u32;
 
-/// Compiled PIC18 code cache owned by a [`Pic18`].
-pub(crate) struct PicJit {
-    module: ManuallyDrop<JITModule>,
-    enter: EnterFn,
-    ctx: Context,
-    fctx: FunctionBuilderContext,
+fn make_isa() -> OwnedTargetIsa {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "none").expect("flag");
+    flags.set("use_colocated_libcalls", "false").expect("flag");
+    flags.set("is_pic", "false").expect("flag");
+    flags
+        .set(
+            "enable_verifier",
+            if cfg!(debug_assertions) {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .expect("flag");
+    cranelift_native::builder()
+        .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
+        .finish(settings::Flags::new(flags))
+        .expect("ISA")
+}
+
+/// Process-wide shared executable cache for one `(flash_hash, ff_enabled)` firmware image.
+/// Lives for `'static` so finalized function pointers remain valid across all voices.
+struct SharedCacheInner {
+    module: JITModule,
     dispatch: Box<[DispatchSlot]>,
-    heat: Box<[u8]>,
     names: u32,
 }
 
-impl Drop for PicJit {
+// SAFETY: `JITModule` executable pages are immutable once finalized and accessed exclusively
+// under the `Mutex` when installing new functions.
+unsafe impl Send for SharedCacheInner {}
+
+struct SharedCache {
+    enter: EnterFn,
+    target_cfg: TargetFrontendConfig,
+    isa: OwnedTargetIsa,
+    inner: Mutex<SharedCacheInner>,
+}
+
+// SAFETY: `enter` points into the `'static` executable code of `inner.module`.
+unsafe impl Sync for SharedCache {}
+
+fn shared_caches() -> &'static Mutex<HashMap<(u64, bool), Arc<SharedCache>>> {
+    static CACHES: OnceLock<Mutex<HashMap<(u64, bool), Arc<SharedCache>>>> = OnceLock::new();
+    CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn flash_hash(words: &[u16]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in words {
+        for b in w.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn get_shared_cache(words: &[u16], ff_enabled: bool) -> Arc<SharedCache> {
+    let key = (flash_hash(words), ff_enabled);
+    let mut map = shared_caches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = map.get(&key) {
+        return Arc::clone(c);
+    }
+    let isa = make_isa();
+    let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
+    let target_cfg = module.target_config();
+    let mut ctx = module.make_context();
+    let mut fctx = FunctionBuilderContext::new();
+    let enter = compile_enter_trampoline(&mut module, &mut ctx, &mut fctx);
+    let cache = Arc::new(SharedCache {
+        enter,
+        target_cfg,
+        isa,
+        inner: Mutex::new(SharedCacheInner {
+            module,
+            dispatch: vec![DispatchSlot::default(); FLASH_WORDS].into_boxed_slice(),
+            names: 0,
+        }),
+    });
+    map.insert(key, Arc::clone(&cache));
+    cache
+}
+
+/// Private fallback module used only if flash is modified at runtime (`invalidate_jit`).
+struct PrivateModule {
+    module: ManuallyDrop<JITModule>,
+    names: u32,
+}
+
+impl Drop for PrivateModule {
     fn drop(&mut self) {
-        // SAFETY: `self.module` is never used after drop; `free_memory` releases its mmap.
         let module = unsafe { ManuallyDrop::take(&mut self.module) };
         unsafe {
             module.free_memory();
@@ -101,42 +184,52 @@ impl Drop for PicJit {
     }
 }
 
+/// Compiled PIC18 code cache owned by a [`Pic18`].
+pub(crate) struct PicJit {
+    shared: Option<Arc<SharedCache>>,
+    private: Option<PrivateModule>,
+    enter: EnterFn,
+    target_cfg: TargetFrontendConfig,
+    isa: OwnedTargetIsa,
+    ctx: Context,
+    fctx: FunctionBuilderContext,
+    dispatch: Box<[DispatchSlot]>,
+    heat: Box<[u8]>,
+}
+
 impl PicJit {
-    pub(crate) fn new() -> Self {
-        let mut flags = settings::builder();
-        flags.set("opt_level", "none").expect("flag");
-        flags.set("use_colocated_libcalls", "false").expect("flag");
-        flags.set("is_pic", "false").expect("flag");
-        flags
-            .set(
-                "enable_verifier",
-                if cfg!(debug_assertions) {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
-            .expect("flag");
-        let isa = cranelift_native::builder()
-            .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
-            .finish(settings::Flags::new(flags))
-            .expect("ISA");
-        let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
-        let mut ctx = module.make_context();
-        let mut fctx = FunctionBuilderContext::new();
-        let enter = compile_enter_trampoline(&mut module, &mut ctx, &mut fctx);
+    pub(crate) fn for_firmware(words: &[u16], ff_enabled: bool) -> Self {
+        let shared = get_shared_cache(words, ff_enabled);
+        let dispatch = shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dispatch
+            .clone();
         Self {
-            module: ManuallyDrop::new(module),
-            enter,
-            ctx,
-            fctx,
-            dispatch: vec![DispatchSlot::default(); FLASH_WORDS].into_boxed_slice(),
+            enter: shared.enter,
+            target_cfg: shared.target_cfg,
+            isa: shared.isa.clone(),
+            shared: Some(shared),
+            private: None,
+            ctx: Context::new(),
+            fctx: FunctionBuilderContext::new(),
+            dispatch,
             heat: vec![0; FLASH_WORDS].into_boxed_slice(),
-            names: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        // Flash was modified at runtime: detach from the process-wide immutable cache.
+        self.shared = None;
+        let isa = self.isa.clone();
+        let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+        self.target_cfg = module.target_config();
+        self.enter = compile_enter_trampoline(&mut module, &mut self.ctx, &mut self.fctx);
+        self.private = Some(PrivateModule {
+            module: ManuallyDrop::new(module),
+            names: 0,
+        });
         self.dispatch.fill(DispatchSlot::default());
         self.heat.fill(0);
     }
@@ -146,11 +239,70 @@ impl PicJit {
         if start_w >= FLASH_WORDS {
             return false;
         }
+        if let Some(shared) = &self.shared {
+            let mut inner = shared
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.dispatch[start_w].func != 0 {
+                self.dispatch.copy_from_slice(&inner.dispatch);
+                return true;
+            }
+            let nodes = discover(words, start_w, &inner.dispatch);
+            if nodes.is_empty() {
+                return false;
+            }
+            let cfg = self.target_cfg;
+            let ptr_ty = cfg.pointer_type();
+            self.ctx.clear();
+            self.ctx.func.signature = region_sig(ptr_ty);
+            let leaders = build_ir(
+                &mut self.ctx.func,
+                &mut self.fctx,
+                cfg,
+                words,
+                &nodes,
+                start_w,
+                ptr_ty,
+                ff_enabled,
+            );
+            inner.names += 1;
+            let name = format!("ps{}", inner.names);
+            let Ok(id) = inner
+                .module
+                .declare_function(&name, Linkage::Local, &self.ctx.func.signature)
+            else {
+                return false;
+            };
+            if inner.module.define_function(id, &mut self.ctx).is_err()
+                || inner.module.finalize_definitions().is_err()
+            {
+                return false;
+            }
+            let ptr = inner.module.get_finalized_function(id) as usize;
+            for (entry_idx, &lw) in leaders.iter().enumerate() {
+                let slot = DispatchSlot {
+                    func: ptr,
+                    entry: entry_idx as u32,
+                    _pad: 0,
+                };
+                if inner.dispatch[lw].func == 0 {
+                    inner.dispatch[lw] = slot;
+                }
+                if self.dispatch[lw].func == 0 {
+                    self.dispatch[lw] = inner.dispatch[lw];
+                }
+            }
+            return self.dispatch[start_w].func != 0;
+        }
+        let Some(priv_mod) = &mut self.private else {
+            return false;
+        };
         let nodes = discover(words, start_w, &self.dispatch);
         if nodes.is_empty() {
             return false;
         }
-        let cfg = self.module.target_config();
+        let cfg = self.target_cfg;
         let ptr_ty = cfg.pointer_type();
         self.ctx.clear();
         self.ctx.func.signature = region_sig(ptr_ty);
@@ -164,24 +316,23 @@ impl PicJit {
             ptr_ty,
             ff_enabled,
         );
-        self.names += 1;
-        let name = format!("p{}", self.names);
-        let Ok(id) = self
+        priv_mod.names += 1;
+        let name = format!("pp{}", priv_mod.names);
+        let Ok(id) = priv_mod
             .module
             .declare_function(&name, Linkage::Local, &self.ctx.func.signature)
         else {
             return false;
         };
-        if self.module.define_function(id, &mut self.ctx).is_err() {
+        if priv_mod.module.define_function(id, &mut self.ctx).is_err()
+            || priv_mod.module.finalize_definitions().is_err()
+        {
             return false;
         }
-        if self.module.finalize_definitions().is_err() {
-            return false;
-        }
-        let ptr = self.module.get_finalized_function(id) as usize;
-        for (entry_idx, &w) in leaders.iter().enumerate() {
-            if self.dispatch[w].func == 0 {
-                self.dispatch[w] = DispatchSlot {
+        let ptr = priv_mod.module.get_finalized_function(id) as usize;
+        for (entry_idx, &lw) in leaders.iter().enumerate() {
+            if self.dispatch[lw].func == 0 {
+                self.dispatch[lw] = DispatchSlot {
                     func: ptr,
                     entry: entry_idx as u32,
                     _pad: 0,
@@ -437,8 +588,26 @@ const fn classify_abs(ea: u16) -> FileLoc {
         POSTDEC2 => FileLoc::Indirect(2, IndMode::PostDec),
         PREINC2 => FileLoc::Indirect(2, IndMode::PreInc),
         PLUSW2 => FileLoc::Indirect(2, IndMode::PlusW),
-        INTCON | INTCON2 | INTCON3 | PIR1 | PIR2 | PIE1 | PIE2 | SSPSTAT | SSPCON1 | RCON
-        | TXSTA | RCSTA => FileLoc::ReadOnlyRam(ea),
+        LATA..=LATE
+        | INTCON
+        | INTCON2
+        | INTCON3
+        | PIR1
+        | PIR2
+        | PIE1
+        | PIE2
+        | IPR1
+        | IPR2
+        | SSPSTAT
+        | SSPCON1
+        | RCON
+        | TXSTA
+        | RCSTA
+        | T0CON
+        | T1CON
+        | T2CON
+        | T3CON
+        | PR2 => FileLoc::ReadOnlyRam(ea),
         PCL | TOSL | TOSH | TOSU | STKPTR | EECON1 | EECON2 => FileLoc::Fallback,
         0xF80..=0xFFF => FileLoc::DirectSfr(ea),
         _ => FileLoc::Fallback,
@@ -2169,7 +2338,9 @@ impl<B: Board> Pic18<B> {
         if w >= FLASH_WORDS || self.now >= stop {
             return false;
         }
-        let jit = self.jit.get_or_insert_with(|| Box::new(PicJit::new()));
+        let jit = self
+            .jit
+            .get_or_insert_with(|| Box::new(PicJit::for_firmware(&self.flash_words, self.ff_enabled)));
         let mut slot = jit.dispatch[w];
         if slot.func == 0 {
             let h = jit.heat[w].saturating_add(1);

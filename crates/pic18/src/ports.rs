@@ -185,7 +185,9 @@ impl<B: Board> Pic18<B> {
     }
 
     pub(crate) fn write_lat(&mut self, p: Port, v: u8) {
-        self.ports.lat[p.index()] = v;
+        let i = p.index();
+        self.ports.lat[i] = v;
+        self.ram[LATA as usize + i] = v & self.port_mask(p);
         self.update_port(p);
     }
 

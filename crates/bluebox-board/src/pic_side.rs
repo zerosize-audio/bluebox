@@ -273,12 +273,11 @@ impl PicSide {
 
     /// Hands the CV segments created so far to the analog voice link, if connected.
     /// Must run before the DSP side (which clocks the voices) passes their start.
+    #[inline]
     fn feed_voices(&mut self) {
         let codec = &mut self.dsp.side_mut().codec;
         if codec.has_voices() {
-            for e in self.cv.take_tap() {
-                codec.voice_cv(e);
-            }
+            self.cv.drain_tap(|e| codec.voice_cv(e));
         }
     }
 

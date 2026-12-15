@@ -1085,6 +1085,9 @@ impl Core {
         if !self.jit.lean {
             return 0;
         }
+        if self.dag[0].l == [0; 8] && self.dag[1].l == [0; 8] {
+            return 0;
+        }
         let mut m = 0u16;
         for bank in 0..2 {
             let l = &self.dag[bank].l;
