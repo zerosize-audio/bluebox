@@ -399,7 +399,12 @@ fn remez_three_tap_and_highpass_designs() {
 
 #[test]
 fn interpolator_and_decimator_lengths_and_dc_gain() {
-    for os in [Oversampling::X2, Oversampling::X4, Oversampling::X8] {
+    for os in [
+        Oversampling::X2,
+        Oversampling::X4,
+        Oversampling::X8,
+        Oversampling::X16,
+    ] {
         let l = os.factor();
         let mut i = Interpolator::new(os);
         assert_eq!(i.factor(), l);

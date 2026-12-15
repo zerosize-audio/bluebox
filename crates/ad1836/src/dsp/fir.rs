@@ -45,6 +45,8 @@ pub enum Oversampling {
     /// 8·fs.
     #[default]
     X8,
+    /// 16·fs.
+    X16,
 }
 
 impl Oversampling {
@@ -55,6 +57,7 @@ impl Oversampling {
             Self::X2 => 2,
             Self::X4 => 4,
             Self::X8 => 8,
+            Self::X16 => 16,
         }
     }
 
@@ -63,6 +66,7 @@ impl Oversampling {
             Self::X2 => 0,
             Self::X4 => 1,
             Self::X8 => 2,
+            Self::X16 => 3,
         }
     }
 }
@@ -143,9 +147,11 @@ impl FilterKind {
             (Self::Dac, Oversampling::X2) => 81,
             (Self::Dac, Oversampling::X4) => 161,
             (Self::Dac, Oversampling::X8) => 319,
+            (Self::Dac, Oversampling::X16) => 637,
             (Self::Adc, Oversampling::X2) => 175,
             (Self::Adc, Oversampling::X4) => 351,
             (Self::Adc, Oversampling::X8) => 699,
+            (Self::Adc, Oversampling::X16) => 1399,
         }
     }
 
@@ -161,9 +167,19 @@ impl FilterKind {
     /// If the exchange fails, which the unit tests rule out for every ratio.
     #[must_use]
     pub fn coefficients(self, os: Oversampling) -> &'static [f64] {
-        static CACHE: [[OnceLock<Vec<f64>>; 3]; 2] = [
-            [OnceLock::new(), OnceLock::new(), OnceLock::new()],
-            [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+        static CACHE: [[OnceLock<Vec<f64>>; 4]; 2] = [
+            [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
+            [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
         ];
         let k = match self {
             Self::Dac => 0,

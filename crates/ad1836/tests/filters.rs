@@ -16,7 +16,12 @@ use ad1836::dsp::{FilterKind, Oversampling};
 use ad1836::{Ad1836, AnalogIn, AnalogParams, Config, Reg};
 
 const FS: f64 = 48_000.0;
-const ALL: [Oversampling; 3] = [Oversampling::X2, Oversampling::X4, Oversampling::X8];
+const ALL: [Oversampling; 4] = [
+    Oversampling::X2,
+    Oversampling::X4,
+    Oversampling::X8,
+    Oversampling::X16,
+];
 
 fn ideal(os: Oversampling) -> Ad1836 {
     let mut c = Ad1836::new(Config {

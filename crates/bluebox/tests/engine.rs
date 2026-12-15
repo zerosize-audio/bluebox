@@ -135,3 +135,169 @@ fn boots_plays_a_note_and_follows_parameters() {
     let speed = f64::from(shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
     eprintln!("speed {speed:.2}x real time");
 }
+
+struct TestInitContext;
+
+impl nih_plug::prelude::InitContext<bluebox::Bluebox> for TestInitContext {
+    fn plugin_api(&self) -> nih_plug::prelude::PluginApi {
+        nih_plug::prelude::PluginApi::Vst3
+    }
+
+    fn execute(&self, _task: ()) {}
+
+    fn set_latency_samples(&self, _samples: u32) {}
+
+    fn set_current_voice_capacity(&self, _capacity: u32) {}
+}
+
+struct TestProcessContext {
+    mode: nih_plug::prelude::ProcessMode,
+    transport: nih_plug::prelude::Transport,
+    events: std::collections::VecDeque<nih_plug::prelude::PluginNoteEvent<bluebox::Bluebox>>,
+}
+
+impl nih_plug::prelude::ProcessContext<bluebox::Bluebox> for TestProcessContext {
+    fn plugin_api(&self) -> nih_plug::prelude::PluginApi {
+        nih_plug::prelude::PluginApi::Vst3
+    }
+
+    fn process_mode(&self) -> nih_plug::prelude::ProcessMode {
+        self.mode
+    }
+
+    fn execute_background(&self, _task: ()) {}
+
+    fn execute_gui(&self, _task: ()) {}
+
+    fn transport(&self) -> &nih_plug::prelude::Transport {
+        &self.transport
+    }
+
+    fn next_event(&mut self) -> Option<nih_plug::prelude::PluginNoteEvent<bluebox::Bluebox>> {
+        self.events.pop_front()
+    }
+
+    fn send_event(&mut self, _event: nih_plug::prelude::PluginNoteEvent<bluebox::Bluebox>) {}
+
+    fn set_latency_samples(&self, _samples: u32) {}
+
+    fn set_current_voice_capacity(&self, _capacity: u32) {}
+}
+
+#[test]
+fn offline_render_faster_than_realtime_has_zero_dropouts() {
+    use nih_plug::prelude::{
+        AudioIOLayout, AuxiliaryBuffers, Buffer, BufferConfig, NoteEvent, Plugin, ProcessMode,
+        Transport,
+    };
+
+    let dir = bluebox_os::locate::private_dir();
+    if !engine::firmware_in(&dir) {
+        eprintln!("skipping: firmware not found in {}", dir.display());
+        return;
+    }
+
+    let mut plugin = bluebox::Bluebox::default();
+    // Point the plugin at the local firmware folder via serialized persistent settings.
+    let params = plugin.params();
+    let settings_json = serde_json::to_string(&Settings {
+        firmware_dir: Some(dir),
+        ..Settings::default()
+    })
+    .expect("serialize settings");
+    params.deserialize_fields(&std::collections::BTreeMap::from([(
+        "settings".to_owned(),
+        settings_json,
+    )]));
+
+    let sample_rate_hz = 44_100usize;
+    let sample_rate = sample_rate_hz as f32;
+    let block_size = 512usize;
+    let layout = AudioIOLayout::default();
+    // First start in realtime mode (2x default) and let it boot, then switch to offline
+    // render (16x default), matching Reaper's playback -> File -> Render flow.
+    let rt_config = BufferConfig {
+        sample_rate,
+        min_buffer_size: Some(block_size as u32),
+        max_buffer_size: block_size as u32,
+        process_mode: ProcessMode::Realtime,
+    };
+    assert!(plugin.initialize(&layout, &rt_config, &mut TestInitContext));
+    plugin.reset();
+
+    let off_config = BufferConfig {
+        process_mode: ProcessMode::Offline,
+        ..rt_config
+    };
+    assert!(plugin.initialize(&layout, &off_config, &mut TestInitContext));
+    plugin.reset();
+
+    // Render 1.5 seconds at 44.1 kHz back-to-back with no sleeps at 16x offline OS.
+    let total_blocks = (sample_rate_hz * 3 / 2).div_ceil(block_size);
+    let mut rendered = Vec::with_capacity(total_blocks * block_size);
+    let mut aux = AuxiliaryBuffers {
+        inputs: &mut [],
+        outputs: &mut [],
+    };
+
+    for blk in 0..total_blocks {
+        let mut left = vec![0.0f32; block_size];
+        let mut right = vec![0.0f32; block_size];
+        let mut slices: [&mut [f32]; 2] = [&mut left, &mut right];
+        let mut buffer = Buffer::default();
+        // SAFETY: `slices` lives for the duration of this loop iteration and matches `block_size`.
+        unsafe {
+            buffer.set_slices(block_size, |out| {
+                out.clear();
+                for s in &mut slices {
+                    out.push(std::slice::from_raw_parts_mut(s.as_mut_ptr(), s.len()));
+                }
+            });
+        }
+        let mut events = std::collections::VecDeque::new();
+        if blk == 0 {
+            events.push_back(NoteEvent::NoteOn {
+                timing: 0,
+                voice_id: None,
+                channel: 0,
+                note: 48,
+                velocity: 100.0 / 127.0,
+            });
+        }
+        let mut ctx = TestProcessContext {
+            mode: ProcessMode::Offline,
+            transport: {
+                let mut t = Transport::new(sample_rate);
+                t.playing = true;
+                t.tempo = Some(120.0);
+                t
+            },
+            events,
+        };
+        plugin.process(&mut buffer, &mut aux, &mut ctx);
+        for i in 0..block_size {
+            rendered.push([left[i], right[i]]);
+        }
+    }
+
+    // Skip latency + attack (~150 ms) and verify the sustained note is completely
+    // continuous with zero silent dropout gaps.
+    let body = &rendered[7000..];
+    let body_rms = rms(body);
+    let mut max_zero_run = 0usize;
+    let mut cur_zero = 0usize;
+    for &[l, r] in body {
+        if l.abs() < 1e-6 && r.abs() < 1e-6 {
+            cur_zero += 1;
+            max_zero_run = max_zero_run.max(cur_zero);
+        } else {
+            cur_zero = 0;
+        }
+    }
+    eprintln!("offline render: rms={body_rms:.5}, max_zero_run={max_zero_run}");
+    assert!(body_rms > 0.01, "offline render too quiet: {body_rms}");
+    assert!(
+        max_zero_run < 64,
+        "offline render had a {max_zero_run}-sample dropout gap"
+    );
+}

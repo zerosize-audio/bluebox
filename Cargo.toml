@@ -28,4 +28,5 @@ strip = "none"
 egui-baseview = { path = "vendor/egui-baseview" }
 
 [patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug = { path = "vendor/nih_plug" }
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
