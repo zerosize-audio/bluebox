@@ -12,6 +12,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 bluebox-board = { path = "../bluebox-board" }
 bluebox-analog = { path = "../bluebox-analog" }
+bluebox-mathosc = { path = "../bluebox-mathosc" }
 bluebox-os = { path = "../bluebox-os" }
 ad1836 = { path = "../ad1836" }
 pic18 = { path = "../pic18" }

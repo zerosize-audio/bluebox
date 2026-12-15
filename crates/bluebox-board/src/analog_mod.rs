@@ -1,0 +1,164 @@
+//! Analog oscillators (osc 1 and osc 2) as modulation-matrix sources 25 and 26.
+//!
+//! On hardware the modulation matrix runs in the DSP, which only sees the digital
+//! oscillators (osc 3 = source 23, osc 4 = source 24). This extension feeds the analog
+//! voice board's pre-level oscillator outputs (left = osc 1, right = osc 2) back into the
+//! DSP mod-slot dispatcher as sources 25 and 26, and raises the PIC and DSP limits on the
+//! four mod-slot source parameters (`85, 90, 93, 96`) from 24 to 26.
+//!
+//! Programs that only use stock sources 0–24 never trigger the hook's override and behave
+//! identically to stock firmware.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+use adsp219x::core::{Core, HookAction};
+
+use crate::tzfm::{self, FINGERPRINT_35, PIC_MAX_TABLE, firmware_fingerprint};
+
+/// First analog-oscillator modulation source number (`25 = OSC 1`, `26 = OSC 2`).
+pub const FIRST_SOURCE: u16 = 25;
+/// Highest modulation source number accepted when patched (`26 = OSC 2`).
+pub const MAX_SOURCE: u8 = 26;
+/// Stock maximum modulation source number (`24 = OSC 4`).
+pub const STOCK_MAX_SOURCE: u8 = 24;
+/// Mod-slot source parameter numbers (`Mod 1..4 Source`).
+pub const SOURCE_PARAMS: [usize; 4] = [85, 90, 93, 96];
+
+/// DSP 3.5 addresses for mod-slot source dispatch.
+pub mod addr {
+    /// Indirect jump through `I0` into the 2-word source table (`AR = source`, `I1`
+    /// already pointing at the slot's amount parameter).
+    pub const SOURCE_JUMP: u32 = 0x166F;
+    /// Common tail reached by NOISE / OSC 3 / OSC 4 with the signed source sample in
+    /// `MY0`, which scales by `AMOUNT_CURVE` and dispatches to the destination.
+    pub const SOURCE_AFTER: u16 = 0x16C1;
+}
+
+/// Raises the PIC's maximum for the four mod-slot source parameters from 24 to 26 in
+/// `flash` (the emulator's copy of the PIC image). Bytes that do not hold the stock value
+/// are left alone; returns how many were raised.
+pub fn patch_pic_limits(flash: &mut [u8]) -> usize {
+    let mut n = 0;
+    for p in SOURCE_PARAMS {
+        if let Some(b) = flash.get_mut(PIC_MAX_TABLE + p)
+            && *b == STOCK_MAX_SOURCE
+        {
+            *b = MAX_SOURCE;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Raises the DSP's maximum of the four mod-slot source parameters to [`MAX_SOURCE`]
+/// where it holds the stock value; returns how many were raised.
+pub(crate) fn patch_dsp_limits(core: &mut Core) -> usize {
+    let mut n = 0;
+    for p in SOURCE_PARAMS {
+        let a = tzfm::addr::MAX_TABLE as usize + p;
+        let w = core.mem()[a];
+        if (w >> 8) & 0xFF == u32::from(STOCK_MAX_SOURCE) {
+            #[allow(clippy::cast_possible_truncation)]
+            core.write_mem(a as u16, (w & !0xFF00) | u32::from(MAX_SOURCE) << 8);
+            n += 1;
+        }
+    }
+    n
+}
+
+const UNKNOWN: u32 = 0;
+const GOOD: u32 = 1;
+const BAD: u32 = 2;
+const RECHECK: u32 = 1 << 16;
+
+/// Latest analog oscillator samples (`[osc 1, osc 2]`, signed 16-bit full scale) shared
+/// between the codec side and the DSP mod-source hook.
+#[derive(Debug, Default)]
+pub struct AnalogModTap {
+    osc: [AtomicI32; 2],
+    check: AtomicU32,
+    calls: AtomicU32,
+    /// Mod-slot evaluations routed from osc 1 or osc 2.
+    pub routed: AtomicU32,
+}
+
+impl AnalogModTap {
+    /// Creates a tap initialised to zero.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Updates the latest `[osc 1, osc 2]` samples (±32767).
+    #[inline]
+    pub fn set_osc(&self, samples: [i16; 2]) {
+        self.osc[0].store(i32::from(samples[0]), Ordering::Relaxed);
+        self.osc[1].store(i32::from(samples[1]), Ordering::Relaxed);
+    }
+
+    /// Reads the latest sample of osc 1 (`k = 0`) or osc 2 (`k = 1`).
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn osc(&self, k: usize) -> i16 {
+        self.osc[k].load(Ordering::Relaxed) as i16
+    }
+
+    fn firmware_ok(&self, core: &Core) -> bool {
+        let n = self.calls.fetch_add(1, Ordering::Relaxed);
+        let s = self.check.load(Ordering::Relaxed);
+        if s != UNKNOWN && !n.is_multiple_of(RECHECK) {
+            return s == GOOD;
+        }
+        let ok = firmware_fingerprint(core.mem()) == FINGERPRINT_35;
+        self.check
+            .store(if ok { GOOD } else { BAD }, Ordering::Relaxed);
+        ok
+    }
+}
+
+/// Converts a normalised oscillator value in `−1..=1` to signed 16-bit full scale.
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn norm_to_i16(x: f64) -> i16 {
+    (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// Installs the analog mod-source hooks on the DSP core.
+///
+/// If `patch_tzfm_limits` is `true`, the shared `LOAD_CHECK` hook raises both the TZFM
+/// destination limits (68 → 74) and the mod-source limits (24 → 26), since `adsp219x`
+/// keeps a single hook per PC.
+pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, patch_tzfm_limits: bool) {
+    let t = Arc::clone(tap);
+    core.add_hook(
+        tzfm::addr::LOAD_CHECK,
+        Box::new(move |c: &mut Core| {
+            if t.firmware_ok(c) {
+                if patch_tzfm_limits {
+                    tzfm::patch_dsp_limits(c);
+                }
+                patch_dsp_limits(c);
+            }
+            HookAction::Continue
+        }),
+    );
+    let t = Arc::clone(tap);
+    core.add_hook(
+        addr::SOURCE_JUMP,
+        Box::new(move |c: &mut Core| {
+            let src = c.regs().ar;
+            if (src == FIRST_SOURCE || src == FIRST_SOURCE + 1) && t.firmware_ok(c) {
+                let k = usize::from(src - FIRST_SOURCE);
+                #[allow(clippy::cast_sign_loss)]
+                let v = t.osc(k) as u16;
+                c.regs_mut().my0 = v;
+                c.dag_mut().i[0] = addr::SOURCE_AFTER;
+                t.routed.fetch_add(1, Ordering::Relaxed);
+            }
+            HookAction::Continue
+        }),
+    );
+}

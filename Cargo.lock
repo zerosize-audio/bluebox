@@ -436,6 +436,7 @@ dependencies = [
  "ad1836",
  "bluebox-analog",
  "bluebox-board",
+ "bluebox-mathosc",
  "bluebox-os",
  "crossbeam-queue",
  "dispatch2",

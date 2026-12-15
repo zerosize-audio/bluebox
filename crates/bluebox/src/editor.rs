@@ -854,7 +854,7 @@ impl Gui {
             Status::Failed => ("OS FILES DID NOT LOAD".to_owned(), ACCENT),
         };
         cx.text(
-            pos2(640.0, y),
+            pos2(620.0, y),
             Align2::LEFT_CENTER,
             &status,
             12.0,
@@ -863,6 +863,10 @@ impl Gui {
             2.0,
         );
 
+        let rect = Rect::from_min_size(pos2(864.0, top), vec2(64.0, BUTTON_H));
+        if cx.button(rect, "INIT", false, "hdr-init") {
+            self.init_patch(cx);
+        }
         let running = self.shared.seq_running.load(Ordering::Relaxed);
         let rect = Rect::from_min_size(pos2(940.0, top), vec2(124.0, BUTTON_H));
         if cx.capsule(
@@ -1627,6 +1631,22 @@ impl Gui {
         self.renaming = None;
     }
 
+    fn init_patch(&mut self, cx: &Cx) {
+        let before = cx.params.program();
+        let init = table::init_program();
+        if before != init {
+            self.hist.push(before);
+            if self.hist.len() > 20 {
+                self.hist.remove(0);
+            }
+        }
+        Self::set_program(cx, &init);
+        self.reference = init;
+        self.loaded = None;
+        self.seq_hist.clear();
+        self.last = "INITIALISED".into();
+    }
+
     fn load_selected(&mut self, cx: &Cx) {
         let Some(p) = self
             .factory
@@ -1860,10 +1880,7 @@ impl Gui {
             self.load_selected(cx);
         }
         if cx.button(b(0.0, 1.0), "INIT", false, "p-init") {
-            let init = table::init_program();
-            Self::set_program(cx, &init);
-            self.reference = init;
-            self.loaded = None;
+            self.init_patch(cx);
         }
         if cx.button(b(1.0, 0.0), "REVERT", false, "p-revert") {
             let r = self.reference;
@@ -1954,13 +1971,15 @@ impl Gui {
             cx.set(65, 1 - cx.value(65));
         }
         let mut settings = self.params.settings();
+        let mut math_osc = settings.math_osc;
         if cx.capsule(
             Rect::from_min_size(pos2(1092.0, 83.0), vec2(140.0, 30.0)),
             "MATH OSC",
-            settings.math_osc,
+            math_osc,
             "mathosc",
         ) {
-            settings.math_osc = !settings.math_osc;
+            math_osc = !math_osc;
+            settings.math_osc = math_osc;
             self.apply_settings(settings);
         }
         let shape = cx.value(base + 2);
@@ -1974,9 +1993,23 @@ impl Gui {
             false,
             -1.0,
         );
+        let math_shape = (!analog && math_osc)
+            .then(|| bluebox_mathosc::Shape::from_index(u8::try_from(shape).unwrap_or(0)));
         let sub = if analog {
             format!(
                 "OSC {} · ANALOG CORE · FREQ {}",
+                self.osc + 1,
+                cx.value(base)
+            )
+        } else if let Some(ms) = math_shape {
+            let family = match ms.family {
+                bluebox_mathosc::Family::Classic => "CLASSIC",
+                bluebox_mathosc::Family::Harmonic => "HARMONIC",
+                bluebox_mathosc::Family::Sync => "SYNC",
+                bluebox_mathosc::Family::Fold => "FOLD",
+            };
+            format!(
+                "OSC {} · MATH OSC · {family} · FREQ {}",
                 self.osc + 1,
                 cx.value(base)
             )
@@ -1988,7 +2021,7 @@ impl Gui {
             )
         };
         cx.caption(pos2(48.0, 204.0), &sub, INK2);
-        // Waveform (analog shapes only; the digital shapes are the firmware's tables).
+        // Waveform (analog shapes and math-osc digital shapes; stock flash has no tables).
         let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
         for gx in (0..=32).map(|i| rect.min.x + i as f32 * 37.0) {
             for gy in [8.0, 41.0, 109.0, 142.0] {
@@ -2010,6 +2043,15 @@ impl Gui {
                 .map(|i| {
                     let t = (i % 148) as f32 / 148.0;
                     pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 58.0 * f(t))
+                })
+                .collect();
+            cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        } else if let Some(ms) = math_shape {
+            let pts: Vec<Pos2> = (0..=592)
+                .map(|i| {
+                    let t = f64::from(i % 148) / 148.0;
+                    let v = bluebox_mathosc::value(ms, t) as f32;
+                    pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 58.0 * v)
                 })
                 .collect();
             cx.painter().add(Shape::line(pts, st(2.0, INK)));
@@ -3805,6 +3847,59 @@ mod tests {
     }
 
     #[test]
+    fn header_init_resets_the_patch_and_records_undo() {
+        let mut modified = table::init_program();
+        modified[16] = 41;
+        let shared = engine::shared();
+        let params = Arc::new(BlueboxParams::with_program(&shared, &modified));
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut gui = Gui::new(params.clone(), shared.clone());
+        gui.factory = Some(factory());
+        gui.loaded = Some(1);
+        gui.reference = modified;
+        let mut h = Harness {
+            gui,
+            ctx,
+            host: Recorder::default(),
+            time: 0.0,
+            params,
+            shared,
+        };
+        h.gui.page = Page::Osc;
+        h.click_text("INIT");
+        let init = table::init_program();
+        assert_eq!(h.sets(), [(16, i32::from(init[16]))]);
+        assert_eq!(h.gui.loaded, None);
+        assert_eq!(h.gui.reference, init);
+        assert_eq!(h.gui.hist.len(), 1);
+        assert_eq!(h.gui.hist[0][16], 41);
+    }
+
+    #[test]
+    fn osc_3_and_4_show_math_osc_waveform_when_enabled() {
+        let mut h = Harness::new();
+        for osc in [2usize, 3] {
+            h.gui.osc = osc;
+            let t = h.show(Page::Osc);
+            assert!(
+                !has(&t, "WAVESHAPE 1"),
+                "osc {} should plot math-osc curve",
+                osc + 1
+            );
+            assert!(
+                t.iter().any(|d| d.text.contains("MATH OSC · CLASSIC")),
+                "osc {} subtitle should show math family",
+                osc + 1
+            );
+        }
+        // With MATH OSC off (stock mode), the placeholder label is shown.
+        h.click_text("MATH OSC");
+        let t = h.settle();
+        assert!(has(&t, "WAVESHAPE 1"));
+    }
+
+    #[test]
     fn mod_page_sources_and_destinations_open_choice_lists() {
         type PickerCase = (usize, i32, &'static str, fn(&Drawn) -> bool);
         let mut h = Harness::new();
@@ -3817,10 +3912,15 @@ mod tests {
             (43, 20, "FILTER CUTOFF", |d| {
                 d.text == "OFF" && (d.rect.center().y - 440.0).abs() < 20.0
             }),
-            (85, 5, "LFO 1", |d| {
+            (85, 25, "OSC 1", |d| {
                 d.text == "OFF"
                     && d.rect.center().x < 250.0
                     && (d.rect.center().y - 590.0).abs() < 20.0
+            }),
+            (90, 26, "OSC 2", |d| {
+                d.text == "OFF"
+                    && d.rect.center().x < 250.0
+                    && (d.rect.center().y - 634.0).abs() < 20.0
             }),
             (87, 22, "RESONANCE", |d| {
                 d.text == "OFF"
@@ -3955,6 +4055,7 @@ mod tests {
                 "BPM",
                 "TRANS",
                 "IDLE",
+                "INIT",
                 "SEQ START",
                 "TZFM",
                 "PANIC",
@@ -3984,15 +4085,15 @@ mod tests {
     }
 
     const PAGE_FINGERPRINTS: [(&str, u64); 9] = [
-        ("HOME", 14_590_077_201_327_959_677),
-        ("PROGRAMS", 8_415_443_793_947_783_790),
-        ("OSC", 11_618_579_326_462_067_098),
-        ("FILTER", 11_518_158_703_812_824_150),
-        ("AMP", 1_109_712_370_630_403_534),
-        ("MOD", 13_022_179_386_929_159_886),
-        ("SEQ", 14_012_492_368_110_184_123),
-        ("FX", 16_686_938_464_097_844_201),
-        ("SETUP", 8_054_748_128_461_925_065),
+        ("HOME", 4_193_383_017_694_646_907),
+        ("PROGRAMS", 15_347_755_755_420_381_824),
+        ("OSC", 200_332_924_613_611_752),
+        ("FILTER", 17_437_246_676_897_274_376),
+        ("AMP", 6_329_825_176_745_864_700),
+        ("MOD", 9_664_103_519_370_375_716),
+        ("SEQ", 13_514_458_178_341_538_981),
+        ("FX", 1_208_913_721_590_940_383),
+        ("SETUP", 9_845_456_655_918_060_815),
     ];
 
     #[test]

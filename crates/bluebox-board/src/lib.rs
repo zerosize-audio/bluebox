@@ -98,6 +98,7 @@
 //!     shared with the network: [`VoiceLink::pin_voltage`] is the pin voltage.
 
 pub mod analog;
+pub mod analog_mod;
 pub mod codec_side;
 pub mod cv;
 pub mod dac8531;

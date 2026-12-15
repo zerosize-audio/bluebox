@@ -158,6 +158,8 @@ impl Machine {
             );
         }
         codec.tz_tap.clone_from(&tz);
+        let analog_mod = crate::analog_mod::AnalogModTap::new();
+        codec.analog_mod = Some(std::sync::Arc::clone(&analog_mod));
         let side = DspSide::new(flash, codec);
         let mut dsp = DspRunner::new(side, &p);
         let math = p.extensions.math_osc.then(|| {
@@ -166,13 +168,15 @@ impl Machine {
             )))
         });
         dsp.chip.io.board.codec.math_osc.clone_from(&math);
-        if tz.is_some() || math.is_some() {
+        {
             let tz = tz.clone();
+            let analog_mod = std::sync::Arc::clone(&analog_mod);
             let setup = move |core: &mut adsp219x::core::Core| {
                 if let Some(tap) = &tz {
                     // With the math oscillators on they report osc 3/4 to the tap.
                     crate::tzfm::install(core, tap, math.is_none());
                 }
+                crate::analog_mod::install(core, &analog_mod, tz.is_some());
                 if let Some(m) = &math {
                     crate::mathosc::install(core, m);
                 }
@@ -184,14 +188,14 @@ impl Machine {
         // ASSUMPTION: the configuration words are not in the HEX file; HS-PLL, WDT off.
         let mut pic =
             Pic18::with_timing(board, ConfigWords::default(), Timing::typical(40_000_000));
+        let mut fw = pic_fw.clone();
         if tz.is_some() {
             // The emulator's own copy of the PIC image takes destinations up to 74.
-            let mut fw = pic_fw.clone();
             crate::tzfm::patch_pic_limits(&mut fw.flash);
-            pic.load_image(&fw);
-        } else {
-            pic.load_image(pic_fw);
         }
+        // Accept analog oscillators (25 = osc 1, 26 = osc 2) as mod-slot sources.
+        crate::analog_mod::patch_pic_limits(&mut fw.flash);
+        pic.load_image(&fw);
         let mut board = Self {
             pic,
             p,

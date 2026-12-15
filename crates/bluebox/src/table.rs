@@ -179,20 +179,20 @@ pub const PROGRAM: [Spec; 128] = [
     p("Filter Audio Mod", "AUDIO MOD", 0, 100, Plain),
     p("Filter Split", "L/R SPLIT", 0, 100, Plain),
     p("Highpass", "HIGHPASS", 0, 199, InOut),
-    p("Mod 1 Source", "SOURCE", 0, 24, Source),
+    p("Mod 1 Source", "SOURCE", 0, 26, Source),
     p("Mod 1 Amount", "AMOUNT", 0, 198, Bipolar),
     p("Mod 1 Destination", "DEST", 0, 68, Dest),
     // 88
     p("Envelope Curve", "CURVE", 0, 1, EnvCurve),
     p("VCA Env Velocity", "VELO", 0, 100, Plain),
-    p("Mod 2 Source", "SOURCE", 0, 24, Source),
+    p("Mod 2 Source", "SOURCE", 0, 26, Source),
     p("Mod 2 Amount", "AMOUNT", 0, 198, Bipolar),
     p("Mod 2 Destination", "DEST", 0, 68, Dest),
-    p("Mod 3 Source", "SOURCE", 0, 24, Source),
+    p("Mod 3 Source", "SOURCE", 0, 26, Source),
     p("Mod 3 Amount", "AMOUNT", 0, 198, Bipolar),
     p("Mod 3 Destination", "DEST", 0, 68, Dest),
     // 96
-    p("Mod 4 Source", "SOURCE", 0, 24, Source),
+    p("Mod 4 Source", "SOURCE", 0, 26, Source),
     p("Mod 4 Amount", "AMOUNT", 0, 198, Bipolar),
     p("Mod 4 Destination", "DEST", 0, 68, Dest),
     p("Delay 2 Time", "TIME 2", 0, 166, Plain),
@@ -315,8 +315,8 @@ pub const DESTS: [&str; 76] = [
     "MIDI FOOT OUT",
 ];
 
-/// Modulation sources 0–24.
-pub const SOURCES: [&str; 25] = [
+/// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26.
+pub const SOURCES: [&str; 27] = [
     "OFF",
     "SEQ 1",
     "SEQ 2",
@@ -342,6 +342,8 @@ pub const SOURCES: [&str; 25] = [
     "NOISE",
     "OSC 3",
     "OSC 4",
+    "OSC 1",
+    "OSC 2",
 ];
 
 /// LFO shapes.
@@ -561,7 +563,7 @@ mod tests {
         assert_eq!(fnv(&dump), PROGRAM_FINGERPRINT, "{dump}");
     }
 
-    const PROGRAM_FINGERPRINT: u64 = 15_756_281_862_307_309_186;
+    const PROGRAM_FINGERPRINT: u64 = 7_913_934_023_735_351_562;
 
     #[test]
     fn every_parameter_has_a_sane_range_and_name() {
@@ -603,14 +605,20 @@ mod tests {
     #[test]
     fn name_lists_are_unchanged() {
         assert_eq!(DESTS.len(), 76);
-        assert_eq!(SOURCES.len(), 25);
+        assert_eq!(SOURCES.len(), 27);
         assert_eq!(
             (DESTS[0], DESTS[20], DESTS[68], DESTS[75]),
             ("OFF", "FILTER CUTOFF", "DISTORTION", "MIDI FOOT OUT")
         );
         assert_eq!(
-            (SOURCES[0], SOURCES[9], SOURCES[24]),
-            ("OFF", "FILTER ENV", "OSC 4")
+            (
+                SOURCES[0],
+                SOURCES[9],
+                SOURCES[24],
+                SOURCES[25],
+                SOURCES[26]
+            ),
+            ("OFF", "FILTER ENV", "OSC 4", "OSC 1", "OSC 2")
         );
         assert_eq!(
             fnv(&[
@@ -630,14 +638,14 @@ mod tests {
         );
     }
 
-    const NAMES_FINGERPRINT: u64 = 5_553_305_848_837_794_946;
+    const NAMES_FINGERPRINT: u64 = 6_320_631_541_333_494_749;
 
     #[test]
     fn table_formats_fall_back_to_the_number_outside_their_lists() {
         assert_eq!(format(Fmt::Pan, 7), "7");
         assert_eq!(format(Fmt::Pan, -1), "-1");
         assert_eq!(format(Fmt::Dest, 76), "76");
-        assert_eq!(format(Fmt::Source, 25), "25");
+        assert_eq!(format(Fmt::Source, 27), "27");
         assert_eq!(format(Fmt::LfoShape, 5), "5");
         assert_eq!(format(Fmt::Trigger, 14), "14");
         assert_eq!(format(Fmt::ClockDiv, 13), "13");
