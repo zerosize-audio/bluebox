@@ -236,10 +236,11 @@ const SPORT0_SWAP_LEN: usize = 38;
 const SPORT0_SWAP_HASH: u64 = 0xa0d1_b86e_aca6_a2c5;
 
 /// Clean-room 64-bit FNV-1a integrity hashes of the verified SPI0 RXS ISR fast handlers.
-const SPI0_HASHES: [(usize, usize, u64); 8] = [
+const SPI0_HASHES: [(usize, usize, u64); 9] = [
     (0x0120, 7, 0x76ac_cf36_4e5b_36ab),
     (0x13EE, 11, 0x4500_efd2_efb9_04ae),
     (0x1250, 10, 0x04e0_7c09_d9cd_9b91),
+    (0x125A, 36, 0x550d_768a_3b88_c77f),
     (0x127E, 95, 0x8583_98a4_4fc5_4e88),
     (0x1431, 7, 0xb734_bce2_6029_b3af),
     (0x1471, 4, 0x2dc9_1f9d_f6e9_7125),
@@ -1025,6 +1026,72 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
         return;
     };
     loop {
+        // Fast-path: unroll TDM channels `0..6` (`Start(0)..=Rx(5)`) in one shot when
+        // all 6 slots are already due and `SportBatch` handles every TX pulse.
+        #[allow(clippy::cast_possible_wrap)]
+        if f.moment == 0
+            && f.batch.armed
+            && f.batch.tx_pos == 0
+            && f.batch.count == 0
+            && f.idle_refill.is_none()
+            && !f.heard(Source::Sport0Rx)
+            && f.heard(Source::Sport0Tx)
+            && (f.batch.my1 as i16) >= 0x0060
+        {
+            let i_end = FastDsp::index(&g, f.frame, 11);
+            if g.edge_time(i_end) <= t {
+                let i0 = FastDsp::index(&g, f.frame, 0);
+                let te0 = g.edge_time(i0);
+                let c_te0 = f.cycle_at(te0);
+                timers_to(f, periph, board, c_te0);
+                board.forward_voice_pins();
+                board.codec.advance_to(te0);
+                if board.codec.epochs != f.epoch {
+                    sync_grid(f, board);
+                    continue;
+                }
+                let rx_raw = [
+                    board.codec.rx_channel(0),
+                    board.codec.rx_channel(1),
+                    board.codec.rx_channel(2),
+                    board.codec.rx_channel(3),
+                    board.codec.rx_channel(4),
+                    board.codec.rx_channel(5),
+                ];
+                let slot_cycles = 16 * f.cycles_per_edge;
+                let tx_words = f.batch.tx_words;
+                let mut tx_pos = f.batch.tx_pos;
+                let mut count = f.batch.count;
+                let mut rx_words = f.batch.rx_words;
+                if let Some((tx_out, last_ax1, last_ar, last_af_base)) = f.sport.step_tdm_slots6(
+                    rx_raw,
+                    &tx_words,
+                    &mut tx_pos,
+                    &mut rx_words,
+                    &mut count,
+                    c_te0,
+                    slot_cycles,
+                    f.cycles_per_edge,
+                ) {
+                    f.stale = true;
+                    f.pulses |= Source::Sport0Rx.bit();
+                    if count > 0 {
+                        f.batch.tx_pos = tx_pos;
+                        f.batch.count = count;
+                        f.batch.rx_words = rx_words;
+                        f.batch.last_ax1 = last_ax1;
+                        f.batch.last_ar = last_ar;
+                        f.batch.last_af = last_af_base.wrapping_sub(f.batch.my1);
+                    }
+                    for (c, w) in tx_out.into_iter().enumerate() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        board.codec.tx_channel(c as u16, w);
+                    }
+                    f.moment = 12;
+                    continue;
+                }
+            }
+        }
         // Fast-skip inactive TDM channels 9..=15 directly to `Moment::Sync` when
         // neither TX nor RX enables channels >= 8 and the frame sync is already due.
         if f.moment == 18
@@ -1859,7 +1926,42 @@ impl DspRunner {
             && self.reset_n.next_change().is_none()
         {
             if self.t < t {
-                self.run_fast_impl(t, false);
+                let mut fast_idled = false;
+                if let Some(f) = self.fast_dsp.as_deref_mut() {
+                    let chip = &mut self.chip;
+                    if chip.io.board.codec.epochs == f.epoch
+                        && t < f.sport_due
+                        && f.lock_end.is_none()
+                        && f.batch.count == 0
+                        && !chip.io.periph.timers.may_watch_input(2)
+                        && chip.io.board.pending_timer_pins.is_empty()
+                        && chip.io.board.pending_pf.is_empty()
+                    {
+                        if chip.io.board.ss.pending_len() > 0 {
+                            apply_select(f, &mut chip.io.periph, &mut chip.io.board, t);
+                        }
+                        if !f.stale && !f.src_dirty && f.pulses == 0 && !f.timer_stop_dirty {
+                            let end = f.cycle_at(t);
+                            let now = chip.core.cycles();
+                            if now < end
+                                && end < f.stop
+                                && end < f.timer_stop_cycle
+                                && !chip.core.irq_ready()
+                                && matches!(chip.core.pc(), 0x0B80 | 0x0B8D | 0x0B99)
+                                && chip.core.read_dm16_fast(0xF78C) == 0
+                            {
+                                chip.core.idle_until(end);
+                                self.steps += end - now;
+                                f.ss_left = chip.io.board.ss.pending_len();
+                                self.t = t;
+                                fast_idled = true;
+                            }
+                        }
+                    }
+                }
+                if !fast_idled {
+                    self.run_fast_impl(t, false);
+                }
             }
         } else {
             self.advance_to(t);
@@ -1883,89 +1985,109 @@ impl DspRunner {
                     refresh_stop(f, &chip.io.periph, &chip.io.board, chip.core.cycles());
                 }
                 if chip.core.cycles() + 40 < f.stop {
-                if f.src_dirty {
-                    f.src_dirty = false;
-                    f.src_levels = chip.io.periph.sources();
-                }
-                if f.spi0_isr_state == 0 {
-                    let mem = chip.core.mem();
-                    let ok = SPI0_HASHES.iter().all(|&(pc, len, hash)| {
-                        mem.get(pc..pc + len)
-                            .is_some_and(|s| fnv1a_u32(s) == hash)
-                    });
-                    f.spi0_isr_state = if ok { 1 } else { 2 };
-                }
-                let spi_bit = 1u16 << f.spi0_irq;
-                if f.spi0_isr_state == 1 && chip.core.can_fast_isr(spi_bit, spi_bit) {
-                    let st = chip.core.read_dm16_fast(0xF78B);
-                    let m = u16::from(mosi);
-                    let handled: Option<(Option<u16>, Option<(u16, u16)>, u64)> = match st {
-                        0x13EE => match mosi {
-                            0xF2 => {
-                                chip.core.write_dm16_fast(0xF78B, 0x127E);
-                                Some((None, None, 26))
+                    if f.src_dirty {
+                        f.src_dirty = false;
+                        f.src_levels = chip.io.periph.sources();
+                    }
+                    if f.spi0_isr_state == 0 {
+                        let mem = chip.core.mem();
+                        let ok = SPI0_HASHES.iter().all(|&(pc, len, hash)| {
+                            mem.get(pc..pc + len).is_some_and(|s| fnv1a_u32(s) == hash)
+                        });
+                        f.spi0_isr_state = if ok { 1 } else { 2 };
+                    }
+                    let spi_bit = 1u16 << f.spi0_irq;
+                    if f.spi0_isr_state == 1 && chip.core.can_fast_isr(spi_bit, spi_bit) {
+                        let st = chip.core.read_dm16_fast(0xF78B);
+                        let m = u16::from(mosi);
+                        let handled: Option<(Option<u16>, Option<(u16, u16)>, u64)> = match st {
+                            0x13EE => match mosi {
+                                0xF2 => {
+                                    chip.core.write_dm16_fast(0xF78B, 0x127E);
+                                    Some((None, None, 26))
+                                }
+                                0xFF => Some((None, None, 24)),
+                                0xEA => {
+                                    let v = u16::from(chip.core.read_dm16_fast(0xF7E4) != 0);
+                                    Some((Some(v), None, 29))
+                                }
+                                0xFD => {
+                                    let on = chip.core.read_dm16_fast(0xF7A0) & 1 != 0;
+                                    Some((None, Some((if on { 0x003 } else { 0x002 }, 0x0040)), 30))
+                                }
+                                0xFE => {
+                                    let on = chip.core.read_dm16_fast(0xF7A1) & 1 != 0;
+                                    Some((None, Some((if on { 0x003 } else { 0x002 }, 0x0080)), 30))
+                                }
+                                b if b < 0xE3 => {
+                                    chip.core.write_dm16_fast(0xF781, m);
+                                    chip.core.write_dm16_fast(0xF78B, 0x125A);
+                                    Some((None, None, 26))
+                                }
+                                _ => None,
+                            },
+                            0x125A => {
+                                chip.core.write_dm16_fast(0xF78B, 0x13EE);
+                                let p = chip.core.read_dm16_fast(0xF781);
+                                if p == 0xCD {
+                                    chip.core.write_dm16_fast(0xF7A5, m);
+                                } else if p == 0xCE {
+                                    let lo = chip.core.read_dm16_fast(0xF7A5);
+                                    chip.core.write_dm16_fast(0xF7A6, lo.wrapping_add(m << 8));
+                                } else {
+                                    chip.core.write_dm16_fast(0xF622u16.wrapping_add(p), m);
+                                    let m1 = chip.core.dag().m[1];
+                                    if p == 0x0A {
+                                        chip.core.write_dm16_fast(0xF7AA, m1);
+                                        chip.core.write_dm16_fast(0xF7FD, m);
+                                    } else if p == 0x0E {
+                                        chip.core.write_dm16_fast(0xF7AB, m1);
+                                        chip.core.write_dm16_fast(0xF7FE, m);
+                                    }
+                                }
+                                Some((None, None, 28))
                             }
-                            0xFF => Some((None, None, 24)),
-                            0xEA => {
-                                let v = u16::from(chip.core.read_dm16_fast(0xF7E4) != 0);
-                                Some((Some(v), None, 29))
+                            0x127E if mosi != 0 && mosi != 8 => {
+                                chip.core.write_dm16_fast(0xF78B, 0x1254);
+                                let val = chip.core.read_dm16_fast(0xF705u16.wrapping_add(m));
+                                chip.core.write_dm16_fast(0xF746, val >> 8);
+                                Some((Some(val & 0xFF), None, 35))
                             }
-                            0xFD => {
-                                let on = chip.core.read_dm16_fast(0xF7A0) & 1 != 0;
-                                Some((None, Some((if on { 0x003 } else { 0x002 }, 0x0040)), 30))
+                            0x1254 => {
+                                chip.core.write_dm16_fast(0xF78B, 0x1250);
+                                let hi = chip.core.read_dm16_fast(0xF746);
+                                Some((Some(hi), None, 24))
                             }
-                            0xFE => {
-                                let on = chip.core.read_dm16_fast(0xF7A1) & 1 != 0;
-                                Some((None, Some((if on { 0x003 } else { 0x002 }, 0x0080)), 30))
-                            }
-                            b if b < 0xE3 => {
-                                chip.core.write_dm16_fast(0xF781, m);
-                                chip.core.write_dm16_fast(0xF78B, 0x125A);
-                                Some((None, None, 26))
+                            0x1250 => {
+                                chip.core.write_dm16_fast(0xF78B, 0x13EE);
+                                Some((None, None, 22))
                             }
                             _ => None,
-                        },
-                        0x127E if mosi != 0 && mosi != 8 => {
-                            chip.core.write_dm16_fast(0xF78B, 0x1254);
-                            let val = chip.core.read_dm16_fast(0xF705u16.wrapping_add(m));
-                            chip.core.write_dm16_fast(0xF746, val >> 8);
-                            Some((Some(val & 0xFF), None, 35))
+                        };
+                        if let Some((tdbr, flag_wr, cyc)) = handled {
+                            let now = chip.core.cycles();
+                            // Consume RDBR (clears RXS, just like `AY0 = IO(4, 0x004)`).
+                            let _ = chip.io.periph.spi[0].read(4);
+                            if let Some(v) = tdbr {
+                                chip.io.periph.spi[0].write(3, v);
+                            }
+                            if let Some((off, mask)) = flag_wr {
+                                chip.io.periph.io_write(6, off, mask, now + 18);
+                                let tf = f.time_of(now + 18);
+                                update_flags(&mut chip.io.periph, &mut chip.io.board, tf);
+                            }
+                            let bit = Source::Sport2RxSpi0.bit();
+                            if chip.io.periph.spi[0].irq() {
+                                f.src_levels |= bit;
+                            } else {
+                                f.src_levels &= !bit;
+                            }
+                            let _ = chip.io.periph.sic.update(f.src_levels);
+                            chip.core.finish_fast_isr(cyc, f.spi0_irq);
+                            self.steps += cyc;
+                            return out.map(|w| (w & 0xFF) as u8);
                         }
-                        0x1254 => {
-                            chip.core.write_dm16_fast(0xF78B, 0x1250);
-                            let hi = chip.core.read_dm16_fast(0xF746);
-                            Some((Some(hi), None, 24))
-                        }
-                        0x1250 => {
-                            chip.core.write_dm16_fast(0xF78B, 0x13EE);
-                            Some((None, None, 22))
-                        }
-                        _ => None,
-                    };
-                    if let Some((tdbr, flag_wr, cyc)) = handled {
-                        let now = chip.core.cycles();
-                        // Consume RDBR (clears RXS, just like `AY0 = IO(4, 0x004)`).
-                        let _ = chip.io.periph.spi[0].read(4);
-                        if let Some(v) = tdbr {
-                            chip.io.periph.spi[0].write(3, v);
-                        }
-                        if let Some((off, mask)) = flag_wr {
-                            chip.io.periph.io_write(6, off, mask, now + 18);
-                            let tf = f.time_of(now + 18);
-                            update_flags(&mut chip.io.periph, &mut chip.io.board, tf);
-                        }
-                        let bit = Source::Sport2RxSpi0.bit();
-                        if chip.io.periph.spi[0].irq() {
-                            f.src_levels |= bit;
-                        } else {
-                            f.src_levels &= !bit;
-                        }
-                        let _ = chip.io.periph.sic.update(f.src_levels);
-                        chip.core.finish_fast_isr(cyc, f.spi0_irq);
-                        self.steps += cyc;
-                        return out.map(|w| (w & 0xFF) as u8);
                     }
-                }
                 }
             }
             if !f.src_dirty && f.pulses == 0 {
@@ -2002,7 +2124,9 @@ fn apply_select(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, 
         let prev_flags = (periph.flags.irq_a(), periph.flags.irq_b());
         periph.spi[0].slave_select(level);
         update_flags(periph, board, ts);
-        if periph.spi[0].irq() != prev_spi || (periph.flags.irq_a(), periph.flags.irq_b()) != prev_flags {
+        if periph.spi[0].irq() != prev_spi
+            || (periph.flags.irq_a(), periph.flags.irq_b()) != prev_flags
+        {
             changed = true;
         }
     }
