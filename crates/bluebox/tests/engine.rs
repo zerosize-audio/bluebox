@@ -90,6 +90,11 @@ fn boots_plays_a_note_and_follows_parameters() {
         "rms before {q:.5} (mean {:.5}), during note {n:.5}",
         mean(&quiet)
     );
+    assert!(
+        mean(&quiet).abs() < 1e-4,
+        "idle output leaks DC: mean={}",
+        mean(&quiet)
+    );
     assert!(n > 0.01 && n > 10.0 * q, "no note: {q} {n}");
     // Close the filter: the note gets much quieter.
     shared.send(Control::Param(16, 0));

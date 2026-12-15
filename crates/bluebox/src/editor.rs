@@ -559,22 +559,22 @@ impl Cx<'_> {
         r.clicked()
     }
 
-    /// `‹ value ›` stepping through a parameter's range.
-    fn stepper(&mut self, pos: Pos2, n: usize, size: f32) {
-        self.stepper_parts(pos, n, size);
-    }
-
     /// A stepper whose value, when clicked, opens a list of every choice to pick from.
     fn picker(&mut self, pos: Pos2, n: usize, size: f32) {
         let id = egui::Id::new(("picker", n));
         let (clicked, label, end) = self.stepper_parts(pos, n, size);
         // A small down-pointing mark after the arrows says the value opens a list.
-        let c = pos2(end.max.x + 12.0, pos.y + size * CAP_DROP);
+        let (gap, hw, hh) = if size < 14.0 {
+            (9.0, 4.0, 2.5)
+        } else {
+            (12.0, 5.0, 3.0)
+        };
+        let c = pos2(end.max.x + gap, pos.y + size * CAP_DROP);
         self.painter().add(Shape::convex_polygon(
             vec![
-                pos2(c.x - 5.0, c.y - 3.0),
-                pos2(c.x + 5.0, c.y - 3.0),
-                pos2(c.x, c.y + 3.0),
+                pos2(c.x - hw, c.y - hh),
+                pos2(c.x + hw, c.y - hh),
+                pos2(c.x, c.y + hh),
             ],
             INK2,
             Stroke::NONE,
@@ -734,9 +734,11 @@ impl Cx<'_> {
         {
             self.set(n, v + 1);
         }
-        let mid_r = self
-            .ui
-            .interact(mid, egui::Id::new(("stepm", n)), Sense::click());
+        let mid_r = self.ui.interact(
+            mid.expand2(vec2(3.0, 5.0)),
+            egui::Id::new(("stepm", n)),
+            Sense::click(),
+        );
         let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
         if mid_r.hovered() && scroll.abs() > 0.5 {
             self.set(n, v + scroll.signum() as i32);
@@ -839,15 +841,7 @@ impl Gui {
             1.0,
         );
         let r = cx.caption(pos2(480.0, y - 8.0), "TRANS", INK2);
-        cx.text(
-            pos2(r.max.x + 12.0, y),
-            Align2::LEFT_CENTER,
-            &format_param(55, cx.value(55)),
-            18.0,
-            INK,
-            true,
-            1.0,
-        );
+        self.header_transpose(cx, r, pos2(r.max.x + 12.0, y));
 
         let (status, color) = match self.shared.status() {
             Status::Idle => ("IDLE".to_owned(), MUTED),
@@ -889,6 +883,94 @@ impl Gui {
         if cx.button(rect, "PANIC", false, "hdr-panic") {
             self.shared.send(Control::Panic);
         }
+    }
+
+    /// Interactive transpose readout in the header: click for a choice list, drag or scroll
+    /// to adjust, double-click to reset to 0.
+    fn header_transpose(&mut self, cx: &mut Cx, caption: Rect, pos: Pos2) {
+        const N: usize = 55;
+        let (lo, hi) = range(N);
+        let v = cx.value(N);
+        let id = egui::Id::new(("picker", N));
+        let mut open = cx
+            .ui
+            .memory(|m| m.data.get_temp::<bool>(id))
+            .unwrap_or(false);
+        let text = format_param(N, v);
+        let est_w = cx.text_width(&text, 18.0, true, 1.0);
+        let est_hit = caption.union(Rect::from_min_size(
+            pos2(pos.x, pos.y - 16.0),
+            vec2(est_w + 24.0, 32.0),
+        ));
+        let hot = open || cx.ui.rect_contains_pointer(est_hit);
+        let val_rect = cx.text(
+            pos,
+            Align2::LEFT_CENTER,
+            &text,
+            18.0,
+            if hot { HIGHLIGHT } else { INK },
+            true,
+            1.0,
+        );
+        let c = pos2(val_rect.max.x + 11.0, pos.y + 18.0 * CAP_DROP);
+        cx.painter().add(Shape::convex_polygon(
+            vec![
+                pos2(c.x - 4.5, c.y - 2.5),
+                pos2(c.x + 4.5, c.y - 2.5),
+                pos2(c.x, c.y + 2.5),
+            ],
+            if hot { HIGHLIGHT } else { INK2 },
+            Stroke::NONE,
+        ));
+        let hit = caption
+            .union(val_rect)
+            .union(Rect::from_center_size(c, vec2(18.0, 18.0)))
+            .expand2(vec2(4.0, 6.0));
+        let resp = cx.ui.interact(hit, id.with("hdr"), Sense::click_and_drag());
+        let param = &cx.params.values[N];
+        if resp.drag_started() {
+            cx.setter.begin_set_parameter(param);
+            self.drag = Some((N, v as f32));
+            open = false;
+        }
+        if resp.dragged()
+            && let Some((dn, acc)) = self.drag.as_mut()
+            && *dn == N
+        {
+            let fine = cx.ui.input(|i| i.modifiers.shift);
+            let span = f32::from(hi - lo).max(1.0);
+            let per_px = span / if fine { 900.0 } else { 220.0 };
+            *acc = (*acc - resp.drag_delta().y * per_px + resp.drag_delta().x * per_px * 0.5)
+                .clamp(f32::from(lo), f32::from(hi));
+            let nv = acc.round() as i32;
+            if nv != param.value() {
+                cx.setter.set_parameter(param, nv);
+            }
+        }
+        if resp.drag_stopped() {
+            cx.setter.end_set_parameter(param);
+            self.drag = None;
+        }
+        if resp.clicked() {
+            open = !open;
+        }
+        if resp.double_clicked() {
+            cx.set(N, 37);
+            open = false;
+        }
+        if resp.hovered() {
+            let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                cx.set(N, v + scroll.signum() as i32);
+            }
+            resp.on_hover_text(
+                "Key Off / Transpose — click to pick, drag or scroll, double-click for 0",
+            );
+        }
+        if open {
+            open = cx.choice_list(id, hit, N);
+        }
+        cx.ui.memory_mut(|m| m.data.insert_temp(id, open));
     }
 
     fn tabs(&mut self, cx: &mut Cx) {
@@ -2167,7 +2249,7 @@ impl Gui {
         cx.hline(452.0);
         cx.caption(pos2(48.0, 474.0), "ENVELOPE 3", INK);
         cx.caption(pos2(220.0, 474.0), "DEST", INK2);
-        cx.stepper(pos2(290.0, 482.0), 49, 16.0);
+        cx.picker(pos2(290.0, 482.0), 49, 16.0);
         Self::envelope(
             cx,
             Rect::from_min_size(pos2(48.0, 528.0), vec2(680.0, 150.0)),
@@ -2279,7 +2361,7 @@ impl Gui {
             &[(base, "FREQ"), (base + 2, "AMOUNT")],
         );
         cx.caption(pos2(420.0, 392.0), "DESTINATION", INK2);
-        cx.stepper(pos2(420.0, 440.0), base + 3, 24.0);
+        cx.picker(pos2(420.0, 440.0), base + 3, 24.0);
         cx.hline(520.0);
         cx.caption(pos2(48.0, 540.0), "MOD SLOTS", INK);
         for (i, b) in [85usize, 90, 93, 96].iter().enumerate() {
@@ -2853,7 +2935,7 @@ fn mod_row(
     );
     let mut bx = x + 40.0;
     if let Some(s) = source {
-        cx.stepper(pos2(bx, y), s, 12.0);
+        cx.picker(pos2(bx, y), s, 12.0);
         bx = x + 210.0;
     } else {
         bx += 0.0;
@@ -2901,7 +2983,7 @@ fn mod_row(
         false,
         0.0,
     );
-    cx.stepper(pos2(bx + 204.0, y), dest, 12.0);
+    cx.picker(pos2(bx + 204.0, y), dest, 12.0);
 }
 
 /// The scanlines and faceplate edge behind every screen.
@@ -3694,6 +3776,83 @@ mod tests {
             }
             assert_eq!(h.settle().len(), closed);
             assert_eq!(h.sets().len(), before);
+        }
+    }
+
+    #[test]
+    fn header_transpose_opens_a_choice_list_and_picks() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Home);
+        let closed = t.len();
+        // Clicking the TRANS header readout opens every transpose value (OFF, -36..=+36).
+        let at = find(&t, "TRANS").rect.center();
+        h.click(at);
+        let t = h.settle();
+        for label in ["OFF", "-36", "-24", "0", "+12", "+36"] {
+            assert!(has(&t, label), "{label}");
+        }
+        assert!(t.len() >= closed + 74);
+        // Picking +12 sets parameter 55 to 49 and closes the list.
+        let target = t
+            .iter()
+            .rfind(|d| d.text == "+12")
+            .expect("listed")
+            .rect
+            .center();
+        h.click(target);
+        assert_eq!(h.sets().last(), Some(&(55, 49)));
+        assert_eq!(h.settle().len(), closed);
+    }
+
+    #[test]
+    fn mod_page_sources_and_destinations_open_choice_lists() {
+        type PickerCase = (usize, i32, &'static str, fn(&Drawn) -> bool);
+        let mut h = Harness::new();
+        let t = h.show(Page::Mod);
+        let closed = t.len();
+        // Locate pickers by their drawn "OFF" labels: LFO 1 dest (y ≈ 440),
+        // Mod 1 source (x < 250, y ≈ 590), Mod 1 dest (x in 400..650, y ≈ 590),
+        // and Ext Peak dest (x > 800, y ≈ 590).
+        let cases: &[PickerCase] = &[
+            (43, 20, "FILTER CUTOFF", |d| {
+                d.text == "OFF" && (d.rect.center().y - 440.0).abs() < 20.0
+            }),
+            (85, 5, "LFO 1", |d| {
+                d.text == "OFF"
+                    && d.rect.center().x < 250.0
+                    && (d.rect.center().y - 590.0).abs() < 20.0
+            }),
+            (87, 22, "RESONANCE", |d| {
+                d.text == "OFF"
+                    && (400.0..650.0).contains(&d.rect.center().x)
+                    && (d.rect.center().y - 590.0).abs() < 20.0
+            }),
+            (115, 24, "VCA", |d| {
+                d.text == "OFF"
+                    && d.rect.center().x > 800.0
+                    && (d.rect.center().y - 590.0).abs() < 20.0
+            }),
+        ];
+        for &(param, value, choice, pred) in cases {
+            let t = h.settle();
+            let at = t
+                .iter()
+                .find(|d| pred(d))
+                .expect("picker value")
+                .rect
+                .center();
+            h.click(at);
+            let open = h.settle();
+            assert!(open.len() > closed, "picker {param} did not open");
+            let target = open
+                .iter()
+                .rfind(|d| d.text == choice)
+                .expect("choice listed")
+                .rect
+                .center();
+            h.click(target);
+            assert_eq!(h.sets().last(), Some(&(param, value)));
+            assert_eq!(h.settle().len(), closed);
         }
     }
 

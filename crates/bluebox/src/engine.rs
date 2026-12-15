@@ -33,6 +33,8 @@ pub const LATENCY: u64 = 1536;
 const CHUNK: u64 = 128;
 /// AD1836 DAC full scale: 2.0 V rms differential.
 const DAC_FULL_SCALE_PEAK: f64 = 2.0 * std::f64::consts::SQRT_2;
+/// Output AC-coupling corner frequency (Hz), matching the hardware's DC-blocking output caps.
+const DC_BLOCK_HZ: f64 = 2.0;
 /// Main parameter: MIDI clock select (0 internal, 2 MIDI clock in).
 pub const MAIN_MIDI_CLOCK: u8 = 7;
 /// Main parameter: MIDI channel (0 = all).
@@ -324,6 +326,41 @@ pub fn program_message(p: &[u8; 192]) -> Vec<u8> {
     m
 }
 
+/// First-order AC-coupling DC blocker removing the AD1836 DAC's ~55 mV differential
+/// offset (and any residual analog bias) before the plugin's stereo output.
+#[derive(Debug, Clone, Copy)]
+struct DcBlocker {
+    r: f64,
+    x_prev: f64,
+    y_prev: f64,
+    primed: bool,
+}
+
+impl DcBlocker {
+    fn new(cutoff_hz: f64, rate_hz: f64) -> Self {
+        Self {
+            r: (-std::f64::consts::TAU * cutoff_hz / rate_hz).exp(),
+            x_prev: 0.0,
+            y_prev: 0.0,
+            primed: false,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        if !self.primed {
+            self.primed = true;
+            self.x_prev = x;
+            self.y_prev = 0.0;
+            return 0.0;
+        }
+        let y = self.r.mul_add(self.y_prev, x - self.x_prev);
+        self.x_prev = x;
+        self.y_prev = y;
+        y
+    }
+}
+
 struct Worker {
     shared: Arc<Shared>,
     midi: rtrb::Consumer<MidiEvent>,
@@ -336,6 +373,7 @@ struct Worker {
     /// Codec samples of board time scheduled.
     sched: u64,
     dec: [Decimator; 2],
+    dc: [DcBlocker; 2],
 }
 
 impl Worker {
@@ -355,6 +393,10 @@ impl Worker {
             dec: [
                 Decimator::new(Oversampling::X2),
                 Decimator::new(Oversampling::X2),
+            ],
+            dc: [
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             ],
         }
     }
@@ -530,10 +572,25 @@ impl Worker {
             b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
         }
         let end = b.midi_send(&program_message(program));
-        b.run_until(end + Time::from_ms(300.0));
+        // Drop pre-boot power-up audio, then prime the decimators and DC blockers on the
+        // 300 ms post-boot settle window so the AD1836 DAC's 55 mV offset starts at 0.
         let _ = b.take_audio();
+        b.run_until(end + Time::from_ms(300.0));
         let os = settings.oversampling.to_codec();
         self.dec = [Decimator::new(os), Decimator::new(os)];
+        self.dc = [
+            DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+            DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+        ];
+        for f in b.take_audio() {
+            if let (Some(l), Some(r)) = (
+                self.dec[0].push_fast(f.main[0]),
+                self.dec[1].push_fast(f.main[1]),
+            ) {
+                let _ = self.dc[0].process(l);
+                let _ = self.dc[1].process(r);
+            }
+        }
         // Continue the host's sample count where it is now, with the latency's worth of
         // silence ahead of it.
         let consumed = self.shared.consumed.load(Ordering::Acquire);
@@ -646,6 +703,8 @@ impl Worker {
             let l = self.dec[0].push_fast(f.main[0]);
             let r = self.dec[1].push_fast(f.main[1]);
             if let (Some(l), Some(r)) = (l, r) {
+                let l = self.dc[0].process(l);
+                let r = self.dc[1].process(r);
                 #[allow(clippy::cast_possible_truncation)]
                 let s = [
                     (l / DAC_FULL_SCALE_PEAK) as f32,
@@ -683,6 +742,33 @@ mod tests {
         assert_eq!(packed.len(), 220);
         assert!(packed.iter().all(|b| b & 0x80 == 0));
         assert_eq!(bluebox_os::unpack_8to7(&packed), data);
+    }
+
+    #[test]
+    fn dc_blocker_removes_constant_offset_and_passes_audio() {
+        let mut dc = DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE);
+        for _ in 0..4800 {
+            assert_eq!(dc.process(0.055), 0.0);
+        }
+        // 100 Hz sine on top of 55 mV DC passes with > 99.9% amplitude and ~0 mean.
+        let mut dc = DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE);
+        let mut peak = 0.0f64;
+        let mut sum = 0.0f64;
+        let n = 48_000;
+        for i in 0..n {
+            let x = 0.055 + (std::f64::consts::TAU * 100.0 * f64::from(i) / CODEC_RATE).sin();
+            let y = dc.process(x);
+            if i >= n / 2 {
+                peak = peak.max(y.abs());
+                sum += y;
+            }
+        }
+        assert!(peak > 0.998 && peak < 1.002, "peak={peak}");
+        assert!(
+            (sum / f64::from(n / 2)).abs() < 1e-3,
+            "mean={}",
+            sum / f64::from(n / 2)
+        );
     }
 
     /// A unique scratch folder for one test.
