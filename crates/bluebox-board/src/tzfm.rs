@@ -246,7 +246,7 @@ const RECHECK: u32 = 1 << 16;
 
 /// State shared between the DSP hooks and the codec side (all on the board's thread;
 /// atomics only make it `Send`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TzTap {
     acc: [AtomicI32; DESTS],
     published: [AtomicI32; DESTS],
@@ -258,10 +258,33 @@ pub struct TzTap {
     /// HCLK, Hz (`f64` bits; 0 = [`HCLK_HZ`]).
     hclk: AtomicU64,
     sync: AtomicBool,
+    /// When `true` (default), FM destinations 69–74 run through zero and `OSC → OSC FREQ`
+    /// mod slots redirect to thru-zero FM; when `false`, 69–74 run as non-thru-zero
+    /// linear FM (clamped at 0 Hz) and `OSC → OSC FREQ` stays on the stock DSP matrix.
+    thru_zero: AtomicBool,
     check: AtomicU32,
     calls: AtomicU32,
     /// Routings collected (excluding the sequencer's).
     pub routed: AtomicU32,
+}
+
+impl Default for TzTap {
+    fn default() -> Self {
+        Self {
+            acc: std::array::from_fn(|_| AtomicI32::new(0)),
+            published: std::array::from_fn(|_| AtomicI32::new(0)),
+            cross_dig: std::array::from_fn(|_| AtomicI32::new(0)),
+            osc: std::array::from_fn(|_| AtomicI32::new(0)),
+            prd_written: std::array::from_fn(|_| AtomicU32::new(0)),
+            prd: std::array::from_fn(|_| AtomicU32::new(0)),
+            hclk: AtomicU64::new(0),
+            sync: AtomicBool::new(false),
+            thru_zero: AtomicBool::new(true),
+            check: AtomicU32::new(0),
+            calls: AtomicU32::new(0),
+            routed: AtomicU32::new(0),
+        }
+    }
 }
 
 impl TzTap {
@@ -305,6 +328,17 @@ impl TzTap {
     /// Sets the sync switch (as the swap hook would; for tools and tests).
     pub fn set_sync(&self, on: bool) {
         self.sync.store(on, Ordering::Relaxed);
+    }
+
+    /// Selects thru-zero (`true`, default) vs non-thru-zero clamped linear FM (`false`).
+    pub fn set_thru_zero(&self, on: bool) {
+        self.thru_zero.store(on, Ordering::Release);
+    }
+
+    /// Whether thru-zero FM mode is active.
+    #[must_use]
+    pub fn thru_zero(&self) -> bool {
+        self.thru_zero.load(Ordering::Acquire)
     }
 
     /// Sets the committed period of timer `k` (0 = osc 1), HCLK cycles (as the hooks
@@ -419,7 +453,7 @@ impl TzTap {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let val = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
                 stat[tz_idx as usize] += i32::from(val);
-            } else {
+            } else if self.thru_zero() {
                 #[allow(clippy::cast_possible_truncation)]
                 let lanes = osc_freq_redirect(src_val as u16, dst_val as u16);
                 if !lanes.is_empty() {

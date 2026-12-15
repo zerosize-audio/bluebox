@@ -247,13 +247,26 @@ impl Default for TzfmParams {
     }
 }
 
-/// TZFM configuration of one voice.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// FM / TZFM configuration of one voice.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TzfmConfig {
     /// Core used while engaged.
     pub core: TzCore,
     /// Add-on parts (used by the circuit core).
     pub params: TzfmParams,
+    /// When `true` (default), instantaneous frequency runs through zero (reversing
+    /// phase); when `false`, linear FM clamps frequency at 0 Hz (non-thru-zero).
+    pub thru_zero: bool,
+}
+
+impl Default for TzfmConfig {
+    fn default() -> Self {
+        Self {
+            core: TzCore::default(),
+            params: TzfmParams::default(),
+            thru_zero: true,
+        }
+    }
 }
 
 /// Where the modulator comes from.
@@ -434,12 +447,16 @@ impl Tzfm {
             f64::NAN
         };
         // Rate knot at the sample end: dV_eq/dt = a·(α + βV) (circuit, a = (1+F)/C_Z)
-        // or dφ/dt = a (phase cores, a = f₀(1 + k·x)).
-        let a_end = if circuit {
+        // or dφ/dt = a (phase cores, a = f₀(1 + k·x)). When thru-zero is disabled,
+        // clamp at 0 Hz (classic non-thru-zero linear FM).
+        let mut a_end = if circuit {
             (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
         } else {
             (1.0 + p.k * x) / period
         };
+        if !self.cfg.thru_zero {
+            a_end = a_end.max(0.0);
+        }
         if !self.engaged {
             if depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting {
                 return None;
@@ -911,6 +928,7 @@ mod tests {
         let cfg = TzfmConfig {
             core: TzCore::Ideal,
             params: TzfmParams::ideal(),
+            thru_zero: true,
         };
         let t = Tzfm::new(cfg);
         assert_eq!(*t.config(), cfg);
@@ -918,6 +936,51 @@ mod tests {
         assert_eq!(t.v_eq(), 0.0);
         assert!(t.measured_period().is_nan());
         assert_eq!(TzfmConfig::default().core, TzCore::Circuit);
+        assert!(TzfmConfig::default().thru_zero);
         assert_eq!(TzCore::default(), TzCore::Circuit);
+    }
+
+    #[test]
+    fn non_thru_zero_mode_clamps_frequency_at_zero() {
+        let drive = Drive {
+            i0: 2.5e-6,
+            i_os: 0.0,
+            v_a: 100.0,
+            c_t: 1e-9,
+            v_ref: 2.5,
+            resetting: false,
+            v_pw: 2.5,
+        };
+        let mut d = Draw::new(Rng::stream(0, "t"), Tolerances::nominal());
+        let shaper = Shaper::new(&crate::dco::ConverterParams::draw(&mut d, 12.0));
+        let h = 1.0 / 384_000.0;
+        let f0 = Some(500.0);
+        // x = -1.0 gives 1 + 4*(-1) = -3: thru-zero reverses v_eq downward; non-TZ holds at 0 Hz.
+        let mut tz = Tzfm::new(TzfmConfig {
+            core: TzCore::Ideal,
+            params: TzfmParams::ideal(),
+            thru_zero: true,
+        });
+        let mut lin = Tzfm::new(TzfmConfig {
+            core: TzCore::Ideal,
+            params: TzfmParams::ideal(),
+            thru_zero: false,
+        });
+        let _ = tz.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+        let _ = lin.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+        let tz_start = tz.v_eq();
+        let lin_start = lin.v_eq();
+        for k in 1..20u32 {
+            let t = f64::from(k) * h;
+            let _ = tz.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+            let _ = lin.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+        }
+        assert!(tz.v_eq() < tz_start - 0.1, "thru-zero should run backwards");
+        assert!(
+            (lin.v_eq() - lin_start).abs() < 1e-9,
+            "non-thru-zero should hold phase at 0 Hz: {} vs {}",
+            lin.v_eq(),
+            lin_start
+        );
     }
 }

@@ -176,7 +176,7 @@ impl Machine {
                     // With the math oscillators on they report osc 3/4 to the tap.
                     crate::tzfm::install(core, tap, math.is_none());
                 }
-                crate::analog_mod::install(core, &analog_mod, tz.is_some());
+                crate::analog_mod::install(core, &analog_mod, tz.as_ref());
                 if let Some(m) = &math {
                     crate::mathosc::install(core, m);
                 }
