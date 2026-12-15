@@ -1187,6 +1187,7 @@ impl Gui {
             let discrete = matches!(
                 fmt_of(n),
                 Fmt::Dest
+                    | Fmt::ModDest
                     | Fmt::Source
                     | Fmt::LfoShape
                     | Fmt::AnalogShape
@@ -4423,7 +4424,7 @@ mod tests {
         let sets = h.sets();
         assert_eq!(sets.len(), 1, "{sets:?}");
         let (n, v) = sets[0];
-        assert_eq!(fmt_of(n), Fmt::Dest);
+        assert_eq!(fmt_of(n), Fmt::ModDest);
         assert_eq!(v, 1);
         // Stepping down from the bottom of the range sets nothing.
         h.host.sets.lock().unwrap().clear();

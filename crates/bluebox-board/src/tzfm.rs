@@ -163,6 +163,29 @@ pub const HCLK_HZ: f64 = 80e6;
 /// Mod slots `(source, amount, destination)` parameter numbers.
 pub const SLOTS: [(u32, u32, u32); 4] = [(85, 86, 87), (90, 91, 92), (93, 94, 95), (96, 97, 98)];
 
+/// Maps a mod-slot `(source, destination)` pair (`23..=26` → `1..=5`) to the TZFM lane(s)
+/// it redirects to when TZFM is enabled:
+///
+/// - `0..6`: native TZFM destinations 69–74 (`3→1`, `4→2`, `4→3`, `3→4`, `2→1`, `1→2`)
+/// - `6`: cross-side digital→analog `4→1`
+/// - `7`: cross-side digital→analog `3→2`
+#[must_use]
+pub const fn osc_freq_redirect(src: u16, dst: u16) -> &'static [usize] {
+    match (src, dst) {
+        (23, 1) => &[0],       // OSC 3 -> OSC 1 FREQ => TZFM 3->1
+        (24, 2) => &[1],       // OSC 4 -> OSC 2 FREQ => TZFM 4->2
+        (24, 3) => &[2],       // OSC 4 -> OSC 3 FREQ => TZFM 4->3
+        (23, 4) => &[3],       // OSC 3 -> OSC 4 FREQ => TZFM 3->4
+        (26, 1) => &[4],       // OSC 2 -> OSC 1 FREQ => TZFM 2->1
+        (25, 2) => &[5],       // OSC 1 -> OSC 2 FREQ => TZFM 1->2
+        (24, 1) => &[6],       // OSC 4 -> OSC 1 FREQ => TZFM 4->1
+        (23, 2) => &[7],       // OSC 3 -> OSC 2 FREQ => TZFM 3->2
+        (23, 5) => &[0, 7, 3], // OSC 3 -> OSC ALL FREQ => 3->1, 3->2, 3->4
+        (24, 5) => &[6, 1, 2], // OSC 4 -> OSC ALL FREQ => 4->1, 4->2, 4->3
+        _ => &[],
+    }
+}
+
 /// PIC parameters holding a non-sequencer mod destination (their max is raised).
 pub const DEST_PARAMS: [usize; 16] = [
     43, 47, 49, 87, 92, 95, 98, 107, 111, 115, 117, 119, 121, 123, 125, 127,
@@ -195,6 +218,10 @@ pub struct TzFrame {
     pub osc: [i16; 2],
     /// Published depth sums of destinations 69–74 (±32767 = depth ±1).
     pub depth: [i16; DESTS],
+    /// Cross-side digital→analog TZFM depths (`[0]` = osc 4 → osc 1, `[1]` = osc 3 → osc 2),
+    /// populated when a mod slot routes `OSC 4 → OSC 1 FREQ` or `OSC 3 → OSC 2 FREQ` with
+    /// TZFM enabled.
+    pub cross_dig: [i16; 2],
     /// Osc 1 and osc 2 `f₀` from the committed timer periods, Hz (NaN until the
     /// firmware wrote one).
     pub f0: [f64; 2],
@@ -206,7 +233,7 @@ impl TzFrame {
     /// Whether every depth is 0.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.depth.iter().all(|&d| d == 0)
+        self.depth.iter().all(|&d| d == 0) && self.cross_dig == [0; 2]
     }
 }
 
@@ -223,6 +250,7 @@ const RECHECK: u32 = 1 << 16;
 pub struct TzTap {
     acc: [AtomicI32; DESTS],
     published: [AtomicI32; DESTS],
+    cross_dig: [AtomicI32; 2],
     osc: [AtomicI32; 2],
     /// TMR0/TMR1 period: written (not yet committed) and committed, HCLK cycles.
     prd_written: [AtomicU32; 2],
@@ -251,6 +279,7 @@ impl TzTap {
         TzFrame {
             osc: [0, 1].map(|k| self.osc[k].load(Ordering::Relaxed) as i16),
             depth: std::array::from_fn(|k| self.published[k].load(Ordering::Relaxed) as i16),
+            cross_dig: [0, 1].map(|k| self.cross_dig[k].load(Ordering::Relaxed) as i16),
             f0: [0, 1].map(|k| match self.prd[k].load(Ordering::Relaxed) {
                 0 => f64::NAN,
                 p => hclk / f64::from(p),
@@ -379,19 +408,40 @@ impl TzTap {
         let dm = |a: u32| mem[a as usize] & 0xFFFF;
         self.sync.store(dm(addr::SYNC) != 0, Ordering::Relaxed);
         let mut stat = [0i32; DESTS];
+        let mut cross_dig = [0i32; 2];
         for (src, amt, dst) in SLOTS {
-            let p = |n: u32| dm(addr::PARAMS + n);
-            let d = p(dst).wrapping_sub(u32::from(FIRST_DEST));
-            if p(src) == 0 && (d as usize) < DESTS {
-                let a = p(amt).min(198);
+            let param = |n: u32| dm(addr::PARAMS + n);
+            let src_val = param(src);
+            let dst_val = param(dst);
+            let tz_idx = dst_val.wrapping_sub(u32::from(FIRST_DEST));
+            if src_val == 0 && (tz_idx as usize) < DESTS {
+                let amt_idx = param(amt).min(198);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let v = (mem[(addr::AMOUNT_CURVE + a) as usize] >> 8) as u16 as i16;
-                stat[d as usize] += i32::from(v);
+                let val = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
+                stat[tz_idx as usize] += i32::from(val);
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let lanes = osc_freq_redirect(src_val as u16, dst_val as u16);
+                if !lanes.is_empty() {
+                    let amt_idx = param(amt).min(198);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let val = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
+                    for &lane in lanes {
+                        if lane < DESTS {
+                            stat[lane] += i32::from(val);
+                        } else {
+                            cross_dig[lane - DESTS] += i32::from(val);
+                        }
+                    }
+                }
             }
         }
         for ((acc, out), s) in self.acc.iter().zip(&self.published).zip(stat) {
             let v = acc.swap(0, Ordering::Relaxed) + s;
             out.store(v.clamp(-32767, 32767), Ordering::Relaxed);
+        }
+        for (out, c) in self.cross_dig.iter().zip(cross_dig) {
+            out.store(c.clamp(-32767, 32767), Ordering::Relaxed);
         }
     }
 }
@@ -501,6 +551,8 @@ pub struct TzSample {
     pub m: [f64; 2],
     /// Depths of destinations 69–74.
     pub d: [f64; DESTS],
+    /// Cross-side digital→analog depths (`[0]` = osc 4 → osc 1, `[1]` = osc 3 → osc 2).
+    pub cross_dig: [f64; 2],
     /// Osc 1 and osc 2 `f₀` (from the firmware's timer periods), Hz.
     pub f0: [f64; 2],
 }
@@ -509,7 +561,7 @@ impl TzSample {
     /// Whether every depth is 0.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.d.iter().all(|&d| d == 0.0)
+        self.d.iter().all(|&d| d == 0.0) && self.cross_dig.iter().all(|&d| d == 0.0)
     }
 }
 
@@ -623,6 +675,7 @@ pub struct TzUpsampler {
     l: usize,
     interp: [Interp; 2],
     ramp: [DepthRamp; DESTS],
+    ramp_cross: [DepthRamp; 2],
     buf: Vec<[f64; 2]>,
 }
 
@@ -640,6 +693,7 @@ impl TzUpsampler {
             l: os.factor(),
             interp: [Interp::new(os), Interp::new(os)],
             ramp: [DepthRamp::default(); DESTS],
+            ramp_cross: [DepthRamp::default(); 2],
             buf: vec![[0.0; 2]; os.factor()],
         }
     }
@@ -654,7 +708,9 @@ impl TzUpsampler {
     /// ramping).
     #[must_use]
     pub fn idle_with(&self, rec: &TzFrame) -> bool {
-        rec.idle() && self.ramp.iter().all(DepthRamp::idle)
+        rec.idle()
+            && self.ramp.iter().all(DepthRamp::idle)
+            && self.ramp_cross.iter().all(DepthRamp::idle)
     }
 
     /// The analog samples of one frame, into `out` (cleared first). While every depth
@@ -680,14 +736,21 @@ impl TzUpsampler {
         for (r, &d) in self.ramp.iter_mut().zip(&rec.depth) {
             r.set(f64::from(d) / 32768.0, span);
         }
+        for (r, &d) in self.ramp_cross.iter_mut().zip(&rec.cross_dig) {
+            r.set(f64::from(d) / 32768.0, span);
+        }
         out.clear();
         for b in &self.buf {
             let mut s = TzSample {
                 m: *b,
                 d: [0.0; DESTS],
+                cross_dig: [0.0; 2],
                 f0: rec.f0,
             };
             for (r, d) in self.ramp.iter_mut().zip(&mut s.d) {
+                *d = r.advance();
+            }
+            for (r, d) in self.ramp_cross.iter_mut().zip(&mut s.cross_dig) {
                 *d = r.advance();
             }
             out.push(s);
@@ -721,6 +784,7 @@ mod tests {
         let rec = TzFrame {
             osc: [16384, -32768],
             depth: [0; DESTS],
+            cross_dig: [0; 2],
             f0: [100.0, 200.0],
             sync: false,
         };
