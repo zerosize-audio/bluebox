@@ -643,12 +643,28 @@ impl<B: Board> Pic18<B> {
         }
     }
 
-    fn read_sfr(&mut self, addr: u16) -> u8 {
+    pub(crate) fn read_sfr(&mut self, addr: u16) -> u8 {
         match addr {
             STATUS => return self.status,
             WREG => return self.w,
             BSR => return self.bsr,
+            FSR0L => return self.fsr[0] as u8,
+            FSR0H => return (self.fsr[0] >> 8) as u8,
+            FSR1L => return self.fsr[1] as u8,
+            FSR1H => return (self.fsr[1] >> 8) as u8,
+            FSR2L => return self.fsr[2] as u8,
+            FSR2H => return (self.fsr[2] >> 8) as u8,
+            TABLAT => return self.tablat,
+            TBLPTRL => return self.tblptr as u8,
+            TBLPTRH => return (self.tblptr >> 8) as u8,
+            TBLPTRU => return (self.tblptr >> 16) as u8,
+            PCLATH => return self.pclath,
+            PCLATU => return self.pclatu,
             INTCON | PIR1 | PIR2 | SSPSTAT | PRODL | PRODH => return self.ram[addr as usize],
+            LATA..=LATE => {
+                return self.ports.lat[(addr - LATA) as usize]
+                    & self.port_mask(Port::ALL[(addr - LATA) as usize]);
+            }
             _ => {}
         }
         self.ctx_t = self.now;
@@ -677,6 +693,75 @@ impl<B: Board> Pic18<B> {
 
     #[allow(clippy::too_many_lines)]
     fn write_sfr(&mut self, addr: u16, v: u8) {
+        // Hot pure-register SFRs need neither ctx_t nor cycle division.
+        match addr {
+            FSR2L => {
+                self.fsr[2] = (self.fsr[2] & 0xF00) | u16::from(v);
+                return;
+            }
+            FSR2H => {
+                self.fsr[2] = (self.fsr[2] & 0xFF) | u16::from(v & 0x0F) << 8;
+                return;
+            }
+            FSR1L => {
+                self.fsr[1] = (self.fsr[1] & 0xF00) | u16::from(v);
+                return;
+            }
+            FSR1H => {
+                self.fsr[1] = (self.fsr[1] & 0xFF) | u16::from(v & 0x0F) << 8;
+                return;
+            }
+            FSR0L => {
+                self.fsr[0] = (self.fsr[0] & 0xF00) | u16::from(v);
+                return;
+            }
+            FSR0H => {
+                self.fsr[0] = (self.fsr[0] & 0xFF) | u16::from(v & 0x0F) << 8;
+                return;
+            }
+            PRODH | PRODL | SSPADD | SSPCON2 | ADRESH | ADRESL | CCPR1H | CCPR1L | CCPR2H
+            | CCPR2L => {
+                self.ram[addr as usize] = v;
+                return;
+            }
+            WREG => {
+                self.w = v;
+                return;
+            }
+            BSR => {
+                self.bsr = v & 0x0F;
+                return;
+            }
+            STATUS => {
+                self.status = v & 0x1F;
+                return;
+            }
+            TABLAT => {
+                self.tablat = v;
+                return;
+            }
+            TBLPTRL => {
+                self.tblptr = (self.tblptr & 0x3F_FF00) | u32::from(v);
+                return;
+            }
+            TBLPTRH => {
+                self.tblptr = (self.tblptr & 0x3F_00FF) | u32::from(v) << 8;
+                return;
+            }
+            TBLPTRU => {
+                self.tblptr = (self.tblptr & 0x00_FFFF) | u32::from(v & 0x3F) << 16;
+                return;
+            }
+            PCLATH => {
+                self.pclath = v;
+                return;
+            }
+            PCLATU => {
+                self.pclatu = v & 0x1F;
+                return;
+            }
+            _ => {}
+        }
         self.ctx_t = self.now;
         let c = self.now / 4;
         match addr {
@@ -688,18 +773,12 @@ impl<B: Board> Pic18<B> {
                 self.stk_flags &= v & 0xC0;
                 self.sp = v & 0x1F;
             }
-            PCLATU => self.pclatu = v & 0x1F,
-            PCLATH => self.pclath = v,
             PCL => {
                 self.pc =
                     (u32::from(self.pclatu) << 16 | u32::from(self.pclath) << 8 | u32::from(v))
                         & PC_MASK;
                 self.pc_written = true;
             }
-            TBLPTRU => self.tblptr = (self.tblptr & 0x00_FFFF) | u32::from(v & 0x3F) << 16,
-            TBLPTRH => self.tblptr = (self.tblptr & 0x3F_00FF) | u32::from(v) << 8,
-            TBLPTRL => self.tblptr = (self.tblptr & 0x3F_FF00) | u32::from(v),
-            TABLAT => self.tablat = v,
             INTCON => {
                 self.ram[addr as usize] = v;
                 self.rb_mismatch_check();
@@ -713,15 +792,6 @@ impl<B: Board> Pic18<B> {
                 self.ram[addr as usize] = v & 0xDB;
                 self.update_irq();
             }
-            FSR0H => self.fsr[0] = (self.fsr[0] & 0xFF) | u16::from(v & 0x0F) << 8,
-            FSR0L => self.fsr[0] = (self.fsr[0] & 0xF00) | u16::from(v),
-            FSR1H => self.fsr[1] = (self.fsr[1] & 0xFF) | u16::from(v & 0x0F) << 8,
-            FSR1L => self.fsr[1] = (self.fsr[1] & 0xF00) | u16::from(v),
-            FSR2H => self.fsr[2] = (self.fsr[2] & 0xFF) | u16::from(v & 0x0F) << 8,
-            FSR2L => self.fsr[2] = (self.fsr[2] & 0xF00) | u16::from(v),
-            WREG => self.w = v,
-            BSR => self.bsr = v & 0x0F,
-            STATUS => self.status = v & 0x1F,
             TMR0H => self.tmr0h_buf = v,
             TMR0L => self.write_tmr0l(c, v),
             T0CON => self.write_t0con(c, v),
@@ -789,8 +859,6 @@ impl<B: Board> Pic18<B> {
             }
             LATA..=LATE => self.write_lat(Port::ALL[(addr - LATA) as usize], v),
             PORTA..=PORTE => self.write_lat(Port::ALL[(addr - PORTA) as usize], v),
-            PRODH | PRODL | SSPADD | SSPCON2 | ADRESH | ADRESL | CCPR1H | CCPR1L | CCPR2H
-            | CCPR2L => self.ram[addr as usize] = v,
             // Unimplemented SFR addresses and read-only registers.
             _ => {}
         }
@@ -975,13 +1043,6 @@ impl<B: Board> Pic18<B> {
                 let mut stop = t_end.min(self.next_event);
                 while self.now < stop {
                     self.execute();
-                    if self.back_branch {
-                        self.back_branch = false;
-                        let i = (self.pc >> 1) as usize;
-                        if i < FLASH_SIZE / 2 && self.loops[i] != Loop::None {
-                            self.fast_forward();
-                        }
-                    }
                     if self.irq_pending || self.state != CpuState::Running {
                         break;
                     }

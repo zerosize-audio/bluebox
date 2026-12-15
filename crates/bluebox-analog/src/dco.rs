@@ -261,11 +261,12 @@ impl ResetSolver {
         v: 1e-13,
         vb: 1e-10,
     };
-
-    /// Direct-integration tolerances used in [`Precision::Fast`] while a table cell is
-    /// still being built in the background (error ≪ 1e-7 V, no voice-thread stalls).
-    const FAST_FALLBACK: OracleTolerance = OracleTolerance { v: 1e-9, vb: 1e-7 };
 }
+
+/// Typical 2N3904 saturation voltage and storage-time hold used by [`ResetMode::FastAnalytic`].
+const FAST_V_SAT: f64 = 0.04;
+const FAST_SLEW_V_PER_S: f64 = 15e6;
+const FAST_T_HOLD: f64 = 0.75e-6;
 
 /// Charging-current changes remembered within one reset.
 const MAX_STEPS_I: usize = 8;
@@ -293,6 +294,9 @@ struct ResetRun {
 enum ResetMode {
     /// From the tables.
     Table(Box<Plan>),
+    /// Closed-form piecewise-linear discharge for [`Precision::Fast`]: never runs
+    /// Radau IIA or builds tables on live audio threads.
+    FastAnalytic { v0: f64, v_sat: f64, t_dis: f64 },
     /// Integrated directly.
     Direct {
         x: State,
@@ -461,7 +465,9 @@ impl WaveConverter {
                 ConverterEvent::Timer(level) => self.timer(te, level),
                 ConverterEvent::Range(level) => {
                     // The tables assume a current that changes only by drift.
-                    self.switch_to_direct(te);
+                    if self.precision != Precision::Fast {
+                        self.switch_to_direct(te);
+                    }
                     self.range = level;
                     self.v_ws = f64::NAN;
                     self.update_current(v_ws);
@@ -474,6 +480,14 @@ impl WaveConverter {
             // Not part of the state: the reported capacitor voltage.
             self.v = match &mut r.mode {
                 ResetMode::Table(plan) => plan.v_at(h - r.t_rise),
+                ResetMode::FastAnalytic { v0, v_sat, t_dis } => {
+                    let tau = (h - r.t_rise).max(0.0);
+                    if *t_dis > 0.0 && tau < *t_dis {
+                        *v0 - (*v0 - *v_sat) * (tau / *t_dis)
+                    } else {
+                        *v_sat
+                    }
+                }
                 ResetMode::Direct { x, .. } => x.v,
             };
             r.t_rise -= h;
@@ -496,16 +510,17 @@ impl WaveConverter {
 
     fn current_changed(&mut self, t: f64) {
         let i0 = self.i0;
-        let leave_table = self.reset.as_ref().is_some_and(|r| {
-            let ResetMode::Table(plan) = &r.mode else {
-                return false;
-            };
-            // The tables take a current change into account to first order: a larger
-            // step before the transistor has let go is integrated directly.
-            let early = t - r.t_rise < plan.width() + T_KERNEL;
-            let step = (i0 - r.i_steps[0].1).abs() > MAX_EARLY_DRIFT * r.i_steps[0].1.abs();
-            r.n_i == MAX_STEPS_I || (early && step)
-        });
+        let leave_table = self.precision != Precision::Fast
+            && self.reset.as_ref().is_some_and(|r| {
+                let ResetMode::Table(plan) = &r.mode else {
+                    return false;
+                };
+                // The tables take a current change into account to first order: a larger
+                // step before the transistor has let go is integrated directly.
+                let early = t - r.t_rise < plan.width() + T_KERNEL;
+                let step = (i0 - r.i_steps[0].1).abs() > MAX_EARLY_DRIFT * r.i_steps[0].1.abs();
+                r.n_i == MAX_STEPS_I || (early && step)
+            });
         if leave_table {
             self.switch_to_direct(t);
         }
@@ -527,6 +542,10 @@ impl WaveConverter {
         };
         if high {
             // A new pulse before the network has relaxed.
+            if self.precision == Precision::Fast {
+                self.start_reset(t);
+                return;
+            }
             self.switch_to_direct(t);
             if let Some(r) = &mut self.reset {
                 r.t_fall = None;
@@ -536,10 +555,10 @@ impl WaveConverter {
         let w = t - r.t_rise;
         let off_grid = match &r.mode {
             ResetMode::Table(plan) => (w - plan.width()).abs() > 0.5 * W_QUANTUM,
-            ResetMode::Direct { .. } => false,
+            ResetMode::FastAnalytic { .. } | ResetMode::Direct { .. } => false,
         };
         self.w_expected = (w / W_QUANTUM).round() * W_QUANTUM;
-        if off_grid {
+        if off_grid && self.precision != Precision::Fast {
             self.switch_to_direct(t);
         }
         if let Some(r) = &mut self.reset {
@@ -567,9 +586,13 @@ impl WaveConverter {
                 if self.precision == Precision::Fast {
                     self.tables
                         .as_ref()
-                        .and_then(|tb| tb.plan_nonblocking(v0, i0))
+                        .and_then(|tb| tb.plan_cached(v0, i0))
                         .map_or_else(
-                            || direct(ResetSolver::FAST_FALLBACK),
+                            || {
+                                let v_sat = FAST_V_SAT.min(v0);
+                                let t_dis = ((v0 - v_sat) / FAST_SLEW_V_PER_S).max(0.0);
+                                ResetMode::FastAnalytic { v0, v_sat, t_dis }
+                            },
                             |p| ResetMode::Table(Box::new(p)),
                         )
                 } else {
@@ -599,18 +622,25 @@ impl WaveConverter {
     /// from the rising edge with the recorded drive and charging current.
     fn switch_to_direct(&mut self, t: f64) {
         let net = self.net;
+        if self.precision == Precision::Fast {
+            let Some(r) = &mut self.reset else { return };
+            let v_sat = FAST_V_SAT.min(r.v0);
+            r.mode = ResetMode::FastAnalytic {
+                v0: r.v0,
+                v_sat,
+                t_dis: ((r.v0 - v_sat) / FAST_SLEW_V_PER_S).max(0.0),
+            };
+            return;
+        }
         let tol = match self.solver {
             ResetSolver::Direct(tol) => tol,
-            ResetSolver::Tabulated => {
-                if self.precision == Precision::Fast {
-                    ResetSolver::FAST_FALLBACK
-                } else {
-                    ResetSolver::FALLBACK
-                }
-            }
+            ResetSolver::Tabulated => ResetSolver::FALLBACK,
         };
         let Some(r) = &mut self.reset else { return };
-        if matches!(r.mode, ResetMode::Direct { .. }) {
+        if matches!(
+            r.mode,
+            ResetMode::Direct { .. } | ResetMode::FastAnalytic { .. }
+        ) {
             return;
         }
         let tau_end = t - r.t_rise;
@@ -685,6 +715,17 @@ impl WaveConverter {
                     Next::Continue(end)
                 }
             }
+            ResetMode::FastAnalytic { v0, v_sat, t_dis } => {
+                let (v0, v_sat, t_dis) = (*v0, *v_sat, *t_dis);
+                let th = r.t_fall.map(|f| f + FAST_T_HOLD);
+                let end = th.map_or(b, |th| b.min(th));
+                self.integrate_fast_analytic(t_rise, v0, v_sat, t_dis, a, end, v_pw, m);
+                if th.is_some_and(|th| end >= th) {
+                    Next::Handoff(end, v_sat)
+                } else {
+                    Next::Continue(end)
+                }
+            }
             ResetMode::Table(plan) => {
                 let (band_lo, band_hi) = plan.slow_band();
                 let w_tab = plan.width();
@@ -693,7 +734,10 @@ impl WaveConverter {
                     |f| (f + T_HOLD, f + T_HOLD),
                 );
                 let end = b.min(th).min(horizon);
-                if v_pw > band_lo - 1e-3 && v_pw < band_hi + 1e-3 {
+                if self.precision != Precision::Fast
+                    && v_pw > band_lo - 1e-3
+                    && v_pw < band_hi + 1e-3
+                {
                     // The pulse edge would sit on the slow part of the waveform, where
                     // the tables' waveform is not accurate enough to place it.
                     Next::Direct(a)
@@ -746,6 +790,62 @@ impl WaveConverter {
                 self.switch_to_direct(t);
                 t
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_fast_analytic(
+        &self,
+        t_rise: f64,
+        v0: f64,
+        v_sat: f64,
+        t_dis: f64,
+        a: f64,
+        end: f64,
+        v_pw: f64,
+        m: &mut Moments,
+    ) {
+        if a >= end {
+            return;
+        }
+        let t_split = t_rise + t_dis;
+        let ramp_end = end.min(t_split);
+        if ramp_end > a && t_dis > 0.0 {
+            let slope = -(v0 - v_sat) / t_dis;
+            let v_at = |t: f64| slope.mul_add(t - t_rise, v0);
+            let va = v_at(a);
+            let vb = v_at(ramp_end);
+            let (lo, hi) = (vb.min(va), vb.max(va));
+            let mut cuts = [0.0f64; 7];
+            let mut n = 0;
+            for level in self.shaper.edges() {
+                if level > lo && level < hi {
+                    cuts[n] = (t_rise + (level - v0) / slope).clamp(a, ramp_end);
+                    n += 1;
+                }
+            }
+            if v_pw > lo && v_pw < hi {
+                cuts[n] = (t_rise + (v_pw - v0) / slope).clamp(a, ramp_end);
+                n += 1;
+            }
+            let cuts = &mut cuts[..n];
+            cuts.sort_unstable_by(f64::total_cmp);
+            let mut ta = a;
+            for &tb in cuts.iter().chain(std::iter::once(&ramp_end)) {
+                if tb > ta {
+                    self.gauss(ta, tb, &v_at, v_pw, m);
+                }
+                ta = tb;
+            }
+        }
+        let flat_start = a.max(t_split);
+        if end > flat_start {
+            m.add_const(
+                self.shaper.eval(v_sat),
+                f64::from(u8::from(v_sat < v_pw)),
+                flat_start,
+                end,
+            );
         }
     }
 

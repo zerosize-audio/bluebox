@@ -322,11 +322,16 @@ impl Bus for FastBus<'_> {
             }
             (8.., _) => self.periph.emi.io_read(self.board, page, addr),
             (4 | 6, _) => {
-                // SPI and flags see the slave select, applied lazily.
-                let t = self.now();
-                self.board.now = t;
-                apply_select(self.f, self.periph, self.board, t);
-                self.f.src_dirty = true;
+                // SPI and flags see the slave select, applied lazily only if pending.
+                if self.board.ss.pending_len() > 0 {
+                    let t = self.now();
+                    self.board.now = t;
+                    apply_select(self.f, self.periph, self.board, t);
+                }
+                // Only SPI RDBR reads (page 4, offset 4) clear RXS / alter interrupt sources.
+                if page == 4 && matches!(addr, 0x004 | 0x204) {
+                    self.f.src_dirty = true;
+                }
                 self.periph.io_read(page, addr, self.cycle)
             }
             _ => {
