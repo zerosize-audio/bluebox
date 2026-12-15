@@ -753,12 +753,12 @@ impl Board for PicSide {
             return;
         }
         let t = self.time_of(ev.t);
-        self.pins[i] = new;
         // Fast path for the hottest pin toggles on the board:
         // 1) `RA2` (`DSP_SS_N`) alone never touches `glue_q`, codec latch, muxes, decoder, or LEDs.
         if ev.port == Port::A {
             let ch = old ^ new;
             if ch == ra::DSP_SS_N {
+                self.pins[i] = new;
                 let inv = self.p.gates.lvc04;
                 self.dsp
                     .side_mut()
@@ -768,6 +768,7 @@ impl Board for PicSide {
             }
             if ch & !(ra::SH_LEFT | ra::SH_RIGHT) == 0 {
                 self.drain(t);
+                self.pins[i] = new;
                 self.mux_inputs(t);
                 return;
             }
@@ -779,9 +780,11 @@ impl Board for PicSide {
             && self.dsp.is_fast()
             && self.pins[0] & ra::CLATCH_N == 0
         {
+            self.pins[i] = new;
             return;
         }
         self.drain(t);
+        self.pins[i] = new;
         match ev.port {
             Port::A => self.port_a(t, old, new),
             Port::B => {}

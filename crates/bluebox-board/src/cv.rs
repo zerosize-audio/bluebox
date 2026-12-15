@@ -149,7 +149,7 @@ impl Segment {
         for &(c, tau) in &self.terms {
             if c != 0.0 {
                 let x = dt / tau;
-                if x < 45.0 {
+                if x < 750.0 {
                     v += c * (-x).exp();
                 }
             }
@@ -171,7 +171,7 @@ impl Segment {
                     (0.0, tau)
                 } else {
                     let x = d / tau;
-                    (if x < 45.0 { c * (-x).exp() } else { 0.0 }, tau)
+                    (if x < 750.0 { c * (-x).exp() } else { 0.0 }, tau)
                 }
             }),
         }
