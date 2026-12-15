@@ -161,13 +161,18 @@ struct ExpMemo {
     vals: [(f64, f64); MEMO],
     len: usize,
     next: usize,
+    fast: bool,
 }
 
 /// Exponents an [`ExpMemo`] remembers.
 const MEMO: usize = 8;
 
 impl ExpMemo {
+    #[inline]
     fn get(&mut self, x: f64) -> (f64, f64) {
+        if self.fast {
+            return fast_exp_pair(x);
+        }
         let key = x.to_bits();
         if let Some(i) = self.keys[..self.len].iter().position(|&k| k == key) {
             return self.vals[i];
@@ -1277,6 +1282,24 @@ impl Half {
         }
     }
 
+    /// Fast idle path when every sample in the chunk has zero TZFM depth. Returns
+    /// `true` if TZFM is completely disengaged (nothing further needed), or `false` if
+    /// the add-on is still engaged (ramping out) and needs the full `set_tz` path.
+    #[inline]
+    fn set_tz_idle(&mut self) -> bool {
+        if self
+            .voice
+            .tzfm()
+            .is_some_and(bluebox_analog::tzfm::Tzfm::engaged)
+        {
+            return false;
+        }
+        let t = &mut self.tz;
+        t.active = false;
+        t.cross = false;
+        true
+    }
+
     /// Sets up the chunk's thru-zero FM from `tz` (one per sample) with this voice's
     /// destinations (`own` with the sample stream `m`, `cross` with the other voice);
     /// `m` is also the voice's index for `f₀`.
@@ -1565,7 +1588,9 @@ pub struct VoiceLink {
     tz_records: VecDeque<TzFrame>,
     tz_up: TzUpsampler,
     tz_frame: Vec<TzSample>,
+    tz_frame_idle: bool,
     tz_pos: usize,
+    tz_pad: usize,
     tz: VecDeque<TzSample>,
     tz_last: TzSample,
     tz_chunk: Vec<TzSample>,
@@ -1622,14 +1647,17 @@ impl VoiceLink {
                 thru_zero: p.tz_thru_zero,
             }));
         }
+        let is_fast = p.analog.precision == bluebox_analog::precision::Precision::Fast;
         let channels = |side: Side| {
             std::array::from_fn(|k| {
                 let (pin, rc) = CHANNEL_PINS[k];
                 let (seg, connected) = cv(side, k as u8);
-                PinChannel::new(pin, rc, seg, connected, start)
+                let mut ch = PinChannel::new(pin, rc, seg, connected, start);
+                ch.memo.fast = is_fast;
+                ch
             })
         };
-        let block = if p.analog.precision == bluebox_analog::precision::Precision::Fast {
+        let block = if is_fast {
             p.block.max(128)
         } else {
             p.block.max(1)
@@ -1661,7 +1689,9 @@ impl VoiceLink {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             tz_up: TzUpsampler::new((fs / 48_000.0).round() as usize),
             tz_frame: Vec::new(),
+            tz_frame_idle: true,
             tz_pos: 0,
+            tz_pad: 0,
             tz: VecDeque::new(),
             tz_last: TzSample::default(),
             tz_chunk: Vec::new(),
@@ -1858,6 +1888,73 @@ impl VoiceLink {
         self.four_pole.push_back(e);
     }
 
+    /// Applies a batch of pipeline events, acquiring the right-voice lock at most once.
+    pub(crate) fn apply_events(&mut self, events: &[crate::pipeline::VoiceEvent]) {
+        use crate::pipeline::VoiceEvent;
+        let mut right_guard = None;
+        for &ev in events {
+            match ev {
+                VoiceEvent::Cv(e) => {
+                    let k = usize::from(e.ch);
+                    if e.side == 0 {
+                        self.left.ch[k].pending.push_back(e);
+                    } else {
+                        right_guard
+                            .get_or_insert_with(|| self.right.shared.half())
+                            .ch[k]
+                            .pending
+                            .push_back(e);
+                    }
+                }
+                VoiceEvent::Timer(timer, t, level) => {
+                    let ta = self.analog_time(t);
+                    let e = LogicEdge::new(ta, level);
+                    if timer & 1 == 0 {
+                        if level && self.tz_sync && ta - self.tmr1_rise < crate::tzfm::SYNC_WINDOW {
+                            self.left.tz.sync_queue.push_back(ta);
+                        }
+                        self.left.reset.push_back(e);
+                    } else {
+                        if level {
+                            self.tmr1_rise = ta;
+                        }
+                        right_guard
+                            .get_or_insert_with(|| self.right.shared.half())
+                            .reset
+                            .push_back(e);
+                    }
+                }
+                VoiceEvent::Range(side, t, level) => {
+                    let e = LogicEdge::new(self.analog_time(t), level);
+                    if side == 0 {
+                        self.left.range.push_back(e);
+                    } else {
+                        right_guard
+                            .get_or_insert_with(|| self.right.shared.half())
+                            .range
+                            .push_back(e);
+                    }
+                }
+                VoiceEvent::FourPole(t, level) => {
+                    self.four_pole
+                        .push_back(LogicEdge::new(self.analog_time(t), level));
+                }
+                VoiceEvent::Tz(rec) => {
+                    self.tz_sync = rec.sync;
+                    self.tz_records.push_back(rec);
+                }
+                VoiceEvent::Onset(t) => {
+                    let ta = self.analog_time(t);
+                    self.left.onset.push_back(ta);
+                    right_guard
+                        .get_or_insert_with(|| self.right.shared.half())
+                        .onset
+                        .push_back(ta);
+                }
+            }
+        }
+    }
+
     /// The next oversampled DAC2 output `[left, right]` (differential volts). Samples
     /// are applied in order, one per analog sample, starting with the next sample to
     /// be queued. ASSUMPTION: the codec's interpolator delay is not modelled, so DAC2
@@ -1865,14 +1962,26 @@ impl VoiceLink {
     pub fn push_dac2(&mut self, v: [f64; 2]) {
         if self.dac2.len() >= self.pending.len() + DAC2_QUEUE {
             self.dac2.pop_front();
-            self.tz.pop_front();
+            if self.tz_pad > 0 {
+                self.tz_pad -= 1;
+            } else {
+                self.tz.pop_front();
+            }
         }
         self.dac2.push_back(v);
         // The thru-zero FM inputs ride with the DAC2 samples of the same frame.
-        let k = self.tz_pos.min(self.tz_frame.len().saturating_sub(1));
-        let s = self.tz_frame.get(k).copied().unwrap_or_default();
-        self.tz_pos += 1;
-        self.tz.push_back(s);
+        if self.tz_frame_idle {
+            if self.tz.is_empty() {
+                self.tz_pad += 1;
+            } else {
+                self.tz.push_back(TzSample::default());
+            }
+        } else {
+            let k = self.tz_pos.min(self.tz_frame.len().saturating_sub(1));
+            let s = self.tz_frame.get(k).copied().unwrap_or_default();
+            self.tz_pos += 1;
+            self.tz.push_back(s);
+        }
     }
 
     /// Queues the thru-zero FM record of a frame started (see [`crate::tzfm`]).
@@ -1885,8 +1994,13 @@ impl VoiceLink {
     /// oldest queued record (nothing changes without one).
     pub fn next_tz_frame(&mut self) {
         if let Some(rec) = self.tz_records.pop_front() {
-            self.tz_up.frame(&rec, &mut self.tz_frame);
-            self.tz_pos = 0;
+            if self.tz_up.try_idle_frame(&rec) {
+                self.tz_frame_idle = true;
+            } else {
+                self.tz_frame_idle = false;
+                self.tz_up.frame(&rec, &mut self.tz_frame);
+                self.tz_pos = 0;
+            }
         }
     }
 
@@ -1961,11 +2075,22 @@ impl VoiceLink {
             self.dac2_right.push(u[1]);
         }
         self.pending.drain(..n);
-        self.tz_chunk.clear();
-        for _ in 0..n {
-            let s = self.tz.pop_front().unwrap_or(self.tz_last);
-            self.tz_last = s;
-            self.tz_chunk.push(s);
+        let tz_all_idle = self.tz.is_empty() && self.tz_last.idle();
+        if tz_all_idle {
+            self.tz_pad = self.tz_pad.saturating_sub(n);
+        } else {
+            self.tz_chunk.clear();
+            let pad_take = self.tz_pad.min(n);
+            self.tz_pad -= pad_take;
+            if pad_take > 0 {
+                self.tz_last = TzSample::default();
+                self.tz_chunk.resize(pad_take, TzSample::default());
+            }
+            for _ in pad_take..n {
+                let s = self.tz.pop_front().unwrap_or(self.tz_last);
+                self.tz_last = s;
+                self.tz_chunk.push(s);
+            }
         }
 
         // Logic edges inside the chunk, with the voices' own sample arithmetic.
@@ -1987,8 +2112,24 @@ impl VoiceLink {
         // one voice modulates the other), the left one here.
         let t0 = left.voice.time();
         // Osc 1: dest 69 (osc 3) and 73 (osc 2); osc 2: dest 70 (osc 4) and 74 (osc 1).
-        left.set_tz(&self.tz_chunk, 0, 0, 4);
-        let cross = {
+        let cross = if tz_all_idle {
+            let l_idle = left.set_tz_idle();
+            let mut r = self.right.shared.half();
+            r.take_inputs(left, &self.dac2_right);
+            let r_idle = r.set_tz_idle();
+            if !l_idle || !r_idle {
+                self.tz_chunk.clear();
+                self.tz_chunk.resize(n, TzSample::default());
+                if !l_idle {
+                    left.set_tz(&self.tz_chunk, 0, 0, 4);
+                }
+                if !r_idle {
+                    r.set_tz(&self.tz_chunk, 1, 1, 5);
+                }
+            }
+            r.tz.cross || left.tz.cross
+        } else {
+            left.set_tz(&self.tz_chunk, 0, 0, 4);
             let mut r = self.right.shared.half();
             r.take_inputs(left, &self.dac2_right);
             r.set_tz(&self.tz_chunk, 1, 1, 5);

@@ -343,28 +343,38 @@ enum ResetMode {
 
 /// Precomputed cubic Hermite lookup table for [`ResetNetwork::collector_charge`] over
 /// `[-1.0, 12.0] V` (256 intervals, relative error `< 1e-12`, zero `pow` calls in
-/// [`Precision::Fast`]).
+/// [`Precision::Fast`]). Stores `[q0, m0, b, a]` per interval.
 #[derive(Debug, Clone)]
 struct CollectorChargeTable {
-    entries: Box<[(f64, f64); Self::LEN]>,
+    polys: Box<[[f64; 4]; Self::N]>,
 }
 
 impl CollectorChargeTable {
     const N: usize = 256;
-    const LEN: usize = Self::N + 1;
     const V_MIN: f64 = -1.0;
     const V_MAX: f64 = 12.0;
     const H: f64 = (Self::V_MAX - Self::V_MIN) / 256.0;
     const INV_H: f64 = 256.0 / (Self::V_MAX - Self::V_MIN);
 
     fn new(net: &ResetNetwork) -> Self {
-        let mut entries = Box::new([(0.0, 0.0); Self::LEN]);
-        for (i, slot) in entries.iter_mut().enumerate() {
+        let mut pts = [(0.0, 0.0); Self::N + 1];
+        for (i, slot) in pts.iter_mut().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let v = (i as f64).mul_add(Self::H, Self::V_MIN);
             *slot = net.collector_charge(v);
         }
-        Self { entries }
+        let mut polys = Box::new([[0.0; 4]; Self::N]);
+        for i in 0..Self::N {
+            let (q0, c0) = pts[i];
+            let (q1, c1) = pts[i + 1];
+            let m0 = c0 * Self::H;
+            let m1 = c1 * Self::H;
+            let dq = q1 - q0;
+            let a = m0 + m1 - 2.0 * dq;
+            let b = 3.0 * dq - 2.0 * m0 - m1;
+            polys[i] = [q0, m0, b, a];
+        }
+        Self { polys }
     }
 
     #[inline]
@@ -377,13 +387,7 @@ impl CollectorChargeTable {
         let i = t as usize;
         #[allow(clippy::cast_precision_loss)]
         let u = t - i as f64;
-        let (q0, c0) = self.entries[i];
-        let (q1, c1) = self.entries[i + 1];
-        let m0 = c0 * Self::H;
-        let m1 = c1 * Self::H;
-        let dq = q1 - q0;
-        let a = m0 + m1 - 2.0 * dq;
-        let b = 3.0 * dq - 2.0 * m0 - m1;
+        let [q0, m0, b, a] = self.polys[i];
         let q = a.mul_add(u, b).mul_add(u, m0).mul_add(u, q0);
         let c = (3.0 * a).mul_add(u, 2.0 * b).mul_add(u, m0) * Self::INV_H;
         (q, c)
@@ -411,6 +415,10 @@ pub struct WaveConverter {
     /// Collector-node charge `C·v − q_bc(−v)` and capacitance in free run.
     q_ct: f64,
     c_ct: f64,
+    inv_c_ct: f64,
+    inv_mirror_va: f64,
+    shot_key: (u64, u64),
+    shot_sigma: f64,
     reset: Option<ResetRun>,
     drive: bool,
     range: bool,
@@ -424,6 +432,7 @@ impl WaveConverter {
     pub fn new(p: ConverterParams, t_k: f64) -> Self {
         let net = ResetNetwork::new(p.q_reset, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0);
         let qc_table = CollectorChargeTable::new(&net);
+        let inv_mirror_va = 1.0 / p.mirror_va;
         let mut c = Self {
             p,
             shaper: Shaper::new(&p),
@@ -437,6 +446,10 @@ impl WaveConverter {
             v: 0.0,
             q_ct: 0.0,
             c_ct: 1.0,
+            inv_c_ct: 1.0,
+            inv_mirror_va,
+            shot_key: (u64::MAX, u64::MAX),
+            shot_sigma: 0.0,
             reset: None,
             drive: false,
             range: false,
@@ -521,6 +534,7 @@ impl WaveConverter {
     fn set_v(&mut self, v: f64) {
         self.v = v;
         (self.q_ct, self.c_ct) = self.collector_charge(v);
+        self.inv_c_ct = 1.0 / self.c_ct;
     }
 
     fn update_current(&mut self, v_ws: f64) {
@@ -608,10 +622,22 @@ impl WaveConverter {
     /// Adds shot noise of the charging current over a step `h` (charge variance 2qIh).
     pub fn add_shot_noise(&mut self, h: f64, z: f64) {
         if self.reset.is_none() {
-            let i = self.i0.abs() + self.p.i_offset.abs();
-            let dq = z * (2.0 * ELEMENTARY_CHARGE * i * h).sqrt();
-            self.q_ct += dq;
-            self.v += dq / self.c_ct;
+            if self.precision == Precision::Fast {
+                let key = (self.i0.to_bits(), h.to_bits());
+                if key != self.shot_key {
+                    self.shot_key = key;
+                    let i = self.i0.abs() + self.p.i_offset.abs();
+                    self.shot_sigma = (2.0 * ELEMENTARY_CHARGE * i * h).sqrt();
+                }
+                let dq = z * self.shot_sigma;
+                self.q_ct += dq;
+                self.v += dq * self.inv_c_ct;
+            } else {
+                let i = self.i0.abs() + self.p.i_offset.abs();
+                let dq = z * (2.0 * ELEMENTARY_CHARGE * i * h).sqrt();
+                self.q_ct += dq;
+                self.v += dq / self.c_ct;
+            }
         }
     }
 
@@ -962,23 +988,42 @@ impl WaveConverter {
     /// at the capacitance of the segment start; the charge balance is exact, and the
     /// end voltage is the root of `Q(v) = Q_end` (one Newton step from the ramp's end,
     /// whose error is of second order in the junction's 4e-4 share of the capacitance).
+    #[allow(clippy::too_many_lines)]
     fn integrate_free(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
-        let c = self.c_ct;
+        let fast = self.precision == Precision::Fast;
         let alpha = self.i0 + self.p.i_offset;
-        let beta = self.i0 / self.p.mirror_va;
-        let k = beta / c;
+        let (beta, k, slope0) = if fast {
+            let beta = self.i0 * self.inv_mirror_va;
+            let inv_c = self.inv_c_ct;
+            (beta, beta * inv_c, beta.mul_add(self.v, alpha) * inv_c)
+        } else {
+            let c = self.c_ct;
+            let beta = self.i0 / self.p.mirror_va;
+            (beta, beta / c, beta.mul_add(self.v, alpha) / c)
+        };
         let v0 = self.v;
-        let slope0 = beta.mul_add(v0, alpha) / c;
         let v_at = |t: f64| {
             let dt = t - a;
-            v0 + slope0 * dt * exprel_fast(k * dt)
+            let x = k * dt;
+            let er = if fast && x.abs() < 1e-2 {
+                x.mul_add(x.mul_add(1.0 / 6.0, 0.5), 1.0)
+            } else {
+                exprel_fast(x)
+            };
+            v0 + slope0 * dt * er
         };
         // Charge delivered by `t` (∫v dt along the ramp; the ramp's own error enters
         // only through the Early term, far below rounding).
         let q0 = self.q_ct;
         let q_at = |t: f64| {
             let dt = t - a;
-            q0 + alpha * dt + beta * dt * (slope0 * dt).mul_add(exprel2(k * dt), v0)
+            let x = k * dt;
+            let er2 = if fast && x.abs() < 1e-2 {
+                x.mul_add(x.mul_add(1.0 / 24.0, 1.0 / 6.0), 0.5)
+            } else {
+                exprel2(x)
+            };
+            q0 + alpha * dt + beta * dt * (slope0 * dt).mul_add(er2, v0)
         };
         let v_end = v_at(b);
         if v_end.max(v0) > self.p.v_compliance - 2.0 {
@@ -987,11 +1032,16 @@ impl WaveConverter {
         }
         let q_end = q_at(b);
         let (qg, cg) = self.collector_charge(v_end);
-        let v1 = v_end - (qg - q_end) / cg;
+        let inv_cg = 1.0 / cg;
+        let v1 = if fast {
+            v_end - (qg - q_end) * inv_cg
+        } else {
+            v_end - (qg - q_end) / cg
+        };
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.
             let vm = 0.5 * (v0 + v1);
-            let s = if self.precision == Precision::Fast {
+            let s = if fast {
                 self.shaper.eval_fast(vm)
             } else {
                 self.shaper.eval(vm)
@@ -1004,10 +1054,11 @@ impl WaveConverter {
                 (v_end, v0)
             };
             let edges = self.shaper.edges();
-            if self.precision == Precision::Fast && !(v_pw > lo && v_pw < hi) {
+            if fast {
                 let dt = b - a;
                 // Check if `[lo, hi]` lies strictly inside a single linear segment of `shaper`
-                // (95%+ of free-running samples) -> closed-form polynomial moments!
+                // (95%+ of free-running samples) -> closed-form polynomial moments even when
+                // `v_pw` crosses inside the interval!
                 let lin = if hi <= edges[0] || lo >= edges[5] {
                     Some((0.0, 0.0))
                 } else if lo >= edges[1] && hi <= edges[2] {
@@ -1040,12 +1091,27 @@ impl WaveConverter {
                             m.slope[2] += a.mul_add(a.mul_add(i0, 2.0 * i1), i2);
                         }
                     }
-                    if v0 < v_pw {
+                    if v_pw > lo && v_pw < hi {
+                        let x = k * (v_pw - v0) / slope0;
+                        let t0 = if x.abs() < 1e-8 {
+                            a + (v_pw - v0) / slope0
+                        } else {
+                            a + x.ln_1p() / k
+                        };
+                        let q_pw = self.collector_charge(v_pw).0;
+                        let t_pw = (t0 + (q_pw - q_at(t0)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
+                        if v0 < v_pw {
+                            m.add_pulse(a, t_pw);
+                        } else {
+                            m.add_pulse(t_pw, b);
+                        }
+                    } else if v0 < v_pw {
                         m.add_pulse(a, b);
                     }
                     self.v = v1;
                     self.q_ct = q_end;
                     self.c_ct = cg;
+                    self.inv_c_ct = inv_cg;
                     return;
                 }
             }
@@ -1087,10 +1153,12 @@ impl WaveConverter {
         self.v = v1;
         self.q_ct = q_end;
         self.c_ct = cg;
+        self.inv_c_ct = inv_cg;
     }
 
     fn gauss(&self, a: f64, b: f64, v_at: &impl Fn(f64) -> f64, v_pw: f64, m: &mut Moments) {
         const X: f64 = 0.774_596_669_241_483_4; // √(3/5)
+        let fast = self.precision == Precision::Fast;
         let c = 0.5 * (a + b);
         let r = 0.5 * (b - a);
         let mut sb = 0.0;
@@ -1101,7 +1169,12 @@ impl WaveConverter {
         let v_mid = v_at(c);
         for (x, w) in [(-X, 5.0 / 9.0), (0.0, 8.0 / 9.0), (X, 5.0 / 9.0)] {
             let t = r.mul_add(x, c);
-            let s = self.shaper.eval(if x == 0.0 { v_mid } else { v_at(t) });
+            let vt = if x == 0.0 { v_mid } else { v_at(t) };
+            let s = if fast {
+                self.shaper.eval_fast(vt)
+            } else {
+                self.shaper.eval(vt)
+            };
             sb += w * s;
             sm += w * s * t;
             sq += w * s * t * t;

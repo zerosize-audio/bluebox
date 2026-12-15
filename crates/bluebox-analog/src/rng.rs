@@ -110,16 +110,35 @@ impl Rng {
     /// Fast branchless unit-variance Gaussian approximation (4-uniform Irwin–Hall from
     /// one 64-bit RNG word: exact mean 0, exact variance 1, white spectrum, zero LUT
     /// lookups or transcendentals). Used only in [`crate::precision::Precision::Fast`].
-    #[allow(clippy::inline_always)]
+    #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
     #[inline(always)]
     pub(crate) fn gaussian_fast(&mut self) -> f64 {
         const SCALE: f64 = 1.732_050_807_568_877_2 / 65_536.0;
         let x = self.next_u64();
-        let a = (x & 0xFFFF) as f64;
-        let b = ((x >> 16) & 0xFFFF) as f64;
-        let c = ((x >> 32) & 0xFFFF) as f64;
-        let d = (x >> 48) as f64;
-        ((a + b) + (c + d) - 131_070.0) * SCALE
+        let sum = ((x & 0xFFFF) + ((x >> 16) & 0xFFFF) + ((x >> 32) & 0xFFFF) + (x >> 48)) as i32;
+        f64::from(sum - 131_070) * SCALE
+    }
+
+    /// Fills `dst` with fast branchless unit-variance Gaussian samples (two independent
+    /// 4-byte Irwin–Hall draws per 64-bit RNG word: exact mean 0, exact variance 1,
+    /// range ±3.45σ, white spectrum). Used only in [`crate::precision::Precision::Fast`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn fill_gaussian_fast(&mut self, dst: &mut [f64]) {
+        // Variance of sum of 4 uniform u8 in 0..=255 is 4 * (256^2 - 1) / 12 = 21845.0.
+        const INV_STD: f64 = 1.0 / 147.800_541_271_000_03; // 1 / sqrt(21845)
+        let mut chunks = dst.chunks_exact_mut(2);
+        for pair in &mut chunks {
+            let x = self.next_u64();
+            let lo =
+                ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)) as i32;
+            let hi =
+                (((x >> 32) & 0xFF) + ((x >> 40) & 0xFF) + ((x >> 48) & 0xFF) + (x >> 56)) as i32;
+            pair[0] = f64::from(lo - 510) * INV_STD;
+            pair[1] = f64::from(hi - 510) * INV_STD;
+        }
+        if let Some(last) = chunks.into_remainder().first_mut() {
+            *last = self.gaussian_fast();
+        }
     }
 
     /// [`Rng::gaussian`] with the tables passed in.

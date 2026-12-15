@@ -410,15 +410,12 @@ impl OutputStage {
         self.noise_next = 0;
     }
 
-    /// Fast variant of [`OutputStage::prepare_noise_with`] for
-    /// [`crate::precision::Precision::Fast`]. Skips the `-130 dBFS` op-amp/resistor noise
-    /// draws (unused by [`OutputStage::step_fast`]) while still driving `also`.
-    pub(crate) fn prepare_noise_fast_with(&mut self, n: usize, mut also: impl FnMut(usize)) {
+    /// Clears any buffered op-amp/resistor noise for [`crate::precision::Precision::Fast`],
+    /// where [`OutputStage::step_fast`] skips `-130 dBFS` output-stage noise draws.
+    #[inline]
+    pub(crate) fn clear_noise(&mut self) {
         self.noise.clear();
         self.noise_next = 0;
-        for i in 0..n {
-            also(i);
-        }
     }
 
     /// One resistor-noise current of rms `s`, as `step` draws it.
@@ -483,12 +480,12 @@ impl OutputStage {
                 self.p.u_inv.vos,
                 0.0,
             ];
-            if !(self.linear_ok_fast(&self.x) && next_ok) {
+            if self.linear_ok_fast(&self.x) && next_ok {
+                self.prev_linear_ok = true;
+            } else {
                 self.nonlinear_steps += 1;
                 nx = self.step_nonlinear(&u, du);
                 self.prev_linear_ok = self.linear_ok_fast(&nx);
-            } else {
-                self.prev_linear_ok = true;
             }
         }
         self.x = nx;

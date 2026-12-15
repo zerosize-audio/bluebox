@@ -1022,14 +1022,13 @@ impl Voice {
         let (vcf, rng_vcf) = (&mut self.noise_vcf, &mut self.rng_vcf);
         // One loop over all five generators, so their dependency chains overlap.
         if self.params.precision == Precision::Fast {
-            self.out.prepare_noise_fast_with(n, |i| {
-                if let Some(z) = dco.get_mut(i) {
-                    *z = rng_dco.gaussian_fast();
-                }
-                for z in &mut vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample] {
-                    *z = rng_vcf.gaussian_fast();
-                }
-            });
+            self.out.clear_noise();
+            if !dco.is_empty() {
+                rng_dco.fill_gaussian_fast(dco);
+            }
+            if !vcf.is_empty() {
+                rng_vcf.fill_gaussian_fast(vcf);
+            }
         } else {
             self.out.prepare_noise_with(n, |i, zig| {
                 if let Some(z) = dco.get_mut(i) {
