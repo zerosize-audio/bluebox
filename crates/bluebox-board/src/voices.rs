@@ -691,7 +691,16 @@ impl PinChannel {
             let mut v_h = self.v_h;
             let mut v_f = self.v_f;
             if stride > 1 && spans.len() >= 2 {
-                let step_stride = (stride * 2).max(16);
+                // Once hold and smoothing caps have equilibrated (`|v_h - v_f - d_inf| < 1e-5`),
+                // the voltage moves almost purely linearly with the slow pin-current droop, so the
+                // whole slice can advance in one closed-form step instead of 8 macro-steps.
+                let cur0 = voice.cv_pin_current(pin, v_f);
+                let d_inf0 = cur0 * tau / C_SMOOTH;
+                let step_stride = if (v_h - v_f - d_inf0).abs() < 1e-5 {
+                    spans.len()
+                } else {
+                    (stride * 2).max(16)
+                };
                 let mut i = 0;
                 while i < spans.len() {
                     let end = (i + step_stride).min(spans.len());
