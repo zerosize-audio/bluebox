@@ -61,8 +61,8 @@
 //!   backward Euler.
 
 use crate::physics::{
-    ELEMENTARY_CHARGE, T_REF_CURTIS, fast_logistic, fast_softplus, logistic, sample_sigma,
-    softplus, thermal_voltage,
+    ELEMENTARY_CHARGE, T_REF_CURTIS, fast_exp_m1, fast_logistic, fast_softplus, logistic,
+    sample_sigma, softplus, thermal_voltage,
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
@@ -154,6 +154,43 @@ impl SoftLimit {
         // ∫₀ᵉ −h·g(s/h) ds = −h²·(u²/2 − u + 1 − e^{−u}).
         let u = e / self.h;
         -self.h * self.h * (u.mul_add(0.5 * u, -u) - (-u).exp_m1())
+    }
+
+    /// Fast `L(x) − x` using [`fast_exp_m1`].
+    #[inline]
+    fn residual_fast(&self, x: f64, inv_h: f64) -> f64 {
+        let e = x.abs() - self.onset;
+        if e <= 0.0 {
+            return 0.0;
+        }
+        let u = e * inv_h;
+        -(self.h * (u + fast_exp_m1(-u))).copysign(x)
+    }
+
+    /// Fast antiderivative of the residual using [`fast_exp_m1`].
+    #[inline]
+    fn residual_integral_fast(&self, x: f64, inv_h: f64) -> f64 {
+        let e = x.abs() - self.onset;
+        if e <= 0.0 {
+            return 0.0;
+        }
+        let u = e * inv_h;
+        -self.h * self.h * (u.mul_add(0.5 * u, -u) - fast_exp_m1(-u))
+    }
+
+    /// Fast ADAA residual `L_adaa(x) − x` (used in [`Precision::Fast`]).
+    #[inline]
+    fn process_residual_fast(&mut self, x: f64, inv_h: f64) -> f64 {
+        let x0 = std::mem::replace(&mut self.prev, x);
+        if x.abs() <= self.onset && x0.abs() <= self.onset {
+            return 0.0;
+        }
+        let dx = x - x0;
+        if dx.abs() < ADAA_MIN_STEP * self.h {
+            self.residual_fast(0.5 * (x + x0), inv_h)
+        } else {
+            (self.residual_integral_fast(x, inv_h) - self.residual_integral_fast(x0, inv_h)) / dx
+        }
     }
 
     /// Limits one sample: the residual averaged over the linear segment from the previous
@@ -306,6 +343,106 @@ impl OversampledLimit {
         let start = self.hist_pos + back;
         let x = &self.hist[start..start + LIMIT_SPAN];
         c.iter().zip(x).fold(0.0, |a, (c, x)| c.mul_add(*x, a))
+    }
+
+    /// Oversampled input of phase `p`, `back` input samples ago (4-way parallel sum).
+    #[inline]
+    fn interp_fast(&self, p: usize, back: usize) -> f64 {
+        let c = &self.phase[p];
+        let start = self.hist_pos + back;
+        let x = &self.hist[start..start + LIMIT_SPAN];
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut s3 = 0.0;
+        let mut k = 0;
+        while k + 4 <= LIMIT_SPAN {
+            s0 = c[k].mul_add(x[k], s0);
+            s1 = c[k + 1].mul_add(x[k + 1], s1);
+            s2 = c[k + 2].mul_add(x[k + 2], s2);
+            s3 = c[k + 3].mul_add(x[k + 3], s3);
+            k += 4;
+        }
+        while k < LIMIT_SPAN {
+            s0 = c[k].mul_add(x[k], s0);
+            k += 1;
+        }
+        (s0 + s1) + (s2 + s3)
+    }
+
+    /// Fast variant of [`OversampledLimit::process`] for [`Precision::Fast`]: uses
+    /// [`fast_exp_m1`], 4-way parallel interpolation, and symmetric folded decimation.
+    #[inline]
+    pub(crate) fn process_fast(&mut self, x: f64) -> f64 {
+        let pos = if self.hist_pos == 0 {
+            HIST_RING - 1
+        } else {
+            self.hist_pos - 1
+        };
+        self.hist_pos = pos;
+        self.hist[pos] = x;
+        self.hist[pos + HIST_RING] = x;
+        if x.abs() > self.quiet {
+            if self.interp_left == 0 {
+                self.knee.prev = self.interp_fast(LIMIT_OVERSAMPLING - 1, 1);
+            }
+            self.interp_left = LIMIT_SPAN;
+        }
+        let delayed = self.hist[pos + LIMIT_DELAY];
+        if self.interp_left == 0 && self.decim_left == 0 {
+            return delayed;
+        }
+        let rpos = if self.rho_pos >= LIMIT_OVERSAMPLING {
+            self.rho_pos - LIMIT_OVERSAMPLING
+        } else {
+            self.rho_pos + RHO_RING - LIMIT_OVERSAMPLING
+        };
+        self.rho_pos = rpos;
+        if self.interp_left > 0 {
+            self.interp_left -= 1;
+            let inv_h = 1.0 / self.knee.h;
+            for p in 0..LIMIT_OVERSAMPLING {
+                let u = self.interp_fast(p, 0);
+                let r = self.knee.process_residual_fast(u, inv_h);
+                let idx = rpos + (LIMIT_OVERSAMPLING - 1 - p);
+                self.rho[idx] = r;
+                self.rho[idx + RHO_RING] = r;
+                if r != 0.0 {
+                    self.decim_left = LIMIT_SPAN + 1;
+                }
+            }
+        } else {
+            for k in 0..LIMIT_OVERSAMPLING {
+                self.rho[rpos + k] = 0.0;
+                self.rho[rpos + k + RHO_RING] = 0.0;
+            }
+        }
+        if self.decim_left == 0 {
+            return delayed;
+        }
+        self.decim_left -= 1;
+        // `self.h` has even length (LIMIT_TAPS - 1 = 56) and is symmetric (`h[k] == h[N-1-k]`),
+        // so folding cuts the multiplies in half and 4 accumulators break FMA latency.
+        const LEN: usize = LIMIT_TAPS - 1;
+        const HALF: usize = LEN / 2;
+        let v = &self.rho[rpos + LIMIT_OVERSAMPLING - 1..rpos + LIMIT_OVERSAMPLING - 1 + LEN];
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut s3 = 0.0;
+        let mut k = 0;
+        while k + 4 <= HALF {
+            s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
+            s1 = self.h[k + 1].mul_add(v[k + 1] + v[LEN - 2 - k], s1);
+            s2 = self.h[k + 2].mul_add(v[k + 2] + v[LEN - 3 - k], s2);
+            s3 = self.h[k + 3].mul_add(v[k + 3] + v[LEN - 4 - k], s3);
+            k += 4;
+        }
+        while k < HALF {
+            s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
+            k += 1;
+        }
+        delayed + ((s0 + s1) + (s2 + s3))
     }
 
     /// Limits one sample; the output is [`LIMIT_DELAY`] samples late.
@@ -485,6 +622,9 @@ pub struct Vca {
     limit: Option<Box<OversampledLimit>>,
     /// Control voltage below which the gain is under [`crate::vca_gate::CLOSED_GAIN`].
     v_closed: f64,
+    /// Cached `(gain, sigma * sqrt(i_noise * gain + 5e-6))` for [`Precision::Fast`].
+    noise_gain_v: f64,
+    noise_amp: f64,
 }
 
 impl Vca {
@@ -519,6 +659,8 @@ impl Vca {
                 p.limit_ceiling,
             ))),
             v_closed: 0.0,
+            noise_gain_v: f64::NAN,
+            noise_amp: 0.0,
         };
         v.norm = 1.0 / v.raw_gain(5.0);
         v.v_closed = v.solve_closed();
@@ -655,7 +797,11 @@ impl Vca {
             if !(fast && (v_pan - self.pan_v).abs() < 1e-5) {
                 self.pan_v = v_pan;
                 let arg = -(v_pan - self.p.pan_center) * self.p.pan_slope / self.vt;
-                self.pan_l = if fast { fast_logistic(arg) } else { logistic(arg) };
+                self.pan_l = if fast {
+                    fast_logistic(arg)
+                } else {
+                    logistic(arg)
+                };
             }
         }
         let p = &self.p;
@@ -668,7 +814,11 @@ impl Vca {
         // Coupling capacitor: exact first-order response to the held input.
         self.v_c = target + (self.v_c - target) * self.decay;
         // Predistorted multiplier core.
-        let x = if fast { i_in * self.inv_i_lin } else { i_in / p.i_lin };
+        let x = if fast {
+            i_in * self.inv_i_lin
+        } else {
+            i_in / p.i_lin
+        };
         let core = if self.limit.is_some() {
             // "extended headroom": the linearising diodes' bias is taken as ample (the core does not
             // saturate within the filter output's swing; see the module docs), with the
@@ -699,10 +849,22 @@ impl Vca {
         let gain = self.gain * scale;
         let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * gain;
         if self.sigma > 0.0 {
-            i_out += z * self.sigma * (p.i_noise * gain + 5e-6).sqrt();
+            if fast {
+                if (gain - self.noise_gain_v).abs() > 1e-5 {
+                    self.noise_gain_v = gain;
+                    self.noise_amp = self.sigma * (p.i_noise * gain + 5e-6).sqrt();
+                }
+                i_out += z * self.noise_amp;
+            } else {
+                i_out += z * self.sigma * (p.i_noise * gain + 5e-6).sqrt();
+            }
         }
         if let Some(l) = &mut self.limit {
-            i_out = l.process(i_out);
+            i_out = if fast {
+                l.process_fast(i_out)
+            } else {
+                l.process(i_out)
+            };
         }
         VcaOut {
             left: i_out * self.pan_l,

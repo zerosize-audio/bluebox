@@ -70,6 +70,7 @@ use bluebox_analog::board::AnalogBoard;
 use bluebox_analog::comparator::{Comparator, LogicEdge};
 use bluebox_analog::cv::CvPin;
 use bluebox_analog::linalg::{Discretised, Matrix};
+use bluebox_analog::physics::{fast_exp, fast_exp_m1};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
 use bluebox_analog::voice::{Probes, Supplies, Voice, VoiceOutput, process_pair_split};
@@ -190,6 +191,34 @@ impl ExpMemo {
 
     fn exp_m1(&mut self, x: f64) -> f64 {
         self.get(x).1
+    }
+}
+
+/// Fast `(eˣ, eˣ − 1)` without `libm` calls or memo lookup, for `Precision::Fast`.
+#[inline]
+fn fast_exp_pair(x: f64) -> (f64, f64) {
+    let em1 = fast_exp_m1(x);
+    (1.0 + em1, em1)
+}
+
+/// [`Segment::rebased`] using [`fast_exp`] for `Precision::Fast`.
+#[inline]
+fn rebased_fast(s: &Segment, t1: Time) -> Segment {
+    if t1 <= s.t0 {
+        return *s;
+    }
+    let d = (t1 - s.t0).as_secs();
+    Segment {
+        t0: t1,
+        a: s.a + s.b * d,
+        b: s.b,
+        terms: s.terms.map(|(c, tau)| {
+            if c == 0.0 && tau > 0.0 {
+                (c, tau)
+            } else {
+                (c * fast_exp(-d / tau), tau)
+            }
+        }),
     }
 }
 
@@ -438,7 +467,11 @@ impl PinChannel {
         let stride = fast_stride.max(1);
         // Fast path: no events during the entire slice!
         if !self.rc {
-            let mut seg = rebased_memo(&self.seg, t0, &mut self.memo);
+            let mut seg = if stride > 1 {
+                rebased_fast(&self.seg, t0)
+            } else {
+                rebased_memo(&self.seg, t0, &mut self.memo)
+            };
             let t_active = [seg.terms[0].0 != 0.0, seg.terms[1].0 != 0.0];
             if !t_active[0] && !t_active[1] {
                 // Pure constant / linear ramp: zero exponentials or memo lookups.
@@ -465,7 +498,9 @@ impl PinChannel {
                 return;
             }
             if stride > 1 && spans.len() >= 2 {
-                // Frame-rate closed-form stepping with integral-conserving linear ramp.
+                // Event-free direct hold-cap droop (`tau ~ seconds`): step the entire slice
+                // in one closed-form fast-exp macro-span with exact integral-conserving ramp.
+                let step_stride = spans.len();
                 let mut a = seg.a;
                 let b = seg.b;
                 let mut c0 = seg.terms[0].0;
@@ -475,7 +510,7 @@ impl PinChannel {
                 let mut cur_t = seg.t0;
                 let mut i = 0;
                 while i < spans.len() {
-                    let end = (i + stride).min(spans.len());
+                    let end = (i + step_stride).min(spans.len());
                     let m = end - i;
                     let ta = spans[i].0;
                     let tb = spans[end - 1].1;
@@ -485,10 +520,10 @@ impl PinChannel {
                             let step = (ta - cur_t).as_secs();
                             a = b.mul_add(step, a);
                             if t_active[0] {
-                                c0 *= self.memo.exp(-step / tau0);
+                                c0 *= fast_exp(-step / tau0);
                             }
                             if t_active[1] {
-                                c1 *= self.memo.exp(-step / tau1);
+                                c1 *= fast_exp(-step / tau1);
                             }
                             cur_t = ta;
                         }
@@ -496,12 +531,12 @@ impl PinChannel {
                         let mut area = d * (0.5 * b).mul_add(d, a);
                         let mut v1 = b.mul_add(d, a);
                         if t_active[0] {
-                            let (e, em1) = self.memo.get(-d / tau0);
+                            let (e, em1) = fast_exp_pair(-d / tau0);
                             area -= c0 * tau0 * em1;
                             v1 += c0 * e;
                         }
                         if t_active[1] {
-                            let (e, em1) = self.memo.get(-d / tau1);
+                            let (e, em1) = fast_exp_pair(-d / tau1);
                             area -= c1 * tau1 * em1;
                             v1 += c1 * e;
                         }
@@ -514,10 +549,10 @@ impl PinChannel {
                             let mf = m as f64;
                             let dv = (v1 - v0) / mf;
                             let base = avg - 0.5 * (mf - 1.0) * dv;
+                            out.reserve(m);
                             for j in 0..m {
                                 #[allow(clippy::cast_precision_loss)]
-                                let val = (j as f64).mul_add(dv, base);
-                                out.push(val);
+                                out.push((j as f64).mul_add(dv, base));
                             }
                             self.last = *out.last().unwrap_or(&avg);
                         }
@@ -525,15 +560,13 @@ impl PinChannel {
                         let off = (tb - cur_t).as_secs();
                         let mut v = b.mul_add(off, a);
                         if t_active[0] {
-                            v += c0 * self.memo.exp(-off / tau0);
+                            v += c0 * fast_exp(-off / tau0);
                         }
                         if t_active[1] {
-                            v += c1 * self.memo.exp(-off / tau1);
+                            v += c1 * fast_exp(-off / tau1);
                         }
                         self.last = v;
-                        for _ in 0..m {
-                            out.push(v);
-                        }
+                        out.resize(out.len() + m, v);
                     }
                     i = end;
                 }
@@ -639,14 +672,15 @@ impl PinChannel {
             let mut v_h = self.v_h;
             let mut v_f = self.v_f;
             if stride > 1 && spans.len() >= 2 {
+                let step_stride = (stride * 2).max(16);
                 let mut i = 0;
                 while i < spans.len() {
-                    let end = (i + stride).min(spans.len());
+                    let end = (i + step_stride).min(spans.len());
                     let m = end - i;
                     let d = (spans[end - 1].1 - spans[i].0).as_secs();
                     if d > 0.0 {
                         let v0 = v_f;
-                        let (e, em1) = self.memo.get(-d / tau);
+                        let (e, em1) = fast_exp_pair(-d / tau);
                         let cur = voice.cv_pin_current(pin, v_f);
                         let q0 = c_h.mul_add(v_h, C_SMOOTH * v_f);
                         let d0 = v_h - v_f;
@@ -667,6 +701,7 @@ impl PinChannel {
                             let mf = m as f64;
                             let dv = (vf - v0) / mf;
                             let base = avg - 0.5 * (mf - 1.0) * dv;
+                            out.reserve(m);
                             for j in 0..m {
                                 #[allow(clippy::cast_precision_loss)]
                                 out.push((j as f64).mul_add(dv, base));
@@ -675,9 +710,7 @@ impl PinChannel {
                         }
                     } else {
                         self.last = v_f;
-                        for _ in 0..m {
-                            out.push(v_f);
-                        }
+                        out.resize(out.len() + m, v_f);
                     }
                     i = end;
                 }
@@ -727,7 +760,11 @@ impl PinChannel {
         }
         // Connected RC channel with no mid-chunk events.
         let tau = R_SMOOTH * C_SMOOTH;
-        let mut seg = rebased_memo(&self.seg, t0, &mut self.memo);
+        let mut seg = if stride > 1 {
+            rebased_fast(&self.seg, t0)
+        } else {
+            rebased_memo(&self.seg, t0, &mut self.memo)
+        };
         let t_active = [seg.terms[0].0 != 0.0, seg.terms[1].0 != 0.0];
         let mut a_seg = seg.a;
         let b = seg.b;
@@ -746,6 +783,94 @@ impl PinChannel {
             tau1_raw
         };
         let mut cur_t = seg.t0;
+        if stride > 1 && spans.len() >= 2 {
+            let step_stride = (stride * 2).max(16);
+            let mut i = 0;
+            while i < spans.len() {
+                let end = (i + step_stride).min(spans.len());
+                let m = end - i;
+                let ta = spans[i].0;
+                let tb = spans[end - 1].1;
+                let d = (tb - ta).as_secs();
+                if d > 0.0 {
+                    if ta > cur_t {
+                        let step = (ta - cur_t).as_secs();
+                        a_seg = b.mul_add(step, a_seg);
+                        if t_active[0] {
+                            c0 *= fast_exp(-step / tau0_raw);
+                        }
+                        if t_active[1] {
+                            c1 *= fast_exp(-step / tau1_raw);
+                        }
+                        cur_t = ta;
+                    }
+                    let v0 = self.v_f;
+                    let (e_tau, em1_tau) = fast_exp_pair(-d / tau);
+                    let cur = voice.cv_pin_current(pin, self.v_f);
+                    let a = a_seg - cur * R_SMOOTH;
+                    let mut p0 = a - b * tau;
+                    let mut end_v = b.mul_add(d - tau, a);
+                    let mut area = a * d + b * (0.5 * d * d - tau * d);
+                    let mut vh = b.mul_add(d, a_seg);
+                    if t_active[0] {
+                        let k = c0 * tau0_lp / (tau0_lp - tau);
+                        let (e_raw0, em1_raw0) = fast_exp_pair(-d / tau0_raw);
+                        let (et, em1t) = if tau0_lp.to_bits() == tau0_raw.to_bits() {
+                            (e_raw0, em1_raw0)
+                        } else {
+                            fast_exp_pair(-d / tau0_lp)
+                        };
+                        p0 += k;
+                        end_v += k * et;
+                        area -= k * tau0_lp * em1t;
+                        vh += c0 * e_raw0;
+                    }
+                    if t_active[1] {
+                        let k = c1 * tau1_lp / (tau1_lp - tau);
+                        let (e_raw1, em1_raw1) = fast_exp_pair(-d / tau1_raw);
+                        let (et, em1t) = if tau1_lp.to_bits() == tau1_raw.to_bits() {
+                            (e_raw1, em1_raw1)
+                        } else {
+                            fast_exp_pair(-d / tau1_lp)
+                        };
+                        p0 += k;
+                        end_v += k * et;
+                        area -= k * tau1_lp * em1t;
+                        vh += c1 * e_raw1;
+                    }
+                    let hom = self.v_f - p0;
+                    let vf = hom.mul_add(e_tau, end_v);
+                    self.v_f = vf;
+                    self.v_h = vh;
+                    let avg = (area - hom * tau * em1_tau) / d;
+                    if m == 1 {
+                        self.last = avg;
+                        out.push(avg);
+                    } else {
+                        #[allow(clippy::cast_precision_loss)]
+                        let mf = m as f64;
+                        let dv = (vf - v0) / mf;
+                        let base = avg - 0.5 * (mf - 1.0) * dv;
+                        out.reserve(m);
+                        for j in 0..m {
+                            #[allow(clippy::cast_precision_loss)]
+                            out.push((j as f64).mul_add(dv, base));
+                        }
+                        self.last = *out.last().unwrap_or(&avg);
+                    }
+                } else {
+                    self.last = self.v_f;
+                    out.resize(out.len() + m, self.v_f);
+                }
+                i = end;
+            }
+            seg.t0 = cur_t;
+            seg.a = a_seg;
+            seg.terms[0].0 = c0;
+            seg.terms[1].0 = c1;
+            self.seg = seg;
+            return;
+        }
         let mut d_bits = [u64::MAX; 2];
         let mut e_tau_c = [(1.0, 0.0); 2];
         let mut e_raw_c = [[(1.0, 0.0); 2]; 2];
@@ -782,85 +907,6 @@ impl PinChannel {
             };
             (e_tau_c[k], e_raw_c[k], e_lp_c[k])
         };
-        if stride > 1 && spans.len() >= 2 {
-            let mut i = 0;
-            while i < spans.len() {
-                let end = (i + stride).min(spans.len());
-                let m = end - i;
-                let ta = spans[i].0;
-                let tb = spans[end - 1].1;
-                let d = (tb - ta).as_secs();
-                if d > 0.0 {
-                    if ta > cur_t {
-                        let step = (ta - cur_t).as_secs();
-                        let (_, e_raw, _) = lookup(&mut self.memo, step);
-                        a_seg = b.mul_add(step, a_seg);
-                        if t_active[0] {
-                            c0 *= e_raw[0].0;
-                        }
-                        if t_active[1] {
-                            c1 *= e_raw[1].0;
-                        }
-                        cur_t = ta;
-                    }
-                    let v0 = self.v_f;
-                    let ((e_tau, em1_tau), e_raw, e_lp) = lookup(&mut self.memo, d);
-                    let cur = voice.cv_pin_current(pin, self.v_f);
-                    let a = a_seg - cur * R_SMOOTH;
-                    let mut p0 = a - b * tau;
-                    let mut end_v = b.mul_add(d - tau, a);
-                    let mut area = a * d + b * (0.5 * d * d - tau * d);
-                    let mut vh = b.mul_add(d, a_seg);
-                    if t_active[0] {
-                        let k = c0 * tau0_lp / (tau0_lp - tau);
-                        let (et, em1t) = e_lp[0];
-                        p0 += k;
-                        end_v += k * et;
-                        area -= k * tau0_lp * em1t;
-                        vh += c0 * e_raw[0].0;
-                    }
-                    if t_active[1] {
-                        let k = c1 * tau1_lp / (tau1_lp - tau);
-                        let (et, em1t) = e_lp[1];
-                        p0 += k;
-                        end_v += k * et;
-                        area -= k * tau1_lp * em1t;
-                        vh += c1 * e_raw[1].0;
-                    }
-                    let hom = self.v_f - p0;
-                    let vf = hom.mul_add(e_tau, end_v);
-                    self.v_f = vf;
-                    self.v_h = vh;
-                    let avg = (area - hom * tau * em1_tau) / d;
-                    if m == 1 {
-                        self.last = avg;
-                        out.push(avg);
-                    } else {
-                        #[allow(clippy::cast_precision_loss)]
-                        let mf = m as f64;
-                        let dv = (vf - v0) / mf;
-                        let base = avg - 0.5 * (mf - 1.0) * dv;
-                        for j in 0..m {
-                            #[allow(clippy::cast_precision_loss)]
-                            out.push((j as f64).mul_add(dv, base));
-                        }
-                        self.last = *out.last().unwrap_or(&avg);
-                    }
-                } else {
-                    self.last = self.v_f;
-                    for _ in 0..m {
-                        out.push(self.v_f);
-                    }
-                }
-                i = end;
-            }
-            seg.t0 = cur_t;
-            seg.a = a_seg;
-            seg.terms[0].0 = c0;
-            seg.terms[1].0 = c1;
-            self.seg = seg;
-            return;
-        }
         for &(ta, tb) in spans {
             let d = (tb - ta).as_secs();
             if d > 0.0 {
@@ -933,6 +979,8 @@ impl PinChannel {
 #[derive(Debug, Clone)]
 pub struct ReconstructionFilter {
     phi: [[f64; 4]; 4],
+    /// Column-major transition matrix (`phi_t[j][i] = phi[i][j]`) for vectorised stepping.
+    phi_t: [[f64; 4]; 4],
     g0: [f64; 4],
     g1: [f64; 4],
     x: [f64; 4],
@@ -961,13 +1009,59 @@ impl ReconstructionFilter {
         b[(0, 0)] = 0.5 / (r1 * c1);
         b[(2, 0)] = -0.5 / (r4 * c3);
         let dz = Discretised::new(&a, &b, h);
+        let phi = std::array::from_fn(|i| std::array::from_fn(|j| dz.phi[(i, j)]));
+        let phi_t = std::array::from_fn(|j| std::array::from_fn(|i| dz.phi[(i, j)]));
         Self {
-            phi: std::array::from_fn(|i| std::array::from_fn(|j| dz.phi[(i, j)])),
+            phi,
+            phi_t,
             g0: std::array::from_fn(|i| dz.gamma0[(i, 0)]),
             g1: std::array::from_fn(|i| dz.gamma1[(i, 0)]),
             x: [0.0; 4],
             u: 0.0,
         }
+    }
+
+    /// Advances a whole chunk of DAC2 samples into `out` using column-major vectorised
+    /// updates, bypassing all work on dead-silent blocks (`x == 0`, `u == 0`).
+    pub fn step_slice(&mut self, input: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        out.reserve(input.len());
+        if self.u == 0.0
+            && self.x == [0.0; 4]
+            && input.iter().all(|&v| v == 0.0)
+        {
+            out.resize(input.len(), 0.0);
+            return;
+        }
+        let mut x = self.x;
+        let mut prev_u = self.u;
+        let pt = self.phi_t;
+        let g0 = self.g0;
+        let g1 = self.g1;
+        for &u in input {
+            let du = u - prev_u;
+            let mut nx = [0.0; 4];
+            for i in 0..4 {
+                nx[i] = g1[i].mul_add(du, g0[i] * prev_u);
+            }
+            for i in 0..4 {
+                nx[i] = pt[0][i].mul_add(x[0], nx[i]);
+            }
+            for i in 0..4 {
+                nx[i] = pt[1][i].mul_add(x[1], nx[i]);
+            }
+            for i in 0..4 {
+                nx[i] = pt[2][i].mul_add(x[2], nx[i]);
+            }
+            for i in 0..4 {
+                nx[i] = pt[3][i].mul_add(x[3], nx[i]);
+            }
+            x = nx;
+            prev_u = u;
+            out.push(x[1] + x[3]);
+        }
+        self.x = x;
+        self.u = prev_u;
     }
 
     /// Advances one sample with the differential DAC voltage moving linearly to `u`;
@@ -1167,10 +1261,14 @@ impl Half {
         for (c, buf) in self.ch.iter_mut().zip(&mut self.cv_buf) {
             c.sample_chunk(&self.spans, voice, w.hold_cap, fast_stride, buf);
         }
-        self.dac2_buf.clear();
-        for &u in &self.dac2_in {
-            // DAC2: the reconstruction filter moves linearly to this sample's value.
-            self.dac2_buf.push(self.filter.step(u));
+        if fast_stride > 1 {
+            self.filter.step_slice(&self.dac2_in, &mut self.dac2_buf);
+        } else {
+            self.dac2_buf.clear();
+            for &u in &self.dac2_in {
+                // DAC2: the reconstruction filter moves linearly to this sample's value.
+                self.dac2_buf.push(self.filter.step(u));
+            }
         }
         self.late = take_edges(&mut self.reset, &mut self.reset_buf, w.t_start, w.t_end)
             + take_edges(&mut self.range, &mut self.range_buf, w.t_start, w.t_end);

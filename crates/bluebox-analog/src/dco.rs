@@ -137,15 +137,36 @@ pub(crate) struct Shaper {
     e: f64,
     /// `v_zero − v_peak`.
     fall_span: f64,
+    inv_v_peak: f64,
+    inv_fall_span: f64,
+    inv_4e: f64,
+    cached_edges: [f64; 6],
 }
 
 impl Shaper {
     pub(crate) fn new(p: &ConverterParams) -> Self {
+        let vp = p.v_peak;
+        let vz = p.v_zero;
+        let fs = vz - vp;
+        let e = p.corner / vp;
+        let k = 1.0 / vp + 1.0 / fs;
+        let cached_edges = [
+            -e * vp,
+            e * vp,
+            (vz / fs - e) / k,
+            (vz / fs + e) / k,
+            e.mul_add(-fs, vz),
+            e.mul_add(fs, vz),
+        ];
         Self {
-            v_peak: p.v_peak,
-            v_zero: p.v_zero,
-            e: p.corner / p.v_peak,
-            fall_span: p.v_zero - p.v_peak,
+            v_peak: vp,
+            v_zero: vz,
+            e,
+            fall_span: fs,
+            inv_v_peak: 1.0 / vp,
+            inv_fall_span: 1.0 / fs,
+            inv_4e: 1.0 / (4.0 * e),
+            cached_edges,
         }
     }
 
@@ -157,20 +178,35 @@ impl Shaper {
         soft_ramp(tri, self.e)
     }
 
+    #[inline]
+    pub(crate) fn eval_fast(&self, v: f64) -> f64 {
+        let rise = v * self.inv_v_peak;
+        let fall = (self.v_zero - v) * self.inv_fall_span;
+        let d = rise - fall;
+        let sr1 = if d >= self.e {
+            d
+        } else if d <= -self.e {
+            0.0
+        } else {
+            let t = d + self.e;
+            t * t * self.inv_4e
+        };
+        let tri = rise - sr1;
+        if tri >= self.e {
+            tri
+        } else if tri <= -self.e {
+            0.0
+        } else {
+            let t = tri + self.e;
+            t * t * self.inv_4e
+        }
+    }
+
     /// Edges of the three rounded corners (minimum, maximum, return to minimum), in
     /// ascending order, V. Between them the transfer is linear in `v`.
-    pub(crate) fn edges(&self) -> [f64; 6] {
-        let (vp, vz, fs, e) = (self.v_peak, self.v_zero, self.fall_span, self.e);
-        // The maximum's corner spans rise − fall = ±e.
-        let k = 1.0 / vp + 1.0 / fs;
-        [
-            -e * vp,
-            e * vp,
-            (vz / fs - e) / k,
-            (vz / fs + e) / k,
-            e.mul_add(-fs, vz),
-            e.mul_add(fs, vz),
-        ]
+    #[inline]
+    pub(crate) const fn edges(&self) -> [f64; 6] {
+        self.cached_edges
     }
 
     /// The transfer `a + b·v` in region `r` (the number of [`Shaper::edges`] below
@@ -494,7 +530,15 @@ impl WaveConverter {
         // The V/I converter is one-quadrant: below its offset the output transistor
         // cuts off (soft over ~1 mV).
         self.v_ws = v_ws;
-        let v_ra = VI_SOFT * softplus((v_ws - self.p.vi_offset) / VI_SOFT);
+        let dv = v_ws - self.p.vi_offset;
+        let x = dv / VI_SOFT;
+        let v_ra = if self.precision == Precision::Fast && x > 40.0 {
+            dv
+        } else if self.precision == Precision::Fast && x < -40.0 {
+            0.0
+        } else {
+            VI_SOFT * softplus(x)
+        };
         let mut i = v_ra / self.p.rt;
         if self.range {
             let (r_on, v_off) = self.range_sw;
@@ -947,8 +991,66 @@ impl WaveConverter {
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.
             let vm = 0.5 * (v0 + v1);
-            m.add_const(self.shaper.eval(vm), f64::from(u8::from(vm < v_pw)), a, b);
+            let s = if self.precision == Precision::Fast {
+                self.shaper.eval_fast(vm)
+            } else {
+                self.shaper.eval(vm)
+            };
+            m.add_const(s, f64::from(u8::from(vm < v_pw)), a, b);
         } else {
+            let (lo, hi) = if v0 <= v_end {
+                (v0, v_end)
+            } else {
+                (v_end, v0)
+            };
+            let edges = self.shaper.edges();
+            if self.precision == Precision::Fast && !(v_pw > lo && v_pw < hi) {
+                let dt = b - a;
+                // Check if `[lo, hi]` lies strictly inside a single linear segment of `shaper`
+                // (95%+ of free-running samples) -> closed-form polynomial moments!
+                let lin = if hi <= edges[0] || lo >= edges[5] {
+                    Some((0.0, 0.0))
+                } else if lo >= edges[1] && hi <= edges[2] {
+                    Some((0.0, self.shaper.inv_v_peak))
+                } else if lo >= edges[3] && hi <= edges[4] {
+                    Some((
+                        self.shaper.v_zero * self.shaper.inv_fall_span,
+                        -self.shaper.inv_fall_span,
+                    ))
+                } else {
+                    None
+                };
+                if let Some((c0, c1)) = lin {
+                    if c1 != 0.0 {
+                        // v(a + u) = v0 + slope0*u + 0.5*slope0*k*u^2 (error O((k*dt)^3) < 1e-11).
+                        let s0 = c1.mul_add(v0, c0);
+                        let s1 = c1 * slope0;
+                        let s2 = 0.5 * s1 * k;
+                        let dt2 = dt * dt;
+                        let dt3 = dt2 * dt;
+                        let i0 = dt * s0.mul_add(1.0, dt * (0.5 * s1 + (1.0 / 3.0) * s2 * dt));
+                        let i1 =
+                            dt2 * s0.mul_add(0.5, dt * ((1.0 / 3.0) * s1 + 0.25 * s2 * dt));
+                        let i2 = dt3
+                            * s0.mul_add(1.0 / 3.0, dt * (0.25 * s1 + 0.2 * s2 * dt));
+                        m.slope[0] += i0;
+                        if a == 0.0 {
+                            m.slope[1] += i1;
+                            m.slope[2] += i2;
+                        } else {
+                            m.slope[1] += a.mul_add(i0, i1);
+                            m.slope[2] += a.mul_add(a.mul_add(i0, 2.0 * i1), i2);
+                        }
+                    }
+                    if v0 < v_pw {
+                        m.add_pulse(a, b);
+                    }
+                    self.v = v1;
+                    self.q_ct = q_end;
+                    self.c_ct = cg;
+                    return;
+                }
+            }
             // Times at which the ramp crosses a level (monotonic within the segment).
             let t_of = |level: f64| {
                 let x = k * (level - v0) / slope0;
@@ -958,15 +1060,10 @@ impl WaveConverter {
                     a + x.ln_1p() / k
                 }
             };
-            let (lo, hi) = if v0 <= v_end {
-                (v0, v_end)
-            } else {
-                (v_end, v0)
-            };
             let mut cuts = [0.0f64; 7];
             let mut n = 0;
             // The corners' edges: Gauss–Legendre needs the transfer smooth in a piece.
-            for level in self.shaper.edges() {
+            for level in edges {
                 if level > lo && level < hi {
                     cuts[n] = t_of(level).clamp(a, b);
                     n += 1;

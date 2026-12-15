@@ -77,11 +77,11 @@ pub fn logistic(x: f64) -> f64 {
     }
 }
 
-/// Fast `eˣ` (Cody–Waite range reduction + degree-5 minimax polynomial on `[-ln2/2, ln2/2]`).
-/// Relative error `< 2e-10` across `[-700, 700]`, zero branches in the normal range.
+/// Fast `eˣ` (Cody–Waite range reduction + degree-6 Taylor on `[-ln2/2, ln2/2]`).
+/// Relative error `< 2e-12` across `[-700, 700]`, zero branches in the normal range.
 #[inline]
 #[must_use]
-pub(crate) fn fast_exp(x: f64) -> f64 {
+pub fn fast_exp(x: f64) -> f64 {
     if x < -708.0 {
         return 0.0;
     }
@@ -100,10 +100,7 @@ pub(crate) fn fast_exp(x: f64) -> f64 {
         .mul_add(
             r.mul_add(
                 r.mul_add(
-                    r.mul_add(
-                        r.mul_add(1.0 / 720.0, 1.0 / 120.0),
-                        1.0 / 24.0,
-                    ),
+                    r.mul_add(r.mul_add(1.0 / 720.0, 1.0 / 120.0), 1.0 / 24.0),
                     1.0 / 6.0,
                 ),
                 0.5,
@@ -114,6 +111,22 @@ pub(crate) fn fast_exp(x: f64) -> f64 {
     #[allow(clippy::cast_sign_loss)]
     let scale = f64::from_bits(((k + 1023) as u64) << 52);
     p * scale
+}
+
+/// Fast `eˣ − 1` for [`crate::precision::Precision::Fast`], accurate near 0.
+#[inline]
+#[must_use]
+pub fn fast_exp_m1(x: f64) -> f64 {
+    if x.abs() < 1e-3 {
+        x * x
+            .mul_add(
+                x.mul_add(x.mul_add(1.0 / 120.0, 1.0 / 24.0), 1.0 / 6.0),
+                0.5,
+            )
+            .mul_add(x, 1.0)
+    } else {
+        fast_exp(x) - 1.0
+    }
 }
 
 /// Fast `ln(1 + eˣ)` for [`crate::precision::Precision::Fast`].

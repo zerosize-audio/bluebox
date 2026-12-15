@@ -412,6 +412,17 @@ pub struct Voice {
     phase: Option<Box<PhaseReset>>,
     phase_edges: Vec<LogicEdge>,
     phase_sync: Vec<f64>,
+    // Cached wave-select / balance sigmoid outputs and precomputed constants for fast mode.
+    inv_h: f64,
+    norm_h3: f64,
+    wsel_key: u64,
+    wsel_v: f64,
+    wsel_ea: f64,
+    wsel_eb: f64,
+    bal_key: u64,
+    bal_v: f64,
+    bal_ga: f64,
+    bal_scale: f64,
 }
 
 /// Per-block state of the converter pass.
@@ -600,6 +611,9 @@ impl Voice {
         let mut pins = comp.pins.clone();
         pins.set_temperature(t_chip);
         let converter_a = comp.converter_a;
+        let h = 1.0 / fs;
+        let vt = thermal_voltage(t_chip);
+        let bal_scale = comp.mixer.bal_slope / vt;
         let mut v = Self {
             conv_a: WaveConverter::new(converter_a, t_ambient),
             band_limit: MixBandLimit::new(comp.mixer.bandwidth_hz, fs),
@@ -610,7 +624,7 @@ impl Voice {
             comp,
             params,
             fs,
-            h: 1.0 / fs,
+            h,
             sample: 0,
             t_ambient,
             t_chip,
@@ -622,7 +636,7 @@ impl Voice {
             sigma_pin15: 0.0,
             events: Vec::with_capacity(8),
             last_cv: [0.0; 11],
-            vt: thermal_voltage(t_chip),
+            vt,
             noise_dco: Vec::new(),
             noise_vcf: Vec::new(),
             stage: Vec::new(),
@@ -636,10 +650,21 @@ impl Voice {
                 .then(|| Box::new(PhaseReset::new())),
             phase_edges: Vec::new(),
             phase_sync: Vec::new(),
+            inv_h: fs,
+            norm_h3: 0.5 * fs * fs * fs,
+            wsel_key: u64::MAX,
+            wsel_v: f64::NAN,
+            wsel_ea: 0.0,
+            wsel_eb: 0.0,
+            bal_key: u64::MAX,
+            bal_v: f64::NAN,
+            bal_ga: 0.0,
+            bal_scale,
         };
         v.conv_a.set_precision(params.precision);
         v.filter.set_precision(params.precision);
         v.vca.set_precision(params.precision);
+        v.out.set_precision(params.precision);
         v.vca.set_headroom(params.headroom);
         // The stock staging keeps the return path's earlier (backward Euler) fallback
         // numerics too, so that it reproduces the earlier output exactly.
@@ -706,6 +731,9 @@ impl Voice {
         self.vca.set_temperature(self.t_chip);
         self.pins.set_temperature(self.t_chip);
         self.vt = thermal_voltage(self.t_chip);
+        self.bal_scale = self.comp.mixer.bal_slope / self.vt;
+        self.bal_key = u64::MAX;
+        self.bal_v = f64::NAN;
     }
 
     /// The filter (for inspection).
@@ -764,15 +792,61 @@ impl Voice {
         }
     }
 
-    /// Wave-select enables (A, B) at `v`.
+    /// Wave-select enables (A, B) at `v`, cached across unchanged samples.
     #[inline]
-    fn select(&self, v: f64) -> (f64, f64) {
+    fn select(&mut self, v: f64) -> (f64, f64) {
+        let bits = v.to_bits();
+        if bits == self.wsel_key {
+            return (self.wsel_ea, self.wsel_eb);
+        }
+        if self.params.precision == Precision::Fast && (v - self.wsel_v).abs() < 1e-6 {
+            self.wsel_key = bits;
+            return (self.wsel_ea, self.wsel_eb);
+        }
+        self.wsel_key = bits;
+        self.wsel_v = v;
         let m = &self.comp.mixer;
-        let w = m.select_width;
+        let inv_w = 1.0 / m.select_width;
         let [t1, t2, t3] = m.thresholds;
-        let ea = self.sig(-(v - t1) / w) + self.sig((v - t3) / w);
-        let eb = self.sig(-(v - t2) / w);
+        let (ea, eb) = if self.params.precision == Precision::Fast {
+            (
+                self.sig(-(v - t1) * inv_w) + self.sig((v - t3) * inv_w),
+                self.sig(-(v - t2) * inv_w),
+            )
+        } else {
+            let w = m.select_width;
+            (
+                self.sig(-(v - t1) / w) + self.sig((v - t3) / w),
+                self.sig(-(v - t2) / w),
+            )
+        };
+        self.wsel_ea = ea;
+        self.wsel_eb = eb;
         (ea, eb)
+    }
+
+    #[inline]
+    fn balance_gain(&mut self, v_bal: f64) -> f64 {
+        let bits = v_bal.to_bits();
+        if bits == self.bal_key {
+            return self.bal_ga;
+        }
+        let fast = self.params.precision == Precision::Fast;
+        if fast && (v_bal - self.bal_v).abs() < 1e-6 {
+            self.bal_key = bits;
+            return self.bal_ga;
+        }
+        self.bal_key = bits;
+        self.bal_v = v_bal;
+        let mx = &self.comp.mixer;
+        let arg = if fast {
+            (v_bal - mx.bal_offset) * self.bal_scale
+        } else {
+            (v_bal - mx.bal_offset) * mx.bal_slope / self.vt
+        };
+        let ga = self.sig(arg);
+        self.bal_ga = ga;
+        ga
     }
 
     /// Processes `n` samples.
@@ -1051,7 +1125,7 @@ impl Voice {
         let s_b = b.shaper(0.0);
         let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
         let (ea, eb) = self.select(v_wsel);
-        let ga = self.sig((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
+        let ga = self.balance_gain(v_bal);
         let gb = 1.0 - ga;
         let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
         let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
@@ -1070,7 +1144,12 @@ impl Voice {
         let hhb0 = h * h * b0;
         let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
         let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
-        let norm = 0.5 / (h * h * h);
+        let fast = self.params.precision == Precision::Fast;
+        let norm = if fast {
+            self.norm_h3
+        } else {
+            0.5 / (h * h * h)
+        };
         let mix = (self.kernel_next + here) * norm;
         self.kernel_next = self.kernel_after + next;
         self.kernel_after = b2;
@@ -1079,11 +1158,23 @@ impl Voice {
         } else {
             0.0
         };
-        let v15 = self
-            .filter
-            .pin15(self.band_limit.step(mix), inputs.dac2.at(i), i_n15);
-        let fm = (ma.slope[0] / h).mul_add(2.0, -1.0);
-        let pulse_bi = (ma.pulse[0] / h).mul_add(2.0, -1.0);
+        let bl = self.band_limit.step(mix);
+        let v15 = if fast {
+            self.filter.pin15_fast(bl, inputs.dac2.at(i), i_n15)
+        } else {
+            self.filter.pin15(bl, inputs.dac2.at(i), i_n15)
+        };
+        let (fm, pulse_bi) = if fast {
+            (
+                (ma.slope[0] * self.inv_h).mul_add(2.0, -1.0),
+                (ma.pulse[0] * self.inv_h).mul_add(2.0, -1.0),
+            )
+        } else {
+            (
+                (ma.slope[0] / h).mul_add(2.0, -1.0),
+                (ma.pulse[0] / h).mul_add(2.0, -1.0),
+            )
+        };
         let v_pw = cv.pulse_width_a.at(i) + self.conv_a.params().pw_offset;
         // When wave-select disables the slope (`ea < 0.5`) and pulse width is inside the
         // ramp, converter A is in pulse mode; otherwise (saw/tri/saw+tri, or muted at
