@@ -5,7 +5,7 @@
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
-use crate::filter::{Control, Filter, FilterParams};
+use crate::filter::{Control, Filter, FilterParams, fast_tanh};
 use crate::output::{OutputParams, OutputStage};
 use crate::phase_reset::PhaseReset;
 use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
@@ -749,13 +749,29 @@ impl Voice {
         CvPin::ALL.map(|p| (p, self.pins.current(p, self.last_cv[p as usize])))
     }
 
+    #[inline]
+    fn sig(&self, x: f64) -> f64 {
+        if self.params.precision == Precision::Fast {
+            if x > 22.0 {
+                1.0
+            } else if x < -22.0 {
+                0.0
+            } else {
+                0.5 * (1.0 + fast_tanh(0.5 * x))
+            }
+        } else {
+            logistic(x)
+        }
+    }
+
     /// Wave-select enables (A, B) at `v`.
+    #[inline]
     fn select(&self, v: f64) -> (f64, f64) {
         let m = &self.comp.mixer;
         let w = m.select_width;
         let [t1, t2, t3] = m.thresholds;
-        let ea = logistic(-(v - t1) / w) + logistic((v - t3) / w);
-        let eb = logistic(-(v - t2) / w);
+        let ea = self.sig(-(v - t1) / w) + self.sig((v - t3) / w);
+        let eb = self.sig(-(v - t2) / w);
         (ea, eb)
     }
 
@@ -1024,7 +1040,7 @@ impl Voice {
         let s_b = b.shaper(0.0);
         let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
         let (ea, eb) = self.select(v_wsel);
-        let ga = logistic((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
+        let ga = self.sig((v_bal - mx.bal_offset) * mx.bal_slope / self.vt);
         let gb = 1.0 - ga;
         let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
         let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;

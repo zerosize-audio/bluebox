@@ -128,9 +128,6 @@ pub(super) const EXIT_STOP: u64 = 0;
 /// Exit code: the instruction at the address in the low 32 bits completed and set `pc`;
 /// the caller runs the polling-loop check for it.
 pub(super) const EXIT_AFTER: u64 = 1 << 32;
-/// Exit code: go on in the region in [`Ctx::next`] at once (the exit's inline cache
-/// hit: the state at `pc` is one the dispatcher would enter that region with).
-pub(super) const EXIT_CHAIN: u64 = 4 << 32;
 /// Inline-cache slots per [`State`] (sites that ran out of slots just leave).
 const IC_SLOTS: usize = 1 << 15;
 /// [`Ctx::ic`] when no exit asks for its slot to be filled.
@@ -184,9 +181,8 @@ pub(super) struct Ctx {
     /// The innermost loop the region was compiled for.
     pub loop_end: u32,
     pub loop_begin: u32,
-    /// Set by an [`EXIT_CHAIN`] exit: the region and entry index to call next.
-    pub next: Option<RegionFn>,
-    pub next_idx: u32,
+    /// Number of direct tail-call chains executed since the last return to `jit_dispatch`.
+    pub chained: u64,
     /// Set by an exit whose inline cache missed: its slot, for the dispatcher to fill
     /// with the region it enters next ([`NO_IC`] otherwise).
     pub ic: u32,
@@ -459,7 +455,14 @@ impl Core {
     }
 }
 
-pub(super) type RegionFn = unsafe extern "C" fn(*mut Core, *mut Ctx, u64, u32) -> u64;
+/// Entry address of a compiled region (`CallConv::Tail`: `(*mut Core, *mut Ctx, u64, u32) -> u64`).
+/// Stored as a non-zero pointer so `Option<RegionFn>` uses null for `None` and is `Send + Sync`.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(super) struct RegionFn(std::num::NonZeroUsize);
+
+/// `extern "C"` trampoline that enters a `CallConv::Tail` region from Rust.
+type EnterFn = unsafe extern "C" fn(RegionFn, *mut Core, *mut Ctx, u64, u32) -> u64;
 
 /// How regions get compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,6 +602,8 @@ fn compile_bytes(
 struct State {
     module: ManuallyDrop<JITModule>,
     isa: OwnedTargetIsa,
+    /// `extern "C"` trampoline calling into `CallConv::Tail` regions.
+    enter: EnterFn,
     /// For synchronous compilation.
     ctx: Context,
     fctx: FunctionBuilderContext,
@@ -646,13 +651,17 @@ impl State {
             .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
             .finish(settings::Flags::new(flags))
             .expect("ISA");
-        let module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
+        let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
+        let mut ctx = module.make_context();
+        let mut fctx = FunctionBuilderContext::new();
+        let enter = compile_enter_trampoline(&mut module, &mut ctx, &mut fctx);
         Self {
-            ctx: module.make_context(),
+            ctx,
             module: ManuallyDrop::new(module),
+            enter,
             worker: (!sync).then(|| Worker::new(isa.clone())),
             isa,
-            fctx: FunctionBuilderContext::new(),
+            fctx,
             regions: Vec::new(),
             map: KeyMap::default(),
             entry: vec![None; JIT_WORDS].into_boxed_slice(),
@@ -749,9 +758,9 @@ impl State {
             .expect("define region");
         self.module.finalize_definitions().expect("finalize region");
         let code = self.module.get_finalized_function(fid);
-        // SAFETY: the bytes were compiled from a function with the signature of
-        // `RegionFn` (see `emit::build`) for this host.
-        let f = unsafe { std::mem::transmute::<*const u8, RegionFn>(code) };
+        let f = RegionFn(
+            std::num::NonZeroUsize::new(code as usize).expect("finalized function pointer"),
+        );
         stats.compiled += 1;
         stats.code_bytes += bytes.len() as u64;
         stats.translated += job.built.covered.len() as u64;
@@ -804,6 +813,9 @@ impl State {
 
     /// Installs what the worker finished.
     fn collect(&mut self, stats: &mut JitStats) {
+        if self.jobs.is_empty() {
+            return;
+        }
         let Some(w) = &self.worker else {
             return;
         };
@@ -824,7 +836,7 @@ impl State {
 
 fn region_signature(m: &dyn Module) -> ir::Signature {
     let ptr = m.target_config().pointer_type();
-    let mut sig = m.make_signature();
+    let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
     sig.params = vec![
         ir::AbiParam::new(ptr),
         ir::AbiParam::new(ptr),
@@ -833,6 +845,60 @@ fn region_signature(m: &dyn Module) -> ir::Signature {
     ];
     sig.returns = vec![ir::AbiParam::new(ir::types::I64)];
     sig
+}
+
+/// Compiles the tiny `extern "C"` → `CallConv::Tail` entry trampoline once per [`State`].
+fn compile_enter_trampoline(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fctx: &mut FunctionBuilderContext,
+) -> EnterFn {
+    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_frontend::FunctionBuilder;
+
+    let ptr = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    sig.params = vec![
+        ir::AbiParam::new(ptr),
+        ir::AbiParam::new(ptr),
+        ir::AbiParam::new(ptr),
+        ir::AbiParam::new(ir::types::I64),
+        ir::AbiParam::new(ir::types::I32),
+    ];
+    sig.returns = vec![ir::AbiParam::new(ir::types::I64)];
+
+    let fid = module
+        .declare_function("jit_enter", Linkage::Local, &sig)
+        .expect("declare trampoline");
+    let target_cfg = module.target_config();
+    ctx.clear();
+    ctx.func.signature = sig;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fctx);
+        let tail_sig = b.import_signature(region_signature(module));
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let [callee, core, run_ctx, lim, idx] = [
+            b.block_params(entry)[0],
+            b.block_params(entry)[1],
+            b.block_params(entry)[2],
+            b.block_params(entry)[3],
+            b.block_params(entry)[4],
+        ];
+        let call = b
+            .ins()
+            .call_indirect(tail_sig, callee, &[core, run_ctx, lim, idx]);
+        let r = b.inst_results(call)[0];
+        b.ins().return_(&[r]);
+        b.finalize(target_cfg);
+    }
+    module.define_function(fid, ctx).expect("define trampoline");
+    module.finalize_definitions().expect("finalize trampoline");
+    let code = module.get_finalized_function(fid);
+    // SAFETY: compiled with the exact C ABI signature of `EnterFn` for this host.
+    unsafe { std::mem::transmute::<*const u8, EnterFn>(code) }
 }
 
 impl Drop for State {
@@ -1000,6 +1066,7 @@ impl Core {
         let Some((mut f, mut idx)) = self.jit_lookup(key) else {
             return JitRun::No;
         };
+        let enter = self.jit.st.as_deref().expect("state").enter;
         let mut ctx = Ctx {
             mem: self.mem.as_mut_ptr(),
             stale: self.stale.as_mut_ptr(),
@@ -1011,8 +1078,7 @@ impl Core {
             lim: *lim,
             loop_end: key.loop_end,
             loop_begin: key.loop_begin,
-            next: None,
-            next_idx: 0,
+            chained: 0,
             ic: NO_IC,
         };
         let before = self.stats.instructions;
@@ -1023,13 +1089,11 @@ impl Core {
             // SAFETY: `f` was compiled for this core layout; it accesses the core only
             // through the pointer and the helpers, and `ctx` points into buffers the
             // core owns that are neither moved nor resized while it runs.
-            let r = unsafe { f(std::ptr::from_mut(self), &raw mut ctx, ctx.lim, idx) };
-            if r >> 32 == EXIT_CHAIN >> 32 {
-                // Everything the checks below would find holds (see `Em::chain`).
-                f = ctx.next.expect("chained region");
-                idx = ctx.next_idx;
-                self.jit.stats.chained += 1;
-                continue;
+            let r = unsafe { enter(f, std::ptr::from_mut(self), &raw mut ctx, ctx.lim, idx) };
+            let ch = std::mem::replace(&mut ctx.chained, 0);
+            if ch != 0 {
+                self.jit.stats.chained += ch;
+                self.jit.stats.calls += ch;
             }
             let site = std::mem::replace(&mut ctx.ic, NO_IC);
             match r >> 32 {
@@ -1085,7 +1149,7 @@ impl Core {
     #[inline(always)]
     fn jit_lookup(&mut self, key: Key) -> Option<(RegionFn, u32)> {
         let pc = key.pc as usize;
-        if let Some(st) = self.jit.st.as_deref() {
+        if let Some(st) = self.jit.st.as_deref_mut() {
             if st.nojit[pc] {
                 return None;
             }
@@ -1094,6 +1158,25 @@ impl Core {
                 && st.regions[c.rid as usize].alive
             {
                 return Some((c.f, c.idx));
+            }
+            if st.jobs.is_empty()
+                && let Some(e) = st.map.get(&key).copied()
+            {
+                let f = st.regions[e.rid as usize].f;
+                st.entry[pc] = Some(Cached {
+                    key,
+                    f,
+                    rid: e.rid,
+                    idx: e.idx,
+                });
+                st.gent[pc] = GSlot {
+                    f: Some(f),
+                    mstat: u32::from(key.mstat),
+                    loop_end: key.loop_end,
+                    loop_begin: key.loop_begin,
+                    idx: e.idx,
+                };
+                return Some((f, e.idx));
             }
         }
         self.jit_lookup_slow(key)

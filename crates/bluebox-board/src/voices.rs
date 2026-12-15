@@ -376,9 +376,8 @@ impl PinChannel {
         self.last
     }
 
-    /// Samples all spans in `spans` into `out`, using a fast constant-`dt` hoisted path
-    /// whenever no queued CV event falls inside `[spans[0].0, t_end)`.
-    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    /// Samples all spans in `spans` into `out`, splitting around queued CV events so every
+    /// event-free run uses the fast hoisted path.
     fn sample_chunk(
         &mut self,
         spans: &[(Time, Time)],
@@ -387,39 +386,162 @@ impl PinChannel {
         out: &mut Vec<f64>,
     ) {
         out.clear();
-        let (Some(&(t0, _)), Some(&(_, t_end))) = (spans.first(), spans.last()) else {
-            return;
-        };
-        // Apply any events already due at or before the start of the chunk.
-        while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= t0) {
-            let e = *e;
-            self.pending.pop_front();
-            self.apply(&e);
-        }
-        // Slow path if another event arrives mid-chunk.
-        let has_mid_event = self.pending.front().is_some_and(|e| e.segment.t0 < t_end);
+        let n = spans.len();
+        let mut idx = 0;
         let pin = self.pin;
-        if has_mid_event {
-            for &(ta, tb) in spans {
-                let v = self.sample(ta, tb, &|v| voice.cv_pin_current(pin, v), c_h);
-                out.push(v);
+        while idx < n {
+            let ta = spans[idx].0;
+            while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= ta) {
+                let e = *e;
+                self.pending.pop_front();
+                self.apply(&e);
             }
-            return;
+            let next_ev = self.pending.front().map_or(Time::MAX, |e| e.segment.t0);
+            // Count consecutive spans strictly before `next_ev` (their end <= next_ev).
+            let mut run_end = idx;
+            while run_end < n && spans[run_end].1 <= next_ev {
+                run_end += 1;
+            }
+            if run_end > idx {
+                self.sample_event_free(&spans[idx..run_end], voice, c_h, out);
+                idx = run_end;
+            } else {
+                // Single straddling span where an event lands inside `(ta, tb)`.
+                let (sa, sb) = spans[idx];
+                let v = self.sample(sa, sb, &|v| voice.cv_pin_current(pin, v), c_h);
+                out.push(v);
+                idx += 1;
+            }
         }
-        // Fast path: no events during the entire chunk!
+    }
+
+    /// Fast hoisted sampling over a non-empty slice of spans containing no CV events.
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    fn sample_event_free(
+        &mut self,
+        spans: &[(Time, Time)],
+        voice: &Voice,
+        c_h: f64,
+        out: &mut Vec<f64>,
+    ) {
+        type RcExpStep = ((f64, f64), [(f64, f64); 2], [(f64, f64); 2]);
+        let t0 = spans[0].0;
+        let pin = self.pin;
+        // Fast path: no events during the entire slice!
         if !self.rc {
+            let mut seg = rebased_memo(&self.seg, t0, &mut self.memo);
+            let t_active = [seg.terms[0].0 != 0.0, seg.terms[1].0 != 0.0];
+            if !t_active[0] && !t_active[1] {
+                // Pure constant / linear ramp: zero exponentials or memo lookups.
+                let a = seg.a;
+                let b = seg.b;
+                let base_t0 = seg.t0;
+                for &(ta, tb) in spans {
+                    let d = (tb - ta).as_secs();
+                    let off = (ta - base_t0).as_secs();
+                    self.last = if d > 0.0 {
+                        b.mul_add(0.5f64.mul_add(d, off), a)
+                    } else {
+                        b.mul_add((tb - base_t0).as_secs(), a)
+                    };
+                    out.push(self.last);
+                }
+                if let Some(&(ta, _)) = spans.last()
+                    && ta > base_t0
+                {
+                    seg.a = b.mul_add((ta - base_t0).as_secs(), a);
+                    seg.t0 = ta;
+                }
+                self.seg = seg;
+                return;
+            }
+            // Active exponential terms: a rational ClockDomain produces at most two
+            // adjacent integer tick counts per chunk, so a 2-slot register cache keeps
+            // the entire 64-sample chunk free of `ExpMemo` searches and `exp` calls.
+            let mut a = seg.a;
+            let b = seg.b;
+            let mut c0 = seg.terms[0].0;
+            let tau0 = seg.terms[0].1;
+            let mut c1 = seg.terms[1].0;
+            let tau1 = seg.terms[1].1;
+            let mut cur_t = seg.t0;
+            let mut d_bits = [u64::MAX; 2];
+            let mut e_c = [[(1.0, 0.0); 2]; 2];
+            let mut slot_next = 0usize;
             for &(ta, tb) in spans {
                 let d = (tb - ta).as_secs();
                 if d > 0.0 {
-                    let seg = rebased_memo(&self.seg, ta, &mut self.memo);
-                    self.seg = seg;
-                    let area = integral(&seg, d, &mut self.memo);
+                    if ta > cur_t {
+                        let step = (ta - cur_t).as_secs();
+                        let sb = step.to_bits();
+                        let sidx = if sb == d_bits[0] {
+                            0
+                        } else if sb == d_bits[1] {
+                            1
+                        } else {
+                            let k = slot_next;
+                            slot_next ^= 1;
+                            d_bits[k] = sb;
+                            if t_active[0] {
+                                e_c[k][0] = self.memo.get(-step / tau0);
+                            }
+                            if t_active[1] {
+                                e_c[k][1] = self.memo.get(-step / tau1);
+                            }
+                            k
+                        };
+                        a = b.mul_add(step, a);
+                        if t_active[0] {
+                            c0 *= e_c[sidx][0].0;
+                        }
+                        if t_active[1] {
+                            c1 *= e_c[sidx][1].0;
+                        }
+                        cur_t = ta;
+                    }
+                    let db = d.to_bits();
+                    let didx = if db == d_bits[0] {
+                        0
+                    } else if db == d_bits[1] {
+                        1
+                    } else {
+                        let k = slot_next;
+                        slot_next ^= 1;
+                        d_bits[k] = db;
+                        if t_active[0] {
+                            e_c[k][0] = self.memo.get(-d / tau0);
+                        }
+                        if t_active[1] {
+                            e_c[k][1] = self.memo.get(-d / tau1);
+                        }
+                        k
+                    };
+                    let mut area = d * (0.5 * b).mul_add(d, a);
+                    if t_active[0] {
+                        area -= c0 * tau0 * e_c[didx][0].1;
+                    }
+                    if t_active[1] {
+                        area -= c1 * tau1 * e_c[didx][1].1;
+                    }
                     self.last = area / d;
                 } else {
-                    self.last = self.seg.at(tb);
+                    let off = (tb - cur_t).as_secs();
+                    let mut v = b.mul_add(off, a);
+                    if t_active[0] {
+                        v += c0 * self.memo.exp(-off / tau0);
+                    }
+                    if t_active[1] {
+                        v += c1 * self.memo.exp(-off / tau1);
+                    }
+                    self.last = v;
                 }
                 out.push(self.last);
             }
+            seg.t0 = cur_t;
+            seg.a = a;
+            seg.terms[0].0 = c0;
+            seg.terms[1].0 = c1;
+            self.seg = seg;
             return;
         }
         if !self.connected {
@@ -427,17 +549,24 @@ impl PinChannel {
             let tau = R_SMOOTH * c_h * C_SMOOTH / ct;
             let mut v_h = self.v_h;
             let mut v_f = self.v_f;
-            let mut last_d_bits = u64::MAX;
-            let mut e = 1.0;
-            let mut em1 = 0.0;
+            let mut d_bits = [u64::MAX; 2];
+            let mut e_c = [(1.0, 0.0); 2];
+            let mut slot_next = 0usize;
             for &(ta, tb) in spans {
                 let d = (tb - ta).as_secs();
                 if d > 0.0 {
                     let bits = d.to_bits();
-                    if bits != last_d_bits {
-                        last_d_bits = bits;
-                        (e, em1) = self.memo.get(-d / tau);
-                    }
+                    let (e, em1) = if bits == d_bits[0] {
+                        e_c[0]
+                    } else if bits == d_bits[1] {
+                        e_c[1]
+                    } else {
+                        let k = slot_next;
+                        slot_next ^= 1;
+                        d_bits[k] = bits;
+                        e_c[k] = self.memo.get(-d / tau);
+                        e_c[k]
+                    };
                     let i = voice.cv_pin_current(pin, v_f);
                     let q0 = c_h.mul_add(v_h, C_SMOOTH * v_f);
                     let d0 = v_h - v_f;
@@ -462,40 +591,102 @@ impl PinChannel {
         }
         // Connected RC channel with no mid-chunk events.
         let tau = R_SMOOTH * C_SMOOTH;
-        let mut last_d_bits = u64::MAX;
-        let mut e_tau = 1.0;
-        let mut em1_tau = 0.0;
+        let mut seg = rebased_memo(&self.seg, t0, &mut self.memo);
+        let t_active = [seg.terms[0].0 != 0.0, seg.terms[1].0 != 0.0];
+        let mut a_seg = seg.a;
+        let b = seg.b;
+        let mut c0 = seg.terms[0].0;
+        let tau0_raw = seg.terms[0].1;
+        let tau0_lp = if ((tau0_raw - tau) / tau).abs() < 1e-9 {
+            tau0_raw * (1.0 + 1e-6)
+        } else {
+            tau0_raw
+        };
+        let mut c1 = seg.terms[1].0;
+        let tau1_raw = seg.terms[1].1;
+        let tau1_lp = if ((tau1_raw - tau) / tau).abs() < 1e-9 {
+            tau1_raw * (1.0 + 1e-6)
+        } else {
+            tau1_raw
+        };
+        let mut cur_t = seg.t0;
+        let mut d_bits = [u64::MAX; 2];
+        let mut e_tau_c = [(1.0, 0.0); 2];
+        let mut e_raw_c = [[(1.0, 0.0); 2]; 2];
+        let mut e_lp_c = [[(1.0, 0.0); 2]; 2];
+        let mut slot_next = 0usize;
+        let mut lookup = |memo: &mut ExpMemo, step: f64| -> RcExpStep {
+            let bits = step.to_bits();
+            let k = if bits == d_bits[0] {
+                0
+            } else if bits == d_bits[1] {
+                1
+            } else {
+                let k = slot_next;
+                slot_next ^= 1;
+                d_bits[k] = bits;
+                e_tau_c[k] = memo.get(-step / tau);
+                if t_active[0] {
+                    e_raw_c[k][0] = memo.get(-step / tau0_raw);
+                    e_lp_c[k][0] = if tau0_lp.to_bits() == tau0_raw.to_bits() {
+                        e_raw_c[k][0]
+                    } else {
+                        memo.get(-step / tau0_lp)
+                    };
+                }
+                if t_active[1] {
+                    e_raw_c[k][1] = memo.get(-step / tau1_raw);
+                    e_lp_c[k][1] = if tau1_lp.to_bits() == tau1_raw.to_bits() {
+                        e_raw_c[k][1]
+                    } else {
+                        memo.get(-step / tau1_lp)
+                    };
+                }
+                k
+            };
+            (e_tau_c[k], e_raw_c[k], e_lp_c[k])
+        };
         for &(ta, tb) in spans {
             let d = (tb - ta).as_secs();
             if d > 0.0 {
-                let bits = d.to_bits();
-                if bits != last_d_bits {
-                    last_d_bits = bits;
-                    (e_tau, em1_tau) = self.memo.get(-d / tau);
+                if ta > cur_t {
+                    let step = (ta - cur_t).as_secs();
+                    let (_, e_raw, _) = lookup(&mut self.memo, step);
+                    a_seg = b.mul_add(step, a_seg);
+                    if t_active[0] {
+                        c0 *= e_raw[0].0;
+                    }
+                    if t_active[1] {
+                        c1 *= e_raw[1].0;
+                    }
+                    cur_t = ta;
                 }
-                let seg = rebased_memo(&self.seg, ta, &mut self.memo);
-                self.seg = seg;
+                let ((e_tau, em1_tau), e_raw, e_lp) = lookup(&mut self.memo, d);
                 let i = voice.cv_pin_current(pin, self.v_f);
-                let a = seg.a - i * R_SMOOTH;
-                let b = seg.b;
+                let a = a_seg - i * R_SMOOTH;
                 let mut p0 = a - b * tau;
                 let mut end = b.mul_add(d - tau, a);
                 let mut area = a * d + b * (0.5 * d * d - tau * d);
-                for &(c, ti) in seg.terms.iter().filter(|&&(c, _)| c != 0.0) {
-                    let ti = if ((ti - tau) / tau).abs() < 1e-9 {
-                        ti * (1.0 + 1e-6)
-                    } else {
-                        ti
-                    };
-                    let k = c * ti / (ti - tau);
-                    let (et, em1t) = self.memo.get(-d / ti);
+                let mut vh = b.mul_add(d, a_seg);
+                if t_active[0] {
+                    let k = c0 * tau0_lp / (tau0_lp - tau);
+                    let (et, em1t) = e_lp[0];
                     p0 += k;
                     end += k * et;
-                    area -= k * ti * em1t;
+                    area -= k * tau0_lp * em1t;
+                    vh += c0 * e_raw[0].0;
+                }
+                if t_active[1] {
+                    let k = c1 * tau1_lp / (tau1_lp - tau);
+                    let (et, em1t) = e_lp[1];
+                    p0 += k;
+                    end += k * et;
+                    area -= k * tau1_lp * em1t;
+                    vh += c1 * e_raw[1].0;
                 }
                 let hom = self.v_f - p0;
                 self.v_f = hom.mul_add(e_tau, end);
-                self.v_h = value_after(&seg, d, &mut self.memo);
+                self.v_h = vh;
                 let total_area = area - hom * tau * em1_tau;
                 self.last = total_area / d;
             } else {
@@ -503,6 +694,11 @@ impl PinChannel {
             }
             out.push(self.last);
         }
+        seg.t0 = cur_t;
+        seg.a = a_seg;
+        seg.terms[0].0 = c0;
+        seg.terms[1].0 = c1;
+        self.seg = seg;
     }
 
     fn value(&self, t: Time) -> f64 {

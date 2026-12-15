@@ -132,6 +132,16 @@ impl<B: Board> Pic18<B> {
         ea
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn write_fast(&mut self, ea: u16, v: u8) {
+        if ea < 0x600 {
+            self.ram[ea as usize] = v;
+        } else {
+            self.write(ea, v);
+        }
+    }
+
     /// Stores an ALU result to W (d = 0) or f (d = 1). A flag-affecting result written to
     /// STATUS only updates the flags (§4.11).
     #[allow(clippy::inline_always)]
@@ -366,14 +376,14 @@ impl<B: Board> Pic18<B> {
                 // ASSUMPTION(ref): write-only instructions (SETF, CLRF, MOVWF) do not
                 // perform the Q2 read, so they have no read side effects (RCREG, SSPBUF).
                 let ea = self.dest_f(op);
-                self.write(ea, 0xFF);
+                self.write_fast(ea, 0xFF);
                 1
             }
             0x6A | 0x6B => {
                 let ea = self.dest_f(op);
                 self.set_status_bits(STATUS_Z, STATUS_Z);
                 if ea != STATUS {
-                    self.write(ea, 0);
+                    self.write_fast(ea, 0);
                 }
                 1
             }
@@ -381,13 +391,13 @@ impl<B: Board> Pic18<B> {
                 let (ea, v) = self.fetch_f(op | 0x200);
                 let r = self.sub(0, v, false);
                 if ea != STATUS {
-                    self.write(ea, r);
+                    self.write_fast(ea, r);
                 }
                 1
             }
             0x6E | 0x6F => {
                 let ea = self.dest_f(op);
-                self.write(ea, self.w);
+                self.write_fast(ea, self.w);
                 1
             }
             0x70..=0x7F => self.bit_op(op, |v, m| v ^ m),
@@ -507,7 +517,7 @@ impl<B: Board> Pic18<B> {
         let mask = 1 << (op >> 9 & 7);
         // Bit operations always write f back (d is part of the bit number).
         let (ea, v) = self.fetch_f(op | 0x200);
-        self.write(ea, f(v, mask));
+        self.write_fast(ea, f(v, mask));
         1
     }
 

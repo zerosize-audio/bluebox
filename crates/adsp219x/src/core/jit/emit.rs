@@ -27,8 +27,8 @@ use super::super::fast::{NO_WATCH, POLL_NO};
 use super::super::regs::{DagRegs, DataRegs};
 use super::super::{BRANCH_BUBBLES, Core, DB_BUBBLES, ICache, LoopEntry, cactl, icntl, term};
 use super::{
-    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_CHAIN, EXIT_STOP, GSlot, HOOK_DONE_SHIFT, HOOK_LEAVE,
-    HOOK_SKIP, IcAlloc, IcSlot, JIT_WORDS, Key, MAX_NODES, MAX_NODES_LEAN, STEP_GONE, h_rti,
+    BUS_LEAVE, Ctx, EXIT_AFTER, EXIT_STOP, GSlot, HOOK_DONE_SHIFT, HOOK_LEAVE, HOOK_SKIP, IcAlloc,
+    IcSlot, JIT_WORDS, Key, MAX_NODES, MAX_NODES_LEAN, STEP_GONE, h_rti,
 };
 use crate::decode::{Compute, Cond, Dag, Instr, Reg, Shift, ShiftSrc, XOperand, YOperand};
 use crate::units::{Acc40, Astat, Mstat, ShifterState, shift};
@@ -384,7 +384,7 @@ fn prescan_hot_slots(
         .filter(|&(off, c)| c >= min_uses && !DEFERRED_LEAN.contains(&off))
         .collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(12);
+    ranked.truncate(18);
     let mut out = Vec::with_capacity(DEFERRED_LEAN.len() + ranked.len());
     out.extend_from_slice(&DEFERRED_LEAN);
     out.extend(ranked.into_iter().map(|(off, _)| off));
@@ -857,6 +857,7 @@ struct Sigs {
     step: SigRef,
     bus: SigRef,
     rti: SigRef,
+    region: SigRef,
 }
 
 // ---- the emitter ----
@@ -883,6 +884,7 @@ struct Em<'a, 'c> {
     shout: ir::StackSlot,
     covered: Vec<u32>,
     exit_blk: Block,
+    chain_blk: Option<Block>,
     /// Whether another region already starts at a key (the walk stops there).
     elsewhere: &'c dyn Fn(Key) -> bool,
     entries: Vec<(u32, u16)>,
@@ -938,7 +940,8 @@ pub(super) fn build(
     if !compilable(core, &key, key.pc, &entry_instr, Ds::None) {
         return None;
     }
-    let cc = func.signature.call_conv;
+    let cc = cfg.default_call_conv;
+    let region_cc = func.signature.call_conv;
     for (id, what) in [(0, "core"), (1, "memory"), (2, "context")] {
         let r = func.dfg.alias_regions.insert(ir::AliasRegionData {
             user_id: id,
@@ -947,24 +950,27 @@ pub(super) fn build(
         debug_assert_eq!(r, ir::AliasRegion::from_u32(id));
     }
     let mut b = FunctionBuilder::new(func, fctx);
-    let sig = |params: &[ir::Type], ret: Option<ir::Type>| {
-        let mut s = Signature::new(cc);
+    let sig = |call_conv: cranelift_codegen::isa::CallConv,
+               params: &[ir::Type],
+               ret: Option<ir::Type>| {
+        let mut s = Signature::new(call_conv);
         s.params = params.iter().map(|&t| AbiParam::new(t)).collect();
         s.returns = ret.into_iter().map(AbiParam::new).collect();
         s
     };
     let sigs = Sigs {
-        store: b.import_signature(sig(&[ptr, I32, I32], Some(I32))),
-        conflict: b.import_signature(sig(&[ptr, I32, I32, I32, I32], Some(I32))),
-        push: b.import_signature(sig(&[ptr, I32], Some(I32))),
-        pop: b.import_signature(sig(&[ptr], Some(I64))),
-        loop_end: b.import_signature(sig(&[ptr, I32, I64], Some(I32))),
-        set_ds: b.import_signature(sig(&[ptr, I32, I32, I32], None)),
-        sstat: b.import_signature(sig(&[ptr], Some(I32))),
-        shift: b.import_signature(sig(&[I32, I32, I32, I64, I32, I32, I32, ptr], None)),
-        step: b.import_signature(sig(&[ptr, ptr, I32, I32], Some(I32))),
-        bus: b.import_signature(sig(&[ptr, ptr, I32, I64], Some(I32))),
-        rti: b.import_signature(sig(&[ptr, ptr, I64, I64], Some(I64))),
+        store: b.import_signature(sig(cc, &[ptr, I32, I32], Some(I32))),
+        conflict: b.import_signature(sig(cc, &[ptr, I32, I32, I32, I32], Some(I32))),
+        push: b.import_signature(sig(cc, &[ptr, I32], Some(I32))),
+        pop: b.import_signature(sig(cc, &[ptr], Some(I64))),
+        loop_end: b.import_signature(sig(cc, &[ptr, I32, I64], Some(I32))),
+        set_ds: b.import_signature(sig(cc, &[ptr, I32, I32, I32], None)),
+        sstat: b.import_signature(sig(cc, &[ptr], Some(I32))),
+        shift: b.import_signature(sig(cc, &[I32, I32, I32, I64, I32, I32, I32, ptr], None)),
+        step: b.import_signature(sig(cc, &[ptr, ptr, I32, I32], Some(I32))),
+        bus: b.import_signature(sig(cc, &[ptr, ptr, I32, I64], Some(I32))),
+        rti: b.import_signature(sig(cc, &[ptr, ptr, I64, I64], Some(I64))),
+        region: b.import_signature(sig(region_cc, &[ptr, ptr, I64, I32], Some(I64))),
     };
     let shout = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
@@ -1077,6 +1083,7 @@ pub(super) fn build(
         shout,
         covered: Vec::new(),
         exit_blk,
+        chain_blk: None,
         elsewhere,
         entries: Vec::new(),
         entry_blocks: Vec::new(),
@@ -2589,14 +2596,14 @@ impl Em<'_, '_> {
             self.global_entry(g, ms, go, other);
         }
         self.b.switch_to_block(go);
-        self.b
-            .ins()
-            .store(fx(), fv, self.p_ctx, off(offset_of!(Ctx, next)));
-        self.b
-            .ins()
-            .store(fx(), iv, self.p_ctx, off(offset_of!(Ctx, next_idx)));
-        let c = self.c64(EXIT_CHAIN as i64);
-        self.b.ins().jump(self.exit_blk, &[tv.into(), c.into()]);
+        let cb = *self.chain_blk.get_or_insert_with(|| {
+            let blk = self.b.create_block();
+            self.b.append_block_param(blk, I32);
+            self.b.append_block_param(blk, self.ptr);
+            self.b.append_block_param(blk, I32);
+            blk
+        });
+        self.b.ins().jump(cb, &[tv.into(), fv.into(), iv.into()]);
         self.b.switch_to_block(other);
         let sv = self.c32(i64::from(site));
         self.b
@@ -2668,6 +2675,33 @@ impl Em<'_, '_> {
             .ins()
             .store(fl, pcv, self.p_core, i32::try_from(PC).expect("offset"));
         self.b.ins().return_(&[c]);
+        if let Some(cb) = self.chain_blk {
+            self.b.switch_to_block(cb);
+            let pcv = self.b.block_params(cb)[0];
+            let fv = self.b.block_params(cb)[1];
+            let iv = self.b.block_params(cb)[2];
+            for i in 0..self.deferred.len() {
+                let off = self.deferred[i];
+                if !self.dirty.contains(&off) {
+                    continue;
+                }
+                self.store_slot(off);
+            }
+            let fl = self.fco(PC);
+            self.b
+                .ins()
+                .store(fl, pcv, self.p_core, i32::try_from(PC).expect("offset"));
+            let cho = i32::try_from(offset_of!(Ctx, chained)).expect("offset");
+            let ch = self.b.ins().load(I64, fx(), self.p_ctx, cho);
+            let ch1 = self.b.ins().iadd_imm_s(ch, 1);
+            self.b.ins().store(fx(), ch1, self.p_ctx, cho);
+            let lim = self.b.use_var(self.v_lim);
+            self.b.ins().return_call_indirect(
+                self.sigs.region,
+                fv,
+                &[self.p_core, self.p_ctx, lim, iv],
+            );
+        }
     }
 
     /// A block that stops in front of the instruction at `addr`.

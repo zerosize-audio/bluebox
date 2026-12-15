@@ -368,6 +368,7 @@ pub struct Filter<C: Cell = BipolarPair> {
     noise_scale: f64,
     // Cached control laws.
     res_key: u64,
+    res_v: f64,
     k: f64,
     mod_key: u64,
     mod_depth: f64,
@@ -447,6 +448,7 @@ impl<C: Cell> Filter<C> {
             expo_key: (u64::MAX, u64::MAX),
             noise_scale: f64::from(u8::from(noise)),
             res_key: u64::MAX,
+            res_v: f64::NAN,
             k: 0.0,
             mod_key: u64::MAX,
             mod_depth: 0.0,
@@ -487,6 +489,7 @@ impl<C: Cell> Filter<C> {
         self.ln_i_f = self.i_f.ln();
         self.expo_key = (u64::MAX, u64::MAX);
         self.res_key = u64::MAX;
+        self.res_v = f64::NAN;
     }
 
     /// The resonance VCA's control law: linear with a V_T-wide toe at its onset.
@@ -619,7 +622,12 @@ impl<C: Cell> Filter<C> {
         if v_res.to_bits() == self.res_key {
             return;
         }
+        if self.precision == Precision::Fast && (v_res - self.res_v).abs() < 1e-5 {
+            self.res_key = v_res.to_bits();
+            return;
+        }
         self.res_key = v_res.to_bits();
+        self.res_v = v_res;
         // Linear VCA with a V_T-wide toe at its onset; normalised so that the loop gain
         // is 4 (the oscillation point of four equal poles) at 4.0 V.
         self.k = 4.0 * self.p.res_scale * self.res_law(v_res) / self.res_law_4;

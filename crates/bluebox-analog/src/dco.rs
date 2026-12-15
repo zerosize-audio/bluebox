@@ -305,6 +305,55 @@ enum ResetMode {
     },
 }
 
+/// Precomputed cubic Hermite lookup table for [`ResetNetwork::collector_charge`] over
+/// `[-1.0, 12.0] V` (256 intervals, relative error `< 1e-12`, zero `pow` calls in
+/// [`Precision::Fast`]).
+#[derive(Debug, Clone)]
+struct CollectorChargeTable {
+    entries: Box<[(f64, f64); Self::LEN]>,
+}
+
+impl CollectorChargeTable {
+    const N: usize = 256;
+    const LEN: usize = Self::N + 1;
+    const V_MIN: f64 = -1.0;
+    const V_MAX: f64 = 12.0;
+    const H: f64 = (Self::V_MAX - Self::V_MIN) / 256.0;
+    const INV_H: f64 = 256.0 / (Self::V_MAX - Self::V_MIN);
+
+    fn new(net: &ResetNetwork) -> Self {
+        let mut entries = Box::new([(0.0, 0.0); Self::LEN]);
+        for (i, slot) in entries.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let v = (i as f64).mul_add(Self::H, Self::V_MIN);
+            *slot = net.collector_charge(v);
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn eval(&self, net: &ResetNetwork, v: f64) -> (f64, f64) {
+        let t = (v - Self::V_MIN) * Self::INV_H;
+        if !(0.0..256.0).contains(&t) {
+            return net.collector_charge(v);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = t as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let u = t - i as f64;
+        let (q0, c0) = self.entries[i];
+        let (q1, c1) = self.entries[i + 1];
+        let m0 = c0 * Self::H;
+        let m1 = c1 * Self::H;
+        let dq = q1 - q0;
+        let a = m0 + m1 - 2.0 * dq;
+        let b = 3.0 * dq - 2.0 * m0 - m1;
+        let q = a.mul_add(u, b).mul_add(u, m0).mul_add(u, q0);
+        let c = (3.0 * a).mul_add(u, 2.0 * b).mul_add(u, m0) * Self::INV_H;
+        (q, c)
+    }
+}
+
 /// One waveform converter with its timing network.
 #[derive(Debug, Clone)]
 pub struct WaveConverter {
@@ -312,6 +361,7 @@ pub struct WaveConverter {
     shaper: Shaper,
     /// The reset network at the present temperature.
     net: ResetNetwork,
+    qc_table: CollectorChargeTable,
     solver: ResetSolver,
     precision: Precision,
     /// Reset tables for the present network and the expected pulse width.
@@ -336,10 +386,13 @@ impl WaveConverter {
     /// A converter at external-part temperature `t_k`.
     #[must_use]
     pub fn new(p: ConverterParams, t_k: f64) -> Self {
+        let net = ResetNetwork::new(p.q_reset, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0);
+        let qc_table = CollectorChargeTable::new(&net);
         let mut c = Self {
             p,
             shaper: Shaper::new(&p),
-            net: ResetNetwork::new(p.q_reset, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0),
+            net,
+            qc_table,
             solver: ResetSolver::Tabulated,
             precision: Precision::Reference,
             tables: None,
@@ -371,6 +424,7 @@ impl WaveConverter {
             self.p.v_compliance,
             self.p.i_offset,
         );
+        self.qc_table = CollectorChargeTable::new(&self.net);
         self.tables = None;
         let qr = self.p.q_range.at_temperature(t_k);
         self.range_sw = qr.inverted_switch(self.p.v_range_high, self.p.r_base_range, 200e-6, vt);
@@ -419,9 +473,18 @@ impl WaveConverter {
         self.precision = precision;
     }
 
+    #[inline]
+    fn collector_charge(&self, v: f64) -> (f64, f64) {
+        if self.precision == Precision::Fast {
+            self.qc_table.eval(&self.net, v)
+        } else {
+            self.net.collector_charge(v)
+        }
+    }
+
     fn set_v(&mut self, v: f64) {
         self.v = v;
-        (self.q_ct, self.c_ct) = self.net.collector_charge(v);
+        (self.q_ct, self.c_ct) = self.collector_charge(v);
     }
 
     fn update_current(&mut self, v_ws: f64) {
@@ -879,7 +942,7 @@ impl WaveConverter {
             return;
         }
         let q_end = q_at(b);
-        let (qg, cg) = self.net.collector_charge(v_end);
+        let (qg, cg) = self.collector_charge(v_end);
         let v1 = v_end - (qg - q_end) / cg;
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.
@@ -912,7 +975,7 @@ impl WaveConverter {
             if v_pw > lo && v_pw < hi {
                 // The pulse edge from the charge balance: one Newton step in time.
                 let t = t_of(v_pw);
-                let q_pw = self.net.collector_charge(v_pw).0;
+                let q_pw = self.collector_charge(v_pw).0;
                 cuts[n] = (t + (q_pw - q_at(t)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
                 n += 1;
             }
@@ -959,7 +1022,34 @@ impl WaveConverter {
     /// Sub-stepped trapezoidal free run (only near the current source's compliance,
     /// i.e. when no reset arrives for a long time).
     fn integrate_numeric(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
+        const SUB_FAST: usize = 4;
         const SUB: usize = 16;
+        if self.precision == Precision::Fast {
+            let (i_cur, _) = self.net.i_src(self.i0, self.v);
+            let c_cur = self.collector_charge(self.v).1;
+            let dv_est = (i_cur / c_cur) * (b - a);
+            if dv_est.abs() < 1e-7 {
+                let v1 = self.v + dv_est;
+                let vm = 0.5 * (self.v + v1);
+                m.add_const(self.shaper.eval(vm), f64::from(u8::from(vm < v_pw)), a, b);
+                self.set_v(v1);
+                return;
+            }
+            let hs = (b - a) / SUB_FAST as f64;
+            for k in 0..SUB_FAST {
+                let t0 = (k as f64).mul_add(hs, a);
+                let v0 = self.v;
+                let c = self.collector_charge(v0).1;
+                let (i0, _) = self.net.i_src(self.i0, v0);
+                let vp = v0 + hs * i0 / c;
+                let (i1, _) = self.net.i_src(self.i0, vp);
+                let v1 = v0 + 0.5 * hs * (i0 + i1) / c;
+                trap_moments(&self.shaper, t0, t0 + hs, v0, v1, v_pw, m);
+                self.v = v1;
+            }
+            self.set_v(self.v);
+            return;
+        }
         let hs = (b - a) / SUB as f64;
         for k in 0..SUB {
             let t0 = (k as f64).mul_add(hs, a);
