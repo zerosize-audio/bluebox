@@ -581,10 +581,22 @@ impl Core {
         self.iopg
     }
 
+    /// Sets `IOPG` directly (for verified lean-mode native kernels).
+    #[inline]
+    pub const fn set_iopg_fast(&mut self, v: u16) {
+        self.iopg = v;
+    }
+
     /// Data-memory page 1 register (`DMPG1`).
     #[must_use]
     pub const fn dmpg1(&self) -> u16 {
         self.dmpg1
+    }
+
+    /// Data-memory page 2 register (`DMPG2`).
+    #[must_use]
+    pub const fn dmpg2(&self) -> u16 {
+        self.dmpg2
     }
 
     /// Whether the core can be fast-forwarded cleanly via [`Self::idle_until`] without
