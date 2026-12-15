@@ -636,8 +636,28 @@ impl CvBank {
         let v = c.seg.at(t) - p.charge_injection / p.hold_cap;
         c.connected = false;
         self.connected_mask &= !(1u16 << (side * 8 + usize::from(ch)));
-        c.seg = Segment::constant(t, v);
-        self.resegment(t, side, ch, CvCause::Disconnect);
+        let load = c.load.r_ohms;
+        let v_open = c.load.v_th + p.leakage * load;
+        let tau = load * p.hold_cap;
+        let tau_d = if ((1.0 - tau) / tau).abs() < 1e-9 {
+            1.0 + 1e-6
+        } else {
+            1.0
+        };
+        let a = 0.0 / (tau_d - tau);
+        let segment = Segment {
+            t0: t,
+            a: v_open,
+            b: 0.0,
+            terms: [(a, tau_d), (v - v_open - a, tau)],
+        };
+        c.seg = segment;
+        self.push_event(CvEvent {
+            side,
+            ch,
+            cause: CvCause::Disconnect,
+            segment,
+        });
         if self.samples.len() < self.log_limit {
             self.samples.push(CvSample {
                 t,

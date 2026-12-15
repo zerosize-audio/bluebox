@@ -267,13 +267,9 @@ impl ClockDomain {
     }
 
     /// Start of cycle `n`, relative to the origin.
-    #[inline]
+    #[inline(always)]
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn time_of(self, n: u64) -> Time {
         if self.den == 1 {
             return Time(n.wrapping_mul(self.num as u64));
@@ -282,6 +278,17 @@ impl ClockDomain {
             let p = (n as u128) * (self.num as u64 as u128);
             return Time((p >> 1) as u64);
         }
+        self.time_of_slow(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    const fn time_of_slow(self, n: u64) -> Time {
         if n < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
             let num = self.num as u64 as u128;
             let den = self.den as u64 as u128;
@@ -300,20 +307,16 @@ impl ClockDomain {
     }
 
     /// The first cycle starting strictly after `t` (relative to the origin).
-    #[inline]
+    #[inline(always)]
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {
                 48 => t.0 / 48 + 1,
                 192 => t.0 / 192 + 1,
                 n if n <= u64::MAX as u128 => t.0 / (n as u64) + 1,
-                _ => mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64,
+                _ => self.first_cycle_after_slow(t),
             };
         }
         if self.den == 2 && t.0 < u64::MAX / 2 {
@@ -321,9 +324,20 @@ impl ClockDomain {
             return match self.num {
                 625 => num2.div_ceil(625),
                 n if n <= u64::MAX as u128 => num2.div_ceil(n as u64),
-                _ => mul_div_ceil(t.0 as u128 + 1, self.den, self.num) as u64,
+                _ => self.first_cycle_after_slow(t),
             };
         }
+        self.first_cycle_after_slow(t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    const fn first_cycle_after_slow(self, t: Time) -> u64 {
         if t.0 < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
             let num = self.num as u64 as u128;
             let den = self.den as u64 as u128;
@@ -342,20 +356,16 @@ impl ClockDomain {
     }
 
     /// The first cycle starting at or after `t`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
+    #[allow(clippy::cast_possible_truncation)]
     pub const fn first_cycle_at_or_after(self, t: Time) -> u64 {
         if self.den == 1 {
             return match self.num {
                 48 => t.0.div_ceil(48),
                 192 => t.0.div_ceil(192),
                 n if n <= u64::MAX as u128 => t.0.div_ceil(n as u64),
-                _ => mul_div_ceil(t.0 as u128, self.den, self.num) as u64,
+                _ => self.first_cycle_at_or_after_slow(t),
             };
         }
         if self.den == 2 && t.0 <= u64::MAX / 2 {
@@ -363,9 +373,20 @@ impl ClockDomain {
             return match self.num {
                 625 => num2.div_ceil(625),
                 n if n <= u64::MAX as u128 => num2.div_ceil(n as u64),
-                _ => mul_div_ceil(t.0 as u128, self.den, self.num) as u64,
+                _ => self.first_cycle_at_or_after_slow(t),
             };
         }
+        self.first_cycle_at_or_after_slow(t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    const fn first_cycle_at_or_after_slow(self, t: Time) -> u64 {
         if t.0 < (1u64 << 52) && self.num < (1u128 << 64) && self.den < (1u128 << 64) {
             let num = self.num as u64 as u128;
             let den = self.den as u64 as u128;

@@ -887,6 +887,8 @@ impl<C: Cell> Filter<C> {
             + crate::physics::thermal_current_psd(p.r_dac2, self.t_k)
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn update_expo(&mut self, x_volts: f64) {
         let key = (x_volts.to_bits(), self.t_k.to_bits());
         if key == self.expo_key {
@@ -897,6 +899,12 @@ impl<C: Cell> Filter<C> {
             self.update_expo_fast(x_volts);
             return;
         }
+        self.update_expo_ref(x_volts);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_expo_ref(&mut self, x_volts: f64) {
         let p = &self.p;
         let i_ref = self.i_ref_t;
         let x = (x_volts + p.expo_vos) / self.vt;
@@ -917,18 +925,47 @@ impl<C: Cell> Filter<C> {
     }
 
     /// The expo solve warm-started from the previous solution with its exponential
-    /// known. Once the Newton step is below 1e-4 a Halley step finishes it (remaining
-    /// error ~ step³ < 1e-12 in ln I) and the new exponential comes from the series of
-    /// `e^−d` (exact to 1e-22), so a slowly moving control voltage costs no
+    /// known. Once the Newton step is below 3e-3 a Halley step finishes it (remaining
+    /// error ~ step³ < 1e-11 in ln I) and the new exponential comes from the series of
+    /// `e^−d` (exact to 1e-12), so a slowly moving control voltage costs no
     /// transcendental call at all.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn update_expo_fast(&mut self, x_volts: f64) {
         const SMALL: f64 = 3e-3;
-        let p = &self.p;
-        let x = (x_volts + p.expo_vos) * self.inv_vt;
+        let x = (x_volts + self.p.expo_vos) * self.inv_vt;
         let rv = self.rv_vt;
-        let (mut y, mut e) = (self.ln_i_f, self.i_f);
-        for _ in 0..30 {
-            // g(y) = y − ln I_ref + (eʸ − I_ref)·r/V_T − x, g′ = 1 + eʸ·r/V_T = g″ + 1.
+        let y = self.ln_i_f;
+        let e = self.i_f;
+        let g = y - self.ln_ref + (e - self.i_ref_t) * rv - x;
+        if g.abs() < 1e-11 {
+            return;
+        }
+        let e_rv = e * rv;
+        let g1 = e_rv + 1.0;
+        let dy = g / g1;
+        if dy.abs() < SMALL {
+            let d = if e_rv * dy.abs() < 1e-10 {
+                dy
+            } else {
+                g / (0.5 * dy).mul_add(-e_rv, g1)
+            };
+            self.ln_i_f = y - d;
+            let em1 = d * d.mul_add(d.mul_add(d.mul_add(1.0 / 24.0, -1.0 / 6.0), 0.5), -1.0);
+            self.i_f = e.mul_add(em1, e);
+            return;
+        }
+        self.update_expo_fast_slow(x, y, dy);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_expo_fast_slow(&mut self, x: f64, mut y: f64, first_dy: f64) {
+        const SMALL: f64 = 3e-3;
+        let rv = self.rv_vt;
+        y -= first_dy.clamp(-2.0, 2.0);
+        let mut e = fast_exp(y);
+        for _ in 0..29 {
             let g = y - self.ln_ref + (e - self.i_ref_t) * rv - x;
             let g1 = e.mul_add(rv, 1.0);
             let dy = g / g1;
@@ -946,16 +983,24 @@ impl<C: Cell> Filter<C> {
         self.i_f = e;
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn update_res(&mut self, v_res: f64) {
-        if v_res.to_bits() == self.res_key {
+        let bits = v_res.to_bits();
+        if bits == self.res_key {
             return;
         }
         if self.precision == Precision::Fast && (v_res - self.res_v).abs() < 1e-5 {
-            self.res_key = v_res.to_bits();
+            self.res_key = bits;
             return;
         }
-        self.res_key = v_res.to_bits();
+        self.update_res_slow(v_res, bits);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_res_slow(&mut self, v_res: f64, bits: u64) {
+        self.res_key = bits;
         self.res_v = v_res;
         // Linear VCA with a V_T-wide toe at its onset; normalised so that the loop gain
         // is 4 (the oscillation point of four equal poles) at 4.0 V.
@@ -967,12 +1012,14 @@ impl<C: Cell> Filter<C> {
         self.k = 4.0 * self.p.res_scale * law / self.res_law_4;
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn update_mod(&mut self, v_mod: f64) {
-        if v_mod.to_bits() == self.mod_key {
+        let bits = v_mod.to_bits();
+        if bits == self.mod_key {
             return;
         }
-        self.mod_key = v_mod.to_bits();
+        self.mod_key = bits;
         let p = &self.p;
         let x = (v_mod / p.mod_v_full).clamp(0.0, 1.0);
         self.mod_depth = (1.0 - p.mod_floor).mul_add(x, p.mod_floor);
@@ -1038,7 +1085,8 @@ impl<C: Cell> Filter<C> {
     /// The control laws of one sample: resonance loop gain, FM depth and the expo
     /// solve (which depends only on the previous solution), as [`Filter::step`] applies
     /// them. A caller may run these ahead of the signal path.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn control(&mut self, v_freq: f64, v_res: f64, v_mod: f64, fm: f64) -> Control {
         self.update_res(v_res);
         self.update_mod(v_mod);

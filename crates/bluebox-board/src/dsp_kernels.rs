@@ -152,9 +152,9 @@ const fn mr2(acc: i64) -> u16 {
     ((acc >> 32) & 0xFFFF) as u16
 }
 
-#[inline]
-fn mul_ss(x: u16, y: u16) -> i64 {
-    wrap40((i64::from(x as i16) * i64::from(y as i16)) << 1)
+#[inline(always)]
+const fn mul_ss(x: u16, y: u16) -> i64 {
+    ((x as i16 as i64) * (y as i16 as i64)) << 1
 }
 
 #[inline]
@@ -289,98 +289,101 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
         let mut mr = c.regs().mr.value();
         let mut sr = c.regs().sr.value();
         let mut ay0 = c.regs().ay0;
-        for stage in 0..cntr {
-            let dm: &[u16; 65536] = c.dm16_ref().try_into().expect("64K dm16");
-            let s0 = dm[usize::from(i0)];
-            let s1 = dm[usize::from(i0.wrapping_add(2))];
-            let s2 = dm[usize::from(i0.wrapping_add(4))];
-            let s3 = dm[usize::from(i0.wrapping_add(6))];
-            i0 = i0.wrapping_add(6).wrapping_add(m3);
-            let c1 = dm[usize::from(i4)];
-            let c2 = dm[usize::from(i4.wrapping_add(1))];
-            let c3 = dm[usize::from(i4.wrapping_add(2))];
-            let c4 = dm[usize::from(i4.wrapping_add(3))];
-            i4 = i4.wrapping_add(3).wrapping_add(m7);
-            // 5 products of 16-bit operands (`|sum| < 5 * 2^31 < 2^34`) cannot overflow 40 bits.
-            mr = wrap40(
-                mul_us(sr0, my0)
-                    + mul_us(s0, c1)
-                    + mul_us(s1, c2)
-                    + mul_us(s2, c3)
-                    + mul_us(s3, c4),
-            );
+        {
+            let (dm, mem) = c.dm16_and_mem_mut();
+            for stage in 0..cntr {
+                let s0 = dm[usize::from(i0)];
+                let s1 = dm[usize::from(i0.wrapping_add(2))];
+                let s2 = dm[usize::from(i0.wrapping_add(4))];
+                let s3 = dm[usize::from(i0.wrapping_add(6))];
+                i0 = i0.wrapping_add(6).wrapping_add(m3);
+                let c1 = dm[usize::from(i4)];
+                let c2 = dm[usize::from(i4.wrapping_add(1))];
+                let c3 = dm[usize::from(i4.wrapping_add(2))];
+                let c4 = dm[usize::from(i4.wrapping_add(3))];
+                i4 = i4.wrapping_add(3).wrapping_add(m7);
+                // 5 products of 16-bit operands (`|sum| < 5 * 2^31 < 2^34`) cannot overflow 40 bits.
+                // `(sum << 1) >> 16 == sum >> 15` saves 5 shifts and `wrap40` per stage.
+                let sum_us = i64::from(sr0) * i64::from(my0 as i16)
+                    + i64::from(s0) * i64::from(c1 as i16)
+                    + i64::from(s1) * i64::from(c2 as i16)
+                    + i64::from(s2) * i64::from(c3 as i16)
+                    + i64::from(s3) * i64::from(c4 as i16);
+                mr = sum_us >> 15;
 
-            mr >>= 16;
+                let c5 = dm[usize::from(i4)];
+                let c6 = dm[usize::from(i4.wrapping_add(1))];
+                let c7 = dm[usize::from(i4.wrapping_add(2))];
+                let c8 = dm[usize::from(i4.wrapping_add(3))];
+                let c9 = dm[usize::from(i4.wrapping_add(4))];
+                my0 = dm[usize::from(i4.wrapping_add(5))];
+                i4 = i4.wrapping_add(6);
 
-            let c5 = dm[usize::from(i4)];
-            let c6 = dm[usize::from(i4.wrapping_add(1))];
-            let c7 = dm[usize::from(i4.wrapping_add(2))];
-            let c8 = dm[usize::from(i4.wrapping_add(3))];
-            let c9 = dm[usize::from(i4.wrapping_add(4))];
-            my0 = dm[usize::from(i4.wrapping_add(5))];
-            i4 = i4.wrapping_add(6);
+                let h0 = dm[usize::from(i0)];
+                let h1 = dm[usize::from(i0.wrapping_add(2))];
+                let h2 = dm[usize::from(i0.wrapping_add(4))];
+                let h3 = dm[usize::from(i0.wrapping_add(6))];
+                mx0 = h3;
+                i0 = i0.wrapping_add(6).wrapping_add(m3);
 
-            let h0 = dm[usize::from(i0)];
-            let h1 = dm[usize::from(i0.wrapping_add(2))];
-            let h2 = dm[usize::from(i0.wrapping_add(4))];
-            let h3 = dm[usize::from(i0.wrapping_add(6))];
-            mx0 = h3;
-            i0 = i0.wrapping_add(6).wrapping_add(m3);
+                let sum_ss = i64::from(mx1 as i16) * i64::from(c5 as i16)
+                    + i64::from(h0 as i16) * i64::from(c6 as i16)
+                    + i64::from(h1 as i16) * i64::from(c7 as i16)
+                    + i64::from(h2 as i16) * i64::from(c8 as i16)
+                    + i64::from(h3 as i16) * i64::from(c9 as i16);
+                mr += sum_ss << 1;
 
-            mr = wrap40(
-                mr + mul_ss(mx1, c5)
-                    + mul_ss(h0, c6)
-                    + mul_ss(h1, c7)
-                    + mul_ss(h2, c8)
-                    + mul_ss(h3, c9),
-            );
-
-            let sh = i32::from(se as i8);
-            ay0 = dm[usize::from(i7)];
-            i7 = i7.wrapping_add(1);
-            se = ay0;
-            if (0..=15).contains(&sh) {
-                let shifted = wrap40(mr << sh);
-                if stage + 1 == cntr {
-                    si = mr2(shifted);
+                let sh = i32::from(se as i8);
+                ay0 = dm[usize::from(i7)];
+                i7 = i7.wrapping_add(1);
+                se = ay0;
+                if (0..=15).contains(&sh) {
+                    let shifted = wrap40(mr << sh);
+                    if stage + 1 == cntr {
+                        si = mr2(shifted);
+                        let m1v = mr1(mr);
+                        let m0v = mr0(mr);
+                        sr = or40(
+                            shift40(i64::from(m1v as i16), sh + 16),
+                            shift40(i64::from(m0v), sh),
+                        );
+                    }
+                    mr = sat_mr(shifted);
+                } else {
+                    let m2v = mr2(mr);
                     let m1v = mr1(mr);
                     let m0v = mr0(mr);
-                    sr = or40(
-                        shift40(i64::from(m1v as i16), sh + 16),
-                        shift40(i64::from(m0v), sh),
+                    sr = shift40(i64::from(m2v as i16), sh + 16);
+                    sr = or40(sr, shift40(i64::from(m1v), sh));
+                    si = mr1(sr);
+                    sr = shift40(i64::from(m1v as i16), sh + 16);
+                    sr = or40(sr, shift40(i64::from(m0v), sh));
+                    let new_m0 = mr0(sr);
+                    let new_m1 = mr1(sr);
+                    mr = wrap40(
+                        (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
                     );
+                    mr = sat_mr(mr);
                 }
-                mr = sat_mr(shifted);
-            } else {
-                let m2v = mr2(mr);
-                let m1v = mr1(mr);
-                let m0v = mr0(mr);
-                sr = shift40(i64::from(m2v as i16), sh + 16);
-                sr = or40(sr, shift40(i64::from(m1v), sh));
-                si = mr1(sr);
-                sr = shift40(i64::from(m1v as i16), sh + 16);
-                sr = or40(sr, shift40(i64::from(m0v), sh));
-                let new_m0 = mr0(sr);
-                let new_m1 = mr1(sr);
-                mr = wrap40(
-                    (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
-                );
-                mr = sat_mr(mr);
+                mx1 = mr1(mr);
+                sr0 = mr0(mr);
+                let a0 = usize::from(i0);
+                let a1 = usize::from(i0.wrapping_add(1));
+                i0 = i0.wrapping_add(2);
+                dm[a0] = sr0;
+                mem[a0] = u32::from(sr0);
+                dm[a1] = mx1;
+                mem[a1] = u32::from(mx1);
             }
-            mx1 = mr1(mr);
-            sr0 = mr0(mr);
-            let a0 = i0;
-            let a1 = i0.wrapping_add(1);
             i0 = i0.wrapping_add(2);
-            c.write_dm16_fast(a0, sr0);
-            c.write_dm16_fast(a1, mx1);
+            let a_ax1 = usize::from(i0);
+            let a_ax0 = usize::from(i0.wrapping_add(1));
+            i0 = i0.wrapping_add(2);
+            dm[a_ax1] = ax1;
+            mem[a_ax1] = u32::from(ax1);
+            dm[a_ax0] = ax0;
+            mem[a_ax0] = u32::from(ax0);
         }
-        i0 = i0.wrapping_add(2);
-        let a_ax1 = i0;
-        let a_ax0 = i0.wrapping_add(1);
-        i0 = i0.wrapping_add(2);
-        c.write_dm16_fast(a_ax1, ax1);
-        c.write_dm16_fast(a_ax0, ax0);
         m3 = 0;
         {
             let d = c.dag_mut();
@@ -916,11 +919,12 @@ fn calc_dig_osc_ctl(
     (fm, f64::from(pitch))
 }
 
-/// Executes the unified 48 kHz DSP audio frame (`0x0200..=0x03AD`) with `MathOsc`.
+/// Executes the unified 48 kHz DSP audio frame (`0x0200..=0x03AD`) with `MathOsc`,
+/// taking a pre-locked `&mut MathOsc` directly (no per-sample `Mutex::lock` or hook dispatch).
 ///
 /// Returns `Some(cycles)` on success, or `None` if an uncommon path (active distortion,
 /// external audio input, wrap-mode DAC2 hack, or firmware mismatch) requires fallback.
-fn run_audio_0200(c: &mut Core, math: &Arc<Mutex<MathOsc>>) -> Option<u64> {
+fn run_audio_0200_with(c: &mut Core, s: &mut MathOsc) -> Option<u64> {
     // Fast pre-checks BEFORE mutating any DSP memory or registers.
     let dist = c.read_dm16_fast(0xF689);
     if dist != 0 && (dist as i16) < 0x64 {
@@ -1045,19 +1049,16 @@ fn run_audio_0200(c: &mut Core, math: &Arc<Mutex<MathOsc>>) -> Option<u64> {
         c.read_dm16_any(0x0013u16.wrapping_add(mod_base)),
     ));
 
-    let dac = {
-        let mut s = math.lock().expect("math osc");
-        s.run_direct(
-            c,
-            [fm0, fm1],
-            [pitch0, pitch1],
-            [
-                f64::from(rm0 as i16).max(0.0),
-                f64::from(rm1 as i16).max(0.0),
-            ],
-            [f64::from(lv0).min(32767.0), f64::from(lv1).min(32767.0)],
-        )?
-    };
+    let dac = s.run_direct(
+        c,
+        [fm0, fm1],
+        [pitch0, pitch1],
+        [
+            f64::from(rm0 as i16).max(0.0),
+            f64::from(rm1 as i16).max(0.0),
+        ],
+        [f64::from(lv0).min(32767.0), f64::from(lv1).min(32767.0)],
+    )?;
 
     let new_osc3 = c.read_dm16_fast(0xF7D0);
     let lv1_rm = clamp_nonneg(add_sat16(lv1, mr1(mul_ss(rm1, new_osc3))));
@@ -1126,6 +1127,35 @@ fn run_audio_0200(c: &mut Core, math: &Arc<Mutex<MathOsc>>) -> Option<u64> {
 
     c.dag_mut().l[7] = 0;
     Some(16)
+}
+
+/// Direct verified entry point for the unified 48 kHz audio kernel (`0x0200..=0x03AD`),
+/// avoiding `Core::run_hook` lookup and per-sample `Mutex::lock`.
+pub fn run_audio_0200_direct(state: &mut u8, c: &mut Core, math: &mut MathOsc) -> Option<u64> {
+    if *state == 0 {
+        const CHECKS: [(usize, usize, u64); 7] = [
+            (AUDIO_0200_PC as usize, AUDIO_0200_LEN, AUDIO_0200_HASH),
+            (OSC34_1024_PC as usize, OSC34_1024_LEN, OSC34_1024_HASH),
+            (PITCH_1220_PC as usize, PITCH_1220_LEN, PITCH_1220_HASH),
+            (HPF_0886_PC as usize, HPF_0886_LEN, HPF_0886_HASH),
+            (BIQUAD_093F_PC as usize, BIQUAD_093F_LEN, BIQUAD_093F_HASH),
+            (DELAY_056C_PC as usize, DELAY_056C_LEN, DELAY_056C_HASH),
+            (
+                DELAY_TAP_05D8_PC as usize,
+                DELAY_TAP_05D8_LEN,
+                DELAY_TAP_05D8_HASH,
+            ),
+        ];
+        let mem = c.mem();
+        let ok = CHECKS
+            .iter()
+            .all(|&(pc, len, hash)| mem.get(pc..pc + len).is_some_and(|s| fnv1a_u32(s) == hash));
+        *state = if ok { 1 } else { 2 };
+    }
+    if *state != 1 {
+        return None;
+    }
+    run_audio_0200_with(c, math)
 }
 
 /// Executes the verified 12 kHz LFO kernel (`0x0C86..=0x0D24`).
@@ -1891,26 +1921,29 @@ fn run_mod_dispatch_16ce(c: &mut Core, dest: u16, ax0: u16, seq_ret: Option<u32>
     if dest == 0 || ax0 == 0 {
         return;
     }
-    let target0 = 0x16D4u16.wrapping_add(dest);
-    {
-        let r = c.regs_mut();
-        r.ar = dest;
-        r.ax0 = ax0;
-    }
-    c.dag_mut().i[0] = target0;
-    if let Some(ret) = seq_ret {
-        c.push_pc_stack(ret);
-    }
-    let _ = c.run_hook(0x16D3);
-    if seq_ret.is_some() {
-        let _ = c.pop_pc_stack();
-    }
-    let target = c.dag().i[0];
-    if target == 0x16D4 {
-        return;
-    }
-    let eff_dest = target.wrapping_sub(0x16D4);
-    let val = c.regs().ax0;
+    let (eff_dest, val) = if dest >= 69 {
+        let target0 = 0x16D4u16.wrapping_add(dest);
+        {
+            let r = c.regs_mut();
+            r.ar = dest;
+            r.ax0 = ax0;
+        }
+        c.dag_mut().i[0] = target0;
+        if let Some(ret) = seq_ret {
+            c.push_pc_stack(ret);
+        }
+        let _ = c.run_hook(0x16D3);
+        if seq_ret.is_some() {
+            let _ = c.pop_pc_stack();
+        }
+        let target = c.dag().i[0];
+        if target == 0x16D4 {
+            return;
+        }
+        (target.wrapping_sub(0x16D4), c.regs().ax0)
+    } else {
+        (dest, ax0)
+    };
     let base = c.read_dm16_fast(0xF812);
     let mut acc = |off: u16| {
         let a = off.wrapping_add(base);
@@ -1982,23 +2015,36 @@ fn run_mod_dispatch_16ce(c: &mut Core, dest: u16, ax0: u16, seq_ret: Option<u32>
 /// Executes one verified mod-matrix slot (`0x166A..=0x16CD`), firing both `0x166F`
 /// (`AnalogModTap`) and `0x16C6` (`TzTap::apply_mod_amt`).
 #[inline]
-fn run_mod_slot_166a(c: &mut Core, slot_addr: u16) {
+fn run_mod_slot_166a(
+    c: &mut Core,
+    slot_addr: u16,
+    slot_idx: usize,
+    tz_tap: Option<&crate::tzfm::TzTap>,
+) {
     let src = c.read_dm16_fast(slot_addr);
     if src == 0 {
         return;
     }
     let amt_addr = slot_addr.wrapping_add(1);
     let dst_addr = slot_addr.wrapping_add(2);
-    let target0 = 0x1670u16.wrapping_add(src.wrapping_shl(1));
-    c.regs_mut().ar = src;
-    {
-        let d = c.dag_mut();
-        d.i[5] = amt_addr;
-        d.i[0] = target0;
-    }
-    let _ = c.run_hook(0x166F);
-    let my0 = if c.dag().i[0] == 0x16C1 {
-        c.regs().my0
+    let my0 = if src >= 23 {
+        let target0 = 0x1670u16.wrapping_add(src.wrapping_shl(1));
+        c.regs_mut().ar = src;
+        {
+            let d = c.dag_mut();
+            d.i[5] = amt_addr;
+            d.i[0] = target0;
+        }
+        let _ = c.run_hook(0x166F);
+        if c.dag().i[0] == 0x16C1 {
+            c.regs().my0
+        } else {
+            match src {
+                23 => c.read_dm16_fast(0xF7D0),
+                24 => c.read_dm16_fast(0xF7D2),
+                _ => 0,
+            }
+        }
     } else {
         match src {
             0 => c.read_dm16_any(0x1AD7),
@@ -2039,21 +2085,27 @@ fn run_mod_slot_166a(c: &mut Core, slot_addr: u16) {
             }
             21 => c.read_dm16_fast(0xF6FD).wrapping_shl(8),
             22 => c.read_dm16_fast(0xF7CD),
-            23 => c.read_dm16_fast(0xF7D0),
-            24 => c.read_dm16_fast(0xF7D2),
             _ => 0,
         }
     };
     let amt_idx = c.read_dm16_fast(amt_addr);
     let mx0 = c.read_dm16_any(0x1B3Cu16.wrapping_add(amt_idx));
-    c.dag_mut().i[5] = dst_addr;
-    {
-        let r = c.regs_mut();
-        r.mx0 = mx0;
-        r.my0 = my0;
-    }
-    let _ = c.run_hook(0x16C6);
-    let (mx0_eff, my0_eff) = {
+    let (mx0_eff, my0_eff) = if let Some(tz) = tz_tap {
+        let delta = tz.mod_amt(slot_idx);
+        if delta == 0 {
+            (mx0, my0)
+        } else {
+            let eff = (i32::from(mx0 as i16) + delta).clamp(-32767, 32767) as i16 as u16;
+            (eff, my0)
+        }
+    } else {
+        c.dag_mut().i[5] = dst_addr;
+        {
+            let r = c.regs_mut();
+            r.mx0 = mx0;
+            r.my0 = my0;
+        }
+        let _ = c.run_hook(0x16C6);
         let r = c.regs();
         (r.mx0, r.my0)
     };
@@ -2161,6 +2213,7 @@ pub fn run_12khz_phase<F>(
     state: &mut u8,
     c: &mut Core,
     phase_pc: u16,
+    tz_tap: Option<&crate::tzfm::TzTap>,
     mut timer_write: F,
 ) -> PhaseOutcome
 where
@@ -2201,7 +2254,7 @@ where
             run_lfo_phase(c, 0x26, 0x2B, 0xF64A, 0xF7B9);
             run_env_phase(c, 0x34, 0x30, 0x38, 0x3C, 0xF6E8, 0xF801, 0xF634);
             run_seq_row(c, 0xF6E3, 0xF65A, 0x0E48);
-            run_mod_slot_166a(c, 0xF677);
+            run_mod_slot_166a(c, 0xF677, 0, tz_tap);
         }
         0x0E4E => {
             c.write_dm16_fast(0xF7A7, 0x0E93);
@@ -2210,7 +2263,7 @@ where
             run_lfo_phase(c, 0x27, 0x2C, 0xF64E, 0xF7BD);
             run_env_phase(c, 0x35, 0x31, 0x39, 0x3D, 0xF6E9, 0xF806, 0xF63C);
             run_seq_row(c, 0xF6E4, 0xF65B, 0x0E8D);
-            run_mod_slot_166a(c, 0xF67C);
+            run_mod_slot_166a(c, 0xF67C, 1, tz_tap);
         }
         0x0E93 => {
             c.write_dm16_fast(0xF7A7, 0x0F40);
@@ -2230,7 +2283,7 @@ where
             run_smooth_ctrl(c, 0xF69E, 0xF6F4, 0xF7F6, 0xF7F7, 0xF69F);
             run_smooth_ctrl(c, 0xF6A0, 0xF6F5, 0xF7F8, 0xF7F9, 0xF6A1);
             run_seq_row(c, 0xF6E5, 0xF65C, 0x0F24);
-            run_mod_slot_166a(c, 0xF67F);
+            run_mod_slot_166a(c, 0xF67F, 2, tz_tap);
             if c.read_dm16_fast(0xF7A9) != 0 {
                 return PhaseOutcome::Jump(0x0F29);
             }
@@ -2240,7 +2293,7 @@ where
             run_cv_161d(c);
             run_lfo_phase(c, 0x29, 0x2E, 0xF68E, 0xF7C5);
             run_seq_row(c, 0xF6E6, 0xF65D, 0x0F5D);
-            run_mod_slot_166a(c, 0xF682);
+            run_mod_slot_166a(c, 0xF682, 3, tz_tap);
             // Velocity -> destination + fixed env1/2/3 velocity (`0x0F62..=0x0F90`)
             let vel_sh = c.read_dm16_fast(0xF6EE).wrapping_shl(8);
             let vel_amt = c.read_dm16_any(0x1B3Cu16.wrapping_add(c.read_dm16_fast(0xF698)));
@@ -2266,10 +2319,15 @@ where
             c.write_dm16_fast(0xF812, new_wr);
             c.write_dm16_fast(0xF813, new_rd);
             c.dag_mut().i[0] = new_wr;
-            let _ = c.run_hook(0x0FD9);
-            for off in 0..0x4Bu16 {
-                c.write_dm16_fast(new_wr.wrapping_add(off), 0);
+            if let Some(tz) = tz_tap {
+                tz.swap(c);
+            } else {
+                let _ = c.run_hook(0x0FD9);
             }
+            let (dm, mem) = c.dm16_and_mem_mut();
+            let base = usize::from(new_wr);
+            dm[base..base + 0x4B].fill(0);
+            mem[base..base + 0x4B].fill(0);
         }
         _ => unreachable!(),
     }
@@ -2333,7 +2391,8 @@ pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
                 ) {
                     return HookAction::Continue;
                 }
-                if let Some(cyc) = run_audio_0200(c, &math) {
+                let mut s = math.lock().expect("math osc");
+                if let Some(cyc) = run_audio_0200_with(c, &mut s) {
                     let ret = c.pop_pc_stack();
                     HookAction::Jump {
                         pc: ret,
@@ -2767,7 +2826,7 @@ mod tests {
                 chip_ref.step();
             }
             let mut wr = Vec::new();
-            let outcome = run_12khz_phase(&mut phase_state, &mut chip_fast.core, phase, |a, v| {
+            let outcome = run_12khz_phase(&mut phase_state, &mut chip_fast.core, phase, None, |a, v| {
                 wr.push((a, v));
             });
             assert_eq!(outcome, PhaseOutcome::StayIdle0B80);

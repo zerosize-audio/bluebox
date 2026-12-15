@@ -212,12 +212,14 @@ impl PicSide {
     }
 
     /// Board time of Fosc cycle `n`.
+    #[inline(always)]
     #[must_use]
     pub const fn time_of(&self, n: u64) -> Time {
         Time(self.origin.0 + self.fosc.time_of(n).0)
     }
 
     /// The first Fosc cycle at or after board time `t`.
+    #[inline(always)]
     #[must_use]
     pub const fn fosc_at_or_after(&self, t: Time) -> u64 {
         self.fosc
@@ -752,13 +754,21 @@ impl Board for PicSide {
         self.pins[i] = new;
         // Fast path for the hottest pin toggles on the board:
         // 1) `RA2` (`DSP_SS_N`) alone never touches `glue_q`, codec latch, muxes, decoder, or LEDs.
-        if ev.port == Port::A && (old ^ new) == ra::DSP_SS_N {
-            let inv = self.p.gates.lvc04;
-            self.dsp
-                .side_mut()
-                .ss
-                .drive(t + inv, new & ra::DSP_SS_N == 0);
-            return;
+        if ev.port == Port::A {
+            let ch = old ^ new;
+            if ch == ra::DSP_SS_N {
+                let inv = self.p.gates.lvc04;
+                self.dsp
+                    .side_mut()
+                    .ss
+                    .drive(t + inv, new & ra::DSP_SS_N == 0);
+                return;
+            }
+            if ch & !(ra::SH_LEFT | ra::SH_RIGHT) == 0 {
+                self.drain(t);
+                self.mux_inputs(t);
+                return;
+            }
         }
         // 2) `RC5` (`SDO`) alone in fast byte-mode while codec is deselected is a no-op
         // (`spi_byte_edges` already delivered all byte edges; `port_c` ignores SDO alone).

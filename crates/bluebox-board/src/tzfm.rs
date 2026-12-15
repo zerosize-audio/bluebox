@@ -498,7 +498,7 @@ impl TzTap {
         core.regs_mut().mx0 = eff;
     }
 
-    fn swap(&self, core: &Core) {
+    pub(crate) fn swap(&self, core: &Core) {
         if !self.firmware_ok(core) {
             return;
         }

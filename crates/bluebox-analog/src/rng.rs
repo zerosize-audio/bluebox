@@ -126,18 +126,54 @@ impl Rng {
     pub(crate) fn fill_gaussian_fast(&mut self, dst: &mut [f64]) {
         // Variance of sum of 4 uniform u8 in 0..=255 is 4 * (256^2 - 1) / 12 = 21845.0.
         const INV_STD: f64 = 1.0 / 147.800_541_271_000_03; // 1 / sqrt(21845)
-        let mut chunks = dst.chunks_exact_mut(2);
-        for pair in &mut chunks {
-            let x = self.next_u64();
-            let lo =
-                ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)) as i32;
-            let hi =
-                (((x >> 32) & 0xFF) + ((x >> 40) & 0xFF) + ((x >> 48) & 0xFF) + (x >> 56)) as i32;
-            pair[0] = f64::from(lo - 510) * INV_STD;
-            pair[1] = f64::from(hi - 510) * INV_STD;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vcvtq_f64_s64, vdupq_n_f64, vdupq_n_s64, vget_low_u32, vmovl_high_u32, vmovl_u32,
+                vmulq_f64, vpaddlq_u8, vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64,
+                vsetq_lane_u64, vst1q_f64, vsubq_s64,
+            };
+            let mut chunks = dst.chunks_exact_mut(4);
+            // SAFETY: NEON is mandatory on aarch64; `chunks_exact_mut(4)` yields 4-element slices.
+            unsafe {
+                let scale = vdupq_n_f64(INV_STD);
+                let bias = vdupq_n_s64(510);
+                for q in &mut chunks {
+                    let x0 = self.next_u64();
+                    let x1 = self.next_u64();
+                    let v64 = vsetq_lane_u64(x1, vsetq_lane_u64(x0, std::mem::zeroed(), 0), 1);
+                    let sum16 = vpaddlq_u8(vreinterpretq_u8_u64(v64));
+                    let sum32 = vpaddlq_u16(sum16);
+                    let lo64 = vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(sum32)));
+                    let hi64 = vreinterpretq_s64_u64(vmovl_high_u32(sum32));
+                    let f0 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(lo64, bias)), scale);
+                    let f1 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(hi64, bias)), scale);
+                    vst1q_f64(q.as_mut_ptr(), f0);
+                    vst1q_f64(q.as_mut_ptr().add(2), f1);
+                }
+            }
+            for v in chunks.into_remainder() {
+                *v = self.gaussian_fast();
+            }
+            return;
         }
-        if let Some(last) = chunks.into_remainder().first_mut() {
-            *last = self.gaussian_fast();
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut chunks = dst.chunks_exact_mut(2);
+            for pair in &mut chunks {
+                let x = self.next_u64();
+                let lo = ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF))
+                    as i32;
+                let hi = (((x >> 32) & 0xFF)
+                    + ((x >> 40) & 0xFF)
+                    + ((x >> 48) & 0xFF)
+                    + (x >> 56)) as i32;
+                pair[0] = f64::from(lo - 510) * INV_STD;
+                pair[1] = f64::from(hi - 510) * INV_STD;
+            }
+            if let Some(last) = chunks.into_remainder().first_mut() {
+                *last = self.gaussian_fast();
+            }
         }
     }
 

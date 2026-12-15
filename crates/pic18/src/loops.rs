@@ -255,6 +255,48 @@ impl<B: Board> Pic18<B> {
     /// never exits to `run_until`.
     #[cfg(feature = "jit")]
     pub(crate) fn fast_forward_and_service(&mut self) {
+        let i = (self.pc >> 1) as usize;
+        if i < FLASH_SIZE / 2
+            && !self.irq_pending
+            && !self.jit_dirty
+            && self.state == crate::chip::CpuState::Running
+            && let Loop::Poll { f, mask, level } = self.loops[i]
+        {
+            if (self.ff_peek(f) & mask != 0) == level {
+                let limit = self.next_event.min(self.ff_end);
+                if limit > self.now {
+                    let k = (limit - self.now) / 12;
+                    self.now += 12 * k;
+                    self.stats.instructions += 2 * k;
+                }
+                if self.next_event < self.jit_end {
+                    if self.next_event <= self.now {
+                        self.service(self.now);
+                        return;
+                    }
+                    if self.next_event - self.now <= 12 {
+                        self.now += 4;
+                        self.stats.instructions += 1;
+                        if self.next_event <= self.now {
+                            self.service(self.now);
+                            if self.irq_pending
+                                || self.jit_dirty
+                                || self.state != crate::chip::CpuState::Running
+                            {
+                                self.pc = self.pc.wrapping_add(2) & crate::chip::PC_MASK;
+                                return;
+                            }
+                        }
+                        self.now += 8;
+                        self.stats.instructions += 1;
+                        if self.next_event <= self.now && self.now < self.jit_end {
+                            self.service(self.now);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         self.fast_forward();
         if self.irq_pending
             || self.jit_dirty
@@ -267,7 +309,6 @@ impl<B: Board> Pic18<B> {
             self.service(self.now);
             return;
         }
-        let i = (self.pc >> 1) as usize;
         if i >= FLASH_SIZE / 2 {
             return;
         }

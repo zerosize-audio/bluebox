@@ -139,7 +139,7 @@ const WT_WAVES: usize = 128;
 /// Lazy mip-mapped wavetable cache built from the exact Fourier [`Spectrum`] coefficients.
 #[derive(Debug)]
 struct WavetableBank {
-    tables: Box<[Option<Box<[f32]>>]>,
+    tables: Box<[Option<Box<[f32; WT_LEN + 4]>>]>,
 }
 
 impl WavetableBank {
@@ -149,8 +149,8 @@ impl WavetableBank {
         }
     }
 
-    #[inline]
-    fn sample_table(tab: &[f32], phase: f64) -> f64 {
+    #[inline(always)]
+    fn sample_table(tab: &[f32; WT_LEN + 4], phase: f64) -> f64 {
         #[allow(clippy::cast_precision_loss)]
         let x = phase * (WT_LEN as f64);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -168,7 +168,7 @@ impl WavetableBank {
         f64::from(((c3 * f + c2) * f + c1) * f + c0)
     }
 
-    fn build_mip(wave: u8, mip: usize) -> Box<[f32]> {
+    fn build_mip(wave: u8, mip: usize) -> Box<[f32; WT_LEN + 4]> {
         #[allow(clippy::cast_precision_loss)]
         let inc_m = WT_BASE_INC * 2.0_f64.powf(mip as f64 / WT_PER_OCT);
         let sp = spectrum(wave);
@@ -190,7 +190,10 @@ impl WavetableBank {
         } else {
             re.fill(sp.dc());
         }
-        let mut tab = vec![0.0f32; WT_LEN + 4].into_boxed_slice();
+        let mut tab: Box<[f32; WT_LEN + 4]> = vec![0.0f32; WT_LEN + 4]
+            .into_boxed_slice()
+            .try_into()
+            .expect("WT_LEN + 4");
         #[allow(clippy::cast_possible_truncation)]
         {
             tab[0] = re[WT_LEN - 1] as f32;
@@ -204,9 +207,19 @@ impl WavetableBank {
         tab
     }
 
-    fn table(&mut self, wave: u8, mip: usize) -> &[f32] {
+    #[inline(always)]
+    fn table(&mut self, wave: u8, mip: usize) -> &[f32; WT_LEN + 4] {
         let idx = usize::from(wave & 0x7F) * WT_MIPS + mip;
-        self.tables[idx].get_or_insert_with(|| Self::build_mip(wave, mip))
+        if self.tables[idx].is_none() {
+            self.build_slot(idx, wave, mip);
+        }
+        self.tables[idx].as_deref().expect("built")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_slot(&mut self, idx: usize, wave: u8, mip: usize) {
+        self.tables[idx] = Some(Self::build_mip(wave, mip));
     }
 
     /// Evaluates `wave` at `phase` (`0..1`) band-limited to `NARROW_1X` at fundamental
@@ -499,8 +512,11 @@ impl MathOsc {
         let waves = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
         // Depths 71/72: a 12 kHz period is four samples of four sub-steps.
         if let Some(t) = &self.tap {
-            for (r, d) in self.tz.iter_mut().zip([t.depth(2), t.depth(3)]) {
-                r.set(f64::from(d) / 32768.0, 4 * OS);
+            let d0 = t.depth(2);
+            let d1 = t.depth(3);
+            if d0 != 0 || d1 != 0 || !self.tz[0].idle() || !self.tz[1].idle() {
+                self.tz[0].set(f64::from(d0) / 32768.0, 4 * OS);
+                self.tz[1].set(f64::from(d1) / 32768.0, 4 * OS);
             }
         }
         let tz_on: [bool; 2] = std::array::from_fn(|k| !self.tz[k].idle());
@@ -607,7 +623,7 @@ impl MathOsc {
             #[allow(clippy::cast_possible_truncation)]
             let s = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
             #[allow(clippy::cast_sign_loss)]
-            core.write_mem(addr::OUT[k], u32::from(s as u16));
+            core.write_dm16_fast(addr::OUT[k], s as u16);
             if let Some(t) = &self.tap {
                 t.set_osc(k, s);
             }

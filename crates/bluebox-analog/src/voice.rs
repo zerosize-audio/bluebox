@@ -793,7 +793,8 @@ impl Voice {
     }
 
     /// Wave-select enables (A, B) at `v`, cached across unchanged samples.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn select(&mut self, v: f64) -> (f64, f64) {
         let bits = v.to_bits();
         if bits == self.wsel_key {
@@ -803,6 +804,12 @@ impl Voice {
             self.wsel_key = bits;
             return (self.wsel_ea, self.wsel_eb);
         }
+        self.select_slow(v, bits)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_slow(&mut self, v: f64, bits: u64) -> (f64, f64) {
         self.wsel_key = bits;
         self.wsel_v = v;
         let m = &self.comp.mixer;
@@ -825,21 +832,27 @@ impl Voice {
         (ea, eb)
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn balance_gain(&mut self, v_bal: f64) -> f64 {
         let bits = v_bal.to_bits();
         if bits == self.bal_key {
             return self.bal_ga;
         }
-        let fast = self.params.precision == Precision::Fast;
-        if fast && (v_bal - self.bal_v).abs() < 1e-6 {
+        if self.params.precision == Precision::Fast && (v_bal - self.bal_v).abs() < 1e-6 {
             self.bal_key = bits;
             return self.bal_ga;
         }
+        self.balance_gain_slow(v_bal, bits)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn balance_gain_slow(&mut self, v_bal: f64, bits: u64) -> f64 {
         self.bal_key = bits;
         self.bal_v = v_bal;
         let mx = &self.comp.mixer;
-        let arg = if fast {
+        let arg = if self.params.precision == Precision::Fast {
             (v_bal - mx.bal_offset) * self.bal_scale
         } else {
             (v_bal - mx.bal_offset) * mx.bal_slope / self.vt
