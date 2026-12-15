@@ -141,18 +141,24 @@ impl Segment {
     }
 
     /// The voltage at `t` (times before `t0` read the value at `t0`).
+    #[inline]
     #[must_use]
     pub fn at(&self, t: Time) -> f64 {
         let dt = t.saturating_sub(self.t0).as_secs();
-        self.terms
-            .iter()
-            .filter(|&&(c, _)| c != 0.0)
-            .fold(self.a + self.b * dt, |v, &(c, tau)| {
-                v + c * (-dt / tau).exp()
-            })
+        let mut v = self.a + self.b * dt;
+        for &(c, tau) in &self.terms {
+            if c != 0.0 {
+                let x = dt / tau;
+                if x < 45.0 {
+                    v += c * (-x).exp();
+                }
+            }
+        }
+        v
     }
 
     /// The same function re-expressed from a later start `t1`.
+    #[inline]
     #[must_use]
     pub fn rebased(&self, t1: Time) -> Self {
         let d = t1.saturating_sub(self.t0).as_secs();
@@ -160,7 +166,14 @@ impl Segment {
             t0: t1.max(self.t0),
             a: self.a + self.b * d,
             b: self.b,
-            terms: self.terms.map(|(c, tau)| (c * (-d / tau).exp(), tau)),
+            terms: self.terms.map(|(c, tau)| {
+                if c == 0.0 {
+                    (0.0, tau)
+                } else {
+                    let x = d / tau;
+                    (if x < 45.0 { c * (-x).exp() } else { 0.0 }, tau)
+                }
+            }),
         }
     }
 
@@ -293,6 +306,13 @@ impl Mux {
         self.closed
     }
 
+    /// Whether the mux is disabled with no target channel selected.
+    #[inline]
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        self.target.is_none()
+    }
+
     /// New control inputs at `t`; invokes `emit` for each switch action to schedule (at
     /// most two: an open then a close), tagged with the mux generation.
     pub(crate) fn inputs_into(
@@ -373,6 +393,8 @@ pub struct CvBank {
     dac_gen: u64,
     code: u16,
     ch: [[Channel; 8]; 2],
+    /// Bitmask of currently connected channels (`bit = side * 8 + ch`).
+    connected_mask: u16,
     events: VecDeque<CvEvent>,
     /// Second copy of the event stream for the analog voice link (unbounded while on).
     tap: Option<Vec<CvEvent>>,
@@ -396,6 +418,7 @@ impl CvBank {
             dac_gen: 0,
             code: 0,
             ch: [[ch; 8]; 2],
+            connected_mask: 0,
             events: VecDeque::new(),
             tap: None,
             samples: Vec::new(),
@@ -476,6 +499,13 @@ impl CvBank {
         self.tap.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// Whether the event tap is enabled and currently non-empty.
+    #[inline]
+    #[must_use]
+    pub fn has_tap_events(&self) -> bool {
+        self.tap.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
     /// Drains any tapped segment changes into `f` while preserving buffer capacity.
     #[inline]
     pub fn drain_tap(&mut self, mut f: impl FnMut(CvEvent)) {
@@ -500,13 +530,14 @@ impl CvBank {
 
     /// Recomputes the segment of `(side, ch)` from `t` with its current connection.
     fn resegment(&mut self, t: Time, side: Side, ch: u8, cause: CvCause) {
-        let vdac = self.vdac_segment().rebased(t);
         let params = self.p;
+        let connected = self.ch[side][usize::from(ch)].connected;
+        let vdac = connected.then(|| self.vdac_segment().rebased(t));
         let chan = &mut self.ch[side][usize::from(ch)];
         let v0 = chan.seg.at(t);
         let load = chan.load.r_ohms;
         let v_open = chan.load.v_th + params.leakage * load;
-        chan.seg = if chan.connected {
+        chan.seg = if let Some(vdac) = vdac {
             let r_par = params.ron_ohms * load / (params.ron_ohms + load);
             let gain = load / (params.ron_ohms + load);
             vdac.affine(gain, (1.0 - gain) * v_open)
@@ -524,13 +555,13 @@ impl CvBank {
         });
     }
 
+    #[inline]
     fn resegment_connected(&mut self, t: Time) {
-        for side in 0..2 {
-            for ch in 0..8u8 {
-                if self.ch[side][usize::from(ch)].connected {
-                    self.resegment(t, side, ch, CvCause::Source);
-                }
-            }
+        let mut m = self.connected_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.resegment(t, idx >> 3, (idx & 7) as u8, CvCause::Source);
         }
     }
 
@@ -593,6 +624,7 @@ impl CvBank {
     /// Switch `(side, ch)` closes at `t`.
     pub fn connect(&mut self, t: Time, side: Side, ch: u8) {
         self.ch[side][usize::from(ch)].connected = true;
+        self.connected_mask |= 1u16 << (side * 8 + usize::from(ch));
         self.resegment(t, side, ch, CvCause::Connect);
     }
 
@@ -603,6 +635,7 @@ impl CvBank {
         let c = &mut self.ch[side][usize::from(ch)];
         let v = c.seg.at(t) - p.charge_injection / p.hold_cap;
         c.connected = false;
+        self.connected_mask &= !(1u16 << (side * 8 + usize::from(ch)));
         c.seg = Segment::constant(t, v);
         self.resegment(t, side, ch, CvCause::Disconnect);
         if self.samples.len() < self.log_limit {

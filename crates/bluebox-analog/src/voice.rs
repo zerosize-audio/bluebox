@@ -1297,50 +1297,68 @@ impl Voice {
                 .filter
                 .step_controlled(st.v15, st.control, st.four_pole, z);
         }
-        for (i, st) in self.stage.iter().enumerate() {
-            let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
-            let zv = if noise { zs[first_z + 4] } else { 0.0 };
-            let vo = if let Some(g) = &mut self.gate {
-                #[allow(clippy::cast_precision_loss)]
-                while restarts.next_if(|&k| k <= i as f64).is_some() {
-                    g.restart();
+        out.adc1.reserve(n);
+        out.iv_out.reserve(n);
+        out.osc_a.reserve(n);
+        if probes.is_none() && self.gate.is_none() {
+            for (i, st) in self.stage.iter().enumerate() {
+                let zv = if noise {
+                    self.noise_vcf[i * vcf_per_sample + first_z + 4]
+                } else {
+                    0.0
+                };
+                let vo = self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv);
+                let o = self.out.step(-vo.left);
+                out.adc1.push(o.adc_diff);
+                out.iv_out.push(o.v_iv);
+                out.osc_a.push(st.osc_a);
+            }
+        } else {
+            for (i, st) in self.stage.iter().enumerate() {
+                let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
+                let zv = if noise { zs[first_z + 4] } else { 0.0 };
+                let vo = if let Some(g) = &mut self.gate {
+                    #[allow(clippy::cast_precision_loss)]
+                    while restarts.next_if(|&k| k <= i as f64).is_some() {
+                        g.restart();
+                    }
+                    let i_in = self.vca.input_current(st.vcf);
+                    let o = g.step(cv.gain.at(i), i_in, self.vca.closed_below());
+                    self.vca
+                        .step_scaled(st.vcf, o.cv, o.scale, cv.pan.at(i), zv)
+                } else {
+                    self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv)
+                };
+                // ASSUMPTION (firmware factory calibration): pin 26 sinks the VCA's signal
+                // current (an NPN collector output, compliance −0.2 V … Vcc − 1.2 V), so the
+                // current into the I/V summing node is minus the VCA output and a rise at the
+                // filter-output pin raises the I/V output. The oscillator calibration looks
+                // for the first comparator toggle as a narrow pulse-A notch appears at the
+                // ramp top (PW_A = +5 V); the inverting filter buffer turns the notch into an
+                // upward spike at pin 23, and only an upward excursion of the I/V output can
+                // trip the comparator (bias 2.25 V, threshold 2.5 V on the average).
+                let o = self.out.step(-vo.left);
+                out.adc1.push(o.adc_diff);
+                out.iv_out.push(o.v_iv);
+                out.osc_a.push(st.osc_a);
+                if let Some(p) = probes.as_deref_mut() {
+                    p.ct.push(st.ct);
+                    p.mix.push(st.mix);
+                    p.slope_a.push(st.slope);
+                    p.pin15.push(st.v15);
+                    p.vcf_out.push(st.vcf);
+                    p.vca_out.push(vo.left);
+                    p.dac2.push(inputs.dac2.at(i));
+                    p.vca_in.push(vo.input);
+                    p.iv_out.push(o.v_iv);
+                    p.adc1.push(o.adc_diff);
+                    p.cv.push([
+                        cv.balance.at(i),
+                        cv.frequency.at(i),
+                        cv.resonance.at(i),
+                        cv.gain.at(i),
+                    ]);
                 }
-                let i_in = self.vca.input_current(st.vcf);
-                let o = g.step(cv.gain.at(i), i_in, self.vca.closed_below());
-                self.vca
-                    .step_scaled(st.vcf, o.cv, o.scale, cv.pan.at(i), zv)
-            } else {
-                self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv)
-            };
-            // ASSUMPTION (firmware factory calibration): pin 26 sinks the VCA's signal
-            // current (an NPN collector output, compliance −0.2 V … Vcc − 1.2 V), so the
-            // current into the I/V summing node is minus the VCA output and a rise at the
-            // filter-output pin raises the I/V output. The oscillator calibration looks
-            // for the first comparator toggle as a narrow pulse-A notch appears at the
-            // ramp top (PW_A = +5 V); the inverting filter buffer turns the notch into an
-            // upward spike at pin 23, and only an upward excursion of the I/V output can
-            // trip the comparator (bias 2.25 V, threshold 2.5 V on the average).
-            let o = self.out.step(-vo.left);
-            out.adc1.push(o.adc_diff);
-            out.iv_out.push(o.v_iv);
-            out.osc_a.push(st.osc_a);
-            if let Some(p) = probes.as_deref_mut() {
-                p.ct.push(st.ct);
-                p.mix.push(st.mix);
-                p.slope_a.push(st.slope);
-                p.pin15.push(st.v15);
-                p.vcf_out.push(st.vcf);
-                p.vca_out.push(vo.left);
-                p.dac2.push(inputs.dac2.at(i));
-                p.vca_in.push(vo.input);
-                p.iv_out.push(o.v_iv);
-                p.adc1.push(o.adc_diff);
-                p.cv.push([
-                    cv.balance.at(i),
-                    cv.frequency.at(i),
-                    cv.resonance.at(i),
-                    cv.gain.at(i),
-                ]);
             }
         }
         if let Some(last) = n.checked_sub(1) {

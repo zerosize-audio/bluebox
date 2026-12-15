@@ -158,18 +158,18 @@ fn mul_ss(x: u16, y: u16) -> i64 {
 }
 
 #[inline]
-fn mul_us(x: u16, y: u16) -> i64 {
-    wrap40((i64::from(x) * i64::from(y as i16)) << 1)
+const fn mul_us(x: u16, y: u16) -> i64 {
+    ((x as i64) * (y as i16 as i64)) << 1
 }
 
 #[inline]
-fn mul_su(x: u16, y: u16) -> i64 {
-    wrap40((i64::from(x as i16) * i64::from(y)) << 1)
+const fn mul_su(x: u16, y: u16) -> i64 {
+    ((x as i16 as i64) * (y as i64)) << 1
 }
 
 #[inline]
-fn mul_uu(x: u16, y: u16) -> i64 {
-    wrap40((i64::from(x) * i64::from(y)) << 1)
+const fn mul_uu(x: u16, y: u16) -> i64 {
+    ((x as i64) * (y as i64)) << 1
 }
 
 /// 16-bit saturating signed add (`ENA AR_SAT`: `AR = x + y`).
@@ -289,9 +289,8 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
         let mut mr = c.regs().mr.value();
         let mut sr = c.regs().sr.value();
         let mut ay0 = c.regs().ay0;
-        for _ in 0..cntr {
-            let dm = c.dm16_ref();
-            mr = mul_us(sr0, my0);
+        for stage in 0..cntr {
+            let dm: &[u16; 65536] = c.dm16_ref().try_into().expect("64K dm16");
             let s0 = dm[usize::from(i0)];
             let s1 = dm[usize::from(i0.wrapping_add(2))];
             let s2 = dm[usize::from(i0.wrapping_add(4))];
@@ -302,10 +301,14 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
             let c3 = dm[usize::from(i4.wrapping_add(2))];
             let c4 = dm[usize::from(i4.wrapping_add(3))];
             i4 = i4.wrapping_add(3).wrapping_add(m7);
-            mr = wrap40(mr + mul_us(s0, c1));
-            mr = wrap40(mr + mul_us(s1, c2));
-            mr = wrap40(mr + mul_us(s2, c3));
-            mr = wrap40(mr + mul_us(s3, c4));
+            // 5 products of 16-bit operands (`|sum| < 5 * 2^31 < 2^34`) cannot overflow 40 bits.
+            mr = wrap40(
+                mul_us(sr0, my0)
+                    + mul_us(s0, c1)
+                    + mul_us(s1, c2)
+                    + mul_us(s2, c3)
+                    + mul_us(s3, c4),
+            );
 
             mr >>= 16;
 
@@ -324,32 +327,46 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
             mx0 = h3;
             i0 = i0.wrapping_add(6).wrapping_add(m3);
 
-            mr = wrap40(mr + mul_ss(mx1, c5));
-            mr = wrap40(mr + mul_ss(h0, c6));
-            mr = wrap40(mr + mul_ss(h1, c7));
-            mr = wrap40(mr + mul_ss(h2, c8));
-            mr = wrap40(mr + mul_ss(h3, c9));
+            mr = wrap40(
+                mr + mul_ss(mx1, c5)
+                    + mul_ss(h0, c6)
+                    + mul_ss(h1, c7)
+                    + mul_ss(h2, c8)
+                    + mul_ss(h3, c9),
+            );
 
             let sh = i32::from(se as i8);
-            let m2v = mr2(mr);
-            let m1v = mr1(mr);
-            let m0v = mr0(mr);
-
-            sr = shift40(i64::from(m2v as i16), sh + 16);
-            sr = or40(sr, shift40(i64::from(m1v), sh));
-            si = mr1(sr);
-            sr = shift40(i64::from(m1v as i16), sh + 16);
-            sr = or40(sr, shift40(i64::from(m0v), sh));
             ay0 = dm[usize::from(i7)];
             i7 = i7.wrapping_add(1);
             se = ay0;
-
-            let new_m0 = mr0(sr);
-            let new_m1 = mr1(sr);
-            mr = wrap40(
-                (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
-            );
-            mr = sat_mr(mr);
+            if (0..=15).contains(&sh) {
+                let shifted = wrap40(mr << sh);
+                if stage + 1 == cntr {
+                    si = mr2(shifted);
+                    let m1v = mr1(mr);
+                    let m0v = mr0(mr);
+                    sr = or40(
+                        shift40(i64::from(m1v as i16), sh + 16),
+                        shift40(i64::from(m0v), sh),
+                    );
+                }
+                mr = sat_mr(shifted);
+            } else {
+                let m2v = mr2(mr);
+                let m1v = mr1(mr);
+                let m0v = mr0(mr);
+                sr = shift40(i64::from(m2v as i16), sh + 16);
+                sr = or40(sr, shift40(i64::from(m1v), sh));
+                si = mr1(sr);
+                sr = shift40(i64::from(m1v as i16), sh + 16);
+                sr = or40(sr, shift40(i64::from(m0v), sh));
+                let new_m0 = mr0(sr);
+                let new_m1 = mr1(sr);
+                mr = wrap40(
+                    (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
+                );
+                mr = sat_mr(mr);
+            }
             mx1 = mr1(mr);
             sr0 = mr0(mr);
             let a0 = i0;

@@ -2219,12 +2219,13 @@ impl DspRunner {
         let cpol = self.chip.io.periph.spi[0].ctl() & adsp2191::spi::ctl::CPOL != 0;
         // The leading edge (away from CPOL) samples with clock phase 0.
         let edge = last_edge[usize::from(!cpol)];
-        let t = self.fast_dsp.as_deref().map_or(edge, |f| {
+        let (t, t_cycle) = self.fast_dsp.as_deref().map_or((edge, None), |f| {
             // The pin is seen on the next HCLK edge; RXS follows `RXS_LATENCY` edges
             // later and the interrupt one more.
             let h = f.hclk_at(f.cycle_at(edge) + f.div - 1);
             let lat = u64::from(adsp2191::spi::RXS_LATENCY) + 1;
-            f.time_of(f.hclk_cycle(h + lat))
+            let cyc = f.hclk_cycle(h + lat);
+            (f.time_of(cyc), Some(cyc))
         });
         if self.state == super::DspState::Running
             && self.fast_dsp.is_some()
@@ -2235,11 +2236,7 @@ impl DspRunner {
                 let mut fast_idled = false;
                 if let Some(f) = self.fast_dsp.as_deref_mut() {
                     let chip = &mut self.chip;
-                    let deferred_due = if mosi != 0xFD && mosi != 0xFE {
-                        f.deferred_swap_due()
-                    } else {
-                        None
-                    };
+                    let deferred_due = f.deferred_swap_due();
                     let due_t = deferred_due.unwrap_or(f.sport_due);
                     if chip.io.board.codec.epochs == f.epoch
                         && t < due_t
@@ -2253,7 +2250,7 @@ impl DspRunner {
                             apply_select(f, &mut chip.io.periph, &mut chip.io.board, t);
                         }
                         if !f.stale && !f.src_dirty && f.pulses == 0 && !f.timer_stop_dirty {
-                            let end = f.cycle_at(t);
+                            let end = t_cycle.unwrap_or_else(|| f.cycle_at(t));
                             let now = chip.core.cycles();
                             let stop_ok = end < f.stop
                                 || (deferred_due.is_some() && matches!(f.cause, Cause::SportTx));
@@ -2546,13 +2543,11 @@ impl DspRunner {
 }
 
 /// Applies slave-select changes up to `t` to SPI0 and the flags.
+#[inline]
 fn apply_select(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
     let mut changed = false;
     let watch_flags = f.heard(Source::FlagA) || f.heard(Source::FlagB);
-    while let Some(ts) = board.ss.next_change()
-        && ts <= t
-    {
-        let level = board.ss.at(ts);
+    while let Some((ts, level)) = board.ss.pop_change_before(t) {
         let prev_spi = periph.spi[0].irq();
         periph.spi[0].slave_select(level);
         if watch_flags {

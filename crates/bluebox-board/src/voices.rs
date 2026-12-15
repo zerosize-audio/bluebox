@@ -483,6 +483,17 @@ impl PinChannel {
                 let a = seg.a;
                 let b = seg.b;
                 let base_t0 = seg.t0;
+                if b == 0.0 {
+                    self.last = a;
+                    out.resize(out.len() + spans.len(), a);
+                    if let Some(&(ta, _)) = spans.last()
+                        && ta > base_t0
+                    {
+                        seg.t0 = ta;
+                    }
+                    self.seg = seg;
+                    return;
+                }
                 for &(ta, tb) in spans {
                     let d = (tb - ta).as_secs();
                     let off = (ta - base_t0).as_secs();
@@ -549,6 +560,9 @@ impl PinChannel {
                         if m == 1 {
                             self.last = avg;
                             out.push(avg);
+                        } else if (v1 - v0).abs() < 1e-10 {
+                            self.last = avg;
+                            out.resize(out.len() + m, avg);
                         } else {
                             #[allow(clippy::cast_precision_loss)]
                             let mf = m as f64;
@@ -701,6 +715,9 @@ impl PinChannel {
                         if m == 1 {
                             self.last = avg;
                             out.push(avg);
+                        } else if (vf - v0).abs() < 1e-10 {
+                            self.last = avg;
+                            out.resize(out.len() + m, avg);
                         } else {
                             #[allow(clippy::cast_precision_loss)]
                             let mf = m as f64;
@@ -1035,35 +1052,86 @@ impl ReconstructionFilter {
             out.resize(input.len(), 0.0);
             return;
         }
-        let mut x = self.x;
-        let mut prev_u = self.u;
-        let pt = self.phi_t;
-        let g0 = self.g0;
-        let g1 = self.g1;
-        for &u in input {
-            let du = u - prev_u;
-            let mut nx = [0.0; 4];
-            for i in 0..4 {
-                nx[i] = g1[i].mul_add(du, g0[i] * prev_u);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vdupq_n_f64, vfmaq_f64, vfmaq_laneq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64,
+                vst1q_f64,
+            };
+            let mut prev_u = self.u;
+            let pt = &self.phi_t;
+            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; all arrays have length 4.
+            unsafe {
+                let mut x01 = vld1q_f64(self.x.as_ptr());
+                let mut x23 = vld1q_f64(self.x.as_ptr().add(2));
+                let p0_01 = vld1q_f64(pt[0].as_ptr());
+                let p0_23 = vld1q_f64(pt[0].as_ptr().add(2));
+                let p1_01 = vld1q_f64(pt[1].as_ptr());
+                let p1_23 = vld1q_f64(pt[1].as_ptr().add(2));
+                let p2_01 = vld1q_f64(pt[2].as_ptr());
+                let p2_23 = vld1q_f64(pt[2].as_ptr().add(2));
+                let p3_01 = vld1q_f64(pt[3].as_ptr());
+                let p3_23 = vld1q_f64(pt[3].as_ptr().add(2));
+                let g0_01 = vld1q_f64(self.g0.as_ptr());
+                let g0_23 = vld1q_f64(self.g0.as_ptr().add(2));
+                let g1_01 = vld1q_f64(self.g1.as_ptr());
+                let g1_23 = vld1q_f64(self.g1.as_ptr().add(2));
+                for &u in input {
+                    let du = vdupq_n_f64(u - prev_u);
+                    let pu = vdupq_n_f64(prev_u);
+                    let mut n01 = vfmaq_f64(vmulq_f64(g0_01, pu), g1_01, du);
+                    let mut n23 = vfmaq_f64(vmulq_f64(g0_23, pu), g1_23, du);
+                    n01 = vfmaq_laneq_f64::<0>(n01, p0_01, x01);
+                    n23 = vfmaq_laneq_f64::<0>(n23, p0_23, x01);
+                    n01 = vfmaq_laneq_f64::<1>(n01, p1_01, x01);
+                    n23 = vfmaq_laneq_f64::<1>(n23, p1_23, x01);
+                    n01 = vfmaq_laneq_f64::<0>(n01, p2_01, x23);
+                    n23 = vfmaq_laneq_f64::<0>(n23, p2_23, x23);
+                    n01 = vfmaq_laneq_f64::<1>(n01, p3_01, x23);
+                    n23 = vfmaq_laneq_f64::<1>(n23, p3_23, x23);
+                    x01 = n01;
+                    x23 = n23;
+                    prev_u = u;
+                    out.push(vgetq_lane_f64::<1>(x01) + vgetq_lane_f64::<1>(x23));
+                }
+                vst1q_f64(self.x.as_mut_ptr(), x01);
+                vst1q_f64(self.x.as_mut_ptr().add(2), x23);
             }
-            for i in 0..4 {
-                nx[i] = pt[0][i].mul_add(x[0], nx[i]);
-            }
-            for i in 0..4 {
-                nx[i] = pt[1][i].mul_add(x[1], nx[i]);
-            }
-            for i in 0..4 {
-                nx[i] = pt[2][i].mul_add(x[2], nx[i]);
-            }
-            for i in 0..4 {
-                nx[i] = pt[3][i].mul_add(x[3], nx[i]);
-            }
-            x = nx;
-            prev_u = u;
-            out.push(x[1] + x[3]);
+            self.u = prev_u;
+            return;
         }
-        self.x = x;
-        self.u = prev_u;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut x = self.x;
+            let mut prev_u = self.u;
+            let pt = self.phi_t;
+            let g0 = self.g0;
+            let g1 = self.g1;
+            for &u in input {
+                let du = u - prev_u;
+                let mut nx = [0.0; 4];
+                for i in 0..4 {
+                    nx[i] = g1[i].mul_add(du, g0[i] * prev_u);
+                }
+                for i in 0..4 {
+                    nx[i] = pt[0][i].mul_add(x[0], nx[i]);
+                }
+                for i in 0..4 {
+                    nx[i] = pt[1][i].mul_add(x[1], nx[i]);
+                }
+                for i in 0..4 {
+                    nx[i] = pt[2][i].mul_add(x[2], nx[i]);
+                }
+                for i in 0..4 {
+                    nx[i] = pt[3][i].mul_add(x[3], nx[i]);
+                }
+                x = nx;
+                prev_u = u;
+                out.push(x[1] + x[3]);
+            }
+            self.x = x;
+            self.u = prev_u;
+        }
     }
 
     /// Advances one sample with the differential DAC voltage moving linearly to `u`;
@@ -1455,8 +1523,8 @@ struct DoneGuard<'a>(&'a Shared, u64);
 
 impl Drop for DoneGuard<'_> {
     fn drop(&mut self) {
-        self.0.done.store(self.1, Ordering::Release);
-        if self.0.waiter_parked.load(Ordering::Acquire) {
+        self.0.done.store(self.1, Ordering::SeqCst);
+        if self.0.waiter_parked.load(Ordering::SeqCst) {
             let waiter = self
                 .0
                 .waiter
@@ -1492,11 +1560,13 @@ impl Helper {
             let posted = || shared.posted.load(Ordering::Acquire);
             let exit = || shared.exit.load(Ordering::Acquire);
             if !spin_until(WORKER_SPIN, || posted() != seen || exit()) {
-                shared.parked.store(true, Ordering::Release);
-                while posted() == seen && !exit() {
+                shared.parked.store(true, Ordering::SeqCst);
+                while shared.posted.load(Ordering::SeqCst) == seen
+                    && !shared.exit.load(Ordering::SeqCst)
+                {
                     std::thread::park();
                 }
-                shared.parked.store(false, Ordering::Relaxed);
+                shared.parked.store(false, Ordering::Release);
             }
             if exit() {
                 return;
@@ -1519,8 +1589,8 @@ impl Helper {
                 .spawn(move || Self::worker(&shared))
                 .expect("spawning the right voice's thread")
         });
-        self.shared.posted.fetch_add(1, Ordering::Release);
-        if self.shared.parked.load(Ordering::Acquire) {
+        self.shared.posted.fetch_add(1, Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::SeqCst) {
             thread.thread().unpark();
         }
     }
@@ -1534,18 +1604,18 @@ impl Helper {
             return;
         }
         *s.waiter.lock().expect("waiter slot") = Some(std::thread::current());
-        s.waiter_parked.store(true, Ordering::Release);
-        while !done() {
+        s.waiter_parked.store(true, Ordering::SeqCst);
+        while s.done.load(Ordering::SeqCst) != target {
             std::thread::park();
         }
-        s.waiter_parked.store(false, Ordering::Relaxed);
+        s.waiter_parked.store(false, Ordering::Release);
         *s.waiter.lock().expect("waiter slot") = None;
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        self.shared.exit.store(true, Ordering::Release);
+        self.shared.exit.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             let _ = t.join();

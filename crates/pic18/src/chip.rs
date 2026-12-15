@@ -971,25 +971,43 @@ impl<B: Board> Pic18<B> {
     #[inline]
     pub(crate) fn cancel(&mut self, ev: Ev) {
         let i = ev as usize;
+        let old = self.events[i];
         self.events[i] = u64::MAX;
         self.active_events &= !(1u16 << i);
+        if old == self.next_event {
+            let mut bt = u64::MAX;
+            let mut m = self.active_events;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                bt = bt.min(self.events[k]);
+            }
+            self.next_event = bt;
+        }
     }
 
     /// Runs every event due at or before `upto`, in time order.
     pub(crate) fn service(&mut self, upto: u64) {
+        if self.next_event > upto {
+            return;
+        }
         let was = self.in_service;
         self.in_service = true;
         loop {
             let mut best = 0;
             let mut bt = u64::MAX;
+            let mut second_t = u64::MAX;
             let mut m = self.active_events;
             while m != 0 {
                 let i = m.trailing_zeros() as usize;
                 m &= m - 1;
                 let t = self.events[i];
                 if t < bt {
+                    second_t = bt;
                     bt = t;
                     best = i;
+                } else if t < second_t {
+                    second_t = t;
                 }
             }
             if bt > upto {
@@ -998,8 +1016,12 @@ impl<B: Board> Pic18<B> {
             }
             self.events[best] = u64::MAX;
             self.active_events &= !(1u16 << best);
+            self.next_event = second_t;
             self.ctx_t = bt;
             self.dispatch(EVS[best], bt);
+            if self.next_event > upto {
+                break;
+            }
         }
         self.in_service = was;
         self.ctx_t = self.now;

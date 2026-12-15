@@ -489,12 +489,20 @@ impl Spi {
         if !self.active {
             self.load();
         }
-        let n = self.bits();
-        let mut out = 0u16;
-        for i in 0..n {
-            out = (out << 1) | u16::from(self.tx_bit(i));
-            self.shift_in((mosi >> (n - 1 - i)) & 1 != 0);
-        }
+        let out = if self.ctl & (ctl::LSBF | ctl::SIZE) == 0 {
+            // Fast path: 8-bit MSB-first slave exchange (the Evolver's PIC<->DSP link).
+            let out = self.tx & 0xFF;
+            self.rx = mosi & 0xFF;
+            out
+        } else {
+            let n = self.bits();
+            let mut out = 0u16;
+            for i in 0..n {
+                out = (out << 1) | u16::from(self.tx_bit(i));
+                self.shift_in((mosi >> (n - 1 - i)) & 1 != 0);
+            }
+            out
+        };
         self.active = false;
         let rx = self.rx;
         self.deliver(rx);

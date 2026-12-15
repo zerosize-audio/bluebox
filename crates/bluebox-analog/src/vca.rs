@@ -370,8 +370,64 @@ impl OversampledLimit {
         (s0 + s1) + (s2 + s3)
     }
 
+    /// Fast 4-phase simultaneous interpolation at `back == 0` using 2-wide NEON FMA on
+    /// aarch64 (loads `x` once for all 4 phases instead of 4 times).
+    #[inline]
+    fn interp4_fast(&self) -> [f64; LIMIT_OVERSAMPLING] {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+            let xp = self.hist.as_ptr().wrapping_add(self.hist_pos);
+            let p0 = self.phase[0].as_ptr();
+            let p1 = self.phase[1].as_ptr();
+            let p2 = self.phase[2].as_ptr();
+            let p3 = self.phase[3].as_ptr();
+            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `LIMIT_SPAN == 15`
+            // and `self.hist` has length `2 * (LIMIT_SPAN + 1)`, so `xp..xp+15` is in-bounds.
+            unsafe {
+                let mut a0 = vdupq_n_f64(0.0);
+                let mut a1 = vdupq_n_f64(0.0);
+                let mut a2 = vdupq_n_f64(0.0);
+                let mut a3 = vdupq_n_f64(0.0);
+                let mut k = 0usize;
+                while k + 2 <= LIMIT_SPAN {
+                    let xv = vld1q_f64(xp.add(k));
+                    a0 = vfmaq_f64(a0, vld1q_f64(p0.add(k)), xv);
+                    a1 = vfmaq_f64(a1, vld1q_f64(p1.add(k)), xv);
+                    a2 = vfmaq_f64(a2, vld1q_f64(p2.add(k)), xv);
+                    a3 = vfmaq_f64(a3, vld1q_f64(p3.add(k)), xv);
+                    k += 2;
+                }
+                let mut out = [
+                    vaddvq_f64(a0),
+                    vaddvq_f64(a1),
+                    vaddvq_f64(a2),
+                    vaddvq_f64(a3),
+                ];
+                while k < LIMIT_SPAN {
+                    let x = *xp.add(k);
+                    out[0] = (*p0.add(k)).mul_add(x, out[0]);
+                    out[1] = (*p1.add(k)).mul_add(x, out[1]);
+                    out[2] = (*p2.add(k)).mul_add(x, out[2]);
+                    out[3] = (*p3.add(k)).mul_add(x, out[3]);
+                    k += 1;
+                }
+                out
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            [
+                self.interp_fast(0, 0),
+                self.interp_fast(1, 0),
+                self.interp_fast(2, 0),
+                self.interp_fast(3, 0),
+            ]
+        }
+    }
+
     /// Fast variant of [`OversampledLimit::process`] for [`Precision::Fast`]: uses
-    /// [`fast_exp_m1`], 4-way parallel interpolation, and symmetric folded decimation.
+    /// [`fast_exp_m1`], NEON 4-phase simultaneous interpolation, and NEON symmetric folded decimation.
     #[inline]
     pub(crate) fn process_fast(&mut self, x: f64) -> f64 {
         let pos = if self.hist_pos == 0 {
@@ -401,8 +457,8 @@ impl OversampledLimit {
         if self.interp_left > 0 {
             self.interp_left -= 1;
             let inv_h = 1.0 / self.knee.h;
-            for p in 0..LIMIT_OVERSAMPLING {
-                let u = self.interp_fast(p, 0);
+            let us = self.interp4_fast();
+            for (p, &u) in us.iter().enumerate() {
                 let r = self.knee.process_residual_fast(u, inv_h);
                 let idx = rpos + (LIMIT_OVERSAMPLING - 1 - p);
                 self.rho[idx] = r;
@@ -422,27 +478,58 @@ impl OversampledLimit {
         }
         self.decim_left -= 1;
         // `self.h` has even length (LIMIT_TAPS - 1 = 56) and is symmetric (`h[k] == h[N-1-k]`),
-        // so folding cuts the multiplies in half and 4 accumulators break FMA latency.
+        // so folding cuts the multiplies in half.
         const LEN: usize = LIMIT_TAPS - 1;
         const HALF: usize = LEN / 2;
-        let v = &self.rho[rpos + LIMIT_OVERSAMPLING - 1..rpos + LIMIT_OVERSAMPLING - 1 + LEN];
-        let mut s0 = 0.0;
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        let mut s3 = 0.0;
-        let mut k = 0;
-        while k + 4 <= HALF {
-            s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
-            s1 = self.h[k + 1].mul_add(v[k + 1] + v[LEN - 2 - k], s1);
-            s2 = self.h[k + 2].mul_add(v[k + 2] + v[LEN - 3 - k], s2);
-            s3 = self.h[k + 3].mul_add(v[k + 3] + v[LEN - 4 - k], s3);
-            k += 4;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vaddq_f64, vaddvq_f64, vdupq_n_f64, vextq_f64, vfmaq_f64, vld1q_f64,
+            };
+            let hp = self.h.as_ptr();
+            let vp = self.rho.as_ptr().wrapping_add(rpos + LIMIT_OVERSAMPLING - 1);
+            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `HALF == 28` is a
+            // multiple of 4 and `vp..vp+LEN` fits in the doubled `rho` ring.
+            let sum = unsafe {
+                let mut s0 = vdupq_n_f64(0.0);
+                let mut s1 = vdupq_n_f64(0.0);
+                let mut k = 0usize;
+                while k < HALF {
+                    let lo0 = vld1q_f64(vp.add(k));
+                    let hi0 = vld1q_f64(vp.add(LEN - 2 - k));
+                    let hi0_rev = vextq_f64::<1>(hi0, hi0);
+                    s0 = vfmaq_f64(s0, vld1q_f64(hp.add(k)), vaddq_f64(lo0, hi0_rev));
+                    let lo1 = vld1q_f64(vp.add(k + 2));
+                    let hi1 = vld1q_f64(vp.add(LEN - 4 - k));
+                    let hi1_rev = vextq_f64::<1>(hi1, hi1);
+                    s1 = vfmaq_f64(s1, vld1q_f64(hp.add(k + 2)), vaddq_f64(lo1, hi1_rev));
+                    k += 4;
+                }
+                vaddvq_f64(vaddq_f64(s0, s1))
+            };
+            return delayed + sum;
         }
-        while k < HALF {
-            s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
-            k += 1;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let v = &self.rho[rpos + LIMIT_OVERSAMPLING - 1..rpos + LIMIT_OVERSAMPLING - 1 + LEN];
+            let mut s0 = 0.0;
+            let mut s1 = 0.0;
+            let mut s2 = 0.0;
+            let mut s3 = 0.0;
+            let mut k = 0;
+            while k + 4 <= HALF {
+                s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
+                s1 = self.h[k + 1].mul_add(v[k + 1] + v[LEN - 2 - k], s1);
+                s2 = self.h[k + 2].mul_add(v[k + 2] + v[LEN - 3 - k], s2);
+                s3 = self.h[k + 3].mul_add(v[k + 3] + v[LEN - 4 - k], s3);
+                k += 4;
+            }
+            while k < HALF {
+                s0 = self.h[k].mul_add(v[k] + v[LEN - 1 - k], s0);
+                k += 1;
+            }
+            delayed + ((s0 + s1) + (s2 + s3))
         }
-        delayed + ((s0 + s1) + (s2 + s3))
     }
 
     /// Limits one sample; the output is [`LIMIT_DELAY`] samples late.
@@ -820,12 +907,12 @@ impl Vca {
             i_in / p.i_lin
         };
         let core = if self.limit.is_some() {
-            // "extended headroom": the linearising diodes' bias is taken as ample (the core does not
-            // saturate within the filter output's swing; see the module docs), with the
-            // drawn emitter mismatch: tanh(atanh(a) + m) − tanh m as the bilinear form.
-            // (|a| < 10 keeps it far from the form's pole at −1/tanh m.)
             let a = (x * 0.999_999).clamp(-10.0, 10.0);
-            (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
+            if self.core_zero == 0.0 {
+                a
+            } else {
+                (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
+            }
         } else if self.precision == Precision::Fast {
             let ax = x.abs();
             let xs = if ax <= 0.02 {

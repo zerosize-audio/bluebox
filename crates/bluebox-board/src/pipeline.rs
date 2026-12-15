@@ -1096,6 +1096,9 @@ fn adc_worker(
             let mut covered = Time::ZERO;
             let mut frame_osc = [0i16; 2];
             if h > 0 {
+                let mut batch = [ad1836::AnalogIn::default(); 16];
+                let mut n_batch = 0usize;
+                let mut backlog = codec.adc_backlog();
                 for t in clock.instants_for(h, l) {
                     let inp = source.sample(t);
                     let mut ci = inp.codec_in();
@@ -1117,10 +1120,15 @@ fn adc_worker(
                     } else if let Some(tc) = comparator.eval(t, inp.voice_iv) {
                         edges.push((tc, comparator.out));
                     }
-                    if codec.adc_backlog() < l {
-                        codec.adc_in(std::iter::once(ci));
+                    if backlog < l {
+                        batch[n_batch] = ci;
+                        n_batch += 1;
+                        backlog += 1;
                     }
                     covered = t;
+                }
+                if n_batch > 0 {
+                    codec.adc_in(batch[..n_batch].iter().copied());
                 }
                 if h >= voice_from
                     && let Some(o) = osc_q.pop_front()
