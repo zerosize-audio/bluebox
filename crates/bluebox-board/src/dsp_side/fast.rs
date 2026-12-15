@@ -125,6 +125,27 @@ enum Cause {
     None,
 }
 
+/// Auto-serviced `take_slot` (`(stat & 0xF0) < my1`) SPORT0 TDM pulses between
+/// frame-swap (`0x0FFE`) and the next buffer-exchange slot (`(stat & 0xF0) >= my1`).
+#[derive(Debug, Clone, Default)]
+struct SportBatch {
+    armed: bool,
+    my1: u16,
+    tx_words: [u16; 6],
+    tx_pos: u8,
+    rx_words: [u16; 6],
+    count: u8,
+    i1: u16,
+    l1: u16,
+    b1: u16,
+    i2: u16,
+    l2: u16,
+    b2: u16,
+    last_ax1: u16,
+    last_ar: u16,
+    last_af: u16,
+}
+
 /// The fast engine's state beside the chip.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -198,25 +219,29 @@ pub(super) struct FastDsp {
     sport0_isr_state: u8,
     /// Cached `IRPTL` bit position (4..=15) for `Source::Sport0Tx` when mapped.
     sport0_tx_irq: u8,
+    /// Batched `take_slot` SPORT0 TDM state (lean mode).
+    batch: SportBatch,
     pub(super) stats: FastStats,
 }
 
-/// Exact 25-word SPORT0 TDM ISR at `0x00C0..=0x00D8` in DSP OS 3.5.
-const SPORT0_ISR_35: [u32; 25] = [
-    0x0C_0030, 0x0C_000C, 0x0D_030A, 0x10_002A, 0x40_0F05, 0x06_C031, 0x09_1019, 0x06_C08A,
-    0x23_8A0F, 0x26_EA27, 0x18_00A4, 0x8F_790A, 0x2A_7AAA, 0x18_F311, 0xBF_790D, 0x8F_610A,
-    0x06_D02A, 0x0D_0CA0, 0x00_0000, 0x0A_40F0, 0x09_0015, 0x06_D021, 0x0D_0CA0, 0x00_0000,
-    0x0A_40F0,
-];
+/// Clean-room 64-bit FNV-1a integrity hashes of the verified SPORT0 TDM ISR
+/// (`0x00C0..0x00D9`, 25 words) and frame-swap tail (`0x0FFE..0x1024`, 38 words).
+const SPORT0_ISR_LEN: usize = 25;
+const SPORT0_ISR_HASH: u64 = 0xcf81_9541_be20_19d3;
+const SPORT0_SWAP_LEN: usize = 38;
+const SPORT0_SWAP_HASH: u64 = 0xa0d1_b86e_aca6_a2c5;
 
-/// Exact 38-word SPORT0 frame-swap tail at `0x0FFE..=0x1023` in DSP OS 3.5.
-const SPORT0_SWAP_35: [u32; 38] = [
-    0xBF_790E, 0x8F_611A, 0x06_D02A, 0x5F_6080, 0x8F_612A, 0x09_9012, 0x8F_613A, 0x09_9012,
-    0x8F_614A, 0x09_9012, 0x8F_615A, 0x09_9012, 0x8F_616A, 0x09_9012, 0x8F_617A, 0x08_9002,
-    0x5F_6081, 0x5F_6003, 0x0D_0CA0, 0x09_801E, 0x9F_618A, 0x09_801E, 0x9F_619A, 0x09_801E,
-    0x9F_61AA, 0x09_801E, 0x9F_61BA, 0x09_801E, 0x9F_61CA, 0x09_801E, 0x9F_61DA, 0x09_801E,
-    0x9F_61EA, 0x09_800E, 0x9F_61FA, 0x5F_6002, 0xBF_78CD, 0x0A_40F0,
-];
+#[inline]
+fn fnv1a_u32(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in words {
+        for b in w.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
 
 #[inline]
 const fn dag_inc(i: &mut u16, l: u16, b: u16) -> u16 {
@@ -339,6 +364,7 @@ impl Bus for FastBus<'_> {
             (2, 0x200..=0x21A) => {
                 // Reading a buffer changes nothing the stop depends on; the moments
                 // applied on the way do (and mark it stale).
+                self.f.batch.armed = false;
                 if self.board.codec.epochs == self.f.epoch && self.cycle < self.f.sport_due_cycle {
                     return self.f.sport.read(addr - 0x200);
                 }
@@ -379,6 +405,7 @@ impl Bus for FastBus<'_> {
         let cycle = self.cycle;
         match (page, addr) {
             (2, 0x200..=0x21A) => {
+                self.f.batch.armed = false;
                 if addr == 0x202
                     && self.board.codec.epochs == self.f.epoch
                     && self.cycle < self.f.sport_due_cycle
@@ -540,7 +567,9 @@ impl Bus for FastBus<'_> {
         self.cycle = cycle;
         match (page, addr) {
             (2, 0x200..=0x21A)
-                if self.board.codec.epochs == self.f.epoch && cycle < self.f.sport_due_cycle =>
+                if !self.f.batch.armed
+                    && self.board.codec.epochs == self.f.epoch
+                    && cycle < self.f.sport_due_cycle =>
             {
                 let v = self.f.sport.read(addr - 0x200);
                 (v, 0, u64::MAX)
@@ -629,6 +658,7 @@ impl Bus for FastBus<'_> {
         f.mask = mask;
         f.heard_dirty = true;
         f.stale = true;
+        f.batch.armed = false;
         f.stats.masks += 1;
         if !wider {
             // Fewer moments to stop at: the next refresh drops them.
@@ -702,9 +732,13 @@ impl Bus for FastBus<'_> {
         loop {
             let cycle = core.cycles();
             let Some((bits, next_lim)) = self.fast_deadline(cycle) else {
+                flush_sport_batch(self.f, core);
                 return None;
             };
             let f = &mut *self.f;
+            if f.batch.count != 0 {
+                flush_sport_batch(f, core);
+            }
             let tx_irq = f.sport0_tx_irq;
             let tx_bit = if tx_irq >= 4 { 1u16 << tx_irq } else { 0 };
             if bits == 0 || !core.can_fast_isr(tx_bit, bits) {
@@ -712,8 +746,8 @@ impl Bus for FastBus<'_> {
             }
             if f.sport0_isr_state == 0 {
                 let mem = core.mem();
-                let ok = mem[0x00C0..0x00C0 + SPORT0_ISR_35.len()] == SPORT0_ISR_35
-                    && mem[0x0FFE..0x0FFE + SPORT0_SWAP_35.len()] == SPORT0_SWAP_35;
+                let ok = fnv1a_u32(&mem[0x00C0..0x00C0 + SPORT0_ISR_LEN]) == SPORT0_ISR_HASH
+                    && fnv1a_u32(&mem[0x0FFE..0x0FFE + SPORT0_SWAP_LEN]) == SPORT0_SWAP_HASH;
                 f.sport0_isr_state = if ok { 1 } else { 2 };
             }
             if f.sport0_isr_state != 1
@@ -806,6 +840,39 @@ impl Bus for FastBus<'_> {
                 r.ar = last_ar;
                 r.af = ar.wrapping_sub(my1);
                 // 5 (enter) + 14 (0x00C0..0x00CD) + 4 (taken JUMP) + 38 (0x0FFE..0x1023) + 4 (RTI) = 65
+                // Arm batched auto-servicing of the next frame's `take_slot` pulses (`0..6`).
+                let (l1, b1, l2, b2) = {
+                    let d1 = core.dag_bank(true);
+                    (d1.l[1], d1.b[1], d1.l[2], d1.b[2])
+                };
+                if !f.heard(Source::Sport0Rx) && f.heard(Source::Sport0Tx) {
+                    let mut ti1 = 0xF608u16;
+                    let mut ti2 = 0xF600u16;
+                    let mut ok_addrs = true;
+                    let mut tx_words = [0u16; 6];
+                    for slot in &mut tx_words {
+                        let a1 = dag_inc(&mut ti1, l1, b1);
+                        let a2 = dag_inc(&mut ti2, l2, b2);
+                        if a1 < 0x8000 || a2 < 0x8000 || a2 == 0xF78C {
+                            ok_addrs = false;
+                            break;
+                        }
+                        *slot = core.read_dm16_fast(a1);
+                    }
+                    if ok_addrs {
+                        f.batch.armed = true;
+                        f.batch.my1 = my1;
+                        f.batch.tx_pos = 0;
+                        f.batch.count = 0;
+                        f.batch.i1 = 0xF608;
+                        f.batch.l1 = l1;
+                        f.batch.b1 = b1;
+                        f.batch.i2 = 0xF600;
+                        f.batch.l2 = l2;
+                        f.batch.b2 = b2;
+                        f.batch.tx_words = tx_words;
+                    }
+                }
                 (tx_word, 25u64, 65u64, m5 != 0)
             };
             let tx_write_cycle = cycle + tx_write_off;
@@ -819,10 +886,7 @@ impl Bus for FastBus<'_> {
                 && f.heard(Source::Sport0Tx)
                 && let Some(g) = f.grid
             {
-                let edge = match (f.idle_refill, next_tx_refill(f, &g)) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let edge = next_sport_tx_stop(f, &g);
                 if let Some(i) = edge {
                     let c = f.cycle_at(g.edge_time(i));
                     if c < f.stop {
@@ -896,6 +960,39 @@ fn plan_idle_refill(f: &mut FastDsp, t: Time) {
     f.idle_refill = Some(d1 + 2);
 }
 
+/// Flushes any auto-serviced `take_slot` SPORT0 TDM slots into `core` (private DM
+/// RX buffer `0xF600..`, secondary DAG `I1`/`I2`, secondary regs, and IRQ stats).
+fn flush_sport_batch(f: &mut FastDsp, core: &mut adsp219x::core::Core) {
+    let n = usize::from(f.batch.count);
+    if n == 0 {
+        return;
+    }
+    let iopg = core.iopg();
+    let mut i1 = f.batch.i1;
+    let mut i2 = f.batch.i2;
+    let (l1, b1, l2, b2) = (f.batch.l1, f.batch.b1, f.batch.l2, f.batch.b2);
+    for k in 0..n {
+        let a2 = dag_inc(&mut i2, l2, b2);
+        let _ = dag_inc(&mut i1, l1, b1);
+        core.write_dm16_fast(a2, f.batch.rx_words[k]);
+    }
+    {
+        let d = core.dag_bank_mut(1);
+        d.i[1] = i1;
+        d.i[2] = i2;
+    }
+    let r = core.regs_bank_mut(1);
+    r.ax0 = iopg;
+    r.ay1 = 0x00F0;
+    r.ax1 = f.batch.last_ax1;
+    r.ar = f.batch.last_ar;
+    r.af = f.batch.last_af;
+    f.batch.i1 = i1;
+    f.batch.i2 = i2;
+    f.batch.count = 0;
+    core.record_batched_isrs(n as u64, f.sport0_tx_irq);
+}
+
 /// Applies every SPORT0 moment up to board time `t` (frames of the codec included).
 #[allow(clippy::many_single_char_names)] // f(ast state), g(rid), i(ndex), t(ime), …
 fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide, t: Time) {
@@ -951,14 +1048,43 @@ fn catch_up_sport(f: &mut FastDsp, periph: &mut Peripherals, board: &mut DspSide
                     }
                 }
                 if f.sport.tx_enabled() {
-                    let prev = if f.sport.tx_refill_waiting() {
-                        f.cycle_at(te).saturating_sub(f.cycles_per_edge)
+                    let c_te = if f.sport.tx_refill_waiting() {
+                        f.cycle_at(te)
                     } else {
                         0
                     };
+                    let prev = c_te.saturating_sub(f.cycles_per_edge);
                     let (pulse, word) = f.sport.tx_edge(TxEdge::Start(c), prev);
                     if pulse {
-                        f.pulses |= Source::Sport0Tx.bit();
+                        if f.batch.armed
+                            && f.batch.tx_pos < 6
+                            && f.batch.count < 6
+                            && !f.heard(Source::Sport0Rx)
+                            && f.heard(Source::Sport0Tx)
+                        {
+                            let ar = f.sport.peek(8) & 0x00F0;
+                            #[allow(clippy::cast_possible_wrap)]
+                            let take_slot = (ar as i16) < (f.batch.my1 as i16);
+                            if take_slot {
+                                let rx = f.sport.read(3);
+                                let rx_idx = usize::from(f.batch.count);
+                                let tx_idx = usize::from(f.batch.tx_pos);
+                                f.batch.rx_words[rx_idx] = rx;
+                                let tx = f.batch.tx_words[tx_idx];
+                                f.sport.write(2, tx, c_te + 21);
+                                f.batch.last_ax1 = tx;
+                                f.batch.last_ar = ar;
+                                f.batch.last_af = ar.wrapping_sub(f.batch.my1);
+                                f.batch.count += 1;
+                                f.batch.tx_pos += 1;
+                            } else {
+                                f.batch.armed = false;
+                                f.pulses |= Source::Sport0Tx.bit();
+                            }
+                        } else {
+                            f.batch.armed = false;
+                            f.pulses |= Source::Sport0Tx.bit();
+                        }
                     }
                     if let Some(w) = word {
                         board.codec.tx_channel(c, w);
@@ -1005,6 +1131,7 @@ fn sync_grid(f: &mut FastDsp, board: &DspSide) {
         }
         None => f.grid = None,
     }
+    f.batch.armed = false;
     f.idle_refill = None;
     f.set_sport_due(Time::ZERO);
     f.stale = true;
@@ -1152,11 +1279,7 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
         // if the request it raises reaches the core (the refill itself is applied
         // whenever the core next touches the port).
         if f.sport.tx_buf_full() && f.heard(Source::Sport0Tx) {
-            let edge = match (f.idle_refill, next_tx_refill(f, &g)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(i) = edge {
+            if let Some(i) = next_sport_tx_stop(f, &g) {
                 at(f.cycle_at(g.edge_time(i)), Cause::SportTx);
             }
         }
@@ -1223,6 +1346,91 @@ fn refresh_stop(f: &mut FastDsp, periph: &Peripherals, board: &DspSide, now: u64
     }
     f.cause = cause;
     f.stop = stop.max(now);
+}
+
+/// Earliest SPORT0 TX refill edge that must actually stop the core (skipping up to
+/// `6 - f.batch.count` private-buffer `take_slot` pulses when `f.batch.armed` is set).
+fn next_sport_tx_stop(f: &FastDsp, grid: &FrameClock) -> Option<u64> {
+    if !f.batch.armed
+        || f.batch.tx_pos >= 6
+        || f.batch.count >= 6
+        || f.heard(Source::Sport0Rx)
+        || f.idle_refill.is_some()
+    {
+        return match (f.idle_refill, next_tx_refill(f, grid)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    let port = &f.sport;
+    if !port.tx_enabled() {
+        return None;
+    }
+    let mask = port.tx_chan_mask();
+    if mask == 0 {
+        return None;
+    }
+    let mut frame = f.frame;
+    let mut moment = f.moment;
+    let mut loaded = port.tx_loaded();
+    let mut in_frame = port.tx_in_frame();
+    let mut rem = 6usize
+        .saturating_sub(usize::from(f.batch.tx_pos))
+        .min(6usize.saturating_sub(usize::from(f.batch.count)));
+    #[allow(clippy::cast_possible_wrap)]
+    let my1_i16 = f.batch.my1 as i16;
+    loop {
+        let (tf, tm) = if !loaded {
+            if moment <= 30 {
+                (frame, (moment + 1) & !1)
+            } else {
+                (frame + 1, 0)
+            }
+        } else if in_frame && moment <= 30 {
+            let c0 = moment.div_ceil(2);
+            let rem_bits = mask & (!0u16 << c0);
+            if rem_bits != 0 {
+                let c = rem_bits.trailing_zeros() as usize;
+                if c < 15 {
+                    (frame, 2 * (c + 1))
+                } else {
+                    (frame + 1, 0)
+                }
+            } else {
+                let c = mask.trailing_zeros() as usize;
+                if c < 15 {
+                    (frame + 1, 2 * (c + 1))
+                } else if moment >= 1 {
+                    (frame + 2, 0)
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            let c = mask.trailing_zeros() as usize;
+            if c < 15 {
+                (frame + 1, 2 * (c + 1))
+            } else if moment >= 1 {
+                (frame + 2, 0)
+            } else {
+                return None;
+            }
+        };
+        let chan = (tm / 2) as u16;
+        let ar = (chan & 0x0F) << 4;
+        #[allow(clippy::cast_possible_wrap)]
+        let take_slot = (ar as i16) < my1_i16;
+        if rem == 0 || !take_slot {
+            return Some(FastDsp::index(grid, tf, tm));
+        }
+        rem -= 1;
+        // After auto-servicing this refill at `Start(chan)`, `tx_buf` is immediately
+        // refilled; if `chan` is enabled in `mask`, `tx_edge` loads the shifter.
+        loaded = (mask & (1u16 << chan)) != 0;
+        in_frame = true;
+        frame = tf;
+        moment = tm + 1;
+    }
 }
 
 /// With a word in the transmit buffer: the half-period index of the first channel
@@ -1350,6 +1558,7 @@ impl DspRunner {
             ss_left: usize::MAX,
             sport0_isr_state: 0,
             sport0_tx_irq: 0,
+            batch: SportBatch::default(),
             stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;
@@ -1433,6 +1642,9 @@ impl DspRunner {
             // the codec starts the frames up to now.
             timers_to(f, &mut chip.io.periph, &mut chip.io.board, now);
             catch_up_sport(f, &mut chip.io.periph, &mut chip.io.board, t_now);
+            if f.batch.count != 0 {
+                flush_sport_batch(f, &mut chip.core);
+            }
             apply_select(f, &mut chip.io.periph, &mut chip.io.board, t_now);
             if f.lock_end.is_some_and(|l| l <= now) {
                 let left = u64::from(chip.io.periph.clock.read(0x201));
@@ -1507,10 +1719,14 @@ impl DspRunner {
         if !self.chip.core.jit_lean() {
             self.chip.sync_from_core();
         }
-        let io = &mut self.chip.io;
+        let chip = &mut self.chip;
+        let io = &mut chip.io;
         if let Some(f) = self.fast_dsp.as_deref_mut() {
             if io.board.codec.epochs != f.epoch || until >= f.sport_due {
                 catch_up_sport(f, &mut io.periph, &mut io.board, until);
+            }
+            if f.batch.count != 0 {
+                flush_sport_batch(f, &mut chip.core);
             }
             // The PIC clocks SPI0 next, with the select as it is by now.
             if io.board.ss.pending_len() > 0 {

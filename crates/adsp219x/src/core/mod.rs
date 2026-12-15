@@ -742,6 +742,15 @@ impl Core {
         self.irq_taken[usize::from(irq_num & 15)] += 1;
     }
 
+    /// Accounts for `count` batched in-place fast-path ISRs for interrupt `irq_num`
+    /// without advancing `cycle` (used when the slots elapsed concurrently with main-loop
+    /// execution or idle wait in lean mode).
+    #[inline]
+    pub fn record_batched_isrs(&mut self, count: u64, irq_num: u8) {
+        self.stats.interrupts += count;
+        self.irq_taken[usize::from(irq_num & 15)] += count;
+    }
+
     /// Cycles executed so far.
     #[must_use]
     pub const fn cycles(&self) -> u64 {
