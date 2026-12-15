@@ -827,6 +827,19 @@ impl TzUpsampler {
             && self.ramp_cross.iter().all(DepthRamp::idle)
     }
 
+    /// Fast path when every depth is and stays 0: updates the modulator interpolator
+    /// histories and returns `true` without materializing `TzSample` structs.
+    pub fn try_idle_frame(&mut self, rec: &TzFrame) -> bool {
+        if !self.idle_with(rec) {
+            return false;
+        }
+        for k in 0..2 {
+            let x = f64::from(rec.osc[k]) / 32768.0;
+            self.interp[k].push_history(x);
+        }
+        true
+    }
+
     /// The analog samples of one frame, into `out` (cleared first). While every depth
     /// is and stays 0 the modulators are only remembered (their samples are 0).
     pub fn frame(&mut self, rec: &TzFrame, out: &mut Vec<TzSample>) {

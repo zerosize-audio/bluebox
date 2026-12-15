@@ -395,19 +395,6 @@ pub enum VoiceEvent {
     Onset(Time),
 }
 
-impl VoiceEvent {
-    fn apply(self, v: &mut VoiceLink) {
-        match self {
-            Self::Cv(e) => v.cv_event(e),
-            Self::Timer(k, t, l) => v.timer_edge(k, t, l),
-            Self::Range(s, t, l) => v.range_edge(s, t, l),
-            Self::FourPole(t, l) => v.four_pole_edge(t, l),
-            Self::Tz(rec) => v.queue_tz(rec),
-            Self::Onset(t) => v.onset(t),
-        }
-    }
-}
-
 /// A block for the voice worker: frames `[first, first + n)`.
 struct VoiceBlock {
     first: u64,
@@ -948,9 +935,7 @@ impl VoiceSide {
                 let mut cur: Option<(Dac2Block, usize, usize)> = None;
                 while let Ok(block) = jobs.recv() {
                     let mut v = shared.lock().expect("voice link");
-                    for e in block.events.iter().copied() {
-                        e.apply(&mut v);
-                    }
+                    v.apply_events(&block.events);
                     for h in block.first..block.first + block.n {
                         let (slice_start, slice_end) = loop {
                             if let Some((b, fi, off)) = &mut cur
