@@ -138,4 +138,65 @@ impl Dac8531 {
             raw,
         })
     }
+
+    /// Shifts one full SPI byte (MSB-first, eight falling SCLK edges) when `SYNC` is low
+    /// and the rest level of `SCLK` is `sclk_rest`. Returns the frame if the 24th bit
+    /// completed during this byte (exact match to eight falling [`Self::set_sclk`] calls).
+    pub fn shift_byte(&mut self, byte: u8, sclk_rest: bool) -> Option<DacFrame> {
+        self.sclk = sclk_rest;
+        if self.sync || self.count >= 24 {
+            return None;
+        }
+        let need = 24 - self.count;
+        if need > 8 {
+            self.shift = (self.shift << 8) | u32::from(byte);
+            self.count += 8;
+            return None;
+        }
+        let take = u32::from(need);
+        let bits = u32::from(byte >> (8 - need));
+        self.shift = (self.shift << take) | bits;
+        self.count = 24;
+        let raw = self.shift & 0xFF_FFFF;
+        self.code = (raw & 0xFFFF) as u16;
+        self.mode = PowerMode::from_bits((raw >> 16) as u8);
+        self.frames += 1;
+        Some(DacFrame {
+            code: self.code,
+            mode: self.mode,
+            raw,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_byte_matches_bit_by_bit_set_sclk() {
+        for sclk_rest in [false, true] {
+            let mut a = Dac8531::default();
+            let mut b = Dac8531::default();
+            a.set_sync(false);
+            b.set_sync(false);
+            let _ = a.set_sclk(sclk_rest, false);
+            let _ = b.set_sclk(sclk_rest, false);
+            for byte in [0x02u8, 0xA5, 0x3C, 0xFF] {
+                let mut bit_frame = None;
+                for i in 0..8 {
+                    let din = byte >> (7 - i) & 1 != 0;
+                    if let Some(f) = a.set_sclk(!sclk_rest, din) {
+                        bit_frame = Some(f);
+                    }
+                    if let Some(f) = a.set_sclk(sclk_rest, din) {
+                        bit_frame = Some(f);
+                    }
+                }
+                let fast_frame = b.shift_byte(byte, sclk_rest);
+                assert_eq!(fast_frame, bit_frame);
+                assert_eq!(a, b);
+            }
+        }
+    }
 }

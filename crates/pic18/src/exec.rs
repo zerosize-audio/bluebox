@@ -95,6 +95,11 @@ impl<B: Board> Pic18<B> {
                 let ea = u16::from(f);
                 return (ea, self.ram[ea as usize]);
             }
+            // Direct access-bank SFR (not indirect 0xDB..=0xEF and not PCL 0xF9).
+            if !(0xDB..=0xEF).contains(&f) && f != 0xF9 {
+                let ea = 0xF00 | u16::from(f);
+                return (ea, self.read_sfr(ea));
+            }
         } else if self.bsr < 6 {
             let ea = u16::from(self.bsr) << 8 | u16::from(f);
             return (ea, self.ram[ea as usize]);
@@ -115,6 +120,9 @@ impl<B: Board> Pic18<B> {
         if op & 0x100 == 0 {
             if f < 0x80 {
                 return u16::from(f);
+            }
+            if !(0xDB..=0xEF).contains(&f) {
+                return 0xF00 | u16::from(f);
             }
         } else if self.bsr < 6 {
             return u16::from(self.bsr) << 8 | u16::from(f);
@@ -176,7 +184,8 @@ impl<B: Board> Pic18<B> {
         1
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    #[inline(always)]
     fn exec(&mut self, op: u16, pc: u32) -> u64 {
         let k = op as u8;
         match op >> 8 {
@@ -393,7 +402,21 @@ impl<B: Board> Pic18<B> {
                 self.skip_if(v & 1 << (op >> 9 & 7) == 0)
             }
             0xC0..=0xCF => {
-                let src = self.resolve(op & 0xFFF);
+                let raw_src = op & 0xFFF;
+                if raw_src < 0xF80 {
+                    let w2 = self.word2();
+                    let raw_dst = w2 & 0xFFF;
+                    let v = self.ram[raw_src as usize];
+                    if raw_dst < 0x600 {
+                        self.ram[raw_dst as usize] = v;
+                    } else {
+                        let dst = self.resolve(raw_dst);
+                        self.commit_fsr();
+                        self.write(dst, v);
+                    }
+                    return 2;
+                }
+                let src = self.resolve(raw_src);
                 let v = self.read(src);
                 self.commit_fsr();
                 let w2 = self.word2();
@@ -405,8 +428,15 @@ impl<B: Board> Pic18<B> {
             0xD0..=0xD7 => {
                 let offset = i32::from(((op << 5) as i16) >> 5);
                 self.branch(offset);
-                // A loop head: the run loop may fast-forward it.
-                self.back_branch = offset < 0;
+                // A loop head: fast-forward directly without checking a flag on every op.
+                if offset < 0 && self.ff_end != 0 {
+                    self.now += 8;
+                    let i = (self.pc >> 1) as usize;
+                    if i < crate::hex::FLASH_SIZE / 2 && self.loops[i] != crate::loops::Loop::None {
+                        self.fast_forward();
+                    }
+                    return 0;
+                }
                 2
             }
             0xD8..=0xDF => {

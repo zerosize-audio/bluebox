@@ -490,6 +490,7 @@ impl PicSide {
     /// A byte-level SPI transfer (fast engine): the SCK and SDO edges reach the CV DAC,
     /// the LED driver and (while selected) the codec's control port at their times;
     /// the DSP exchanges the whole byte at its end. Returns the byte on SDI.
+    #[allow(clippy::too_many_lines)]
     fn spi_byte_edges(&mut self, x: &SpiTransfer) -> u8 {
         let t_end = self.time_of(x.t_end);
         self.drain(t_end);
@@ -502,7 +503,12 @@ impl PicSide {
         let mut codec_bits = 0xFFu8;
         // When the DSP alone is listening (neither codec, DAC8531 nor MM5450 is active),
         // the 16 clock toggles leave sck unchanged and only the final two edges matter.
-        let dsp_only = !codec_sel && self.dac.sync_high() && (self.decoder & y::LED_DE != 0);
+        let led_off = self.decoder & y::LED_DE != 0;
+        let dsp_only = !codec_sel && self.dac.sync_high() && led_off;
+        // DAC8531-only byte (majority of CV traffic): no codec, DSP or LED active, and
+        // not the (sck=1, cke=0) mode where the first falling edge sees the prior SDO.
+        let dac_only =
+            (x.cke || !sck) && led_off && !self.dac.sync_high() && !dsp_sel && !codec_sel;
         let mut dsp_edge = [t_end + inv; 2];
         if dsp_only {
             let (last1, last2) = if x.cke {
@@ -517,6 +523,20 @@ impl PicSide {
             // Keep DAC/LED clock edge detectors aligned with final SCK level.
             let _ = self.dac.set_sclk(sck, sdo);
             let _ = self.mm5450.clock(sck, sdo, true);
+        } else if dac_only {
+            sdo = x.mosi & 1 != 0;
+            let _ = self.mm5450.clock(sck, sdo, true);
+            if let Some(frame) = self.dac.shift_byte(x.mosi, sck) {
+                let s_last = if !sck && x.cke { 16u64 } else { 15u64 };
+                let t = if s_last == 16 {
+                    t_end
+                } else {
+                    self.time_of(x.t_start + s_last * x.half_period)
+                };
+                if let Some((tk, g)) = self.cv.dac_write(t, frame) {
+                    self.push(tk, Glue::DacKnee(g));
+                }
+            }
         } else {
             let mut k = 0;
             for s in 0..=16u64 {
@@ -691,8 +711,6 @@ impl Board for PicSide {
     }
 
     fn pin_event(&mut self, ev: &PinEvent) {
-        let t = self.time_of(ev.t);
-        self.drain(t);
         let i = ev.port.index();
         // Undriven pins float high (pull-ups on RA4 and RD7; elsewhere ASSUMPTION).
         let new = (ev.level & ev.output_enable) | !ev.output_enable;
@@ -700,6 +718,8 @@ impl Board for PicSide {
         if new == old {
             return;
         }
+        let t = self.time_of(ev.t);
+        self.drain(t);
         self.pins[i] = new;
         match ev.port {
             Port::A => self.port_a(t, old, new),
