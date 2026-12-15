@@ -180,7 +180,7 @@ impl Machine {
                 if let Some(m) = &math {
                     crate::mathosc::install(core, m);
                 }
-                crate::dsp_kernels::install(core, math.is_some());
+                crate::dsp_kernels::install(core, math.as_ref());
             };
             setup(&mut dsp.chip.core);
             dsp.core_setup = Some(Box::new(setup));
