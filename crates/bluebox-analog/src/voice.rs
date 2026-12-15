@@ -947,14 +947,25 @@ impl Voice {
         let (dco, rng_dco) = (&mut self.noise_dco, &mut self.rng_dco);
         let (vcf, rng_vcf) = (&mut self.noise_vcf, &mut self.rng_vcf);
         // One loop over all five generators, so their dependency chains overlap.
-        self.out.prepare_noise_with(n, |i, zig| {
-            if let Some(z) = dco.get_mut(i) {
-                *z = rng_dco.gaussian_in(zig);
-            }
-            for z in &mut vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample] {
-                *z = rng_vcf.gaussian_in(zig);
-            }
-        });
+        if self.params.precision == Precision::Fast {
+            self.out.prepare_noise_fast_with(n, |i| {
+                if let Some(z) = dco.get_mut(i) {
+                    *z = rng_dco.gaussian_fast();
+                }
+                for z in &mut vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample] {
+                    *z = rng_vcf.gaussian_fast();
+                }
+            });
+        } else {
+            self.out.prepare_noise_with(n, |i, zig| {
+                if let Some(z) = dco.get_mut(i) {
+                    *z = rng_dco.gaussian_in(zig);
+                }
+                for z in &mut vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample] {
+                    *z = rng_vcf.gaussian_in(zig);
+                }
+            });
+        }
         // Converter, mixer and the filter's control laws for the whole block first:
         // none of them depends on the signal path that follows, their dependency chains
         // are independent of each other (so the core overlaps them), and two short loops

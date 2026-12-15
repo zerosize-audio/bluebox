@@ -71,8 +71,17 @@ impl OpAmp {
         }
     }
 
+    #[inline]
     fn sat(&self, v: f64) -> f64 {
-        self.sat_d(v).0
+        const W: f64 = 0.02;
+        let (lo, hi) = self.rails;
+        let (a, b) = ((v - hi) / W, (lo - v) / W);
+        // For a, b < -45: W·e^-45 ≈ 5.7e-22 V, strictly below half an ULP of any
+        // non-tiny op-amp output voltage, so `v - 0 + 0` is bit-identical to `v`.
+        if a < -45.0 && b < -45.0 && v.abs() > 1e-4 {
+            return v;
+        }
+        v - W * softplus(a) + W * softplus(b)
     }
 
     /// Soft rail limit and its slope.
@@ -358,6 +367,32 @@ impl OutputStage {
                     0.0
                 };
             self.noise.push([e1, rf, e2, r2]);
+        }
+        self.noise_next = 0;
+    }
+
+    /// Fast variant of [`OutputStage::prepare_noise_with`] for
+    /// [`crate::precision::Precision::Fast`] using branchless Irwin–Hall noise.
+    pub(crate) fn prepare_noise_fast_with(&mut self, n: usize, mut also: impl FnMut(usize)) {
+        let (s_rf, s_r2) = (self.s_rf, self.s_r2);
+        self.noise.clear();
+        self.noise.reserve(n);
+        if s_rf > 0.0 || s_r2 > 0.0 {
+            for i in 0..n {
+                also(i);
+                let e1 = self.n_e1.sample_fast();
+                let rf = s_rf * self.noise_rng.gaussian_fast();
+                let e2 = self.n_e2.sample_fast();
+                let r2 = s_r2 * self.noise_rng.gaussian_fast();
+                self.noise.push([e1, rf, e2, r2]);
+            }
+        } else {
+            for i in 0..n {
+                also(i);
+                let e1 = self.n_e1.sample_fast();
+                let e2 = self.n_e2.sample_fast();
+                self.noise.push([e1, 0.0, e2, 0.0]);
+            }
         }
         self.noise_next = 0;
     }

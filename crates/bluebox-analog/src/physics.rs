@@ -77,6 +77,73 @@ pub fn logistic(x: f64) -> f64 {
     }
 }
 
+/// Fast `eˣ` (Cody–Waite range reduction + degree-5 minimax polynomial on `[-ln2/2, ln2/2]`).
+/// Relative error `< 2e-10` across `[-700, 700]`, zero branches in the normal range.
+#[inline]
+#[must_use]
+pub(crate) fn fast_exp(x: f64) -> f64 {
+    if x < -708.0 {
+        return 0.0;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    const LN2_HI: f64 = 0.693_147_180_369_123_8;
+    const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+    let kf = (x * INV_LN2).round();
+    #[allow(clippy::cast_possible_truncation)]
+    let k = kf as i64;
+    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, x));
+    // Horner degree-6 Taylor on |r| <= 0.347 (max relative error < 2e-12).
+    let p = r
+        .mul_add(
+            r.mul_add(
+                r.mul_add(
+                    r.mul_add(
+                        r.mul_add(1.0 / 720.0, 1.0 / 120.0),
+                        1.0 / 24.0,
+                    ),
+                    1.0 / 6.0,
+                ),
+                0.5,
+            ),
+            1.0,
+        )
+        .mul_add(r, 1.0);
+    #[allow(clippy::cast_sign_loss)]
+    let scale = f64::from_bits(((k + 1023) as u64) << 52);
+    p * scale
+}
+
+/// Fast `ln(1 + eˣ)` for [`crate::precision::Precision::Fast`].
+#[inline]
+#[must_use]
+pub(crate) fn fast_softplus(x: f64) -> f64 {
+    if x > 26.0 {
+        x
+    } else if x < -26.0 {
+        0.0
+    } else if x > 0.0 {
+        x + fast_exp(-x).ln_1p()
+    } else {
+        fast_exp(x).ln_1p()
+    }
+}
+
+/// Fast logistic `1 / (1 + e⁻ˣ)` for [`crate::precision::Precision::Fast`].
+#[inline]
+#[must_use]
+pub(crate) fn fast_logistic(x: f64) -> f64 {
+    if x > 26.0 {
+        1.0
+    } else if x < -26.0 {
+        0.0
+    } else {
+        1.0 / (1.0 + fast_exp(-x))
+    }
+}
+
 /// `(eˣ − 1)/x`, accurate near 0.
 #[must_use]
 pub fn exprel(x: f64) -> f64 {

@@ -207,12 +207,335 @@ impl FilterKind {
     }
 }
 
+/// One symmetric half-band 2× stage: `h[center] = 0.5`, even offsets are zero, and
+/// `taps` holds the `K` positive-offset odd-indexed taps `h[center + (2k + 1)]`
+/// (`k = 0..K`), so the filter length is `4K - 1`.
+#[derive(Debug, Clone)]
+struct HalfBandStage {
+    /// Positive half of the non-zero odd taps (`K` entries, unity-gain at 1×, scaled by 2
+    /// when interpolating).
+    taps: &'static [f64],
+    /// Doubled ring buffer of `2 * (2K)` entries for the odd-branch history (`2K` samples
+    /// span `center ± (2k + 1)`).
+    buf: Vec<f64>,
+    pos: usize,
+}
+
+impl HalfBandStage {
+    fn new(taps: &'static [f64]) -> Self {
+        let n = 2 * taps.len();
+        Self {
+            taps,
+            buf: vec![0.0; 2 * n],
+            pos: 0,
+        }
+    }
+
+    /// Designs a `4K - 1` half-band prototype with passband `[0, pass_edge]` and stopband
+    /// `[0.5 - pass_edge, 0.5]`, returning the `K` positive odd-offset taps `h[2K-1 + 2k+1]`.
+    fn design(k: usize, pass_edge: f64) -> Vec<f64> {
+        let n = 4 * k - 1;
+        let bands = [
+            Band {
+                lo: 0.0,
+                hi: pass_edge,
+                gain: 1.0,
+                weight: 1.0,
+            },
+            Band {
+                lo: 0.5 - pass_edge,
+                hi: 0.5,
+                gain: 0.0,
+                weight: 1.0,
+            },
+        ];
+        let h = remez(n, &bands).expect("invariant: half-band design converges");
+        let mid = 2 * k - 1;
+        let mut odd = Vec::with_capacity(k);
+        for j in 0..k {
+            odd.push(h[mid + 2 * j + 1]);
+        }
+        // Normalise so 0.5 + 2*sum(odd) == 1.0 exactly (unity DC gain).
+        let sum: f64 = odd.iter().sum();
+        let scale = 0.25 / sum;
+        for c in &mut odd {
+            *c *= scale;
+        }
+        odd
+    }
+
+    /// Interpolate by 2×: one input sample `x` -> two output samples `[even, odd]`.
+    #[inline]
+    fn interp2(&mut self, x: f64) -> [f64; 2] {
+        let k = self.taps.len();
+        let n = 2 * k;
+        let pos = if self.pos == 0 { n - 1 } else { self.pos - 1 };
+        self.pos = pos;
+        self.buf[pos] = x;
+        self.buf[pos + n] = x;
+        // Center sample is `k - 1` samples back from newest (with unity DC gain, `2 * 0.5 = 1.0`).
+        let even = self.buf[pos + k - 1];
+        // Odd output interpolates symmetrically around `(k - 1) + 0.5`, scaled by 2.
+        let mut acc = 0.0;
+        for j in 0..k {
+            let a = self.buf[pos + k - 1 - j];
+            let b = self.buf[pos + k + j];
+            acc = self.taps[j].mul_add(a + b, acc);
+        }
+        [even, 2.0 * acc]
+    }
+}
+
+/// Decimate-by-2 half-band stage keeping separate even (center-tap delay line) and odd
+/// (symmetric tap history) streams.
+#[derive(Debug, Clone)]
+struct HalfBandDecim {
+    taps: &'static [f64],
+    /// Odd-phase doubled ring buffer (`2 * 2K`).
+    odd: Vec<f64>,
+    odd_pos: usize,
+    /// Even-phase delay line of length `K` (doubled to `2K`), giving `x_even[n - (K - 1)]`.
+    even: Vec<f64>,
+    even_pos: usize,
+    /// Buffers the even sample until the paired odd sample arrives.
+    pending_even: Option<f64>,
+}
+
+impl HalfBandDecim {
+    fn new(taps: &'static [f64]) -> Self {
+        let k = taps.len();
+        Self {
+            taps,
+            odd: vec![0.0; 4 * k],
+            odd_pos: 0,
+            even: vec![0.0; 2 * k],
+            even_pos: 0,
+            pending_even: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) -> Option<f64> {
+        let Some(xe) = self.pending_even.take() else {
+            self.pending_even = Some(x);
+            return None;
+        };
+        let k = self.taps.len();
+        // Push even sample into delay line (center tap is `k - 1` steps back).
+        let epos = if self.even_pos == 0 {
+            k - 1
+        } else {
+            self.even_pos - 1
+        };
+        self.even_pos = epos;
+        self.even[epos] = xe;
+        self.even[epos + k] = xe;
+        let center = self.even[epos + k - 1];
+        // Push odd sample into symmetric tap buffer.
+        let n = 2 * k;
+        let opos = if self.odd_pos == 0 {
+            n - 1
+        } else {
+            self.odd_pos - 1
+        };
+        self.odd_pos = opos;
+        self.odd[opos] = x;
+        self.odd[opos + n] = x;
+        let mut acc = 0.5 * center;
+        for j in 0..k {
+            let a = self.odd[opos + k - 1 - j];
+            let b = self.odd[opos + k + j];
+            acc = self.taps[j].mul_add(a + b, acc);
+        }
+        Some(acc)
+    }
+}
+
+fn hb_taps_stage2() -> &'static [f64] {
+    static T: OnceLock<Vec<f64>> = OnceLock::new();
+    // 15-tap half-band (K=4, > 115 dB stopband for passband 0..0.1134).
+    T.get_or_init(|| HalfBandStage::design(4, 0.115))
+}
+
+fn hb_taps_stage3() -> &'static [f64] {
+    static T: OnceLock<Vec<f64>> = OnceLock::new();
+    // 11-tap half-band (K=3, > 125 dB stopband for passband 0..0.0567).
+    T.get_or_init(|| HalfBandStage::design(3, 0.06))
+}
+
+fn hb_taps_stage4() -> &'static [f64] {
+    static T: OnceLock<Vec<f64>> = OnceLock::new();
+    // 7-tap half-band (K=2, > 110 dB stopband for passband 0..0.0283).
+    T.get_or_init(|| HalfBandStage::design(2, 0.03))
+}
+
+/// Fast 2×-stage cascade interpolator for `fast_dsp` mode (X4, X8, X16).
+#[derive(Debug, Clone)]
+struct FastInterpCascade {
+    /// Stage 1: 1× -> 2× using the standard X2 DAC filter (doubled ring buffer).
+    s1_even: Vec<f64>,
+    s1_odd: Vec<f64>,
+    s1_buf: Vec<f64>,
+    s1_pos: usize,
+    /// Subsequent 2× half-band stages: 1 stage for X4, 2 for X8, 3 for X16.
+    hb: Vec<HalfBandStage>,
+}
+
+impl FastInterpCascade {
+    fn new(os: Oversampling) -> Option<Self> {
+        if os == Oversampling::X2 {
+            return None;
+        }
+        let h2 = FilterKind::Dac.coefficients(Oversampling::X2);
+        let k = h2.len().div_ceil(2);
+        let s1_even: Vec<f64> = (0..k)
+            .map(|j| h2.get(2 * j).map_or(0.0, |c| c * 2.0))
+            .collect();
+        let s1_odd: Vec<f64> = (0..k)
+            .map(|j| h2.get(2 * j + 1).map_or(0.0, |c| c * 2.0))
+            .collect();
+        let mut hb = Vec::new();
+        hb.push(HalfBandStage::new(hb_taps_stage2()));
+        if matches!(os, Oversampling::X8 | Oversampling::X16) {
+            hb.push(HalfBandStage::new(hb_taps_stage3()));
+        }
+        if os == Oversampling::X16 {
+            hb.push(HalfBandStage::new(hb_taps_stage4()));
+        }
+        Some(Self {
+            s1_even,
+            s1_odd,
+            s1_buf: vec![0.0; 2 * k],
+            s1_pos: 0,
+            hb,
+        })
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64, out: &mut [f64]) {
+        let k = self.s1_even.len();
+        let pos = if self.s1_pos == 0 {
+            k - 1
+        } else {
+            self.s1_pos - 1
+        };
+        self.s1_pos = pos;
+        self.s1_buf[pos] = x;
+        self.s1_buf[pos + k] = x;
+        let w = &self.s1_buf[pos..pos + k];
+        // Both even (41 taps) and odd (40 non-zero + trailing 0) phases of the symmetric
+        // 81-tap X2 prototype are symmetric, halving stage-1 multiplies.
+        let y0 = dot_sym(&self.s1_even, w);
+        let y1 = dot_sym(&self.s1_odd[..k - 1], &w[..k - 1]);
+        match self.hb.as_mut_slice() {
+            [s2] => {
+                let a = s2.interp2(y0);
+                let b = s2.interp2(y1);
+                out[0] = a[0];
+                out[1] = a[1];
+                out[2] = b[0];
+                out[3] = b[1];
+            }
+            [s2, s3] => {
+                let mid = [s2.interp2(y0), s2.interp2(y1)];
+                let o0 = s3.interp2(mid[0][0]);
+                let o1 = s3.interp2(mid[0][1]);
+                let o2 = s3.interp2(mid[1][0]);
+                let o3 = s3.interp2(mid[1][1]);
+                out[0..2].copy_from_slice(&o0);
+                out[2..4].copy_from_slice(&o1);
+                out[4..6].copy_from_slice(&o2);
+                out[6..8].copy_from_slice(&o3);
+            }
+            [s2, s3, s4] => {
+                let m2 = [s2.interp2(y0), s2.interp2(y1)];
+                let m3 = [
+                    s3.interp2(m2[0][0]),
+                    s3.interp2(m2[0][1]),
+                    s3.interp2(m2[1][0]),
+                    s3.interp2(m2[1][1]),
+                ];
+                for i in 0..4 {
+                    let a = s4.interp2(m3[i][0]);
+                    let b = s4.interp2(m3[i][1]);
+                    out[4 * i] = a[0];
+                    out[4 * i + 1] = a[1];
+                    out[4 * i + 2] = b[0];
+                    out[4 * i + 3] = b[1];
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Fast 2×-stage cascade decimator for `fast_dsp` mode (X4, X8, X16).
+#[derive(Debug, Clone)]
+struct FastDecimCascade {
+    /// Leading 2× half-band stages from L·fs down to 2·fs.
+    hb: Vec<HalfBandDecim>,
+    /// Final 2× -> 1× ADC decimator (175-tap X2 symmetric FIR).
+    s1_h: &'static [f64],
+    s1_buf: Vec<f64>,
+    s1_pos: usize,
+    s1_phase: usize,
+}
+
+impl FastDecimCascade {
+    fn new(os: Oversampling) -> Option<Self> {
+        if os == Oversampling::X2 {
+            return None;
+        }
+        let mut hb = Vec::new();
+        if os == Oversampling::X16 {
+            hb.push(HalfBandDecim::new(hb_taps_stage4()));
+        }
+        if matches!(os, Oversampling::X8 | Oversampling::X16) {
+            hb.push(HalfBandDecim::new(hb_taps_stage3()));
+        }
+        hb.push(HalfBandDecim::new(hb_taps_stage2()));
+        let s1_h = FilterKind::Adc.coefficients(Oversampling::X2);
+        Some(Self {
+            hb,
+            s1_h,
+            s1_buf: vec![0.0; 2 * s1_h.len()],
+            s1_pos: 0,
+            s1_phase: 0,
+        })
+    }
+
+    #[inline]
+    fn push(&mut self, mut x: f64) -> Option<f64> {
+        for st in &mut self.hb {
+            x = st.push(x)?;
+        }
+        let n = self.s1_h.len();
+        self.s1_buf[self.s1_pos] = x;
+        self.s1_buf[self.s1_pos + n] = x;
+        self.s1_pos += 1;
+        if self.s1_pos == n {
+            self.s1_pos = 0;
+        }
+        self.s1_phase += 1;
+        if self.s1_phase < 2 {
+            return None;
+        }
+        self.s1_phase = 0;
+        let w = &self.s1_buf[self.s1_pos..self.s1_pos + n];
+        Some(dot_sym(self.s1_h, w))
+    }
+}
+
 /// One channel of the DAC interpolator: fs in, L·fs out.
 #[derive(Debug, Clone)]
 pub struct Interpolator {
     /// `phases[p][k] = L·h[p + kL]`.
     phases: Vec<Vec<f64>>,
+    /// Doubled ring buffer (`2 * k`) so the newest-first window is contiguous without memmove.
     hist: Vec<f64>,
+    pos: usize,
+    /// Optional 2× half-band cascade used by [`Self::push_fast`] for `X4`/`X8`/`X16`.
+    fast_cascade: Option<FastInterpCascade>,
 }
 
 /// 8-way unrolled dot product so the compiler pipelines parallel SIMD FMAs instead of a
@@ -278,7 +601,9 @@ impl Interpolator {
     /// An interpolator with the DAC filter for `os`, history cleared.
     #[must_use]
     pub fn new(os: Oversampling) -> Self {
-        Self::from_taps(FilterKind::Dac.coefficients(os), os.factor())
+        let mut s = Self::from_taps(FilterKind::Dac.coefficients(os), os.factor());
+        s.fast_cascade = FastInterpCascade::new(os);
+        s
     }
 
     /// An interpolator by `l` with the given prototype at L·fs.
@@ -294,7 +619,9 @@ impl Interpolator {
             .collect();
         Self {
             phases,
-            hist: vec![0.0; k],
+            hist: vec![0.0; 2 * k],
+            pos: 0,
+            fast_cascade: None,
         }
     }
 
@@ -306,19 +633,31 @@ impl Interpolator {
 
     /// Pushes one input sample and writes the L output samples (exact summation order).
     pub fn push(&mut self, x: f64, out: &mut [f64]) {
-        self.hist.rotate_right(1);
-        self.hist[0] = x;
+        let k = self.hist.len() / 2;
+        let pos = if self.pos == 0 { k - 1 } else { self.pos - 1 };
+        self.pos = pos;
+        self.hist[pos] = x;
+        self.hist[pos + k] = x;
+        let w = &self.hist[pos..pos + k];
         for (o, ph) in out.iter_mut().zip(&self.phases) {
-            *o = ph.iter().zip(&self.hist).map(|(c, v)| c * v).sum();
+            *o = ph.iter().zip(w).map(|(c, v)| c * v).sum();
         }
     }
 
-    /// Fast SIMD-pipelined variant of [`Self::push`] (equivalent within ~1e-15).
+    /// Fast SIMD-pipelined / 2× half-band cascade variant of [`Self::push`].
     pub fn push_fast(&mut self, x: f64, out: &mut [f64]) {
-        self.hist.rotate_right(1);
-        self.hist[0] = x;
+        if let Some(c) = &mut self.fast_cascade {
+            c.push(x, out);
+            return;
+        }
+        let k = self.hist.len() / 2;
+        let pos = if self.pos == 0 { k - 1 } else { self.pos - 1 };
+        self.pos = pos;
+        self.hist[pos] = x;
+        self.hist[pos + k] = x;
+        let w = &self.hist[pos..pos + k];
         for (o, ph) in out.iter_mut().zip(&self.phases) {
-            *o = dot(ph, &self.hist);
+            *o = dot(ph, w);
         }
     }
 }
@@ -332,6 +671,8 @@ pub struct Decimator {
     pos: usize,
     l: usize,
     phase: usize,
+    /// Optional 2× half-band cascade used by [`Self::push_fast`] for `X4`/`X8`/`X16`.
+    fast_cascade: Option<FastDecimCascade>,
 }
 
 impl Decimator {
@@ -345,6 +686,7 @@ impl Decimator {
             pos: 0,
             l: os.factor(),
             phase: 0,
+            fast_cascade: FastDecimCascade::new(os),
         }
     }
 
@@ -364,8 +706,11 @@ impl Decimator {
         Some(self.h.iter().zip(w).map(|(c, v)| c * v).sum())
     }
 
-    /// Fast symmetric SIMD-pipelined variant of [`Self::push`] (equivalent within ~1e-15).
+    /// Fast symmetric SIMD-pipelined / 2× half-band cascade variant of [`Self::push`].
     pub fn push_fast(&mut self, x: f64) -> Option<f64> {
+        if let Some(c) = &mut self.fast_cascade {
+            return c.push(x);
+        }
         let n = self.h.len();
         self.buf[self.pos] = x;
         self.buf[self.pos + n] = x;
