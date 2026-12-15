@@ -2534,10 +2534,7 @@ impl Em<'_, '_> {
         self.nodes.insert(node, b);
         self.queue.push_back((node, instr));
         self.covered.push(addr);
-        if ds == Ds::None
-            && l_uncertain == 0
-            && self.entry_seen.insert((addr, mstat, l_mask))
-        {
+        if ds == Ds::None && l_uncertain == 0 && self.entry_seen.insert((addr, mstat, l_mask)) {
             self.entries.push((addr, mstat, l_mask));
             self.entry_blocks.push(b);
         }
@@ -2780,12 +2777,10 @@ impl Em<'_, '_> {
                         self.p_ctx,
                         i32::try_from(offset_of!(Ctx, poll)).expect("offset"),
                     );
-                    let p = self.b.ins().uload8(
-                        I32,
-                        trusted(),
-                        poll,
-                        i32::try_from(t).expect("o"),
-                    );
+                    let p = self
+                        .b
+                        .ins()
+                        .uload8(I32, trusted(), poll, i32::try_from(t).expect("o"));
                     let no = self.b.ins().icmp_imm_s(IntCC::Equal, p, i64::from(POLL_NO));
                     let cont = self.b.create_block();
                     self.b.ins().brif(no, cont, &[], leave, &[]);
@@ -3265,7 +3260,17 @@ impl Em<'_, '_> {
             self.b.ins().brif(skip, skipped, &[], go, &[]);
             self.b.switch_to_block(skipped);
             // Skipped: a NOP of the same length.
-            self.sequence(node, now, words, Fl::Next, None, ms, l_mask, l_uncertain, None);
+            self.sequence(
+                node,
+                now,
+                words,
+                Fl::Next,
+                None,
+                ms,
+                l_mask,
+                l_uncertain,
+                None,
+            );
             self.b.switch_to_block(go);
         }
         match instr {
@@ -4073,7 +4078,17 @@ impl Em<'_, '_> {
     ) {
         let addr = node.addr;
         let Fl::Jump(next, false) = flow else {
-            self.sequence(node, now, words, flow, None, ms2, l_mask2, l_uncertain2, force);
+            self.sequence(
+                node,
+                now,
+                words,
+                flow,
+                None,
+                ms2,
+                l_mask2,
+                l_uncertain2,
+                force,
+            );
             return;
         };
         let next = match next {
@@ -4083,7 +4098,16 @@ impl Em<'_, '_> {
         let cost = i64::from(words) + i64::from(BRANCH_BUBBLES);
         let c = self.b.ins().iadd_imm_s(now, cost);
         self.set(CYCLE, c);
-        self.finish_inner(addr, next, Ds::None, ms2, l_mask2, l_uncertain2, force, false);
+        self.finish_inner(
+            addr,
+            next,
+            Ds::None,
+            ms2,
+            l_mask2,
+            l_uncertain2,
+            force,
+            false,
+        );
     }
 
     /// The loop-end test (`Core::sequential_next`) through `h_loop_end`.

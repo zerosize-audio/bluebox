@@ -251,6 +251,117 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
         (r.ax0, r.ax1)
     };
 
+    // Fast linear path (always taken by the firmware's stereo HPF / biquad cascades:
+    // L0=L4=L7=0, M1=M5=1, M2=2, state in private DM >= 0x8000).
+    if l0 == 0 && l4 == 0 && l7 == 0 && m1 == 1 && m2 == 2 && m5 == 1 && i0 >= 0x8000 {
+        let mut sr0 = ax1;
+        let mut mx1 = ax0;
+        let mut my0 = c.read_dm16_any(i4);
+        i4 = i4.wrapping_add(1);
+        let mut si = c.read_dm16_any(i7);
+        i7 = i7.wrapping_add(1);
+        let mut se = si;
+        let mut mx0 = c.regs().mx0;
+        let mut mr = c.regs().mr.value();
+        let mut sr = c.regs().sr.value();
+        let mut ay0 = c.regs().ay0;
+        for _ in 0..cntr {
+            let dm = c.dm16_ref();
+            mr = mul_us(sr0, my0);
+            let s0 = dm[usize::from(i0)];
+            let s1 = dm[usize::from(i0.wrapping_add(2))];
+            let s2 = dm[usize::from(i0.wrapping_add(4))];
+            let s3 = dm[usize::from(i0.wrapping_add(6))];
+            i0 = i0.wrapping_add(6).wrapping_add(m3);
+            let c1 = dm[usize::from(i4)];
+            let c2 = dm[usize::from(i4.wrapping_add(1))];
+            let c3 = dm[usize::from(i4.wrapping_add(2))];
+            let c4 = dm[usize::from(i4.wrapping_add(3))];
+            i4 = i4.wrapping_add(3).wrapping_add(m7);
+            mr = wrap40(mr + mul_us(s0, c1));
+            mr = wrap40(mr + mul_us(s1, c2));
+            mr = wrap40(mr + mul_us(s2, c3));
+            mr = wrap40(mr + mul_us(s3, c4));
+
+            mr >>= 16;
+
+            let c5 = dm[usize::from(i4)];
+            let c6 = dm[usize::from(i4.wrapping_add(1))];
+            let c7 = dm[usize::from(i4.wrapping_add(2))];
+            let c8 = dm[usize::from(i4.wrapping_add(3))];
+            let c9 = dm[usize::from(i4.wrapping_add(4))];
+            my0 = dm[usize::from(i4.wrapping_add(5))];
+            i4 = i4.wrapping_add(6);
+
+            let h0 = dm[usize::from(i0)];
+            let h1 = dm[usize::from(i0.wrapping_add(2))];
+            let h2 = dm[usize::from(i0.wrapping_add(4))];
+            let h3 = dm[usize::from(i0.wrapping_add(6))];
+            mx0 = h3;
+            i0 = i0.wrapping_add(6).wrapping_add(m3);
+
+            mr = wrap40(mr + mul_ss(mx1, c5));
+            mr = wrap40(mr + mul_ss(h0, c6));
+            mr = wrap40(mr + mul_ss(h1, c7));
+            mr = wrap40(mr + mul_ss(h2, c8));
+            mr = wrap40(mr + mul_ss(h3, c9));
+
+            let sh = i32::from(se as i8);
+            let m2v = mr2(mr);
+            let m1v = mr1(mr);
+            let m0v = mr0(mr);
+
+            sr = shift40(i64::from(m2v as i16), sh + 16);
+            sr = or40(sr, shift40(i64::from(m1v), sh));
+            si = mr1(sr);
+            sr = shift40(i64::from(m1v as i16), sh + 16);
+            sr = or40(sr, shift40(i64::from(m0v), sh));
+            ay0 = dm[usize::from(i7)];
+            i7 = i7.wrapping_add(1);
+            se = ay0;
+
+            let new_m0 = mr0(sr);
+            let new_m1 = mr1(sr);
+            mr = wrap40(
+                (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
+            );
+            mr = sat_mr(mr);
+            mx1 = mr1(mr);
+            sr0 = mr0(mr);
+            let a0 = i0;
+            let a1 = i0.wrapping_add(1);
+            i0 = i0.wrapping_add(2);
+            c.write_dm16_fast(a0, sr0);
+            c.write_dm16_fast(a1, mx1);
+        }
+        i0 = i0.wrapping_add(2);
+        let a_ax1 = i0;
+        let a_ax0 = i0.wrapping_add(1);
+        i0 = i0.wrapping_add(2);
+        c.write_dm16_fast(a_ax1, ax1);
+        c.write_dm16_fast(a_ax0, ax0);
+        m3 = 0;
+        {
+            let d = c.dag_mut();
+            d.i[0] = i0;
+            d.i[4] = i4;
+            d.i[7] = i7;
+            d.m[3] = m3;
+        }
+        {
+            let r = c.regs_mut();
+            r.mx0 = mx0;
+            r.mx1 = mx1;
+            r.my0 = my0;
+            r.ay0 = ay0;
+            r.mr = Acc40::new(mr);
+            r.sr = Acc40::new(sr);
+            r.si = si;
+            r.se = se;
+        }
+        return;
+    }
+
     let mut my0 = c.read_dm16_any(dag_mod(&mut i4, m5, l4, b4));
     let mut si = c.read_dm16_any(dag_mod(&mut i7, m5, l7, b7));
     let mut se = si;
