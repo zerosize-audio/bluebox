@@ -748,6 +748,12 @@ impl Board for PicSide {
         }
     }
 
+    fn pin_event_refresh(&mut self, ev: &PinEvent) -> bool {
+        let before = self.buffer_edges.len();
+        self.pin_event(ev);
+        self.buffer_edges.len() != before
+    }
+
     fn spi_byte_mode(&self) -> bool {
         self.byte_mode
     }
@@ -756,10 +762,16 @@ impl Board for PicSide {
         self.spi_byte_edges(x)
     }
 
+    fn spi_byte_refresh(&mut self, x: &SpiTransfer) -> (u8, bool) {
+        let before = self.buffer_edges.len();
+        let rx = self.spi_byte_edges(x);
+        (rx, self.buffer_edges.len() != before)
+    }
+
     fn spi_transfer(&mut self, x: &SpiTransfer) {
-        let t = self.time_of(x.t_start);
-        let device = self.device();
         if self.spi_log.len() < self.p.log_limit {
+            let t = self.time_of(x.t_start);
+            let device = self.device();
             self.spi_log.push(SpiRecord {
                 t,
                 device,

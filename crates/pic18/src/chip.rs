@@ -665,6 +665,7 @@ impl<B: Board> Pic18<B> {
 
     pub(crate) fn read_sfr(&mut self, addr: u16) -> u8 {
         match addr {
+            SSPBUF => return self.read_sspbuf(),
             STATUS => return self.status,
             WREG => return self.w,
             BSR => return self.bsr,
@@ -1312,7 +1313,15 @@ impl<B: Board> Pic18<B> {
         let r = &mut self.ram[reg as usize];
         if *r & mask != mask {
             *r |= mask;
-            self.update_irq();
+            if self.state != CpuState::Running
+                || match reg {
+                    PIR1 => self.ram[PIE1 as usize] & mask != 0,
+                    PIR2 => self.ram[PIE2 as usize] & mask != 0,
+                    _ => true,
+                }
+            {
+                self.update_irq();
+            }
         }
     }
 

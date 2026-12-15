@@ -122,8 +122,9 @@ impl<B: Board> Pic18<B> {
             if let Some(tr) = &mut self.trace {
                 tr.push(ev);
             }
-            self.board.pin_event(&ev);
-            self.refresh_board_event();
+            if self.board.pin_event_refresh(&ev) {
+                self.refresh_board_event();
+            }
             self.recompute_pins(p, t);
         }
     }
