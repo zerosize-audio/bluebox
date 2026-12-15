@@ -279,8 +279,10 @@ impl HalfBandStage {
         let t = self.taps;
         let b = &self.buf[pos..pos + n];
         let acc = match k {
-            4 => t[0]
-                .mul_add(b[3] + b[4], t[1].mul_add(b[2] + b[5], t[2].mul_add(b[1] + b[6], t[3] * (b[0] + b[7])))),
+            4 => t[0].mul_add(
+                b[3] + b[4],
+                t[1].mul_add(b[2] + b[5], t[2].mul_add(b[1] + b[6], t[3] * (b[0] + b[7]))),
+            ),
             3 => t[0].mul_add(b[2] + b[3], t[1].mul_add(b[1] + b[4], t[2] * (b[0] + b[5]))),
             2 => t[0].mul_add(b[1] + b[2], t[1] * (b[0] + b[3])),
             _ => {
@@ -615,22 +617,42 @@ fn dot_sym(h: &[f64], w: &[f64]) -> f64 {
             while i + 8 <= half {
                 let lo0 = vld1q_f64(wp.add(i));
                 let hi0 = vld1q_f64(wp.add(n - 2 - i));
-                s0 = vfmaq_f64(s0, vld1q_f64(hp.add(i)), vaddq_f64(lo0, vextq_f64::<1>(hi0, hi0)));
+                s0 = vfmaq_f64(
+                    s0,
+                    vld1q_f64(hp.add(i)),
+                    vaddq_f64(lo0, vextq_f64::<1>(hi0, hi0)),
+                );
                 let lo1 = vld1q_f64(wp.add(i + 2));
                 let hi1 = vld1q_f64(wp.add(n - 4 - i));
-                s1 = vfmaq_f64(s1, vld1q_f64(hp.add(i + 2)), vaddq_f64(lo1, vextq_f64::<1>(hi1, hi1)));
+                s1 = vfmaq_f64(
+                    s1,
+                    vld1q_f64(hp.add(i + 2)),
+                    vaddq_f64(lo1, vextq_f64::<1>(hi1, hi1)),
+                );
                 let lo2 = vld1q_f64(wp.add(i + 4));
                 let hi2 = vld1q_f64(wp.add(n - 6 - i));
-                s2 = vfmaq_f64(s2, vld1q_f64(hp.add(i + 4)), vaddq_f64(lo2, vextq_f64::<1>(hi2, hi2)));
+                s2 = vfmaq_f64(
+                    s2,
+                    vld1q_f64(hp.add(i + 4)),
+                    vaddq_f64(lo2, vextq_f64::<1>(hi2, hi2)),
+                );
                 let lo3 = vld1q_f64(wp.add(i + 6));
                 let hi3 = vld1q_f64(wp.add(n - 8 - i));
-                s3 = vfmaq_f64(s3, vld1q_f64(hp.add(i + 6)), vaddq_f64(lo3, vextq_f64::<1>(hi3, hi3)));
+                s3 = vfmaq_f64(
+                    s3,
+                    vld1q_f64(hp.add(i + 6)),
+                    vaddq_f64(lo3, vextq_f64::<1>(hi3, hi3)),
+                );
                 i += 8;
             }
             while i + 2 <= half {
                 let lo = vld1q_f64(wp.add(i));
                 let hi = vld1q_f64(wp.add(n - 2 - i));
-                s0 = vfmaq_f64(s0, vld1q_f64(hp.add(i)), vaddq_f64(lo, vextq_f64::<1>(hi, hi)));
+                s0 = vfmaq_f64(
+                    s0,
+                    vld1q_f64(hp.add(i)),
+                    vaddq_f64(lo, vextq_f64::<1>(hi, hi)),
+                );
                 i += 2;
             }
             let mut tail = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
@@ -640,7 +662,7 @@ fn dot_sym(h: &[f64], w: &[f64]) -> f64 {
             if n & 1 == 1 {
                 tail = (*hp.add(half)).mul_add(*wp.add(half), tail);
             }
-            return tail;
+            tail
         }
     }
     #[cfg(not(target_arch = "aarch64"))]

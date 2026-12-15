@@ -82,15 +82,15 @@ pub fn logistic(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn fast_exp(x: f64) -> f64 {
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    const LN2_HI: f64 = 0.693_147_180_369_123_8;
+    const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
     if x < -708.0 {
         return 0.0;
     }
     if x > 709.0 {
         return f64::INFINITY;
     }
-    const INV_LN2: f64 = std::f64::consts::LOG2_E;
-    const LN2_HI: f64 = 0.693_147_180_369_123_8;
-    const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
     let kf = (x * INV_LN2).round();
     #[allow(clippy::cast_possible_truncation)]
     let k = kf as i64;

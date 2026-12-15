@@ -38,7 +38,10 @@ use ad1836::{Ad1836, Registers};
 /// Cache-line-padded lock-free SPSC ring channel that spins briefly before parking,
 /// eliminating ~10–30 µs OS kernel semaphore wakeups on every 16-frame pipeline hop.
 mod spsc {
-    use super::*;
+    use super::{
+        Arc, AtomicBool, AtomicUsize, Duration, Instant, MaybeUninit, Mutex, Ordering, Thread,
+        UnsafeCell,
+    };
 
     const SPIN_LIMIT: Duration = Duration::from_micros(45);
 
@@ -950,7 +953,7 @@ impl VoiceSide {
                             }
                             match dac2.recv() {
                                 Ok(b) => cur = Some((b, 0, 0)),
-                                Err(_) => return,
+                                Err(()) => return,
                             }
                         };
                         // As on the board: the frame's DAC2 samples arrive after the
@@ -1057,6 +1060,7 @@ impl VoiceSide {
 }
 
 /// The ADC worker: converts committed frames in order.
+#[allow(clippy::too_many_lines)]
 fn adc_worker(
     clock: FrameClock,
     mut codec: Ad1836,
@@ -1167,7 +1171,7 @@ fn adc_worker(
                 }
             }
             Ok(AdcJob::Source(f, s)) => sources.push_back((f, s)),
-            Err(_) => return (codec, source, comparator),
+            Err(()) => return (codec, source, comparator),
         }
     }
 }

@@ -240,6 +240,7 @@ fn render(core: TzCore, score: &Score) -> Vec<f64> {
 /// Renders voice 1 cross-modulated by voice 2 (pitch `mod_freq`, saw); returns voice 1's
 /// ADC1 at 384 kHz.
 fn render_cross(core: TzCore, score: &Score) -> Vec<f64> {
+    #[allow(clippy::large_stack_arrays)]
     let mut voices = [voice(1, core), voice(2, core)];
     voices[1].set_tzfm(None);
     let [mut o1, mut o2] = [Osc::new(), Osc::new()];

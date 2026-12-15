@@ -155,7 +155,6 @@ impl Rng {
             for v in chunks.into_remainder() {
                 *v = self.gaussian_fast();
             }
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -164,10 +163,8 @@ impl Rng {
                 let x = self.next_u64();
                 let lo = ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF))
                     as i32;
-                let hi = (((x >> 32) & 0xFF)
-                    + ((x >> 40) & 0xFF)
-                    + ((x >> 48) & 0xFF)
-                    + (x >> 56)) as i32;
+                let hi = (((x >> 32) & 0xFF) + ((x >> 40) & 0xFF) + ((x >> 48) & 0xFF) + (x >> 56))
+                    as i32;
                 pair[0] = f64::from(lo - 510) * INV_STD;
                 pair[1] = f64::from(hi - 510) * INV_STD;
             }

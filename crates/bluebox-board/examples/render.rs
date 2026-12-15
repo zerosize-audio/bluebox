@@ -175,6 +175,7 @@ fn parse_sweep(s: &str) -> Result<(u8, u8, u8), String> {
     Ok((parse_byte(n)?, parse_byte(a)?, parse_byte(b)?))
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut tail = 2.0;
@@ -691,7 +692,7 @@ fn run(a: &Args) -> Result<(), String> {
             ps.irq_low
         );
         let mut dpc: Vec<_> = b.dsp_pc_histogram().iter().map(|(&k, &v)| (v, k)).collect();
-        dpc.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        dpc.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         let dtotal: u64 = dpc.iter().map(|x| x.0).sum();
         println!("  top DSP PCs (total {dtotal} samples):");
         for &(cnt, pc) in dpc.iter().take(20) {
@@ -700,7 +701,7 @@ fn run(a: &Args) -> Result<(), String> {
             println!("    0x{pc:04X}: {cnt} ({pct:.1}%)");
         }
         let mut ppc: Vec<_> = b.pic_pc_histogram().iter().map(|(&k, &v)| (v, k)).collect();
-        ppc.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        ppc.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         let ptotal: u64 = ppc.iter().map(|x| x.0).sum();
         println!("  top PIC PCs (total {ptotal} samples):");
         for &(cnt, pc) in ppc.iter().take(20) {

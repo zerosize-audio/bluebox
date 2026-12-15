@@ -401,8 +401,8 @@ unsafe extern "C" fn h_hook<B: Bus>(core: *mut Core, ctx: *mut Ctx, pc: u32, ms:
             c.cycle = now + cycles.max(1);
             c.irq_ok_at = c.cycle;
             c.fast.watch_head = super::fast::NO_WATCH;
-            let code = if c.step_gone(ctx) { STEP_GONE } else { 1 };
-            return code << HOOK_DONE_SHIFT;
+            let status = if c.step_gone(ctx) { STEP_GONE } else { 1 };
+            return status << HOOK_DONE_SHIFT;
         }
     };
     let fine = c.ds_left == 0
@@ -1125,10 +1125,9 @@ impl Core {
             return 0;
         }
         let mut m = 0u16;
-        for bank in 0..2 {
-            let l = &self.dag[bank].l;
-            for i in 0..8 {
-                if l[i] != 0 {
+        for (bank, dag) in self.dag.iter().enumerate() {
+            for (i, &lv) in dag.l.iter().enumerate() {
+                if lv != 0 {
                     m |= 1u16 << (bank * 8 + i);
                 }
             }

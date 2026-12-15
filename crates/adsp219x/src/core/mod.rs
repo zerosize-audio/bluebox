@@ -736,6 +736,9 @@ impl Core {
     /// Simultaneous mutable access to the 64 KiB `dm16` mirror and 64K `mem` array so
     /// verified lean-mode DSP kernels can read/write private DM (`>= 0x8000`) without
     /// per-element bounds checks.
+    ///
+    /// # Panics
+    /// Never panics on a properly constructed `Core` (both buffers have fixed length 65,536).
     #[inline]
     pub fn dm16_and_mem_mut(&mut self) -> (&mut [u16; 65536], &mut [u32; 65536]) {
         let dm: &mut [u16; 65536] = (&mut *self.dm16).try_into().expect("64K dm16");

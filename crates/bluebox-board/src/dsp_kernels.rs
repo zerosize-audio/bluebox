@@ -5,6 +5,20 @@
 //! the DSP instruction words it accelerates before running; if any word differs (e.g. a
 //! different firmware revision), the hook transparently falls back to `HookAction::Continue`.
 
+#![allow(
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::if_not_else,
+    clippy::inline_always,
+    clippy::manual_clamp,
+    clippy::many_single_char_names,
+    clippy::match_same_arms,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -361,7 +375,9 @@ fn run_biquad_093f(c: &mut Core, cntr: usize) {
                     let new_m0 = mr0(sr);
                     let new_m1 = mr1(sr);
                     mr = wrap40(
-                        (i64::from(si as i16) << 32) | (i64::from(new_m1) << 16) | i64::from(new_m0),
+                        (i64::from(si as i16) << 32)
+                            | (i64::from(new_m1) << 16)
+                            | i64::from(new_m0),
                     );
                     mr = sat_mr(mr);
                 }
@@ -2826,9 +2842,15 @@ mod tests {
                 chip_ref.step();
             }
             let mut wr = Vec::new();
-            let outcome = run_12khz_phase(&mut phase_state, &mut chip_fast.core, phase, None, |a, v| {
-                wr.push((a, v));
-            });
+            let outcome = run_12khz_phase(
+                &mut phase_state,
+                &mut chip_fast.core,
+                phase,
+                None,
+                |a, v| {
+                    wr.push((a, v));
+                },
+            );
             assert_eq!(outcome, PhaseOutcome::StayIdle0B80);
             // Compare all CV outputs, mod buffers, LFO/Env states, osc periods, and flags
             for &(lo, hi, label) in &[

@@ -685,6 +685,7 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
         2.5 * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset
     };
     let (f1, f2) = (220.0, 330.0);
+    #[allow(clippy::large_stack_arrays)]
     let [mut v1, mut v2] = [mk(1), mk(2)];
     let r1 = reset_train(0.5 / f1, 1.0 / f1, 2e-6, n as f64 / FS);
     let r2 = reset_train(0.5 / f2, 1.0 / f2, 2e-6, n as f64 / FS);
@@ -710,6 +711,7 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
     let mut pr = [Probes::default(), Probes::default()];
     let mut pair = [Probes::default(), Probes::default()];
     {
+        #[allow(clippy::large_stack_arrays)]
         let mut voices = [v1.clone(), v2.clone()];
         for b in 0..n / BLOCK {
             let (e1, e2) = (block_edges(&r1, b), block_edges(&r2, b));
@@ -778,6 +780,7 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
     // And the modulation is there: voice 1 differs from its unmodulated self.
     assert!(alone1.slope_a.iter().any(|&s| s < -0.9) && alone1.slope_a.iter().any(|&s| s > 0.9));
     // Mutual modulation (each takes the other's previous sample) runs and stays finite.
+    #[allow(clippy::large_stack_arrays)]
     let mut voices = [mk(1), mk(2)];
     for b in 0..n / BLOCK {
         let (e1, e2) = (block_edges(&r1, b), block_edges(&r2, b));

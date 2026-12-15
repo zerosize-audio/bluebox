@@ -149,6 +149,7 @@ impl WavetableBank {
         }
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn sample_table(tab: &[f32; WT_LEN + 4], phase: f64) -> f64 {
         #[allow(clippy::cast_precision_loss)]
@@ -207,6 +208,7 @@ impl WavetableBank {
         tab
     }
 
+    #[allow(clippy::inline_always)]
     #[inline(always)]
     fn table(&mut self, wave: u8, mip: usize) -> &[f32; WT_LEN + 4] {
         let idx = usize::from(wave & 0x7F) * WT_MIPS + mip;
@@ -240,7 +242,10 @@ impl WavetableBank {
         let exp = ((bits >> 52) as i64) - 1023;
         let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
         let u = m - 1.0;
-        let frac_log2 = u * u.mul_add(u.mul_add(0.164_042_561_3, -0.605_426_361_0), 1.441_383_799_7);
+        let frac_log2 = u * u.mul_add(
+            u.mul_add(0.164_042_561_3, -0.605_426_361_0),
+            1.441_383_799_7,
+        );
         #[allow(clippy::cast_precision_loss)]
         let pos = (exp as f64 + frac_log2) * WT_PER_OCT;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

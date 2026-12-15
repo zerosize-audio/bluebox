@@ -268,6 +268,7 @@ fn pair_entry_matches_single_voices_and_cross_modulates() {
     let mut solo = [VoiceOutput::default(), VoiceOutput::default()];
     a.process_tzfm(n, &inputs(), &samples, &mut solo[0], None);
     b.process_tzfm(n, &inputs(), &samples, &mut solo[1], None);
+    #[allow(clippy::large_stack_arrays)]
     let mut voices = [mk(1), mk(2)];
     let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
     let inp = inputs();
@@ -294,6 +295,7 @@ fn pair_entry_matches_single_voices_and_cross_modulates() {
         ..samples
     };
     for tz0 in [other, mix] {
+        #[allow(clippy::large_stack_arrays)]
         let [mut l, mut r] = [mk(1), mk(2)];
         let [mut ol, mut or] = [VoiceOutput::default(), VoiceOutput::default()];
         let [mut pl, mut pr] = [Probes::default(), Probes::default()];
@@ -318,6 +320,7 @@ fn pair_entry_matches_single_voices_and_cross_modulates() {
         assert_ne!(ol.adc1, solo[0].adc1);
     }
     // Both directions at once.
+    #[allow(clippy::large_stack_arrays)]
     let mut voices = [mk(1), mk(2)];
     process_pair(
         &mut voices,
