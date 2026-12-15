@@ -252,6 +252,7 @@ impl FlickerNoise {
 
     /// Fast branchless variant of [`FlickerNoise::sample`] for
     /// [`crate::precision::Precision::Fast`].
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn sample_fast(&mut self) -> f64 {
         if self.white_sigma == 0.0 {

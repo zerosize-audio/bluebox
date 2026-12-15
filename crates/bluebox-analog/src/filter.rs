@@ -139,6 +139,12 @@ pub trait Cell: std::fmt::Debug {
     fn current_fast(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64) {
         self.current(vd, i_tail, vt)
     }
+
+    /// Fast approximation taking precomputed `inv_2vt = 0.5 / vt`.
+    #[inline]
+    fn current_fast_k(&self, vd: f64, i_tail: f64, vt: f64, _inv_2vt: f64) -> (f64, f64) {
+        self.current_fast(vd, i_tail, vt)
+    }
 }
 
 /// A bare bipolar differential pair with mirror output: `I·tanh(v_d/2V_T)`.
@@ -158,6 +164,12 @@ impl Cell for BipolarPair {
         let k = 0.5 / vt;
         let t = fast_tanh(vd * k);
         (i_tail * t, i_tail * k * t.mul_add(-t, 1.0))
+    }
+
+    #[inline]
+    fn current_fast_k(&self, vd: f64, i_tail: f64, _vt: f64, inv_2vt: f64) -> (f64, f64) {
+        let t = fast_tanh(vd * inv_2vt);
+        (i_tail * t, i_tail * inv_2vt * t.mul_add(-t, 1.0))
     }
 }
 
@@ -393,11 +405,27 @@ pub struct Filter<C: Cell = BipolarPair> {
     /// (chooses its θ), S.
     g_clamp: f64,
     // Precomputed inverses & cached shot-noise sigma for fast mode.
+    inv_vt: f64,
     inv_2vt: f64,
+    rv_vt: f64,
     inv_k4: f64,
     inv_va: [f64; 4],
     inv_vl: f64,
     inv_r_on: [f64; 2],
+    pin15_mix_gain: f64,
+    pin15_dac2_gain: f64,
+    pin15_inv_g: f64,
+    cell4_lo_safe: f64,
+    cell4_hi_safe: f64,
+    out_lo_safe: f64,
+    out_hi_safe: f64,
+    /// Precomputed `1 / e_est` for cells 0..2 (`[2-pole, 4-pole]`) and `1 / (cp + c_ext)` for cells 2..4.
+    inv_e_est_01: [[f64; 2]; 2],
+    e_23: [f64; 2],
+    inv_e_23: [f64; 2],
+    /// Precomputed `t = 0.5` (`a <= 1.0`) coefficients for cells 0..2 (`[2-pole, 4-pole]`):
+    /// `(inv_den, alpha, e, ht_gs, ht_gs_vs)`.
+    half_01: [[(f64, f64, f64, f64, f64); 2]; 2],
     sig_i_f: f64,
     sig_cached: f64,
 }
@@ -442,6 +470,16 @@ impl<C: Cell> Filter<C> {
         t_board: f64,
         noise: bool,
     ) -> Self {
+        let g15 = 1.0 / p.r_src + 1.0 / p.r_dac2 + 1.0 / p.r_in;
+        let pin15_inv_g = 1.0 / g15;
+        let pin15_mix_gain = (p.v_mix_fs / p.r_src) * pin15_inv_g;
+        let pin15_dac2_gain = (1.0 / p.r_dac2) * pin15_inv_g;
+        let cell4_lo_safe = p.cell4_rails.0 + 26.0 * CELL4_SOFT;
+        let cell4_hi_safe = p.cell4_rails.1 - 26.0 * CELL4_SOFT;
+        let out_lo_safe = p.out_rails.0 + 26.0 * OUT_SOFT;
+        let out_hi_safe = p.out_rails.1 - 26.0 * OUT_SOFT;
+        let e_23 = [p.c_node[2] + p.c_ext[2], p.c_node[3] + p.c_ext[3]];
+        let inv_e_23 = [1.0 / e_23[0], 1.0 / e_23[1]];
         let mut f = Self {
             p,
             cell,
@@ -471,11 +509,24 @@ impl<C: Cell> Filter<C> {
             ln_i_f: p.i_ref.ln(),
             v_prev: [0.0; 4],
             u_prev: 0.0,
+            inv_vt: 0.0,
             inv_2vt: 0.0,
+            rv_vt: 0.0,
             inv_k4: 1.0 / p.k4,
             inv_va: [1.0 / p.v_a, 1.0 / p.v_a, 1.0 / p.v_a, 1.0 / p.v_a4],
             inv_vl: 0.0,
             inv_r_on: [0.0; 2],
+            pin15_mix_gain,
+            pin15_dac2_gain,
+            pin15_inv_g,
+            cell4_lo_safe,
+            cell4_hi_safe,
+            out_lo_safe,
+            out_hi_safe,
+            inv_e_est_01: [[0.0; 2]; 2],
+            e_23,
+            inv_e_23,
+            half_01: [[(0.0, 0.0, 0.0, 0.0, 0.0); 2]; 2],
             sig_i_f: -1.0,
             sig_cached: 0.0,
         };
@@ -505,9 +556,26 @@ impl<C: Cell> Filter<C> {
         self.ln_ref = self.i_ref_t.ln();
         self.res_law_4 = self.res_law(4.0);
         self.ln_i_f = self.i_f.ln();
-        self.inv_2vt = 0.5 / self.vt;
+        self.inv_vt = 1.0 / self.vt;
+        self.inv_2vt = 0.5 * self.inv_vt;
+        self.rv_vt = p.r_bulk * self.inv_vt;
         self.inv_vl = 1.0 / (2.0 * self.vt * p.fb_range);
         self.inv_r_on = [1.0 / self.sw[0].r_on, 1.0 / self.sw[1].r_on];
+        let half_h = 0.5 * self.h;
+        for i in 0..2 {
+            let c_ext = p.c_ext[i];
+            let cp = p.c_node[i];
+            let cj = self.sw[i].c_off;
+            self.inv_e_est_01[0][i] = 1.0 / (cp + c_ext * cj / (c_ext + cj));
+            self.inv_e_est_01[1][i] = 1.0 / (cp + c_ext);
+            for (fp, (gs, vs)) in [(0, (G_LEAK, 0.0)), (1, (self.inv_r_on[i], self.sw[i].v_off))] {
+                let ht_gs = half_h * gs;
+                let inv_den = 1.0 / (cj + c_ext + ht_gs);
+                let alpha = c_ext * inv_den;
+                let e = c_ext.mul_add(1.0 - alpha, cp);
+                self.half_01[fp][i] = (inv_den, alpha, e, ht_gs, ht_gs * vs);
+            }
+        }
         self.sig_i_f = -1.0;
         self.expo_key = (u64::MAX, u64::MAX);
         self.res_key = u64::MAX;
@@ -572,6 +640,16 @@ impl<C: Cell> Filter<C> {
         (w_mix * p.v_mix_fs / p.r_src + v_dac2 / p.r_dac2 + i_n) / g
     }
 
+    /// Division-free [`Filter::pin15`] for [`Precision::Fast`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn pin15_fast(&self, w_mix: f64, v_dac2: f64, i_n: f64) -> f64 {
+        w_mix.mul_add(
+            self.pin15_mix_gain,
+            v_dac2.mul_add(self.pin15_dac2_gain, i_n * self.pin15_inv_g),
+        )
+    }
+
     /// Thermal noise current density at pin 15 (A²/Hz) at chip temperature.
     #[must_use]
     pub fn pin15_noise_psd(&self) -> f64 {
@@ -618,8 +696,8 @@ impl<C: Cell> Filter<C> {
     fn update_expo_fast(&mut self, x_volts: f64) {
         const SMALL: f64 = 1e-4;
         let p = &self.p;
-        let x = (x_volts + p.expo_vos) / self.vt;
-        let rv = p.r_bulk / self.vt;
+        let x = (x_volts + p.expo_vos) * self.inv_vt;
+        let rv = self.rv_vt;
         let (mut y, mut e) = (self.ln_i_f, self.i_f);
         for _ in 0..30 {
             // g(y) = y − ln I_ref + (eʸ − I_ref)·r/V_T − x, g′ = 1 + eʸ·r/V_T = g″ + 1.
@@ -897,13 +975,7 @@ impl<C: Cell> Filter<C> {
 
     /// Dedicated branch-free [`Precision::Fast`] path for [`Filter::step_controlled`].
     #[allow(clippy::too_many_lines)]
-    fn step_controlled_fast(
-        &mut self,
-        v15: f64,
-        c: Control,
-        four_pole: bool,
-        z: [f64; 4],
-    ) -> f64 {
+    fn step_controlled_fast(&mut self, v15: f64, c: Control, four_pole: bool, z: [f64; 4]) -> f64 {
         let i_f = c.i_f;
         let h = self.h;
         let k = c.k;
@@ -935,6 +1007,8 @@ impl<C: Cell> Filter<C> {
             0.0
         };
 
+        let half_h = 0.5 * h;
+        let fp = usize::from(four_pole);
         let mut e = [0.0; 4];
         let mut r = [0.0; 4];
         let mut ht_arr = [0.0; 4];
@@ -946,40 +1020,57 @@ impl<C: Cell> Filter<C> {
             let lin_g = i_tail[i] * inv_2vt;
             let n = sig * z[i] * self.sqrt_gm[i];
             let s = self.sw[i];
-            let (gs, vs) = if four_pole {
-                (self.inv_r_on[i], s.v_off)
-            } else {
-                (G_LEAK, 0.0)
-            };
             let cj = s.c_off;
-            let e_est = cp + if four_pole { c_ext } else { c_ext * cj / (c_ext + cj) };
-            let a = h * lin_g / e_est;
-            let t = if a <= 1.0 { 0.5 } else { 1.0 - 0.5 / a };
-            ht_arr[i] = h * t;
-            let inv_den = 1.0 / (cj + c_ext + ht_arr[i] * gs);
+            let a = h * lin_g * self.inv_e_est_01[fp][i];
             let (v0, w0) = (self.v[i], self.w[i]);
-            alpha[i] = c_ext * inv_den;
-            beta[i] = (cj * w0 - c_ext * (v0 - w0) - h * (1.0 - t) * gs * (w0 - vs)
-                + ht_arr[i] * gs * vs)
-                * inv_den;
-            e[i] = c_ext.mul_add(1.0 - alpha[i], cp);
-            r[i] = cp * v0
-                + c_ext * (v0 - w0)
-                + c_ext * beta[i]
-                + h * (1.0 - t) * self.f_prev[i]
-                + h * n;
+            if a <= 1.0 {
+                let (inv_den, al, ei, ht_gs, ht_gs_vs) = self.half_01[fp][i];
+                ht_arr[i] = half_h;
+                alpha[i] = al;
+                let vs = if four_pole { s.v_off } else { 0.0 };
+                beta[i] = (cj * w0 - c_ext * (v0 - w0) - ht_gs * (w0 - vs) + ht_gs_vs) * inv_den;
+                e[i] = ei;
+                r[i] = cp * v0
+                    + c_ext * (v0 - w0)
+                    + c_ext * beta[i]
+                    + half_h * self.f_prev[i]
+                    + h * n;
+            } else {
+                let (gs, vs) = if four_pole {
+                    (self.inv_r_on[i], s.v_off)
+                } else {
+                    (G_LEAK, 0.0)
+                };
+                let t = 1.0 - 0.5 / a;
+                ht_arr[i] = h * t;
+                let inv_den = 1.0 / (cj + c_ext + ht_arr[i] * gs);
+                alpha[i] = c_ext * inv_den;
+                beta[i] = (cj * w0 - c_ext * (v0 - w0) - h * (1.0 - t) * gs * (w0 - vs)
+                    + ht_arr[i] * gs * vs)
+                    * inv_den;
+                e[i] = c_ext.mul_add(1.0 - alpha[i], cp);
+                r[i] = cp * v0
+                    + c_ext * (v0 - w0)
+                    + c_ext * beta[i]
+                    + h * (1.0 - t) * self.f_prev[i]
+                    + h * n;
+            }
         }
         for i in 2..4 {
-            let c_ext = self.p.c_ext[i];
-            let cp = self.p.c_node[i];
             let lin_g = i_tail[i] * inv_2vt * if i == 3 { inv_k4 } else { 1.0 };
             let n = sig * z[i] * self.sqrt_gm[i];
-            e[i] = cp + c_ext;
+            let ei = self.e_23[i - 2];
+            e[i] = ei;
             let g_cl = if i == 3 { self.g_clamp } else { 0.0 };
-            let a = h * (lin_g + g_cl) / e[i];
-            let t = if a <= 1.0 { 0.5 } else { 1.0 - 0.5 / a };
-            ht_arr[i] = h * t;
-            r[i] = e[i] * self.v[i] + h * (1.0 - t) * self.f_prev[i] + h * n;
+            let a = h * (lin_g + g_cl) * self.inv_e_23[i - 2];
+            if a <= 1.0 {
+                ht_arr[i] = half_h;
+                r[i] = ei.mul_add(self.v[i], half_h.mul_add(self.f_prev[i], h * n));
+            } else {
+                let t = 1.0 - 0.5 / a;
+                ht_arr[i] = h * t;
+                r[i] = ei.mul_add(self.v[i], (h * (1.0 - t)).mul_add(self.f_prev[i], h * n));
+            }
         }
 
         let vl = 2.0 * vt * self.p.fb_range;
@@ -994,13 +1085,15 @@ impl<C: Cell> Filter<C> {
         let mut aa = [0.0; 4];
         let mut bb = [0.0; 4];
         let mut lin = [(0.0, 0.0, 0.0); 4];
+        let lo_safe = self.cell4_lo_safe;
+        let hi_safe = self.cell4_hi_safe;
 
         for iter in 0..12 {
             // Cells 0..2
             for i in 0..3 {
                 let x = if i == 0 { u } else { v[i - 1] };
                 let vd = x - v[i];
-                let (ic, g) = self.cell.current_fast(vd, i_tail[i], vt);
+                let (ic, g) = self.cell.current_fast_k(vd, i_tail[i], vt, inv_2vt);
                 lin[i] = (vd, ic, g);
                 let f0 = ic - g_o[i] * v[i];
                 let fv = -g - g_o[i];
@@ -1013,9 +1106,13 @@ impl<C: Cell> Filter<C> {
             {
                 let x = v[2];
                 let vd = x - v[3] * inv_k4;
-                let (ic, g) = self.cell.current_fast(vd, i_tail[3], vt);
+                let (ic, g) = self.cell.current_fast_k(vd, i_tail[3], vt, inv_2vt);
                 lin[3] = (vd, ic, g);
-                let (icl, gcl) = self.clamp4_fast(v[3], i_tail[3]);
+                let (icl, gcl) = if v[3] > lo_safe && v[3] < hi_safe {
+                    (0.0, 0.0)
+                } else {
+                    self.clamp4_fast(v[3], i_tail[3])
+                };
                 let f0 = ic - g_o[3] * v[3] + icl;
                 let fv = -g * inv_k4 - g_o[3] - gcl;
                 let ht = ht_arr[3];
@@ -1064,7 +1161,11 @@ impl<C: Cell> Filter<C> {
             let vd = v[2] - v[3] * inv_k4;
             let (vd0, ic0, g0) = lin[3];
             let ic = g0.mul_add(vd - vd0, ic0);
-            let (icl, gcl) = self.clamp4_fast(v[3], i_tail[3]);
+            let (icl, gcl) = if v[3] > lo_safe && v[3] < hi_safe {
+                (0.0, 0.0)
+            } else {
+                self.clamp4_fast(v[3], i_tail[3])
+            };
             self.g_clamp = gcl;
             self.f_prev[3] = ic - g_o[3] * v[3] + icl;
         }
@@ -1075,12 +1176,12 @@ impl<C: Cell> Filter<C> {
         self.v = v;
         self.u = u;
         let out = self.p.out_gain.mul_add(-v[3], self.p.v_out_q);
-        let (lo, hi) = self.p.out_rails;
-        let inv_soft = 1.0 / OUT_SOFT;
-        let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
-        if a_hi < -26.0 && a_lo < -26.0 {
+        if out > self.out_lo_safe && out < self.out_hi_safe {
             out
         } else {
+            let (lo, hi) = self.p.out_rails;
+            let inv_soft = 1.0 / OUT_SOFT;
+            let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
             out - OUT_SOFT * fast_softplus(a_hi) + OUT_SOFT * fast_softplus(a_lo)
         }
     }

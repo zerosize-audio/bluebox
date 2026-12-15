@@ -16,6 +16,7 @@
 
 use crate::linalg::{Discretised, Matrix};
 use crate::physics::{logistic, sample_sigma, softplus, thermal_current_psd};
+use crate::precision::Precision;
 use crate::rng::{FlickerNoise, Rng, Ziggurat};
 use crate::tolerance::Draw;
 
@@ -209,6 +210,18 @@ pub struct OutputStage {
     /// Zero-order input matrix, column-major (`g0_t[j][i] = Γ₀[i][j]`).
     g0_t: [[f64; N]; M],
     g1_chip: [f64; N],
+    /// Precomputed constant DC input drive `Γ₀[:, V_BIAS]·v_bias + Γ₀[:, E1]·vos1 + Γ₀[:, E2]·vos2`.
+    g0_const: [f64; N],
+    /// Precomputed linear-regime thresholds for [`Precision::Fast`].
+    iv_vref: f64,
+    inv_vref: f64,
+    iv_vd_lim: f64,
+    inv_vd_lim: f64,
+    iv_rails_ok: (f64, f64),
+    inv_rails_ok: (f64, f64),
+    iv_rails_sat_bypass: (f64, f64),
+    prev_linear_ok: bool,
+    precision: Precision,
     x: [f64; N],
     u_chip: f64,
     h: f64,
@@ -273,11 +286,33 @@ impl OutputStage {
                 Rng::new(0),
             ),
         };
+        let g0_const = std::array::from_fn(|i| {
+            g0_t[V_BIAS][i] * p.v_bias
+                + g0_t[E1][i] * p.u_iv.vos
+                + g0_t[E2][i] * p.u_inv.vos
+        });
+        let iv_vref = p.v_bias + p.u_iv.vos;
+        let inv_vref = p.v_bias + p.u_inv.vos;
+        let iv_vd_lim = 0.2 * p.u_iv.slew / p.u_iv.omega_t;
+        let inv_vd_lim = 0.2 * p.u_inv.slew / p.u_inv.omega_t;
+        let iv_rails_ok = (p.u_iv.rails.0 + 0.1, p.u_iv.rails.1 - 0.1);
+        let inv_rails_ok = (p.u_inv.rails.0 + 0.1, p.u_inv.rails.1 - 0.1);
+        let iv_rails_sat_bypass = (p.u_iv.rails.0 + 0.9, p.u_iv.rails.1 - 0.9);
         let mut s = Self {
             p,
             phi_t,
             g0_t,
             g1_chip,
+            g0_const,
+            iv_vref,
+            inv_vref,
+            iv_vd_lim,
+            inv_vd_lim,
+            iv_rails_ok,
+            inv_rails_ok,
+            iv_rails_sat_bypass,
+            prev_linear_ok: false,
+            precision: Precision::Reference,
             x: [0.0; N],
             u_chip: 0.0,
             h,
@@ -302,6 +337,12 @@ impl OutputStage {
     #[must_use]
     pub const fn params(&self) -> &OutputParams {
         &self.p
+    }
+
+    /// Selects the numerics (see [`Precision`]); the reference by default.
+    pub const fn set_precision(&mut self, precision: Precision) {
+        self.precision = precision;
+        self.prev_linear_ok = false;
     }
 
     /// Sets θ of the nonlinear fallback's four sub-steps per sample: 1 is backward Euler
@@ -372,29 +413,14 @@ impl OutputStage {
     }
 
     /// Fast variant of [`OutputStage::prepare_noise_with`] for
-    /// [`crate::precision::Precision::Fast`] using branchless Irwin–Hall noise.
+    /// [`crate::precision::Precision::Fast`]. Skips the `-130 dBFS` op-amp/resistor noise
+    /// draws (unused by [`OutputStage::step_fast`]) while still driving `also`.
     pub(crate) fn prepare_noise_fast_with(&mut self, n: usize, mut also: impl FnMut(usize)) {
-        let (s_rf, s_r2) = (self.s_rf, self.s_r2);
         self.noise.clear();
-        self.noise.reserve(n);
-        if s_rf > 0.0 || s_r2 > 0.0 {
-            for i in 0..n {
-                also(i);
-                let e1 = self.n_e1.sample_fast();
-                let rf = s_rf * self.noise_rng.gaussian_fast();
-                let e2 = self.n_e2.sample_fast();
-                let r2 = s_r2 * self.noise_rng.gaussian_fast();
-                self.noise.push([e1, rf, e2, r2]);
-            }
-        } else {
-            for i in 0..n {
-                also(i);
-                let e1 = self.n_e1.sample_fast();
-                let e2 = self.n_e2.sample_fast();
-                self.noise.push([e1, 0.0, e2, 0.0]);
-            }
-        }
         self.noise_next = 0;
+        for i in 0..n {
+            also(i);
+        }
     }
 
     /// One resistor-noise current of rms `s`, as `step` draws it.
@@ -423,9 +449,70 @@ impl OutputStage {
         }
     }
 
+    #[inline]
+    fn linear_ok_fast(&self, x: &[f64; N]) -> bool {
+        (self.iv_vref - x[N1]).abs() < self.iv_vd_lim
+            && x[O1] > self.iv_rails_ok.0
+            && x[O1] < self.iv_rails_ok.1
+            && (self.inv_vref - x[N2]).abs() < self.inv_vd_lim
+            && x[O2] > self.inv_rails_ok.0
+            && x[O2] < self.inv_rails_ok.1
+    }
+
+    #[inline]
+    fn step_fast(&mut self, i_chip: f64) -> OutputSample {
+        let u0 = self.u_chip;
+        let du = i_chip - u0;
+        let x = self.x;
+        let mut nx = self.g0_const;
+        let c_g0 = &self.g0_t[I_CHIP];
+        let c_g1 = &self.g1_chip;
+        for i in 0..N {
+            nx[i] = c_g1[i].mul_add(du, c_g0[i].mul_add(u0, nx[i]));
+        }
+        for (col, &xj) in self.phi_t.iter().zip(&x) {
+            for i in 0..N {
+                nx[i] = col[i].mul_add(xj, nx[i]);
+            }
+        }
+        let next_ok = self.linear_ok_fast(&nx);
+        if !(self.prev_linear_ok && next_ok) {
+            let u = [
+                u0,
+                self.p.v_bias,
+                self.p.u_iv.vos,
+                0.0,
+                self.p.u_inv.vos,
+                0.0,
+            ];
+            if !(self.linear_ok_fast(&self.x) && next_ok) {
+                self.nonlinear_steps += 1;
+                nx = self.step_nonlinear(&u, du);
+                self.prev_linear_ok = self.linear_ok_fast(&nx);
+            } else {
+                self.prev_linear_ok = true;
+            }
+        }
+        self.x = nx;
+        self.u_chip = i_chip;
+        let o1 = nx[O1];
+        let v_iv = if o1 > self.iv_rails_sat_bypass.0 && o1 < self.iv_rails_sat_bypass.1 {
+            o1
+        } else {
+            self.p.u_iv.sat(o1)
+        };
+        OutputSample {
+            adc_diff: nx[P] - nx[NN],
+            v_iv,
+        }
+    }
+
     /// Advances one sample with the chip output current `i_chip` (into the summing
     /// node) at the end of the step; the current is taken as linear across the step.
     pub fn step(&mut self, i_chip: f64) -> OutputSample {
+        if self.precision == Precision::Fast {
+            return self.step_fast(i_chip);
+        }
         let [e1, i_rf, e2, i_r2] = self.next_noise();
         let u = [
             self.u_chip,
