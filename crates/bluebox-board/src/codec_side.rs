@@ -406,13 +406,17 @@ impl CodecSide {
                     self.codec.adc_in(std::iter::once(ci));
                 }
             }
-            if let Some(last) = v.take_osc_a().next_back()
-                && let Some(tap) = &self.analog_mod
-            {
-                tap.set_osc([
+            if let Some(last) = v.take_osc_a().next_back() {
+                let s = [
                     crate::analog_mod::norm_to_i16(last[0]),
                     crate::analog_mod::norm_to_i16(last[1]),
-                ]);
+                ];
+                if let Some(tap) = &self.analog_mod {
+                    tap.set_osc(s);
+                }
+                if let Some(tap) = &self.tz_tap {
+                    tap.set_analog_osc(s);
+                }
             }
             for (tc, level) in v.take_comparator() {
                 self.comp_out.drive(tc, level);

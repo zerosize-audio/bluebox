@@ -98,6 +98,10 @@ pub struct VoiceLinkParams {
     /// When `true` (default), FM destinations 69–74 run through zero; when `false`,
     /// frequency clamps at 0 Hz (non-thru-zero linear FM).
     pub tz_thru_zero: bool,
+    /// When `true` (default), the right analog voice runs on a helper thread in parallel
+    /// with the left voice. Set `false` when multiple boards already run in parallel
+    /// (polyphony) to avoid thread oversubscription.
+    pub parallel: bool,
 }
 
 impl Default for VoiceLinkParams {
@@ -107,6 +111,7 @@ impl Default for VoiceLinkParams {
             block: 64,
             tz_core: TzCore::Circuit,
             tz_thru_zero: true,
+            parallel: true,
         }
     }
 }
@@ -1227,12 +1232,15 @@ struct HalfTz {
     active: bool,
     /// The modulator includes the other voice (both voices then run together).
     cross: bool,
+    /// The modulator includes this voice's own output (audio-rate self-FM).
+    has_self: bool,
     /// Per sample: gate (1 while a depth is non-zero), the sample-stream term
-    /// (depth × osc 3/4), the other voice's weight (its depth), `f₀` (the firmware's
-    /// timer period).
+    /// (depth × osc 3/4), the other voice's weight (its depth), own self-FM weight,
+    /// `f₀` (the firmware's timer period).
     gate: Vec<f64>,
     samples: Vec<f64>,
     other: Vec<f64>,
+    own: Vec<f64>,
     f0: Vec<f64>,
     /// Hard-sync events not yet taken, and those of the chunk (analog s).
     sync_queue: VecDeque<f64>,
@@ -1255,7 +1263,17 @@ impl HalfTz {
     fn inputs(&self) -> Option<TzfmInputs<'_>> {
         self.active.then(|| TzfmInputs {
             depth: Signal::Samples(&self.gate),
-            modulator: if self.cross {
+            modulator: if self.has_self {
+                Modulator::MixWithSelf {
+                    samples: Signal::Samples(&self.samples),
+                    other: if self.cross {
+                        Signal::Samples(&self.other)
+                    } else {
+                        Signal::Const(0.0)
+                    },
+                    own: Signal::Samples(&self.own),
+                }
+            } else if self.cross {
                 Modulator::Mix {
                     samples: Signal::Samples(&self.samples),
                     other: Signal::Samples(&self.other),
@@ -1374,39 +1392,52 @@ impl Half {
         let t = &mut self.tz;
         t.active = false;
         t.cross = false;
+        t.has_self = false;
         true
     }
 
     /// Sets up the chunk's thru-zero FM from `tz` (one per sample) with this voice's
     /// destinations (`own` with the sample stream `m`, `cross` with the other voice);
-    /// `m` is also the voice's index for `f₀`.
+    /// `m` is also the voice's index for `f₀` and `self_fm`.
     fn set_tz(&mut self, tz: &[TzSample], m: usize, own: usize, cross: usize) {
         let t = &mut self.tz;
         let engaged = self
             .voice
             .tzfm()
             .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
-        t.active = engaged
-            || tz
-                .iter()
-                .any(|s| s.d[own] != 0.0 || s.cross_dig[m] != 0.0 || s.d[cross] != 0.0);
         t.cross = tz.iter().any(|s| s.d[cross] != 0.0);
+        t.has_self = tz.iter().any(|s| s.self_fm[m] != 0.0);
+        t.active = engaged
+            || t.cross
+            || t.has_self
+            || tz.iter().any(|s| s.d[own] != 0.0 || s.cross_dig[m] != 0.0);
         t.gate.clear();
         t.samples.clear();
         t.other.clear();
+        t.own.clear();
         t.f0.clear();
         if !t.active {
             return;
         }
+        // Keep TZFM engaged while the VCA is open so LFOs, envelopes, or automation
+        // sweeping FM depth through 0 never trigger an audible phase-reset hand-back
+        // click at the next timer edge; hand back cleanly once the VCA closes (< -90 dB).
+        let vca_open = self.ch[7].last >= self.voice.vca_closed_below();
+        let mut eng = engaged;
         for s in tz {
-            let (a, c_dig, b) = (s.d[own], s.cross_dig[m], s.d[cross]);
-            t.gate.push(if a != 0.0 || c_dig != 0.0 || b != 0.0 {
+            let (a, c_dig, b, sf) = (s.d[own], s.cross_dig[m], s.d[cross], s.self_fm[m]);
+            let nonzero = a != 0.0 || c_dig != 0.0 || b != 0.0 || sf != 0.0;
+            if nonzero {
+                eng = true;
+            }
+            t.gate.push(if nonzero || (eng && vca_open) {
                 1.0
             } else {
                 0.0
             });
             t.samples.push(a.mul_add(s.m[m], c_dig * s.m[1 - m]));
             t.other.push(b);
+            t.own.push(sf);
             t.f0.push(s.f0[m]);
         }
     }
@@ -1640,6 +1671,7 @@ pub struct VoiceLink {
     comparator_model: Comparator,
     supplies: Supplies,
     block: usize,
+    parallel: bool,
     /// Board tick (fractional) of analog time zero.
     origin: f64,
     /// Analog sample period, s (as the voices compute it).
@@ -1668,6 +1700,7 @@ pub struct VoiceLink {
     tz_up: TzUpsampler,
     tz_frame: Vec<TzSample>,
     tz_frame_idle: bool,
+    tz_last_f0: [f64; 2],
     tz_pos: usize,
     tz_pad: usize,
     tz: VecDeque<TzSample>,
@@ -1747,6 +1780,7 @@ impl VoiceLink {
             comparator_model,
             supplies,
             block,
+            parallel: p.parallel,
             origin,
             h,
             index: 0,
@@ -1769,6 +1803,7 @@ impl VoiceLink {
             tz_up: TzUpsampler::new((fs / 48_000.0).round() as usize),
             tz_frame: Vec::new(),
             tz_frame_idle: true,
+            tz_last_f0: [0.0; 2],
             tz_pos: 0,
             tz_pad: 0,
             tz: VecDeque::new(),
@@ -1801,6 +1836,12 @@ impl VoiceLink {
     pub fn set_ambient_temperature(&mut self, t_c: f64) {
         self.left.voice.set_ambient_temperature(t_c);
         self.right.shared.half().voice.set_ambient_temperature(t_c);
+    }
+
+    /// Switches both voices' active analog filter topology live with a ~2 ms crossfade.
+    pub fn set_filter_type(&mut self, ty: bluebox_analog::filter::FilterType) {
+        self.left.voice.set_filter_type(ty);
+        self.right.shared.half().voice.set_filter_type(ty);
     }
 
     /// Switches both voices' VCA gate mode (see
@@ -2053,7 +2094,10 @@ impl VoiceLink {
             if self.tz.is_empty() {
                 self.tz_pad += 1;
             } else {
-                self.tz.push_back(TzSample::default());
+                self.tz.push_back(TzSample {
+                    f0: self.tz_last_f0,
+                    ..TzSample::default()
+                });
             }
         } else {
             let k = self.tz_pos.min(self.tz_frame.len().saturating_sub(1));
@@ -2073,6 +2117,7 @@ impl VoiceLink {
     /// oldest queued record (nothing changes without one).
     pub fn next_tz_frame(&mut self) {
         if let Some(rec) = self.tz_records.pop_front() {
+            self.tz_last_f0 = rec.f0;
             if self.tz_up.try_idle_frame(&rec) {
                 self.tz_frame_idle = true;
             } else {
@@ -2163,8 +2208,12 @@ impl VoiceLink {
             let pad_take = self.tz_pad.min(n);
             self.tz_pad -= pad_take;
             if pad_take > 0 {
-                self.tz_last = TzSample::default();
-                self.tz_chunk.resize(pad_take, TzSample::default());
+                let idle = TzSample {
+                    f0: self.tz_last_f0,
+                    ..TzSample::default()
+                };
+                self.tz_last = idle;
+                self.tz_chunk.resize(pad_take, idle);
             }
             for _ in pad_take..n {
                 let s = self.tz.pop_front().unwrap_or(self.tz_last);
@@ -2199,7 +2248,13 @@ impl VoiceLink {
             let r_idle = r.set_tz_idle();
             if !l_idle || !r_idle {
                 self.tz_chunk.clear();
-                self.tz_chunk.resize(n, TzSample::default());
+                self.tz_chunk.resize(
+                    n,
+                    TzSample {
+                        f0: self.tz_last_f0,
+                        ..TzSample::default()
+                    },
+                );
                 if !l_idle {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
                 }
@@ -2219,7 +2274,7 @@ impl VoiceLink {
             run_pair(left, &mut self.right.shared.half());
             self.tz_pair_chunks += 1;
         } else {
-            let parallel = n >= PARALLEL_MIN;
+            let parallel = self.parallel && n >= PARALLEL_MIN;
             if parallel {
                 self.right.post();
             }

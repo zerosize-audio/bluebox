@@ -108,6 +108,8 @@
 //! iterations per sample.
 
 use crate::bjt::{BjtModel, Q2N3904};
+use crate::filter_models::AltFilterState;
+pub use crate::filter_models::FilterType;
 use crate::physics::{
     ELEMENTARY_CHARGE, T_REF_CURTIS, fast_exp, fast_logistic, fast_softplus, sample_sigma,
     softplus, thermal_voltage,
@@ -645,6 +647,8 @@ pub struct Filter<C: Cell = BipolarPair> {
     i_f_half_max: [f64; 2],
     sig_i_f: f64,
     sig_cached: f64,
+    mode: FilterType,
+    alt: AltFilterState,
 }
 
 /// Nominal small-signal pole frequency of a 33 nF cell at 0 V on the FREQ pin and 20 °C,
@@ -749,6 +753,8 @@ impl<C: Cell> Filter<C> {
             i_f_half_max: [0.0; 2],
             sig_i_f: -1.0,
             sig_cached: 0.0,
+            mode: FilterType::Cem3396,
+            alt: AltFilterState::new(fs),
         };
         f.set_temperature(t_chip, t_board);
         f
@@ -831,6 +837,22 @@ impl<C: Cell> Filter<C> {
         self.ln_i_f = self.i_f.ln();
         self.v_prev = self.v;
         self.u_prev = self.u;
+    }
+
+    /// Switches the active filter topology / multimode response live with a ~2 ms
+    /// clickless crossfade.
+    pub fn set_filter_type(&mut self, ty: FilterType) {
+        if ty == self.mode {
+            return;
+        }
+        self.mode = ty;
+        self.alt.on_switch(ty);
+    }
+
+    /// The active filter topology / multimode response.
+    #[must_use]
+    pub const fn filter_type(&self) -> FilterType {
+        self.mode
     }
 
     /// The numerics in use.
@@ -1122,6 +1144,9 @@ impl<C: Cell> Filter<C> {
         four_pole: bool,
         z: [f64; 4],
     ) -> f64 {
+        if !self.mode.is_cem_cascade() {
+            return self.step_alternate(v15, c, four_pole, z[0]);
+        }
         if self.precision == Precision::Fast {
             return self.step_controlled_fast(v15, c, four_pole, z);
         }
@@ -1133,8 +1158,14 @@ impl<C: Cell> Filter<C> {
         // The input divider's output drives the first cell directly and the reference
         // base of the resonance pair (scaled by `comp`), so the pair amplifies the
         // difference between the filter's output and its input (see the module docs).
+        // For pole-mixed non-LP modes, subtract only the slow DC baseline so the
+        // feedback pair stays DC-balanced without boosting HF passband gain by (1 + k).
         let x_in = v15 * self.p.in_div;
-        let x_ref = x_in * self.p.comp;
+        let x_ref = if self.mode == FilterType::Cem3396 {
+            x_in * self.p.comp
+        } else {
+            self.alt.track_dc(x_in)
+        };
         let i_tail: [f64; 4] = std::array::from_fn(|i| i_f * self.p.gm_ratio[i]);
         let g_o: [f64; 4] =
             std::array::from_fn(|i| i_tail[i] / if i == 3 { self.p.v_a4 } else { self.p.v_a });
@@ -1257,10 +1288,43 @@ impl<C: Cell> Filter<C> {
         }
         self.v = v;
         self.u = u;
-        let out = self.p.out_gain.mul_add(-v[3], self.p.v_out_q);
+        let v_tap = if self.mode == FilterType::Cem3396 {
+            v[3]
+        } else {
+            self.mode
+                .mix_cem_stages([u, v[0], v[1], v[2], v[3] / k4], four_pole, k)
+                * k4
+        };
+        let out = self.p.out_gain.mul_add(-v_tap, self.p.v_out_q);
         let (lo, hi) = self.p.out_rails;
         let (a_hi, a_lo) = ((out - hi) / OUT_SOFT, (lo - out) / OUT_SOFT);
-        out - OUT_SOFT * softplus(a_hi) + OUT_SOFT * softplus(a_lo)
+        let clamped = out - OUT_SOFT * softplus(a_hi) + OUT_SOFT * softplus(a_lo);
+        self.alt.finish_out(clamped)
+    }
+
+    /// Runs one of the alternate nonlinear filter topologies (`Ladder`, `SEM`, `MS-20`,
+    /// `Diode 303`, `Comb`, `Formant`) and maps its output back onto the CEM3396 pin-23
+    /// voltage scale and soft output rails.
+    #[inline]
+    fn step_alternate(&mut self, v15: f64, c: Control, four_pole: bool, z0: f64) -> f64 {
+        let x_in = v15 * self.p.in_div;
+        let x_dc = self.alt.track_dc(x_in);
+        let x_ac = x_in - x_dc;
+        let fc = c.i_f * self.inv_2vt / (std::f64::consts::TAU * 33e-9);
+        let y_cell = self.alt.step_alt(self.mode, x_ac, fc, c.k, four_pole, z0);
+        let out = self
+            .p
+            .out_gain
+            .mul_add(-(y_cell * self.p.k4), self.p.v_out_q);
+        let clamped = if out > self.out_lo_safe && out < self.out_hi_safe {
+            out
+        } else {
+            let (lo, hi) = self.p.out_rails;
+            let inv_soft = 1.0 / OUT_SOFT;
+            let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
+            out - OUT_SOFT * fast_softplus(a_hi) + OUT_SOFT * fast_softplus(a_lo)
+        };
+        self.alt.finish_out(clamped)
     }
 
     /// Dedicated branch-free [`Precision::Fast`] path for [`Filter::step_controlled`].
@@ -1274,7 +1338,11 @@ impl<C: Cell> Filter<C> {
         let vt = self.vt;
         let inv_2vt = self.inv_2vt;
         let x_in = v15 * self.p.in_div;
-        let x_ref = x_in * self.p.comp;
+        let x_ref = if self.mode == FilterType::Cem3396 {
+            x_in * self.p.comp
+        } else {
+            self.alt.track_dc(x_in)
+        };
         let i_tail = [
             i_f * self.p.gm_ratio[0],
             i_f * self.p.gm_ratio[1],
@@ -1497,15 +1565,23 @@ impl<C: Cell> Filter<C> {
         self.w[1] = alpha[1].mul_add(v[1], beta[1]);
         self.v = v;
         self.u = u;
-        let out = self.p.out_gain.mul_add(-v[3], self.p.v_out_q);
-        if out > self.out_lo_safe && out < self.out_hi_safe {
+        let v_tap = if self.mode == FilterType::Cem3396 {
+            v[3]
+        } else {
+            self.mode
+                .mix_cem_stages([u, v[0], v[1], v[2], v[3] * inv_k4], four_pole, k)
+                * self.p.k4
+        };
+        let out = self.p.out_gain.mul_add(-v_tap, self.p.v_out_q);
+        let clamped = if out > self.out_lo_safe && out < self.out_hi_safe {
             out
         } else {
             let (lo, hi) = self.p.out_rails;
             let inv_soft = 1.0 / OUT_SOFT;
             let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
             out - OUT_SOFT * fast_softplus(a_hi) + OUT_SOFT * fast_softplus(a_lo)
-        }
+        };
+        self.alt.finish_out(clamped)
     }
 }
 
@@ -1552,5 +1628,185 @@ mod tests {
         f.step(0.0, 1.5, 0.0, 0.0, 0.0, true, [0.0; 4]);
         let b = f.cutoff_hz();
         assert!((a / b - 2.0).abs() < 0.01, "{}", a / b);
+    }
+
+    /// Measures steady-state AC RMS of `f` driven by a sine at `freq_hz` (at `fc ≈ 1590 Hz`).
+    fn sine_gain(
+        ty: FilterType,
+        four_pole: bool,
+        freq_hz: f64,
+        v_res: f64,
+        prec: Precision,
+    ) -> f64 {
+        let mut d = Draw::new(Rng::new(3), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        let fs = 96_000.0; // 2x oversampling (realtime default)
+        let mut f = Filter::new(p, fs, T_REF_CURTIS, T_REF_CURTIS, false);
+        f.set_precision(prec);
+        f.set_filter_type(ty);
+        let v_dc = f.pin15(0.5, 0.0, 0.0);
+        // Settle DC tracker and filter state.
+        let settle = 6_000;
+        let measure = 4_000;
+        let mut sum = 0.0;
+        let mut sum2 = 0.0;
+        for i in 0..(settle + measure) {
+            let sig = 0.5 + 0.35 * (std::f64::consts::TAU * freq_hz * f64::from(i) / fs).sin();
+            let v15 = f.pin15(sig, 0.0, 0.0);
+            let _ = v_dc;
+            let y = f.step(v15, 0.0, v_res, 0.0, 0.0, four_pole, [0.0; 4]);
+            assert!(
+                y.is_finite(),
+                "{ty:?} fp={four_pole} produced non-finite {y}"
+            );
+            if i >= settle {
+                sum += y;
+                sum2 += y * y;
+            }
+        }
+        let n = f64::from(measure);
+        let mean = sum / n;
+        (sum2 / n - mean * mean).max(0.0).sqrt()
+    }
+
+    #[test]
+    fn all_filter_types_match_expected_responses_and_stay_stable() {
+        for prec in [Precision::Reference, Precision::Fast] {
+            // Low-pass modes pass 150 Hz and strongly attenuate 8 kHz (fc ≈ 1590 Hz).
+            for (ty, fp) in [
+                (FilterType::Cem3396, true),
+                (FilterType::Cem3396, false),
+                (FilterType::Ladder, true),
+                (FilterType::Ladder, false),
+                (FilterType::SemLpHp, false),
+                (FilterType::Ms20, true),
+                (FilterType::Diode303, true),
+                (FilterType::Diode303, false),
+            ] {
+                let lo = sine_gain(ty, fp, 150.0, 0.0, prec);
+                let hi = sine_gain(ty, fp, 8000.0, 0.0, prec);
+                assert!(
+                    lo > hi * 4.0 && lo > 0.1,
+                    "{prec:?} {ty:?} fp={fp}: expected LP (lo={lo:.4}, hi={hi:.4})"
+                );
+            }
+
+            // High-pass modes attenuate 150 Hz and pass 8 kHz.
+            for (ty, fp) in [
+                (FilterType::CemHighPass, true),
+                (FilterType::CemHighPass, false),
+                (FilterType::SemLpHp, true),
+                (FilterType::Ms20, false),
+            ] {
+                let lo = sine_gain(ty, fp, 150.0, 0.0, prec);
+                let hi = sine_gain(ty, fp, 8000.0, 0.0, prec);
+                assert!(
+                    hi > lo * 4.0 && hi > 0.1,
+                    "{prec:?} {ty:?} fp={fp}: expected HP (lo={lo:.4}, hi={hi:.4})"
+                );
+            }
+
+            // Band-pass modes peak at fc (1590 Hz) and attenuate both 150 Hz and 8 kHz.
+            for (ty, fp) in [
+                (FilterType::CemBandPass, true),
+                (FilterType::CemBandPass, false),
+                (FilterType::SemBpNotch, false),
+            ] {
+                let lo = sine_gain(ty, fp, 150.0, 0.0, prec);
+                let mid = sine_gain(ty, fp, 1590.0, 0.0, prec);
+                let hi = sine_gain(ty, fp, 8000.0, 0.0, prec);
+                assert!(
+                    mid > lo * 2.5 && mid > hi * 2.5 && mid > 0.1,
+                    "{prec:?} {ty:?} fp={fp}: expected BP (lo={lo:.4}, mid={mid:.4}, hi={hi:.4})"
+                );
+            }
+
+            // Notch modes dip sharply at fc (1590 Hz) while passing 150 Hz and 8 kHz.
+            for (ty, fp) in [
+                (FilterType::CemNotch, true),
+                (FilterType::CemNotch, false),
+                (FilterType::SemBpNotch, true),
+            ] {
+                let lo = sine_gain(ty, fp, 150.0, 0.0, prec);
+                let mid = sine_gain(ty, fp, 1590.0, 0.0, prec);
+                let hi = sine_gain(ty, fp, 8000.0, 0.0, prec);
+                assert!(
+                    lo > mid * 3.0 && hi > mid * 3.0 && lo > 0.1,
+                    "{prec:?} {ty:?} fp={fp}: expected Notch (lo={lo:.4}, mid={mid:.4}, hi={hi:.4})"
+                );
+            }
+
+            // 4-stage CEM Phaser notches at tan(pi/8)*fc ≈ 659 Hz and passes fc ≈ 1590 Hz.
+            let ph_notch = sine_gain(FilterType::CemPhaser, true, 659.0, 0.0, prec);
+            let ph_mid = sine_gain(FilterType::CemPhaser, true, 1590.0, 0.0, prec);
+            assert!(
+                ph_mid > ph_notch * 3.0 && ph_mid > 0.1,
+                "{prec:?} CemPhaser4: expected phaser notch (notch={ph_notch:.4}, mid={ph_mid:.4})"
+            );
+
+            // Comb resonator: positive resonates at fc, negative resonates at fc/2.
+            let comb_pos_peak = sine_gain(FilterType::Comb, true, 1590.0, 3.5, prec);
+            let comb_pos_dip = sine_gain(FilterType::Comb, true, 795.0, 3.5, prec);
+            assert!(
+                comb_pos_peak > comb_pos_dip * 2.0,
+                "{prec:?} Comb+: expected peak at fc ({comb_pos_peak:.4} vs {comb_pos_dip:.4})"
+            );
+            let comb_neg_peak = sine_gain(FilterType::Comb, false, 1590.0, 3.5, prec);
+            let comb_neg_dip = sine_gain(FilterType::Comb, false, 3180.0, 3.5, prec);
+            assert!(
+                comb_neg_peak > comb_neg_dip * 2.0,
+                "{prec:?} Comb-: expected peak at fc ({comb_neg_peak:.4} vs {comb_neg_dip:.4})"
+            );
+
+            // Formant filter at fc ≈ 1590 Hz sits near vowel "I" (F1 ≈ 303 Hz, F2 ≈ 1957 Hz,
+            // deep valley around 900 Hz, suppressed sub at 60 Hz).
+            for fp in [false, true] {
+                let f1 = sine_gain(FilterType::Formant, fp, 303.0, 2.5, prec);
+                let f2 = sine_gain(FilterType::Formant, fp, 1957.0, 2.5, prec);
+                let valley = sine_gain(FilterType::Formant, fp, 900.0, 2.5, prec);
+                let sub = sine_gain(FilterType::Formant, fp, 60.0, 2.5, prec);
+                assert!(
+                    f1 > sub * 3.0 && f2 > valley * 2.5 && f1 > 0.1,
+                    "{prec:?} Formant fp={fp}: expected vocal peaks (f1={f1:.4}, f2={f2:.4}, valley={valley:.4}, sub={sub:.4})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_filter_types_survive_max_resonance_audio_fm_and_live_switching() {
+        let mut d = Draw::new(Rng::new(7), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        let fs = 96_000.0;
+        let mut f = Filter::new(p, fs, T_REF_CURTIS, T_REF_CURTIS, false);
+        f.set_precision(Precision::Fast);
+
+        // Sweep through every filter type + pole switch while applying full resonance (5 V)
+        // and audio-rate filter FM (4.5 V) with an active signal: must stay finite, bounded,
+        // and free of extreme step clicks across switches.
+        let mut prev = f.step(f.pin15(0.5, 0.0, 0.0), 0.0, 5.0, 4.5, 0.0, true, [0.0; 4]);
+        let mut max_switch_step = 0.0_f64;
+        for &ty in &FilterType::ALL {
+            f.set_filter_type(ty);
+            for fp in [false, true] {
+                for i in 0..1024 {
+                    let t = f64::from(i) / fs;
+                    let sig = 0.5 + 0.4 * (std::f64::consts::TAU * 220.0 * t).sin();
+                    let fm = (std::f64::consts::TAU * 330.0 * t).sin();
+                    let v15 = f.pin15(sig, 0.0, 0.0);
+                    let z = [(f64::from(i) * 0.13).sin(); 4];
+                    let y = f.step(v15, 0.2, 5.0, 4.5, fm, fp, z);
+                    assert!(y.is_finite() && y.abs() < 15.0, "{ty:?} fp={fp}: out={y}");
+                    if i == 0 && !fp {
+                        max_switch_step = max_switch_step.max((y - prev).abs());
+                    }
+                    prev = y;
+                }
+            }
+        }
+        assert!(
+            max_switch_step < 0.25,
+            "live filter switch step too sharp: {max_switch_step:.4} V"
+        );
     }
 }

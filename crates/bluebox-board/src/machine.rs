@@ -156,6 +156,7 @@ impl Machine {
             tap.set_hclk_hz(
                 8.0 * crate::dsp_side::CLKIN_HZ as f64 * (1.0 + p.crystals.dsp_ppm * 1e-6),
             );
+            tap.set_math_osc(p.extensions.math_osc);
         }
         codec.tz_tap.clone_from(&tz);
         let analog_mod = crate::analog_mod::AnalogModTap::new();
@@ -370,6 +371,14 @@ impl Machine {
             self.set_cv_load(side, ch, load);
         }
         self.set_xgate(xgate);
+    }
+
+    /// Switches the analog filter topology / multimode response of both voices live
+    /// without restarting the emulator. Does nothing without the voice board.
+    pub fn set_filter_type(&mut self, ty: bluebox_analog::filter::FilterType) {
+        if let Some(mut v) = self.voices_mut() {
+            v.set_filter_type(ty);
+        }
     }
 
     /// Switches the VCA gate of the connected voices (a global setting; off by default,

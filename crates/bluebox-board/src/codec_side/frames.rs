@@ -159,11 +159,17 @@ impl CodecSide {
                     }
                     last
                 };
-                if let (Some(last), Some(tap)) = (last_osc, &self.analog_mod) {
-                    tap.set_osc([
+                if let Some(last) = last_osc {
+                    let s = [
                         crate::analog_mod::norm_to_i16(last[0]),
                         crate::analog_mod::norm_to_i16(last[1]),
-                    ]);
+                    ];
+                    if let Some(tap) = &self.analog_mod {
+                        tap.set_osc(s);
+                    }
+                    if let Some(tap) = &self.tz_tap {
+                        tap.set_analog_osc(s);
+                    }
                 }
                 s = chunk_end + 1;
             }
@@ -347,8 +353,12 @@ impl CodecSide {
         };
         let h = fm.next;
         let (adc, peaks) = fm.pipeline.adc_words(h);
+        let analog_osc = fm.pipeline.analog_osc();
         if let Some(tap) = &self.analog_mod {
-            tap.set_osc(fm.pipeline.analog_osc());
+            tap.set_osc(analog_osc);
+        }
+        if let Some(tap) = &self.tz_tap {
+            tap.set_analog_osc(analog_osc);
         }
         self.codec.merge_peaks(peaks);
         let prev: [u32; 8] = std::array::from_fn(|s| {

@@ -161,7 +161,8 @@ pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, tz_tap: Option<&Arc<tzf
                 if is_mod_slot {
                     #[allow(clippy::cast_possible_truncation)]
                     let dst = (c.mem()[(i5 + 1) as usize] & 0xFFFF) as u16;
-                    if !tzfm::osc_freq_redirect(src, dst).is_empty() {
+                    let math_osc = tz.as_ref().is_some_and(|z| z.math_osc());
+                    if !tzfm::osc_freq_redirect_for(src, dst, math_osc).is_empty() {
                         // Redirected to thru-zero FM in TzTap::swap; suppress the 12 kHz
                         // exponential DSP dispatch by feeding 0 into SOURCE_AFTER.
                         c.regs_mut().my0 = 0;
@@ -181,4 +182,43 @@ pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, tz_tap: Option<&Arc<tzf
             HookAction::Continue
         }),
     );
+    // Keep Osc 1 / Osc 2 timers running even when their mixer level is 0 whenever they
+    // actively feed FM or a mod-matrix slot (matching how stock firmware keeps Osc 2
+    // alive while Sync is on).
+    for (k, pc, enable_word) in [
+        (0usize, tzfm::addr::TMR0_GSR_WRITE, 0x0100u16),
+        (1usize, tzfm::addr::TMR1_GSR_WRITE, 0x0400u16),
+    ] {
+        let t = Arc::clone(tap);
+        let tz = tz_tap.cloned();
+        core.add_hook(
+            pc,
+            Box::new(move |c: &mut Core| {
+                if c.regs().ar != enable_word
+                    && t.firmware_ok(c)
+                    && osc_mod_keep_alive(c, tz.as_deref(), k)
+                {
+                    c.regs_mut().ar = enable_word;
+                }
+                HookAction::Continue
+            }),
+        );
+    }
+}
+
+/// Returns `true` when analog oscillator `k` (`0` = Osc 1, `1` = Osc 2) is actively used
+/// as a modulation source (TZFM or mod-slot source 25/26) and must keep oscillating even
+/// if its audio mixer level is 0.
+#[must_use]
+pub(crate) fn osc_mod_keep_alive(core: &Core, tz: Option<&tzfm::TzTap>, k: usize) -> bool {
+    if let Some(z) = tz {
+        return z.osc_keep_alive(k);
+    }
+    let want_src = u32::from(FIRST_SOURCE) + u32::from(k != 0);
+    let mem = core.mem();
+    tzfm::SLOTS.iter().any(|&(src, _, dst)| {
+        let s = mem[(tzfm::addr::PARAMS + src) as usize] & 0xFFFF;
+        let d = mem[(tzfm::addr::PARAMS + dst) as usize] & 0xFFFF;
+        s == want_src && d != 0
+    })
 }

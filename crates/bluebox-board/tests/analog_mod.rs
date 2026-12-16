@@ -4,7 +4,11 @@
 use bluebox_board::{BoardParams, Machine, Time, VoiceLinkParams};
 
 fn board() -> Option<Machine> {
-    let mut b = Machine::from_private(BoardParams::default()).expect("firmware parses")?;
+    let mut params = BoardParams::default();
+    // Test the 12 kHz DSP mod-matrix fallback path (with TZFM OFF, OSC 1/2 -> OSC 3 FREQ
+    // routes through AnalogModTap rather than redirecting into MathOsc audio-rate TZFM).
+    params.extensions.tzfm = false;
+    let mut b = Machine::from_private(params).expect("firmware parses")?;
     b.connect_voices(VoiceLinkParams::default());
     Some(b)
 }
@@ -294,4 +298,857 @@ fn mod_slot_amount_destinations_modulate_slot_depth_and_static_fm() {
         diff > 0.05,
         "MOD ALL AMT modulation of Mod 1 (base amount 0) should audibly modulate Osc 3 (diff {diff})"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn self_modulation_stays_in_tune_and_adds_harmonics() {
+    let mut params = BoardParams::default();
+    params.extensions.tzfm = true;
+    params.extensions.math_osc = true;
+    let Some(mut b) = Machine::from_private(params).expect("firmware parses") else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    b.connect_voices(VoiceLinkParams::default());
+    b.run_until(Time::from_ms(1500.0));
+
+    // Clean open-filter init program loaded via Edit Buffer Dump (0x03), so no Program 1
+    // routings (LFOs, sequencer, delays, velocity, etc.) interfere.
+    let mut prog = [0u8; 192];
+    for o in 0..4 {
+        prog[o * 4] = 24; // unity offset (note 48 => C3/C4)
+        prog[o * 4 + 1] = 50; // fine centered
+    }
+    prog[2] = 1; // Osc 1 tri
+    prog[3] = 100; // Osc 1 level
+    prog[10] = 0; // Osc 3 wave 1 (sine in math osc)
+    prog[16] = 164; // Filter wide open
+    prog[17] = 99; // Filter env amt 0
+    prog[20] = 100; // Filter env sustain
+    prog[25] = 100; // VCA env amt
+    prog[28] = 100; // VCA sustain
+    prog[30] = 3; // Mono pan
+    prog[31] = 100; // Volume
+    for n in [48, 86, 91, 94, 97, 114, 116, 118, 120, 122, 124, 126] {
+        prog[n] = 99; // bipolar amounts at 0
+    }
+    prog[54] = 2; // MIDI notes trigger
+    prog[55] = 37; // Keys on, no transpose
+    prog[66] = 120;
+    prog[67] = 6;
+    prog[70] = 2;
+    prog[80] = 1; // 2-pole
+    prog[85] = 25; // Mod 1 src = OSC 1
+    prog[86] = 99; // Mod 1 amt = 0
+    prog[87] = 1; // Mod 1 dest = OSC 1 FREQ
+
+    let mut dump = vec![0xF0, 0x01, 0x20, 0x01, 0x03];
+    for chunk in prog.chunks(7) {
+        let mut msbs = 0u8;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b & 0x80 != 0 {
+                msbs |= 1 << i;
+            }
+        }
+        dump.push(msbs);
+        for &b in chunk {
+            dump.push(b & 0x7F);
+        }
+    }
+    dump.push(0xF7);
+    let end = b.midi_send(&dump);
+    b.run_until(end + Time::from_ms(80.0));
+    b.midi_send(&[0x90, 48, 100]);
+    b.run_for(Time::from_ms(300.0));
+
+    let analyze = |audio: &[f64]| -> (f64, f64, f64) {
+        let n = audio.len();
+        #[allow(clippy::cast_precision_loss)]
+        let mean = audio.iter().sum::<f64>() / n as f64;
+        let ac: Vec<f64> = audio.iter().map(|&x| x - mean).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let ac_rms = (ac.iter().map(|&x| x * x).sum::<f64>() / n as f64).sqrt();
+        let fs = 384_000.0; // BoardParams::default() runs at 8x (384 kHz)
+        // Autocorrelation pitch estimate around 80..3000 Hz at 384 kHz.
+        let mut best_lag = 1usize;
+        let mut best_corr = f64::NEG_INFINITY;
+        for lag in 128..4800 {
+            let mut s = 0.0;
+            for i in (0..(n - lag)).step_by(8) {
+                s += ac[i] * ac[i + lag];
+            }
+            if s > best_corr {
+                best_corr = s;
+                best_lag = lag;
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let f_est = fs / best_lag as f64;
+        // Goertzel-style DFT at harmonics 1..=8 of f_est.
+        let harm = |k: usize| -> f64 {
+            #[allow(clippy::cast_precision_loss)]
+            let w = std::f64::consts::TAU * (k as f64) * f_est / fs;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &x) in ac.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let a = w * i as f64;
+                re += x * a.cos();
+                im += x * a.sin();
+            }
+            re.hypot(im)
+        };
+        let h1 = harm(1).max(1e-12);
+        let h_hi: f64 = (2..=8).map(|k| harm(k).powi(2)).sum::<f64>().sqrt();
+        (ac_rms, f_est, h_hi / h1)
+    };
+
+    let routed_start = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+
+    for (name, shape) in [("TRI", 1u8), ("SAW", 0u8), ("PLS", 53u8)] {
+        let end = b.midi_send(&param_msg(2, shape));
+        b.run_until(end + Time::from_ms(30.0));
+        let mut f_base = 0.0;
+        let mut thd_base = 0.0;
+        for &(label, raw) in &[
+            ("0", 99u8),
+            ("+25", 124),
+            ("+50", 149),
+            ("+75", 174),
+            ("+99", 198),
+            ("-50", 49),
+            ("-99", 0),
+        ] {
+            let end = b.midi_send(&param_msg(86, raw));
+            b.run_until(end + Time::from_ms(40.0));
+            let _ = b.take_audio();
+            b.run_for(Time::from_ms(80.0));
+            let audio: Vec<f64> = b.take_audio().into_iter().map(|f| f.main[0]).collect();
+            let (ac_rms, f_est, thd) = analyze(&audio);
+            eprintln!(
+                "OSC1->1 {name} amt={label:>3}: ac_rms={ac_rms:.4}, f_est={f_est:6.1} Hz, H2..8/H1={thd:.3}"
+            );
+            if raw == 99 {
+                f_base = f_est;
+                thd_base = thd;
+            } else {
+                assert!(
+                    ac_rms > 0.05,
+                    "OSC1->1 {name} amt={label} stalled (ac_rms={ac_rms})"
+                );
+                assert!(
+                    (f_est - f_base).abs() / f_base < 0.015,
+                    "OSC1->1 {name} amt={label} drifted in pitch: {f_est} vs {f_base} Hz"
+                );
+                if shape == 1 && (raw == 149 || raw == 198 || raw == 0) {
+                    assert!(
+                        thd > thd_base + 0.15,
+                        "OSC1->1 TRI amt={label} should enrich harmonics: {thd} vs base {thd_base}"
+                    );
+                }
+            }
+        }
+        let sd = b.codec().tz_tap.as_ref().expect("tz tap").self_depth(0);
+        assert!(
+            sd < -10_000,
+            "OSC1->1 amt=-99 should populate self_depth(0), got {sd}"
+        );
+    }
+
+    // Now test Osc 3 -> Osc 3 (digital MathOsc sine wave).
+    let mut end = b.midi_send(&param_msg(3, 0)); // Osc 1 off
+    end = b.midi_send(&param_msg(11, 100)).max(end); // Osc 3 on
+    end = b.midi_send(&param_msg(85, 23)).max(end); // Mod 1 src = OSC 3
+    end = b.midi_send(&param_msg(87, 3)).max(end); // Mod 1 dest = OSC 3 FREQ
+    b.run_until(end + Time::from_ms(40.0));
+    let mut f3_base = 0.0;
+    let mut thd3_base = 0.0;
+    for &(label, raw) in &[("0", 99u8), ("+50", 149), ("+99", 198), ("-99", 0)] {
+        let end = b.midi_send(&param_msg(86, raw));
+        b.run_until(end + Time::from_ms(40.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(80.0));
+        let audio: Vec<f64> = b.take_audio().into_iter().map(|f| f.main[0]).collect();
+        let (ac_rms, f_est, thd) = analyze(&audio);
+        eprintln!(
+            "OSC3->3 SIN amt={label:>3}: ac_rms={ac_rms:.4}, f_est={f_est:6.1} Hz, H2..8/H1={thd:.3}"
+        );
+        if raw == 99 {
+            f3_base = f_est;
+            thd3_base = thd;
+        } else {
+            assert!(
+                ac_rms > 0.05,
+                "OSC3->3 SIN amt={label} stalled (ac_rms={ac_rms})"
+            );
+            assert!(
+                (f_est - f3_base).abs() / f3_base < 0.015,
+                "OSC3->3 SIN amt={label} drifted in pitch: {f_est} vs {f3_base} Hz"
+            );
+            assert!(
+                thd > thd3_base + 0.15,
+                "OSC3->3 SIN amt={label} should enrich harmonics: {thd} vs base {thd3_base}"
+            );
+        }
+    }
+    let routed_end = b
+        .codec()
+        .analog_mod
+        .as_ref()
+        .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        routed_end, routed_start,
+        "self-modulation with TZFM ON must bypass the 12 kHz analog_mod path"
+    );
+}
+
+fn clean_init_program() -> [u8; 192] {
+    let mut prog = [0u8; 192];
+    for o in 0..4 {
+        prog[o * 4] = 24; // unity offset
+        prog[o * 4 + 1] = 50; // fine centered
+    }
+    prog[2] = 1; // Osc 1 tri
+    prog[3] = 100; // Osc 1 level
+    prog[4] = 31; // Osc 2 +7 semitones
+    prog[6] = 1; // Osc 2 tri
+    prog[7] = 0; // Osc 2 muted by default
+    prog[8] = 24; // Osc 3 unity
+    prog[10] = 0; // Osc 3 sine in math osc
+    prog[11] = 0;
+    prog[12] = 31; // Osc 4 +7 semitones
+    prog[14] = 0;
+    prog[15] = 0;
+    prog[16] = 164; // Filter wide open
+    prog[17] = 99; // Filter env amt 0
+    prog[20] = 100;
+    prog[25] = 100; // VCA env amt
+    prog[28] = 100; // VCA sustain
+    prog[30] = 3; // Mono pan
+    prog[31] = 100; // Volume
+    for n in [48, 86, 91, 94, 97, 114, 116, 118, 120, 122, 124, 126] {
+        prog[n] = 99;
+    }
+    prog[54] = 2; // MIDI notes trigger
+    prog[55] = 37; // Keys on, no transpose
+    prog[66] = 120;
+    prog[67] = 6;
+    prog[70] = 2;
+    prog[80] = 1; // 2-pole
+    prog
+}
+
+fn edit_buffer_dump(prog: &[u8; 192]) -> Vec<u8> {
+    let mut dump = vec![0xF0, 0x01, 0x20, 0x01, 0x03];
+    for chunk in prog.chunks(7) {
+        let mut msbs = 0u8;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b & 0x80 != 0 {
+                msbs |= 1 << i;
+            }
+        }
+        dump.push(msbs);
+        for &b in chunk {
+            dump.push(b & 0x7F);
+        }
+    }
+    dump.push(0xF7);
+    dump
+}
+
+fn rms_ac(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    #[allow(clippy::cast_precision_loss)]
+    (x.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+}
+
+fn rms_diff_1d(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    (a[..n]
+        .iter()
+        .zip(&b[..n])
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>()
+        / n as f64)
+        .sqrt()
+}
+
+/// Pure 2-operator FM with the modulator oscillator muted (`Level = 0`): TMR0 / TMR1 must
+/// stay running when feeding FM or a mod slot, while keeping zero raw audio bleed.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn muted_modulator_osc_stays_alive_for_fm_and_mod_matrix() {
+    for engine in [bluebox_board::Engine::Fast, bluebox_board::Engine::Exact] {
+        let run = |prog: &[u8; 192]| -> Option<Vec<f64>> {
+            let mut params = BoardParams {
+                engine,
+                ..BoardParams::default()
+            };
+            params.extensions.tzfm = true;
+            params.extensions.math_osc = true;
+            let mut b = Machine::from_private(params).expect("firmware parses")?;
+            b.connect_voices(VoiceLinkParams::default());
+            b.run_until(Time::from_ms(1500.0));
+            let end = b.midi_send(&edit_buffer_dump(prog));
+            b.run_until(end + Time::from_ms(80.0));
+            b.midi_send(&[0x90, 48, 100]);
+            b.run_for(Time::from_ms(250.0));
+            let _ = b.take_audio();
+            b.run_for(Time::from_ms(80.0));
+            Some(b.take_audio().into_iter().map(|f| f.main[0]).collect())
+        };
+
+        // Carrier = Osc 1 (level 100), Modulator = Osc 2 (level 0, muted!).
+        let base_p = clean_init_program();
+        let Some(base) = run(&base_p) else {
+            eprintln!("skipping: no private firmware");
+            return;
+        };
+
+        let mut fm21_p = base_p;
+        fm21_p[85] = 0; // static FM
+        fm21_p[86] = 198; // +99
+        fm21_p[87] = 73; // FM 2->1
+        let fm21 = run(&fm21_p).expect("firmware");
+        let d21 = rms_diff_1d(&base, &fm21);
+        assert!(
+            d21 > 0.10,
+            "{engine:?}: muted Osc 2 (level 0) must still modulate Osc 1 via FM 2->1 (diff={d21})"
+        );
+
+        // Zero raw bleed: both Osc 1 and Osc 2 at level 0 with FM 2->1 active must stay silent.
+        let mut silent_p = fm21_p;
+        silent_p[3] = 0; // Osc 1 level 0
+        silent_p[7] = 0; // Osc 2 level 0
+        let silent = run(&silent_p).expect("firmware");
+        let bleed = rms_ac(&silent);
+        assert!(
+            bleed < 0.01,
+            "{engine:?}: keep-alive TMR1 leaked raw audio at level 0 (rms={bleed})"
+        );
+
+        // Reverse: Carrier = Osc 2 (level 100), Modulator = Osc 1 (level 0, muted!), FM 1->2.
+        let mut carrier2_p = clean_init_program();
+        carrier2_p[3] = 0;
+        carrier2_p[7] = 100;
+        let carrier2 = run(&carrier2_p).expect("firmware");
+        let mut fm12_p = carrier2_p;
+        fm12_p[85] = 0;
+        fm12_p[86] = 198;
+        fm12_p[87] = 74; // FM 1->2
+        let fm12 = run(&fm12_p).expect("firmware");
+        let d12 = rms_diff_1d(&carrier2, &fm12);
+        assert!(
+            d12 > 0.10,
+            "{engine:?}: muted Osc 1 (level 0) must still modulate Osc 2 via FM 1->2 (diff={d12})"
+        );
+    }
+}
+
+/// Osc 2 in Pulse mode across narrow (25%), center (50%), and wide (75%) pulse widths
+/// modulates Osc 1 with its actual pulse waveform (not falling back to slope above 50%).
+#[test]
+fn pulse_oscillator_modulates_with_true_pulse_across_all_widths() {
+    let run_shape = |osc2_shape: u8| -> Option<Vec<f64>> {
+        let mut params = BoardParams {
+            engine: bluebox_board::Engine::Fast,
+            ..BoardParams::default()
+        };
+        params.extensions.tzfm = true;
+        params.extensions.math_osc = true;
+        let mut b = Machine::from_private(params).expect("firmware parses")?;
+        b.connect_voices(VoiceLinkParams::default());
+        b.run_until(Time::from_ms(1500.0));
+        let mut p = clean_init_program();
+        p[6] = osc2_shape;
+        p[7] = 0; // muted modulator: pure FM carrier output on Osc 1
+        p[85] = 26; // OSC 2
+        p[86] = 174; // +75
+        p[87] = 1; // OSC 1 FREQ -> TZFM 2->1
+        let end = b.midi_send(&edit_buffer_dump(&p));
+        b.run_until(end + Time::from_ms(80.0));
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(250.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(80.0));
+        Some(b.take_audio().into_iter().map(|f| f.main[0]).collect())
+    };
+
+    let Some(tri_mod) = run_shape(1) else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    let pls25 = run_shape(28).expect("firmware"); // PULSE 25
+    let pls50 = run_shape(53).expect("firmware"); // PULSE 50
+    let pls75 = run_shape(78).expect("firmware"); // PULSE 75
+
+    // PULSE 50 and PULSE 75 must differ substantially from triangle slope and from each other.
+    let d50_tri = rms_diff_1d(&pls50, &tri_mod);
+    let d75_tri = rms_diff_1d(&pls75, &tri_mod);
+    let d25_75 = rms_diff_1d(&pls25, &pls75);
+    assert!(
+        d50_tri > 0.08 && d75_tri > 0.08,
+        "PULSE 50/75 must modulate with pulse, not fall back to slope: d50={d50_tri}, d75={d75_tri}"
+    );
+    assert!(
+        d25_75 > 0.05,
+        "PULSE 25 vs PULSE 75 modulation should produce distinct FM timbres: diff={d25_75}"
+    );
+}
+
+/// Analog -> Digital TZFM (`OSC 1 -> OSC 3 FREQ` and `OSC 1 -> OSC ALL FREQ`) runs at
+/// audio rate inside `MathOsc` when enabled, and falls back to live DSP mod matrix in STOCK mode.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn analog_to_digital_tzfm_and_osc_all_freq_cover_all_oscs() {
+    let run = |math_osc: bool,
+               osc1_lvl: u8,
+               osc3_lvl: u8,
+               osc4_lvl: u8,
+               dst: u8,
+               amt: u8|
+     -> Option<(Vec<f64>, i32, i32, u32)> {
+        let mut params = BoardParams {
+            engine: bluebox_board::Engine::Fast,
+            ..BoardParams::default()
+        };
+        params.extensions.tzfm = true;
+        params.extensions.math_osc = math_osc;
+        let mut b = Machine::from_private(params).expect("firmware parses")?;
+        b.connect_voices(VoiceLinkParams::default());
+        b.run_until(Time::from_ms(1500.0));
+        let mut p = clean_init_program();
+        p[0] = 31; // Osc 1 +7 semitones (modulator)
+        p[3] = osc1_lvl;
+        p[7] = 0;
+        p[11] = osc3_lvl;
+        p[15] = osc4_lvl;
+        p[85] = 25; // OSC 1
+        p[86] = amt;
+        p[87] = dst;
+        let end = b.midi_send(&edit_buffer_dump(&p));
+        b.run_until(end + Time::from_ms(80.0));
+        let r0 = b
+            .codec()
+            .analog_mod
+            .as_ref()
+            .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(220.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(80.0));
+        let audio: Vec<f64> = b.take_audio().into_iter().map(|f| f.main[0]).collect();
+        let tap = b.codec().tz_tap.as_ref().expect("tz tap");
+        let r1 = b
+            .codec()
+            .analog_mod
+            .as_ref()
+            .map_or(0, |t| t.routed.load(std::sync::atomic::Ordering::Relaxed));
+        Some((
+            audio,
+            tap.analog_to_dig_depth(0),
+            tap.analog_to_dig_depth(1),
+            r1 - r0,
+        ))
+    };
+
+    // MathOsc ON: OSC 1 (muted!) -> OSC 3 FREQ runs via audio-rate TZFM lane 12 (bypasses 12 kHz DSP).
+    let Some((base3, _, _, _)) = run(true, 0, 100, 0, 3, 99) else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    let (mod3, d13, _, r_math) = run(true, 0, 100, 0, 3, 198).expect("firmware");
+    assert_eq!(
+        r_math, 0,
+        "OSC 1->3 with MathOsc+TZFM must bypass 12 kHz DSP"
+    );
+    assert!(
+        d13 > 10_000,
+        "analog_to_dig_depth(1->3) must populate: {d13}"
+    );
+    assert!(
+        rms_diff_1d(&base3, &mod3) > 0.08,
+        "OSC 1 -> OSC 3 TZFM must audibly modulate Osc 3"
+    );
+
+    // MathOsc ON: OSC 1 -> OSC ALL FREQ (dst 5) must also modulate Osc 4 (lane 13)!
+    let (base4, _, _, _) = run(true, 0, 0, 100, 5, 99).expect("firmware");
+    let (mod4, d13_all, d14_all, r_all) = run(true, 0, 0, 100, 5, 198).expect("firmware");
+    assert_eq!(r_all, 0);
+    assert!(d13_all > 10_000 && d14_all > 10_000);
+    assert!(
+        rms_diff_1d(&base4, &mod4) > 0.08,
+        "OSC 1 -> OSC ALL FREQ must modulate Osc 4 too, not drop digital oscillators"
+    );
+
+    // MathOsc OFF (STOCK Osc 3/4): OSC 1 -> OSC 3 FREQ must NOT be silenced — it stays on DSP mod matrix.
+    let (_, d13_stock, _, r_stock) = run(false, 0, 100, 0, 3, 198).expect("firmware");
+    assert_eq!(d13_stock, 0);
+    assert!(
+        r_stock > 500,
+        "OSC 1->3 with STOCK Osc 3/4 must remain live on DSP mod matrix, got {r_stock}"
+    );
+}
+
+/// Complex stress test exercising simultaneous nested modulation:
+/// - Env 3 (fast decay to 0) -> Mod 1 Amt -> OSC 2 (muted) -> OSC 1 FREQ (TZFM 2->1 engage & disengage)
+/// - LFO 1 -> Mod 2 Amt -> OSC 1 -> OSC 1 FREQ (bipolar self-TZPM swept through 0)
+/// - LFO 2 -> Mod 3 Amt -> OSC 3 -> OSC 1 FREQ (TZFM 3->1)
+/// - LFO 3 -> LFO 1 FREQ (LFO modulating LFO rate)
+/// - LFO 4 -> FM 1->2 (cross-voice bipolar TZFM)
+/// - Mod 4: OSC 1 -> OSC 3 FREQ (analog->digital TZFM)
+/// - Velocity -> FM 4->3, Mod Wheel -> MOD ALL AMT, Sync 2->1 ON, live CC1 + Pitch Bend + note changes.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn complex_nested_modulation_matrix_stress() {
+    let mut p = clean_init_program();
+    p[2] = 0; // Osc 1 saw
+    p[3] = 100; // Osc 1 on
+    p[4] = 31; // Osc 2 +7 st
+    p[6] = 53; // Osc 2 pulse 50
+    p[7] = 0; // Osc 2 muted (pure modulator!)
+    p[8] = 36; // Osc 3 +12 st
+    p[10] = 0; // Osc 3 sine
+    p[11] = 60; // Osc 3 audible
+    p[12] = 43; // Osc 4 +19 st
+    p[14] = 0;
+    p[15] = 0; // Osc 4 muted modulator
+    p[65] = 1; // Hard sync 2 -> 1 ON
+    // LFO 1 -> MOD 2 AMT (76)
+    p[40] = 45;
+    p[41] = 0; // tri
+    p[42] = 120;
+    p[43] = 76;
+    // LFO 2 -> MOD 3 AMT (77)
+    p[44] = 30;
+    p[45] = 0;
+    p[46] = 100;
+    p[47] = 77;
+    // LFO 3 -> LFO 1 FREQ (38)
+    p[104] = 20;
+    p[105] = 0;
+    p[106] = 80;
+    p[107] = 38;
+    // LFO 4 -> FM 1->2 (74)
+    p[108] = 35;
+    p[109] = 0;
+    p[110] = 120;
+    p[111] = 74;
+    // Env 3 (fast decay to 0) -> MOD 1 AMT (75)
+    p[48] = 198; // +99
+    p[49] = 75;
+    p[50] = 0; // attack 0
+    p[51] = 20; // fast decay to 0
+    p[52] = 0; // sustain 0
+    // Mod 1: OSC 2 -> OSC 1 FREQ (base amt 0, driven by Env 3 -> MOD 1 AMT)
+    p[85] = 26;
+    p[86] = 99;
+    p[87] = 1;
+    // Mod 2: OSC 1 -> OSC 1 FREQ (self-TZPM, base +40, swept by LFO 1 -> MOD 2 AMT)
+    p[90] = 25;
+    p[91] = 139;
+    p[92] = 1;
+    // Mod 3: OSC 3 -> OSC 1 FREQ (base +30, swept by LFO 2 -> MOD 3 AMT)
+    p[93] = 23;
+    p[94] = 129;
+    p[95] = 1;
+    // Mod 4: OSC 1 -> OSC 3 FREQ (analog->digital TZFM, base +50)
+    p[96] = 25;
+    p[97] = 149;
+    p[98] = 3;
+    // Velocity -> FM 4->3 (71)
+    p[118] = 174; // +75
+    p[119] = 71;
+    // Mod Wheel -> MOD ALL AMT (79)
+    p[120] = 160; // +61
+    p[121] = 79;
+
+    for engine in [bluebox_board::Engine::Fast, bluebox_board::Engine::Exact] {
+        let mut params = BoardParams {
+            engine,
+            ..BoardParams::default()
+        };
+        params.extensions.tzfm = true;
+        params.extensions.math_osc = true;
+        let Some(mut b) = Machine::from_private(params).expect("firmware parses") else {
+            eprintln!("skipping: no private firmware");
+            return;
+        };
+        b.connect_voices(VoiceLinkParams::default());
+        b.run_until(Time::from_ms(1500.0));
+        let end = b.midi_send(&edit_buffer_dump(&p));
+        b.run_until(end + Time::from_ms(80.0));
+        let _ = b.take_audio();
+
+        // Play note 48 -> sweep mod wheel up -> pitch bend -> note off -> retrigger note 60 -> sweep MW down.
+        b.midi_send(&[0x90, 48, 120]);
+        b.run_for(Time::from_ms(120.0));
+        b.midi_send(&[0xB0, 1, 100]); // Mod Wheel = 100
+        b.midi_send(&[0xE0, 0x00, 0x60]); // Pitch bend up
+        b.run_for(Time::from_ms(120.0));
+        b.midi_send(&[0x80, 48, 0]); // Note off
+        b.run_for(Time::from_ms(60.0));
+        b.midi_send(&[0xB0, 1, 0]); // Mod Wheel = 0
+        b.midi_send(&[0xE0, 0x00, 0x40]); // Pitch bend center
+        b.midi_send(&[0x90, 60, 110]); // New note (higher octave)
+        b.run_for(Time::from_ms(150.0));
+
+        let audio: Vec<[f64; 2]> = b.take_audio().into_iter().map(|f| f.main).collect();
+        assert!(!audio.is_empty());
+        assert!(
+            audio.iter().all(|f| f[0].is_finite() && f[1].is_finite()),
+            "{engine:?}: non-finite sample in complex nested modulation stress test"
+        );
+        let peak = audio
+            .iter()
+            .fold(0.0f64, |acc, f| acc.max(f[0].abs()).max(f[1].abs()));
+        let tail_l: Vec<f64> = audio[audio.len() * 3 / 4..].iter().map(|f| f[0]).collect();
+        let tail_rms = rms_ac(&tail_l);
+        eprintln!("complex nested stress [{engine:?}]: peak={peak:.4}, tail_rms={tail_rms:.4}");
+        assert!(
+            peak > 0.1 && peak < 2.5,
+            "{engine:?}: unexpected peak {peak}"
+        );
+        assert!(
+            tail_rms > 0.05,
+            "{engine:?}: voice stalled/died after Env3 disengage + note retrigger (tail_rms={tail_rms})"
+        );
+    }
+}
+
+/// Regression test: LFOs (Triangle, Saw, Square) modulating TZFM depth, Mod Slot Amount,
+/// or Osc 1/2 Level through 0 at 2× OS (`Precision::Fast`, `MathOsc::fast`) must NOT
+/// produce hard-sync phase-teleport clicks, timer stop-start pops, or decimator-bypass clicks.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn lfo_modulating_tzfm_and_osc_levels_has_no_click_artifacts() {
+    struct LfoCase {
+        name: &'static str,
+        lfo: [u8; 4], // [freq, shape, amount, dest]
+        mod1: [u8; 3],
+        osc_shape: [u8; 2], // [osc1_shape, osc2_shape]
+        osc_lvl: [u8; 3],
+    }
+    const fn c(
+        name: &'static str,
+        lfo: [u8; 4],
+        mod1: [u8; 3],
+        osc_shape: [u8; 2],
+        osc_lvl: [u8; 3],
+    ) -> LfoCase {
+        LfoCase {
+            name,
+            lfo,
+            mod1,
+            osc_shape,
+            osc_lvl,
+        }
+    }
+    let cases = [
+        c(
+            "LFO_TRI->FM1>2",
+            [60, 0, 150, 74],
+            [0, 99, 0],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_SQR->FM1>2",
+            [60, 3, 150, 74],
+            [0, 99, 0],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_SAW->FM1>2",
+            [60, 2, 150, 74],
+            [0, 99, 0],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_FAST->FM1>2",
+            [95, 0, 150, 74],
+            [0, 99, 0],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_SQR->FM1>2(Saw->Tri,muted)",
+            [60, 3, 150, 74],
+            [0, 99, 0],
+            [0, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_SQR->FM1>2(Pls50->Tri,muted)",
+            [60, 3, 150, 74],
+            [0, 99, 0],
+            [50, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_TRI->MOD1_AMT(1->2,base=0)",
+            [60, 0, 150, 75],
+            [25, 99, 2],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_SQR->MOD1_AMT(1->2,base=0)",
+            [60, 3, 150, 75],
+            [25, 99, 2],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_TRI->MOD1_AMT(1->2,base=+50)",
+            [60, 0, 150, 75],
+            [25, 149, 2],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_TRI(bipolar)->MOD1_AMT(1->2)",
+            [60, 0, 198, 75],
+            [25, 49, 2],
+            [1, 1],
+            [0, 100, 0],
+        ),
+        c(
+            "LFO_TRI->OSC1_LVL(with 1->2 TZFM)",
+            [60, 0, 150, 6],
+            [25, 174, 2],
+            [1, 1],
+            [50, 100, 0],
+        ),
+        c(
+            "LFO_SQR->OSC1_LVL(with 1->2 TZFM)",
+            [60, 3, 150, 6],
+            [25, 174, 2],
+            [1, 1],
+            [50, 100, 0],
+        ),
+        c(
+            "LFO_TRI->OSC2_LVL(with 1->2 TZFM)",
+            [60, 0, 150, 7],
+            [25, 174, 2],
+            [1, 1],
+            [0, 50, 0],
+        ),
+        c(
+            "LFO_SQR->OSC2_LVL(with 1->2 TZFM)",
+            [60, 3, 150, 7],
+            [25, 174, 2],
+            [1, 1],
+            [0, 50, 0],
+        ),
+        c(
+            "LFO_SQR->FM4>3(MathOsc fast)",
+            [60, 3, 150, 71],
+            [0, 99, 0],
+            [1, 1],
+            [0, 0, 100],
+        ),
+        c(
+            "LFO_SQR->MOD1_AMT(1->3,MathOsc)",
+            [60, 3, 150, 75],
+            [25, 99, 3],
+            [1, 1],
+            [0, 0, 100],
+        ),
+        c(
+            "LFO_SQR->MOD1_AMT(3->3,MathOsc)",
+            [60, 3, 150, 75],
+            [23, 99, 3],
+            [1, 1],
+            [0, 0, 100],
+        ),
+    ];
+
+    for LfoCase {
+        name,
+        lfo: [lfo_freq, lfo_shape, lfo_amt, lfo_dest],
+        mod1: [m1_src, m1_amt, m1_dst],
+        osc_shape: [osc1_shape, osc2_shape],
+        osc_lvl: [osc1_lvl, osc2_lvl, osc3_lvl],
+    } in cases
+    {
+        let mut params = BoardParams {
+            engine: bluebox_board::Engine::Fast,
+            ..BoardParams::default()
+        };
+        params.codec.oversampling = ad1836::dsp::Oversampling::X2;
+        params.extensions.tzfm = true;
+        params.extensions.math_osc = true;
+        let Some(mut b) = Machine::from_private(params).expect("firmware parses") else {
+            return;
+        };
+        if let Some(m) = &b.codec().math_osc {
+            m.lock().expect("math osc").fast = true;
+        }
+        let mut link = VoiceLinkParams::default();
+        link.analog.precision = bluebox_analog::precision::Precision::Fast;
+        b.connect_voices(link);
+        b.run_until(Time::from_ms(1500.0));
+
+        let mut p = clean_init_program();
+        p[0] = 24;
+        p[2] = osc1_shape;
+        p[3] = osc1_lvl;
+        p[4] = 31; // Osc 2 +7 st
+        p[6] = osc2_shape;
+        p[7] = osc2_lvl;
+        p[8] = 24;
+        p[10] = 0; // Osc 3 sine
+        p[11] = osc3_lvl;
+        p[40] = lfo_freq;
+        p[41] = lfo_shape;
+        p[42] = lfo_amt;
+        p[43] = lfo_dest;
+        p[85] = m1_src;
+        p[86] = m1_amt;
+        p[87] = m1_dst;
+        let end = b.midi_send(&edit_buffer_dump(&p));
+        b.run_until(end + Time::from_ms(80.0));
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(150.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(600.0));
+        let audio: Vec<f64> = b.take_audio().into_iter().map(|f| f.main[0]).collect();
+        let mut d2s: Vec<f64> = audio
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .collect();
+        let max_d2 = d2s.iter().copied().fold(0.0, f64::max);
+        d2s.sort_by(f64::total_cmp);
+        let p99_d2 = d2s[d2s.len() * 99 / 100];
+        let spikes = d2s.iter().filter(|&&x| x > p99_d2 * 4.0 + 1e-4).count();
+        let ratio = max_d2 / p99_d2.max(1e-9);
+        let ac = rms_ac(&audio);
+        eprintln!(
+            "{name:38}: rms={ac:.4} max_d2={max_d2:.4} (p99={p99_d2:.4}, ratio={ratio:.1}x) spikes={spikes}"
+        );
+        assert!(ac > 0.05, "{name}: output went silent (rms={ac})");
+        assert_eq!(
+            spikes, 0,
+            "{name}: detected {spikes} click/discontinuity spikes (ratio={ratio:.1}x)"
+        );
+        assert!(
+            ratio < 3.6,
+            "{name}: transient discontinuity too sharp (ratio={ratio:.1}x)"
+        );
+    }
 }

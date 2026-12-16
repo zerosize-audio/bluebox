@@ -13,7 +13,7 @@ use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
-use crate::tzfm::{Drive as TzDrive, Modulator, Tzfm, TzfmConfig, TzfmInputs};
+use crate::tzfm::{Drive as TzDrive, Modulator, SELF_PM_CYCLES, Tzfm, TzfmConfig, TzfmInputs};
 use crate::vca::{Headroom, Vca, VcaParams};
 use crate::vca_gate::{VcaGate, ZeroCrossGate};
 
@@ -403,6 +403,11 @@ pub struct Voice {
     tz: Option<Box<Tzfm>>,
     /// Converter A's normalised slope over the last sample (cross-voice modulator).
     last_mod: f64,
+    /// One-pole (~6 kHz) low-passed `last_mod` for stable, sample-rate-invariant self-PM.
+    last_self_fb: f64,
+    self_fb_alpha: f64,
+    /// Previous sample's self-PM phase offset (cycles), for exact derivative `dφ_self/dt`.
+    last_self_phase: f64,
     /// Converter A's waveshaper (for the add-on).
     shaper_a: Shaper,
     /// Zero-cross VCA gate add-on.
@@ -449,6 +454,11 @@ fn tz_len_ok(tz: &TzfmInputs<'_>, n: usize) -> bool {
             Modulator::Samples(s) => ok(s),
             Modulator::OtherVoice => true,
             Modulator::Mix { samples, other } => ok(samples) && ok(other),
+            Modulator::MixWithSelf {
+                samples,
+                other,
+                own,
+            } => ok(samples) && ok(other) && ok(own),
         }
 }
 
@@ -540,23 +550,49 @@ pub fn process_pair_split(
         vr.begin_block(n, inputs[1], or, pr.as_deref_mut()),
     ];
     let mut last = [vl.last_mod, vr.last_mod];
+    let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
+    let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
+    let fb_alpha = [vl.self_fb_alpha, vr.self_fb_alpha];
+    let inv_h = [vl.inv_h, vr.inv_h];
     for i in 0..n {
         for &k in &order {
             let other = last[1 - k];
+            let own_val = self_fb[k];
             let tzk = tz[k].map(|t| {
-                let m = match t.modulator {
-                    Modulator::Samples(s) => s.at(i),
-                    Modulator::OtherVoice => other,
-                    Modulator::Mix { samples, other: w } => w.at(i).mul_add(other, samples.at(i)),
+                let (m, next_ph) = match t.modulator {
+                    Modulator::Samples(s) => (s.at(i), 0.0),
+                    Modulator::OtherVoice => (other, 0.0),
+                    Modulator::Mix { samples, other: w } => {
+                        (w.at(i).mul_add(other, samples.at(i)), 0.0)
+                    }
+                    Modulator::MixWithSelf {
+                        samples,
+                        other: w_other,
+                        own: w_own,
+                    } => (
+                        w_other.at(i).mul_add(other, samples.at(i)),
+                        SELF_PM_CYCLES * w_own.at(i) * own_val,
+                    ),
                 };
-                (t, m)
+                let rate = (next_ph - self_ph[k]) * inv_h[k];
+                self_ph[k] = next_ph;
+                (t, m, rate)
             });
+            if tzk.is_none() {
+                self_ph[k] = 0.0;
+            }
             let v = if k == 0 { &mut *vl } else { &mut *vr };
-            last[k] = v.converter_sample(i, inputs[k], &mut cur[k], tzk);
+            let out_m = v.converter_sample(i, inputs[k], &mut cur[k], tzk);
+            last[k] = out_m;
+            self_fb[k] += fb_alpha[k] * (out_m - self_fb[k]);
         }
     }
     vl.last_mod = last[0];
     vr.last_mod = last[1];
+    vl.last_self_fb = self_fb[0];
+    vr.last_self_fb = self_fb[1];
+    vl.last_self_phase = self_ph[0];
+    vr.last_self_phase = self_ph[1];
     vl.finish_block(n, inputs[0], &cur[0], ol, pl);
     vr.finish_block(n, inputs[1], &cur[1], or, pr);
     let [sl, sr] = scratch;
@@ -642,6 +678,9 @@ impl Voice {
             stage: Vec::new(),
             tz: None,
             last_mod: 0.0,
+            last_self_fb: 0.0,
+            self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).exp(),
+            last_self_phase: 0.0,
             shaper_a: Shaper::new(&converter_a),
             gate: gate_for(params.vca_gate, fs),
             phase: params
@@ -887,8 +926,11 @@ impl Voice {
             None => inputs,
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
+        self.last_self_phase = 0.0;
         for i in 0..n {
-            self.converter_sample(i, inputs, &mut cur, None);
+            let out_m = self.converter_sample(i, inputs, &mut cur, None);
+            self.last_mod = out_m;
+            self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
         }
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
@@ -911,9 +953,10 @@ impl Voice {
         out: &mut VoiceOutput,
         mut probes: Option<&mut Probes>,
     ) {
-        let Modulator::Samples(ms) = tz.modulator else {
-            panic!("cross-voice modulation needs process_pair");
-        };
+        assert!(
+            !tz.modulator.uses_other_voice(),
+            "cross-voice modulation needs process_pair"
+        );
         assert!(tz_len_ok(tz, n), "TZFM streams shorter than the block");
         let scratch = self.retime(n, inputs, tz.sync);
         let (retimed, tz_retimed);
@@ -929,8 +972,30 @@ impl Voice {
             None => (inputs, tz),
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
-        for i in 0..n {
-            self.converter_sample(i, inputs, &mut cur, Some((tz, ms.at(i))));
+        match tz.modulator {
+            Modulator::Samples(ms) => {
+                self.last_self_phase = 0.0;
+                for i in 0..n {
+                    let out_m =
+                        self.converter_sample(i, inputs, &mut cur, Some((tz, ms.at(i), 0.0)));
+                    self.last_mod = out_m;
+                    self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
+                }
+            }
+            Modulator::MixWithSelf { samples, own, .. } => {
+                for i in 0..n {
+                    let next_ph = SELF_PM_CYCLES * own.at(i) * self.last_self_fb;
+                    let rate = (next_ph - self.last_self_phase) * self.inv_h;
+                    self.last_self_phase = next_ph;
+                    let out_m =
+                        self.converter_sample(i, inputs, &mut cur, Some((tz, samples.at(i), rate)));
+                    self.last_mod = out_m;
+                    self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
+                }
+            }
+            Modulator::OtherVoice | Modulator::Mix { .. } => {
+                unreachable!("uses_other_voice checked above");
+            }
         }
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
@@ -945,6 +1010,18 @@ impl Voice {
     #[must_use]
     pub fn vca_closed_below(&self) -> f64 {
         self.vca.closed_below()
+    }
+
+    /// Switches the active analog filter topology / multimode response live with a ~2 ms
+    /// clickless crossfade.
+    pub fn set_filter_type(&mut self, ty: crate::filter::FilterType) {
+        self.filter.set_filter_type(ty);
+    }
+
+    /// The active analog filter topology / multimode response.
+    #[must_use]
+    pub const fn filter_type(&self) -> crate::filter::FilterType {
+        self.filter.filter_type()
     }
 
     /// Switches the VCA gate mode (a global setting, flipped at any time). A gate taken
@@ -1075,7 +1152,7 @@ impl Voice {
         i: usize,
         inputs: &VoiceInputs<'_>,
         cur: &mut Cursor,
-        tz: Option<(&TzfmInputs<'_>, f64)>,
+        tz: Option<(&TzfmInputs<'_>, f64, f64)>,
     ) -> f64 {
         let h = self.h;
         let cv = &inputs.cv;
@@ -1127,8 +1204,18 @@ impl Voice {
             self.conv_a.add_shot_noise(h, self.noise_dco[i]);
         }
         let mut ct = self.conv_a.ct_voltage();
-        if let Some((tzi, m)) = tz
-            && let Some(mt) = self.tz_sample(i, t0, inputs, tzi, m, cur, v_ref, resetting)
+        if let Some((tzi, m, self_phase_rate)) = tz
+            && let Some(mt) = self.tz_sample(
+                i,
+                t0,
+                inputs,
+                tzi,
+                m,
+                self_phase_rate,
+                cur,
+                v_ref,
+                resetting,
+            )
         {
             ma = mt;
             ct = self.tz.as_deref().map_or(ct, Tzfm::v_eq);
@@ -1176,28 +1263,28 @@ impl Voice {
         } else {
             self.filter.pin15(bl, inputs.dac2.at(i), i_n15)
         };
-        let (fm, pulse_bi) = if fast {
-            (
-                (ma.slope[0] * self.inv_h).mul_add(2.0, -1.0),
-                (ma.pulse[0] * self.inv_h).mul_add(2.0, -1.0),
-            )
+        let fm = if fast {
+            (ma.slope[0] * self.inv_h).mul_add(2.0, -1.0)
         } else {
-            (
-                (ma.slope[0] / h).mul_add(2.0, -1.0),
-                (ma.pulse[0] / h).mul_add(2.0, -1.0),
-            )
+            (ma.slope[0] / h).mul_add(2.0, -1.0)
         };
         let v_pw = cv.pulse_width_a.at(i) + self.conv_a.params().pw_offset;
-        // When wave-select disables the slope (`ea < 0.5`) and pulse width is inside the
-        // ramp, converter A is in pulse mode; otherwise (saw/tri/saw+tri, or muted at
-        // level 0 where the firmware parks both wave-select and pulse-width), expose the
-        // live slope waveform so Osc 1/2 stay active as pre-level modulation sources.
-        let osc_a = if ea < 0.5 && v_pw < self.conv_a.params().v_peak {
-            pulse_bi
+        // When wave-select disables the slope (`ea < 0.5`) and pulse width lies inside the
+        // full 0..v_zero (~5 V) pulse ramp, converter A is in pulse mode; remove the
+        // duty-cycle DC offset so pulse-wave TZFM stays in tune across all pulse widths
+        // (1%..99%) while keeping peak amplitude ±1.
+        let mod_out = if ea < 0.5 && v_pw > 0.01 && v_pw < self.conv_a.params().v_zero {
+            let duty = (v_pw / self.conv_a.params().v_zero).clamp(0.01, 0.99);
+            let p_frac = if fast {
+                ma.pulse[0] * self.inv_h
+            } else {
+                ma.pulse[0] / h
+            };
+            (p_frac - duty) / duty.max(1.0 - duty)
         } else {
             fm
-        }
-        .clamp(-1.0, 1.0);
+        };
+        let osc_a = mod_out.clamp(-1.0, 1.0);
         let control = self.filter.control(
             cv.frequency.at(i),
             cv.resonance.at(i),
@@ -1214,7 +1301,7 @@ impl Voice {
             osc_a,
             vcf: 0.0,
         });
-        fm
+        mod_out
     }
 
     /// The add-on's part of sample `i`: its moments when engaged.
@@ -1227,6 +1314,7 @@ impl Voice {
         inputs: &VoiceInputs<'_>,
         tzi: &TzfmInputs<'_>,
         m: f64,
+        self_phase_rate: f64,
         cur: &mut Cursor,
         v_ref: f64,
         resetting: bool,
@@ -1271,6 +1359,7 @@ impl Voice {
             &syncs[..ns],
             depth,
             depth * m,
+            self_phase_rate,
             tzi.f0.map(|f| f.at(i)),
         )
     }
