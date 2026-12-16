@@ -89,6 +89,41 @@ impl OversamplingMode {
     }
 }
 
+/// Polyphony mode: number of full synth voices run in parallel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PolyphonyMode {
+    /// Monophonic: single Evolver board (default).
+    #[default]
+    Off = 0,
+    /// 4-voice polyphony (4 parallel Evolver boards).
+    X4 = 1,
+    /// 8-voice polyphony (8 parallel Evolver boards).
+    X8 = 2,
+}
+
+impl PolyphonyMode {
+    /// Converts a stored atomic byte back to [`PolyphonyMode`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::X4,
+            2 => Self::X8,
+            _ => Self::Off,
+        }
+    }
+
+    /// Number of active synth voices (`1`, `4`, or `8`).
+    #[must_use]
+    pub const fn voices(self) -> usize {
+        match self {
+            Self::Off => 1,
+            Self::X4 => 4,
+            Self::X8 => 8,
+        }
+    }
+}
+
 /// Settings that are not program parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,6 +147,8 @@ pub struct Settings {
     pub oversampling: OversamplingMode,
     /// Analog/codec oversampling ratio for offline rendering (16× by default).
     pub offline_oversampling: OversamplingMode,
+    /// Subtle animated 3D blueprint background behind the editor (on by default).
+    pub bg_animation: bool,
     /// The user's own program names, keyed by [`program_key`] of the program's contents,
     /// so a name follows the sound into any bank, slot or programs file.
     pub program_names: BTreeMap<String, String>,
@@ -129,6 +166,7 @@ impl Default for Settings {
             seq_mode: SeqMode::Note,
             oversampling: OversamplingMode::X2,
             offline_oversampling: OversamplingMode::X16,
+            bg_animation: true,
             program_names: BTreeMap::new(),
         }
     }
@@ -335,6 +373,11 @@ pub(crate) mod tests {
         assert_eq!(s.seq_mode, SeqMode::Note);
         assert_eq!(s.oversampling, OversamplingMode::X2);
         assert_eq!(s.offline_oversampling, OversamplingMode::X16);
+        assert_eq!(PolyphonyMode::default(), PolyphonyMode::Off);
+        assert_eq!(PolyphonyMode::Off.voices(), 1);
+        assert_eq!(PolyphonyMode::X4.voices(), 4);
+        assert_eq!(PolyphonyMode::X8.voices(), 8);
+        assert!(s.bg_animation);
         assert_eq!(s.effective_oversampling(false), OversamplingMode::X2);
         assert_eq!(s.effective_oversampling(true), OversamplingMode::X16);
     }
@@ -391,6 +434,10 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
+                bg_animation: false,
+                ..base.clone()
+            },
+            Settings {
                 program_names: [("0123456789abcdef".to_owned(), "PAD".to_owned())].into(),
                 ..base.clone()
             },
@@ -413,15 +460,16 @@ pub(crate) mod tests {
             seq_mode: SeqMode::Enabled,
             oversampling: OversamplingMode::X4,
             offline_oversampling: OversamplingMode::X8,
+            bg_animation: false,
             program_names: [("0123456789abcdef".to_owned(), "Big Pad".to_owned())].into(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true,"seq_mode":"Enabled","oversampling":"X4","offline_oversampling":"X8","program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"host_sync":true,"seq_mode":"Enabled","oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
         );
         // Files from before program names and seq_mode still load.
         let old: Settings = serde_json::from_str(

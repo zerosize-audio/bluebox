@@ -1894,7 +1894,7 @@ where
 
 /// Executes Osc 1 & Osc 2 level CV + TMR0/TMR1 GSR (`0x15EA..=0x161C`).
 #[inline]
-fn run_osc_lvl_15ea<F>(c: &mut Core, timer_write: &mut F)
+fn run_osc_lvl_15ea<F>(c: &mut Core, tz_tap: Option<&crate::tzfm::TzTap>, timer_write: &mut F)
 where
     F: FnMut(u16, u16),
 {
@@ -1907,7 +1907,8 @@ where
         lv1_base,
         c.read_dm16_any(0x0006u16.wrapping_add(mod_base)),
     ));
-    timer_write(0x200, if lv1 != 0 { 0x0100 } else { 0x0200 });
+    let keep1 = crate::analog_mod::osc_mod_keep_alive(c, tz_tap, 0);
+    timer_write(0x200, if lv1 != 0 || keep1 { 0x0100 } else { 0x0200 });
     let (out1, ov1) = lv1.overflowing_add(0x3500);
     c.write_dm16_fast(0xF708, if ov1 { 0xFFFF } else { out1 });
 
@@ -1918,9 +1919,10 @@ where
         c.read_dm16_any(0x0007u16.wrapping_add(mod_base)),
     ));
     let sync = c.read_dm16_fast(0xF663);
+    let keep2 = crate::analog_mod::osc_mod_keep_alive(c, tz_tap, 1);
     timer_write(
         0x208,
-        if lv2 != 0 || sync != 0 {
+        if lv2 != 0 || sync != 0 || keep2 {
             0x0400
         } else {
             0x0800
@@ -2283,7 +2285,7 @@ where
         }
         0x0E93 => {
             c.write_dm16_fast(0xF7A7, 0x0F40);
-            run_osc_lvl_15ea(c, &mut timer_write);
+            run_osc_lvl_15ea(c, tz_tap, &mut timer_write);
             run_cv_15cb(c);
             run_lfo_phase(c, 0x28, 0x2D, 0xF68A, 0xF7C1);
             run_env_phase(c, 0x36, 0x32, 0x3A, 0x3E, 0xF6EA, 0xF80B, 0xF654);

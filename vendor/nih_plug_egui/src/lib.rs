@@ -19,6 +19,8 @@ compile_error!("There's currently no software rendering support for egui");
 
 /// Re-export for convenience.
 pub use egui_baseview::egui;
+#[cfg(feature = "opengl")]
+pub use egui_baseview::egui_glow;
 
 mod editor;
 pub mod resizable_window;

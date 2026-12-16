@@ -4,10 +4,12 @@
 //! The plugin ships no vendor firmware. It loads the user's OS files from a folder they
 //! choose (or the standard data folder) and stays silent until it finds them.
 
+pub mod bg3d;
 pub mod editor;
 pub mod engine;
 pub mod os_files;
 pub mod params;
+pub mod poly;
 pub mod scale;
 pub mod settings;
 pub mod table;
@@ -160,6 +162,7 @@ impl Bluebox {
             Status::Idle | Status::Booting => true,
             Status::Running => {
                 self.shared.active_oversampling() != Some(self.shared.desired_oversampling(true))
+                    || self.shared.active_polyphony() != Some(self.shared.polyphony())
             }
         }
     }
@@ -693,6 +696,9 @@ impl Plugin for Bluebox {
         self.shared.set_seq_mode(settings.seq_mode);
         self.shared
             .set_oversampling(settings.oversampling, settings.offline_oversampling);
+        self.shared.set_polyphony(self.params.polyphony());
+        self.shared.set_voice_spread(self.params.voice_spread());
+        self.shared.set_filter_type(self.params.filter_type());
         self.last_seq_mode = settings.seq_mode;
         let offline = buffer_config.process_mode == ProcessMode::Offline;
         self.offline = offline;
@@ -741,6 +747,15 @@ impl Plugin for Bluebox {
         let seq_mode = self.shared.seq_mode();
         let t = context.transport();
         let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
+        if let Some(bpm) = tempo
+            && bpm > 0.0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let milli = (bpm * 1000.0).clamp(0.0, 999_000.0) as u32;
+            self.shared.host_bpm_milli.store(milli, Ordering::Relaxed);
+        } else {
+            self.shared.host_bpm_milli.store(0, Ordering::Relaxed);
+        }
         let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
         let mut cursor = 0usize;
         let mut batch = SameTickMidi::new();
@@ -775,6 +790,7 @@ impl Plugin for Bluebox {
         {
             e.wake();
         }
+        let mut sum_sq = 0.0_f32;
         for mut frame in buffer.iter_samples() {
             self.phase += self.step;
             while self.phase >= 1.0 {
@@ -787,7 +803,7 @@ impl Plugin for Bluebox {
             #[allow(clippy::cast_possible_truncation)]
             let t = self.phase as f32;
             for (ch, out) in frame.iter_mut().enumerate().take(2) {
-                *out = hermite(
+                let sample = hermite(
                     [
                         self.hist[0][ch],
                         self.hist[1][ch],
@@ -796,7 +812,21 @@ impl Plugin for Bluebox {
                     ],
                     t,
                 );
+                *out = sample;
+                sum_sq += sample * sample;
             }
+        }
+        if frames > 0 {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let rms = (sum_sq / (frames as f32 * 2.0)).sqrt();
+            // Map musical RMS (~0.0..0.35) smoothly onto 0..=1000.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = ((rms * 3.0).clamp(0.0, 1.0) * 1000.0) as u32;
+            self.shared.level_milli.store(level, Ordering::Relaxed);
         }
         if woke && let Some(e) = &self.engine {
             e.wake();
@@ -909,7 +939,7 @@ mod tests {
         assert!((b.host_rate - CODEC_RATE).abs() < f64::EPSILON);
         assert!((b.step - 1.0).abs() < f64::EPSILON);
         assert_eq!(b.params.program(), table::init_program());
-        assert_eq!(b.params.param_map().len(), 192);
+        assert_eq!(b.params.param_map().len(), 193);
     }
 
     /// A plugin with a detached engine whose ends of the queues the test holds.

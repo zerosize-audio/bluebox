@@ -8,13 +8,15 @@
 //! Control changes (parameters, program loads, settings) come through a lock-free
 //! queue that both the GUI and the audio thread (automation) may push to.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use ad1836::dsp::{Decimator, Oversampling};
+use ad1836::dsp::Decimator;
+use bluebox_analog::filter::FilterType;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca_gate::VcaGate;
@@ -23,7 +25,8 @@ use bluebox_board::{
 };
 use crossbeam_queue::ArrayQueue;
 
-use crate::settings::{GateMode, OversamplingMode, SeqMode, Settings};
+use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, pan_stereo, voice_pan_position};
+use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 
 /// The codec's sample rate.
 pub const CODEC_RATE: f64 = 48_000.0;
@@ -73,12 +76,16 @@ pub enum Control {
     SeqRestart,
     /// The VCA gate mode (takes effect at once).
     Gate(GateMode),
+    /// The analog filter topology / multimode response (takes effect at once).
+    FilterType(FilterType),
     /// Main (global) parameter `n` to `v`.
     Main(u8, u8),
     /// All notes off.
     Panic,
     /// Rebuild the board with new settings (firmware folder, extensions).
     Restart(Box<Settings>),
+    /// Rebuild this plugin instance's voice pool for a new project-level polyphony mode.
+    Polyphony(PolyphonyMode),
 }
 
 /// Engine state, shown in the GUI.
@@ -118,6 +125,10 @@ pub struct Shared {
     pub dropouts: AtomicU32,
     /// Real-time factor × 1000 over the last second.
     pub speed_milli: AtomicU32,
+    /// Instantaneous stereo output RMS mapped to `0..=1000` (for UI animation).
+    pub level_milli: AtomicU32,
+    /// Host transport tempo × 1000 (`0` when host does not provide a tempo).
+    pub host_bpm_milli: AtomicU32,
     /// Whether the sequencer is (believed to be) running.
     pub seq_running: AtomicBool,
     /// Whether host transport is sent to the board as MIDI clock.
@@ -135,6 +146,14 @@ pub struct Shared {
     offline_oversampling: AtomicU8,
     /// Oversampling mode of the currently running board (`u8::MAX` if not booted).
     active_oversampling: AtomicU8,
+    /// Configured per-instance polyphony mode (`PolyphonyMode` as `u8`).
+    polyphony: AtomicU8,
+    /// Polyphony mode of the currently running voice pool (`u8::MAX` if not booted).
+    active_polyphony: AtomicU8,
+    /// Polyphonic voice stereo spread percentage (`0..=100`, saved per project).
+    voice_spread: AtomicU8,
+    /// Active analog filter topology (`FilterType` as `u8`, live / no restart).
+    filter_type: AtomicU8,
     /// Control changes for the engine.
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
@@ -149,6 +168,8 @@ impl Shared {
             status: AtomicU8::new(Status::Idle as u8),
             dropouts: AtomicU32::new(0),
             speed_milli: AtomicU32::new(0),
+            level_milli: AtomicU32::new(0),
+            host_bpm_milli: AtomicU32::new(0),
             seq_running: AtomicBool::new(false),
             host_sync: AtomicBool::new(false),
             seq_mode: AtomicU8::new(SeqMode::default() as u8),
@@ -157,6 +178,10 @@ impl Shared {
             realtime_oversampling: AtomicU8::new(OversamplingMode::X2 as u8),
             offline_oversampling: AtomicU8::new(OversamplingMode::X16 as u8),
             active_oversampling: AtomicU8::new(u8::MAX),
+            polyphony: AtomicU8::new(PolyphonyMode::default() as u8),
+            active_polyphony: AtomicU8::new(u8::MAX),
+            voice_spread: AtomicU8::new(0),
+            filter_type: AtomicU8::new(FilterType::default() as u8),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
@@ -216,6 +241,51 @@ impl Shared {
             .store(mode.map_or(u8::MAX, |m| m as u8), Ordering::Release);
     }
 
+    /// Configured per-instance polyphony mode (saved per DAW project).
+    #[must_use]
+    pub fn polyphony(&self) -> PolyphonyMode {
+        PolyphonyMode::from_u8(self.polyphony.load(Ordering::Acquire))
+    }
+
+    /// Updates the configured per-instance polyphony mode (lock-free).
+    pub fn set_polyphony(&self, mode: PolyphonyMode) {
+        self.polyphony.store(mode as u8, Ordering::Release);
+    }
+
+    /// Polyphony mode of the currently booted voice pool, if any.
+    #[must_use]
+    pub fn active_polyphony(&self) -> Option<PolyphonyMode> {
+        let raw = self.active_polyphony.load(Ordering::Acquire);
+        (raw != u8::MAX).then(|| PolyphonyMode::from_u8(raw))
+    }
+
+    fn set_active_polyphony(&self, mode: Option<PolyphonyMode>) {
+        self.active_polyphony
+            .store(mode.map_or(u8::MAX, |m| m as u8), Ordering::Release);
+    }
+
+    /// Configured polyphonic voice stereo spread (`0..=100`%, lock-free).
+    #[must_use]
+    pub fn voice_spread(&self) -> u8 {
+        self.voice_spread.load(Ordering::Relaxed).min(100)
+    }
+
+    /// Updates polyphonic voice stereo spread (`0..=100`%, lock-free).
+    pub fn set_voice_spread(&self, pct: u8) {
+        self.voice_spread.store(pct.min(100), Ordering::Relaxed);
+    }
+
+    /// Configured per-instance analog filter topology (saved per DAW project).
+    #[must_use]
+    pub fn filter_type(&self) -> FilterType {
+        FilterType::from_u8(self.filter_type.load(Ordering::Acquire))
+    }
+
+    /// Updates the configured per-instance analog filter topology (lock-free).
+    pub fn set_filter_type(&self, ty: FilterType) {
+        self.filter_type.store(ty as u8, Ordering::Release);
+    }
+
     /// Wakes the engine thread if it is parked (lock-free, allocation-free).
     pub fn wake(&self) {
         fence(Ordering::SeqCst);
@@ -255,6 +325,7 @@ impl Engine {
         shared.consumed.store(0, Ordering::Release);
         shared.set_oversampling(settings.oversampling, settings.offline_oversampling);
         shared.set_active_oversampling(None);
+        shared.set_active_polyphony(None);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
         let (audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
         let sh = shared.clone();
@@ -407,20 +478,458 @@ impl DcBlocker {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScheduledMidi {
+    stamp: u64,
+    data: [u8; 3],
+    len: u8,
+}
+
+/// One full Evolver synth voice (digital board + analog voices + decimator + DC blocker +
+/// anti-click voice-stealing envelope).
+struct VoiceSlot {
+    board: Machine,
+    t0: Time,
+    base: u64,
+    sched: u64,
+    out_sample_idx: u64,
+    dec: [Decimator; 2],
+    dc: [DcBlocker; 2],
+    steal_env: StealEnvelope,
+    pending_midi: VecDeque<ScheduledMidi>,
+    out_buf: VecDeque<[f32; 2]>,
+    rms: f32,
+}
+
+impl VoiceSlot {
+    fn enqueue_routed(&mut self, msg: RoutedMidi) {
+        if let Some(at) = msg.steal_fade_at {
+            self.steal_env.schedule(at);
+            // Cancel any superseded unsent Note On queued from an earlier steal.
+            self.pending_midi
+                .retain(|m| !((m.data[0] & 0xF0) == 0x90 && m.len >= 3 && m.data[2] > 0));
+        }
+        let item = ScheduledMidi {
+            stamp: msg.stamp,
+            data: msg.data,
+            len: msg.len,
+        };
+        if self
+            .pending_midi
+            .back()
+            .is_none_or(|b| b.stamp <= item.stamp)
+        {
+            self.pending_midi.push_back(item);
+        } else {
+            let pos = self
+                .pending_midi
+                .iter()
+                .position(|m| m.stamp > item.stamp)
+                .unwrap_or(self.pending_midi.len());
+            self.pending_midi.insert(pos, item);
+        }
+    }
+
+    fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
+        let b = &mut self.board;
+        match c {
+            Control::Param(n, v) if *n < 128 => {
+                b.midi_send(&param_message(*n, *v));
+                None
+            }
+            Control::Param(n, v) => {
+                b.midi_send(&step_message(*n - 128, *v));
+                None
+            }
+            Control::Load(p) => {
+                b.midi_send(&program_message(p));
+                None
+            }
+            Control::StartStop => {
+                if seq_mode == SeqMode::Disabled {
+                    if b.panel().start_stop {
+                        b.midi_send(&START_STOP);
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else {
+                    let next = !b.panel().start_stop;
+                    b.midi_send(&START_STOP);
+                    Some(next)
+                }
+            }
+            Control::SeqSet(want) => {
+                if b.panel().start_stop == *want {
+                    None
+                } else {
+                    b.midi_send(&START_STOP);
+                    Some(*want)
+                }
+            }
+            Control::SeqRestart => {
+                if b.panel().start_stop {
+                    b.midi_send(&START_STOP);
+                }
+                b.midi_send(&START_STOP);
+                Some(true)
+            }
+            Control::Gate(g) => {
+                b.set_vca_gate(gate(*g));
+                None
+            }
+            Control::FilterType(ty) => {
+                b.set_filter_type(*ty);
+                None
+            }
+            Control::Panic => {
+                self.pending_midi.clear();
+                self.steal_env.reset();
+                let stopped = if b.panel().start_stop {
+                    b.midi_send(&START_STOP);
+                    Some(false)
+                } else {
+                    None
+                };
+                b.midi_send(&[0xB0, 123, 0]);
+                for n in 0..128u8 {
+                    b.midi_send(&[0x80, n, 0]);
+                }
+                stopped
+            }
+            Control::Main(n, v) => {
+                b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, *n, *v & 0x0F, *v >> 4, 0xF7]);
+                None
+            }
+            Control::Restart(_) | Control::Polyphony(_) => None,
+        }
+    }
+
+    fn step_to(&mut self, target_sched: u64, flush: bool) {
+        while self.sched < target_sched {
+            while let Some(ev) = self.pending_midi.front().copied() {
+                if ev.stamp > self.sched {
+                    break;
+                }
+                self.pending_midi.pop_front();
+                self.board.midi_send(&ev.data[..usize::from(ev.len)]);
+            }
+            let mut next = target_sched;
+            if let Some(ev) = self.pending_midi.front() {
+                next = next.min(ev.stamp.max(self.sched + 1));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let t = self.t0 + Time::from_secs((next - self.base) as f64 / CODEC_RATE);
+            self.board.run_until(t);
+            self.sched = next;
+        }
+        self.drain_frames(flush);
+    }
+
+    fn drain_frames(&mut self, flush: bool) {
+        let frames = if flush {
+            self.board.take_audio()
+        } else {
+            self.board.poll_audio()
+        };
+        for f in frames {
+            let l = self.dec[0].push_fast(f.main[0]);
+            let r = self.dec[1].push_fast(f.main[1]);
+            if let (Some(l), Some(r)) = (l, r) {
+                let l = self.dc[0].process(l);
+                let r = self.dc[1].process(r);
+                #[allow(clippy::cast_possible_truncation)]
+                let raw_l = (l / DAC_FULL_SCALE_PEAK) as f32;
+                #[allow(clippy::cast_possible_truncation)]
+                let raw_r = (r / DAC_FULL_SCALE_PEAK) as f32;
+                let g = self.steal_env.next_gain(self.out_sample_idx);
+                self.out_sample_idx += 1;
+                let out_l = raw_l * g;
+                let out_r = raw_r * g;
+                let amp = out_l.abs().max(out_r.abs());
+                self.rms = self.rms * 0.996 + amp * 0.004;
+                self.out_buf.push_back([out_l, out_r]);
+            }
+        }
+    }
+}
+
+/// Spin budget before parking on polyphonic voice barrier synchronization.
+const VOICE_SPIN_LIMIT: u32 = 128;
+
+#[inline]
+fn spin_until(limit: u32, mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..limit {
+        if cond() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    cond()
+}
+
+struct VoiceWorkerShared {
+    slot: Mutex<VoiceSlot>,
+    target_sched: AtomicU64,
+    flush: AtomicBool,
+    posted: AtomicU64,
+    done: AtomicU64,
+    exit: AtomicBool,
+    worker_parked: AtomicBool,
+    coord_parked: AtomicBool,
+    coord_thread: Thread,
+}
+
+/// Persistent worker thread owning one extra polyphonic voice (`1..N`).
+struct VoiceWorker {
+    shared: Arc<VoiceWorkerShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VoiceWorker {
+    fn spawn(idx: usize, slot: VoiceSlot) -> Self {
+        let shared = Arc::new(VoiceWorkerShared {
+            slot: Mutex::new(slot),
+            target_sched: AtomicU64::new(0),
+            flush: AtomicBool::new(false),
+            posted: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            exit: AtomicBool::new(false),
+            worker_parked: AtomicBool::new(false),
+            coord_parked: AtomicBool::new(false),
+            coord_thread: std::thread::current(),
+        });
+        let sh = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name(format!("bluebox-voice-{idx}"))
+            .spawn(move || Self::worker_loop(&sh))
+            .expect("spawn polyphony voice thread");
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    fn worker_loop(sh: &VoiceWorkerShared) {
+        bluebox_board::pipeline::promote_thread();
+        let mut seen = 0u64;
+        loop {
+            if !spin_until(VOICE_SPIN_LIMIT, || {
+                sh.posted.load(Ordering::Acquire) != seen || sh.exit.load(Ordering::Acquire)
+            }) {
+                sh.worker_parked.store(true, Ordering::SeqCst);
+                while sh.posted.load(Ordering::SeqCst) == seen && !sh.exit.load(Ordering::SeqCst) {
+                    std::thread::park();
+                }
+                sh.worker_parked.store(false, Ordering::Release);
+            }
+            if sh.exit.load(Ordering::Acquire) {
+                return;
+            }
+            seen = sh.posted.load(Ordering::Acquire);
+            let target_sched = sh.target_sched.load(Ordering::Relaxed);
+            let flush = sh.flush.load(Ordering::Relaxed);
+            {
+                let mut slot = sh.slot.lock().expect("voice slot lock");
+                slot.step_to(target_sched, flush);
+            }
+            sh.done.store(seen, Ordering::SeqCst);
+            if sh.coord_parked.load(Ordering::SeqCst) {
+                sh.coord_thread.unpark();
+            }
+        }
+    }
+
+    fn post(&self, target_sched: u64, flush: bool) -> u64 {
+        let sh = &self.shared;
+        sh.target_sched.store(target_sched, Ordering::Relaxed);
+        sh.flush.store(flush, Ordering::Relaxed);
+        let seq = sh.posted.fetch_add(1, Ordering::SeqCst) + 1;
+        if sh.worker_parked.load(Ordering::SeqCst)
+            && let Some(h) = &self.handle
+        {
+            h.thread().unpark();
+        }
+        seq
+    }
+
+    fn wait(&self, expected: u64) {
+        let sh = &self.shared;
+        if !spin_until(VOICE_SPIN_LIMIT, || {
+            sh.done.load(Ordering::Acquire) >= expected
+        }) {
+            sh.coord_parked.store(true, Ordering::SeqCst);
+            while sh.done.load(Ordering::SeqCst) < expected {
+                std::thread::park();
+            }
+            sh.coord_parked.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for VoiceWorker {
+    fn drop(&mut self) {
+        self.shared.exit.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+/// Manages `N` full Evolver voices (`1` mono inline, or `4`/`8` in parallel across cores).
+struct VoicePool {
+    primary: VoiceSlot,
+    helpers: Vec<VoiceWorker>,
+    pan_positions: Vec<f32>,
+    smoothed_spread: f32,
+    mix_gain: f32,
+}
+
+impl VoicePool {
+    fn new(mut slots: Vec<VoiceSlot>, initial_spread: f32) -> Self {
+        assert!(!slots.is_empty(), "VoicePool requires at least one voice");
+        let n = slots.len();
+        #[allow(clippy::cast_precision_loss)]
+        let mix_gain = if n == 1 { 1.0 } else { 1.0 / (n as f32).sqrt() };
+        let pan_positions = (0..n).map(|v| voice_pan_position(v, n)).collect();
+        let primary = slots.remove(0);
+        let helpers = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| VoiceWorker::spawn(i + 1, slot))
+            .collect();
+        Self {
+            primary,
+            helpers,
+            pan_positions,
+            smoothed_spread: initial_spread.clamp(0.0, 1.0),
+            mix_gain,
+        }
+    }
+
+    fn len(&self) -> usize {
+        1 + self.helpers.len()
+    }
+
+    fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
+        let seq = self.primary.apply_control(c, seq_mode);
+        for h in &self.helpers {
+            let mut slot = h.shared.slot.lock().expect("voice slot lock");
+            let _ = slot.apply_control(c, seq_mode);
+        }
+        seq
+    }
+
+    fn enqueue_routed(&mut self, routed: &[RoutedMidi]) {
+        for &msg in routed {
+            if msg.voice == 0 {
+                self.primary.enqueue_routed(msg);
+            } else if let Some(h) = self.helpers.get(msg.voice - 1) {
+                let mut slot = h.shared.slot.lock().expect("voice slot lock");
+                slot.enqueue_routed(msg);
+            }
+        }
+    }
+
+    fn step_all(&mut self, target_sched: u64, flush: bool) {
+        if self.helpers.is_empty() {
+            self.primary.step_to(target_sched, flush);
+            return;
+        }
+        let mut gens = [0u64; 8];
+        for (i, h) in self.helpers.iter().enumerate() {
+            gens[i] = h.post(target_sched, flush);
+        }
+        self.primary.step_to(target_sched, flush);
+        for (i, h) in self.helpers.iter().enumerate() {
+            h.wait(gens[i]);
+        }
+    }
+
+    fn drain_mixed(
+        &mut self,
+        audio: &mut rtrb::Producer<[f32; 2]>,
+        rms_out: &mut Vec<f32>,
+        target_spread: f32,
+        flush_pad: bool,
+    ) {
+        rms_out.clear();
+        rms_out.push(self.primary.rms);
+        if self.helpers.is_empty() {
+            while let Some(s) = self.primary.out_buf.front().copied() {
+                if audio.push(s).is_err() {
+                    break;
+                }
+                self.primary.out_buf.pop_front();
+            }
+            return;
+        }
+
+        let mut guards = Vec::with_capacity(self.helpers.len());
+        for h in &self.helpers {
+            let g = h.shared.slot.lock().expect("voice slot lock");
+            rms_out.push(g.rms);
+            guards.push(g);
+        }
+
+        let avail = if flush_pad {
+            let mut max_len = self.primary.out_buf.len();
+            for g in &guards {
+                max_len = max_len.max(g.out_buf.len());
+            }
+            max_len
+        } else {
+            let mut min_len = self.primary.out_buf.len();
+            for g in &guards {
+                min_len = min_len.min(g.out_buf.len());
+            }
+            min_len
+        }
+        .min(audio.slots());
+
+        let gain = self.mix_gain;
+        let target_spread = target_spread.clamp(0.0, 1.0);
+        for _ in 0..avail {
+            self.smoothed_spread += (target_spread - self.smoothed_spread) * 0.002;
+            let spread = self.smoothed_spread;
+            let p0 = self.primary.out_buf.pop_front().unwrap_or([0.0; 2]);
+            let mut sum = if spread > 1e-5 {
+                pan_stereo(p0, self.pan_positions[0] * spread)
+            } else {
+                p0
+            };
+            for (idx, g) in guards.iter_mut().enumerate() {
+                if let Some(s) = g.out_buf.pop_front() {
+                    let s = if spread > 1e-5 {
+                        pan_stereo(s, self.pan_positions[idx + 1] * spread)
+                    } else {
+                        s
+                    };
+                    sum[0] += s[0];
+                    sum[1] += s[1];
+                }
+            }
+            let mixed = [sum[0] * gain, sum[1] * gain];
+            if audio.push(mixed).is_err() {
+                break;
+            }
+        }
+    }
+}
+
 struct Worker {
     shared: Arc<Shared>,
     midi: rtrb::Consumer<MidiEvent>,
     audio: rtrb::Producer<[f32; 2]>,
-    board: Option<Machine>,
-    /// Board time of codec sample `base`.
-    t0: Time,
-    /// The codec sample at board time `t0`.
-    base: u64,
+    pool: Option<VoicePool>,
+    router: PolyRouter,
+    routed_scratch: Vec<RoutedMidi>,
+    rms_scratch: Vec<f32>,
     /// Codec samples of board time scheduled.
     sched: u64,
-    dec: [Decimator; 2],
-    dc: [DcBlocker; 2],
     active_os: Option<OversamplingMode>,
+    active_poly: Option<PolyphonyMode>,
 }
 
 impl Worker {
@@ -433,19 +942,13 @@ impl Worker {
             shared,
             midi,
             audio,
-            board: None,
-            t0: Time::ZERO,
-            base: 0,
+            pool: None,
+            router: PolyRouter::new(1),
+            routed_scratch: Vec::with_capacity(64),
+            rms_scratch: Vec::with_capacity(8),
             sched: 0,
-            dec: [
-                Decimator::new(Oversampling::X2),
-                Decimator::new(Oversampling::X2),
-            ],
-            dc: [
-                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
-                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
-            ],
             active_os: None,
+            active_poly: None,
         }
     }
 
@@ -458,11 +961,13 @@ impl Worker {
         self.shared.desired_oversampling(offline)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run(mut self, mut settings: Settings, program: [u8; 192]) {
         bluebox_board::pipeline::promote_thread();
         let mut program = program;
         let initial_os = self.desired_os();
-        self.boot(&settings, &program, initial_os);
+        let initial_poly = self.shared.polyphony();
+        self.boot(&settings, &program, initial_os, initial_poly);
         let mut window = (Instant::now(), self.sched, Duration::ZERO);
         while !self.stopping() {
             // Parameter changes are gathered: a burst (a program loaded, a randomise) goes to
@@ -477,10 +982,21 @@ impl Worker {
                         self.shared
                             .set_oversampling(settings.oversampling, settings.offline_oversampling);
                         let want_os = self.desired_os();
-                        self.boot(&settings, &program, want_os);
+                        let want_poly = self.shared.polyphony();
+                        self.boot(&settings, &program, want_os, want_poly);
                         dirty = [false; 192];
                         load = false;
                         seq_cmd = None;
+                    }
+                    Control::Polyphony(mode) => {
+                        self.shared.set_polyphony(mode);
+                        if self.active_poly != Some(mode) {
+                            let want_os = self.desired_os();
+                            self.boot(&settings, &program, want_os, mode);
+                            dirty = [false; 192];
+                            load = false;
+                            seq_cmd = None;
+                        }
                     }
                     Control::Load(p) => {
                         program = *p;
@@ -496,34 +1012,38 @@ impl Worker {
                     Control::SeqRestart => seq_cmd = Some(None),
                     Control::Panic => {
                         seq_cmd = None;
-                        self.apply(Control::Panic);
+                        self.router.reset();
+                        self.apply(&Control::Panic);
                     }
-                    c => self.apply(c),
+                    c => self.apply(&c),
                 }
             }
             let want_os = self.desired_os();
-            if self.board.is_some() && self.active_os != Some(want_os) {
+            let want_poly = self.shared.polyphony();
+            if self.pool.is_some()
+                && (self.active_os != Some(want_os) || self.active_poly != Some(want_poly))
+            {
                 settings.oversampling = self.shared.desired_oversampling(false);
                 settings.offline_oversampling = self.shared.desired_oversampling(true);
-                self.boot(&settings, &program, want_os);
+                self.boot(&settings, &program, want_os, want_poly);
                 window = (Instant::now(), self.sched, Duration::ZERO);
                 continue;
             }
             if let Some(cmd) = seq_cmd {
                 match cmd {
-                    Some(want) => self.apply(Control::SeqSet(want)),
-                    None => self.apply(Control::SeqRestart),
+                    Some(want) => self.apply(&Control::SeqSet(want)),
+                    None => self.apply(&Control::SeqRestart),
                 }
             }
             let changed = dirty.iter().filter(|d| **d).count();
             if load || changed > BURST {
-                self.apply(Control::Load(Box::new(program)));
+                self.apply(&Control::Load(Box::new(program)));
             } else if changed > 0 {
                 for n in (0..192u8).filter(|&n| dirty[usize::from(n)]) {
-                    self.apply(Control::Param(n, program[usize::from(n)]));
+                    self.apply(&Control::Param(n, program[usize::from(n)]));
                 }
             }
-            if self.board.is_none() {
+            if self.pool.is_none() {
                 // No firmware: keep the host fed with silence.
                 let limit = self.shared.consumed.load(Ordering::Acquire) + LATENCY;
                 while self.sched < limit && self.audio.push([0.0; 2]).is_ok() {
@@ -565,13 +1085,15 @@ impl Worker {
     fn wait(&self, timeout: Duration) {
         self.shared.parked.store(true, Ordering::SeqCst);
         let offline_starved = self.shared.offline.load(Ordering::Acquire)
-            && self.board.is_some()
+            && self.pool.is_some()
             && self.queued_audio() == 0;
-        let os_changed = self.board.is_some() && self.active_os != Some(self.desired_os());
+        let os_changed = self.pool.is_some() && self.active_os != Some(self.desired_os());
+        let poly_changed = self.pool.is_some() && self.active_poly != Some(self.shared.polyphony());
         let more_work = self.stopping()
             || !self.shared.controls.is_empty()
             || offline_starved
             || os_changed
+            || poly_changed
             || self.sched < self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if !more_work {
             std::thread::park_timeout(timeout);
@@ -579,69 +1101,62 @@ impl Worker {
         self.shared.parked.store(false, Ordering::Relaxed);
     }
 
-    /// Builds and boots the board at `os_mode`, then loads `program`.
-    fn boot(&mut self, settings: &Settings, program: &[u8; 192], os_mode: OversamplingMode) {
-        self.board = None;
-        self.active_os = None;
-        self.shared.set_active_oversampling(None);
-        self.shared.set_status(Status::Booting);
-        let Some(dir) = firmware_dir(settings) else {
-            self.shared.set_status(Status::NoFirmware);
-            return;
-        };
+    /// Builds and boots one full Evolver voice slot.
+    fn boot_one(
+        shared: &Shared,
+        fw: &pic18::FirmwareImage,
+        dsp_image: &[u8],
+        settings: &Settings,
+        program: &[u8; 192],
+        os_mode: OversamplingMode,
+        parallel_right: bool,
+    ) -> Option<VoiceSlot> {
         let oversampling = os_mode.to_codec();
-        let board = (|| -> Result<Machine, String> {
-            let hex = std::fs::read(dir.join(files::PIC_HEX)).map_err(|e| e.to_string())?;
-            let syx = std::fs::read(dir.join(files::DSP_SYX)).map_err(|e| e.to_string())?;
-            let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
-                .map_err(|e| format!("{e:?}"))?;
-            let os = bluebox_os::DspOs::parse(&syx).map_err(|e| format!("{e:?}"))?;
-            let mut params = BoardParams {
-                engine: BoardEngine::Fast,
-                extensions: Extensions {
-                    // Always keep FM destinations 69–74 active; `settings.tzfm` selects
-                    // thru-zero vs non-thru-zero linear FM (and osc->osc freq redirect).
-                    tzfm: true,
-                    math_osc: settings.math_osc,
-                },
-                // Diagnostic logs are not needed and would grow.
-                log_limit: 0,
-                ..BoardParams::default()
-            };
-            params.codec.oversampling = oversampling;
-            params.dsp.lean_jit = true;
-            params.dsp.pc_sample_cycles = 0;
-            let mut b = Machine::new(&fw, &os.image, params);
-            if let Some(tap) = &b.codec().tz_tap {
-                tap.set_thru_zero(settings.tzfm);
-            }
-            if let Some(m) = &b.codec().math_osc {
-                m.lock().expect("math osc").fast = true;
-            }
-            let mut link = VoiceLinkParams::default();
-            link.analog.precision = Precision::Fast;
-            link.tz_core = if settings.ideal_tz_core {
-                TzCore::Ideal
-            } else {
-                TzCore::Circuit
-            };
-            link.tz_thru_zero = settings.tzfm;
-            b.connect_voices(link);
-            Ok(b)
-        })();
-        let Ok(mut b) = board else {
-            self.shared.set_status(Status::Failed);
-            return;
+        let mut params = BoardParams {
+            engine: BoardEngine::Fast,
+            extensions: Extensions {
+                // Always keep FM destinations 69–74 active; `settings.tzfm` selects
+                // thru-zero vs non-thru-zero linear FM (and osc->osc freq redirect).
+                tzfm: true,
+                math_osc: settings.math_osc,
+            },
+            // Diagnostic logs are not needed and would grow.
+            log_limit: 0,
+            ..BoardParams::default()
         };
+        params.codec.oversampling = oversampling;
+        params.dsp.lean_jit = true;
+        params.dsp.pc_sample_cycles = 0;
+        let mut b = Machine::new(fw, dsp_image, params);
+        if let Some(tap) = &b.codec().tz_tap {
+            tap.set_thru_zero(settings.tzfm);
+        }
+        if let Some(m) = &b.codec().math_osc {
+            m.lock().expect("math osc").fast = true;
+        }
+        let mut link = VoiceLinkParams::default();
+        link.analog.precision = Precision::Fast;
+        link.tz_core = if settings.ideal_tz_core {
+            TzCore::Ideal
+        } else {
+            TzCore::Circuit
+        };
+        link.tz_thru_zero = settings.tzfm;
+        link.parallel = parallel_right;
+        b.connect_voices(link);
         b.set_vca_gate(gate(settings.gate));
+
         // Boot in slices so a stop request is not held up.
         let boot_end = Time::from_ms(BOOT_MS);
         while b.now() < boot_end {
-            if self.stopping() {
-                return;
+            if shared.stop.load(Ordering::Acquire) {
+                return None;
             }
             b.run_until((b.now() + Time::from_ms(50.0)).min(boot_end));
         }
+        // Apply the project's filter topology after firmware boot/calibration finishes so
+        // calibration always runs on the stock CEM3396 hardware path.
+        b.set_filter_type(shared.filter_type());
         // Receive on every MIDI channel; take the clock from the host when synced.
         // Sent after boot so the PIC's MIDI receiver is already running.
         for (n, v) in [
@@ -655,20 +1170,109 @@ impl Worker {
         // 300 ms post-boot settle window so the AD1836 DAC's 55 mV offset starts at 0.
         let _ = b.take_audio();
         b.run_until(end + Time::from_ms(300.0));
-        self.dec = [Decimator::new(oversampling), Decimator::new(oversampling)];
-        self.dc = [
+        let mut dec = [Decimator::new(oversampling), Decimator::new(oversampling)];
+        let mut dc = [
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
         ];
         for f in b.take_audio() {
-            if let (Some(l), Some(r)) = (
-                self.dec[0].push_fast(f.main[0]),
-                self.dec[1].push_fast(f.main[1]),
-            ) {
-                let _ = self.dc[0].process(l);
-                let _ = self.dc[1].process(r);
+            if let (Some(l), Some(r)) = (dec[0].push_fast(f.main[0]), dec[1].push_fast(f.main[1])) {
+                let _ = dc[0].process(l);
+                let _ = dc[1].process(r);
             }
         }
+        let t0 = b.now();
+        Some(VoiceSlot {
+            board: b,
+            t0,
+            base: 0,
+            sched: 0,
+            out_sample_idx: 0,
+            dec,
+            dc,
+            steal_env: StealEnvelope::default(),
+            pending_midi: VecDeque::with_capacity(32),
+            out_buf: VecDeque::with_capacity(512),
+            rms: 0.0,
+        })
+    }
+
+    /// Builds and boots all configured voices (`1`, `4`, or `8`) in parallel at `os_mode`,
+    /// then loads `program`.
+    fn boot(
+        &mut self,
+        settings: &Settings,
+        program: &[u8; 192],
+        os_mode: OversamplingMode,
+        poly_mode: PolyphonyMode,
+    ) {
+        self.pool = None;
+        self.active_os = None;
+        self.active_poly = None;
+        self.shared.set_active_oversampling(None);
+        self.shared.set_active_polyphony(None);
+        self.shared.set_status(Status::Booting);
+        let Some(dir) = firmware_dir(settings) else {
+            self.shared.set_status(Status::NoFirmware);
+            return;
+        };
+        let parsed = (|| -> Result<(pic18::FirmwareImage, bluebox_os::DspOs), String> {
+            let hex = std::fs::read(dir.join(files::PIC_HEX)).map_err(|e| e.to_string())?;
+            let syx = std::fs::read(dir.join(files::DSP_SYX)).map_err(|e| e.to_string())?;
+            let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex))
+                .map_err(|e| format!("{e:?}"))?;
+            let os = bluebox_os::DspOs::parse(&syx).map_err(|e| format!("{e:?}"))?;
+            Ok((fw, os))
+        })();
+        let Ok((fw, os)) = parsed else {
+            self.shared.set_status(Status::Failed);
+            return;
+        };
+
+        let n_voices = poly_mode.voices();
+        let parallel_right = n_voices == 1;
+        let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
+            vec![Self::boot_one(
+                &self.shared,
+                &fw,
+                &os.image,
+                settings,
+                program,
+                os_mode,
+                parallel_right,
+            )]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_voices)
+                    .map(|_| {
+                        let shared = &self.shared;
+                        let fw_ref = &fw;
+                        let dsp_ref = os.image.as_slice();
+                        s.spawn(move || {
+                            bluebox_board::pipeline::promote_thread();
+                            Self::boot_one(
+                                shared,
+                                fw_ref,
+                                dsp_ref,
+                                settings,
+                                program,
+                                os_mode,
+                                parallel_right,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("voice boot thread"))
+                    .collect()
+            })
+        };
+        if self.stopping() || slots.iter().any(Option::is_none) {
+            return;
+        }
+        let mut slots: Vec<VoiceSlot> = slots.into_iter().flatten().collect();
+
         // Continue the host's sample count where it is now, topping the ring buffer up to
         // one latency window of audio ahead of `consumed` so PDC stays exact across reboots.
         let consumed = self.shared.consumed.load(Ordering::Acquire);
@@ -678,71 +1282,35 @@ impl Worker {
             let _ = self.audio.push([0.0; 2]);
         }
         self.sched = consumed + self.queued_audio() as u64;
-        self.base = self.sched;
-        self.t0 = b.now();
+        for slot in &mut slots {
+            slot.base = self.sched;
+            slot.sched = self.sched;
+            slot.out_sample_idx = self.sched;
+        }
         while self.midi.pop().is_ok() {}
+        self.router = PolyRouter::new(n_voices);
+        let seq_running = slots[0].board.panel().start_stop;
         self.shared
             .seq_running
-            .store(b.panel().start_stop, Ordering::Relaxed);
-        self.board = Some(b);
+            .store(seq_running, Ordering::Relaxed);
+        let initial_spread = f32::from(self.shared.voice_spread()) / 100.0;
+        self.pool = Some(VoicePool::new(slots, initial_spread));
         self.active_os = Some(os_mode);
+        self.active_poly = Some(poly_mode);
         self.shared.set_active_oversampling(Some(os_mode));
+        self.shared.set_active_polyphony(Some(poly_mode));
         self.shared.dropouts.store(0, Ordering::Relaxed);
         self.shared.boot_gen.fetch_add(1, Ordering::Release);
         self.shared.set_status(Status::Running);
     }
 
-    fn apply(&mut self, c: Control) {
-        let Some(b) = self.board.as_mut() else { return };
-        match c {
-            Control::Param(n, v) if n < 128 => {
-                b.midi_send(&param_message(n, v));
-            }
-            Control::Param(n, v) => {
-                b.midi_send(&step_message(n - 128, v));
-            }
-            Control::Load(p) => {
-                b.midi_send(&program_message(&p));
-            }
-            Control::StartStop => {
-                if self.shared.seq_mode() == SeqMode::Disabled {
-                    if b.panel().start_stop {
-                        b.midi_send(&START_STOP);
-                        self.shared.seq_running.store(false, Ordering::Relaxed);
-                    }
-                } else {
-                    b.midi_send(&START_STOP);
-                    self.shared.seq_running.fetch_xor(true, Ordering::Relaxed);
-                }
-            }
-            Control::SeqSet(want) => {
-                if b.panel().start_stop != want {
-                    b.midi_send(&START_STOP);
-                    self.shared.seq_running.store(want, Ordering::Relaxed);
-                }
-            }
-            Control::SeqRestart => {
-                if b.panel().start_stop {
-                    b.midi_send(&START_STOP);
-                }
-                b.midi_send(&START_STOP);
-                self.shared.seq_running.store(true, Ordering::Relaxed);
-            }
-            Control::Gate(g) => b.set_vca_gate(gate(g)),
-            Control::Panic => {
-                if b.panel().start_stop {
-                    b.midi_send(&START_STOP);
-                    self.shared.seq_running.store(false, Ordering::Relaxed);
-                }
-                b.midi_send(&[0xB0, 123, 0]);
-                for n in 0..128u8 {
-                    b.midi_send(&[0x80, n, 0]);
-                }
-            }
-            Control::Main(n, v) => {
-                b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
-            }
-            Control::Restart(_) => {}
+    fn apply(&mut self, c: &Control) {
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+        let seq_mode = self.shared.seq_mode();
+        if let Some(running) = pool.apply_control(c, seq_mode) {
+            self.shared.seq_running.store(running, Ordering::Relaxed);
         }
     }
 
@@ -754,29 +1322,16 @@ impl Worker {
     /// Drains codec output into the audio ring buffer, flushing any partial DAC batch
     /// when `flush` is set.
     fn drain_audio(&mut self, flush: bool) {
-        let Some(board) = self.board.as_mut() else {
+        let Some(pool) = self.pool.as_mut() else {
             return;
         };
-        let frames = if flush {
-            board.take_audio()
-        } else {
-            board.poll_audio()
-        };
-        for f in frames {
-            let l = self.dec[0].push_fast(f.main[0]);
-            let r = self.dec[1].push_fast(f.main[1]);
-            if let (Some(l), Some(r)) = (l, r) {
-                let l = self.dc[0].process(l);
-                let r = self.dc[1].process(r);
-                #[allow(clippy::cast_possible_truncation)]
-                let s = [
-                    (l / DAC_FULL_SCALE_PEAK) as f32,
-                    (r / DAC_FULL_SCALE_PEAK) as f32,
-                ];
-                if self.audio.push(s).is_err() {
-                    break;
-                }
-            }
+        if flush {
+            pool.step_all(self.sched, true);
+        }
+        let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
+        pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, flush);
+        if pool.len() > 1 {
+            self.router.update_rms(&self.rms_scratch);
         }
     }
 
@@ -785,7 +1340,7 @@ impl Worker {
         let limit = self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if self.sched >= limit {
             if self.shared.offline.load(Ordering::Acquire)
-                && self.board.is_some()
+                && self.pool.is_some()
                 && self.queued_audio() < usize::try_from(CHUNK).expect("small")
             {
                 // Offline render: flush any in-flight DAC worker frames before parking
@@ -797,32 +1352,32 @@ impl Worker {
             }
             return false;
         }
-        let Some(board) = self.board.as_mut() else {
+        let Some(pool) = self.pool.as_mut() else {
             return false;
         };
         let chunk_end = (self.sched + CHUNK).min(limit);
-        while self.sched < chunk_end {
-            // Events due now.
-            while let Ok(ev) = self.midi.peek().copied() {
-                if ev.stamp > self.sched {
-                    break;
-                }
-                let _ = self.midi.pop();
-                board.midi_send(&ev.data[..usize::from(ev.len)]);
+        self.routed_scratch.clear();
+        while let Ok(mut ev) = self.midi.peek().copied() {
+            if ev.stamp >= chunk_end {
+                break;
             }
-            let mut target = chunk_end;
-            if let Ok(ev) = self.midi.peek() {
-                target = target.min(ev.stamp.max(self.sched + 1));
-            }
-            #[allow(clippy::cast_precision_loss)]
-            let t = self.t0 + Time::from_secs((target - self.base) as f64 / CODEC_RATE);
-            board.run_until(t);
-            self.sched = target;
+            let _ = self.midi.pop();
+            ev.stamp = ev.stamp.max(self.sched);
+            self.router.route(ev, &mut self.routed_scratch);
         }
+        if !self.routed_scratch.is_empty() {
+            pool.enqueue_routed(&self.routed_scratch);
+        }
+        pool.step_all(chunk_end, false);
+        self.sched = chunk_end;
         self.shared
             .seq_running
-            .store(board.panel().start_stop, Ordering::Relaxed);
-        self.drain_audio(false);
+            .store(pool.primary.board.panel().start_stop, Ordering::Relaxed);
+        let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
+        pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, false);
+        if pool.len() > 1 {
+            self.router.update_rms(&self.rms_scratch);
+        }
         true
     }
 }

@@ -141,6 +141,9 @@ use crate::tolerance::{Draw, Tolerances};
 
 /// Deviation per unit `depth·m`: full depth swings the frequency by ±4·f₀.
 pub const DEPTH_LAW: f64 = 4.0;
+/// Peak phase deviation (in cycles) at unit self-modulation depth (`±0.5` cycles = `±π`
+/// radians, matching classic DX7 max feedback).
+pub const SELF_PM_CYCLES: f64 = 0.5;
 
 /// Which oscillator core runs while TZFM is engaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -288,13 +291,36 @@ pub enum Modulator<'a> {
         /// The weight of the other voice's output.
         other: Signal<'a>,
     },
+    /// Like [`Self::Mix`], plus audio-rate self-modulation (`own[i] · (this voice's
+    /// band-limited previous output)`). Does not require [`crate::voice::process_pair`]
+    /// when `other` is `Signal::Const(0.0)`.
+    MixWithSelf {
+        /// The sample-stream term.
+        samples: Signal<'a>,
+        /// The weight of the other voice's output.
+        other: Signal<'a>,
+        /// The weight of this voice's own previous output (self-FM feedback).
+        own: Signal<'a>,
+    },
 }
 
 impl Modulator<'_> {
     /// Whether the modulator takes the other voice's output.
     #[must_use]
     pub const fn uses_other_voice(&self) -> bool {
-        matches!(self, Self::OtherVoice | Self::Mix { .. })
+        match self {
+            Self::OtherVoice
+            | Self::Mix { .. }
+            | Self::MixWithSelf {
+                other: Signal::Samples(_),
+                ..
+            } => true,
+            Self::MixWithSelf {
+                other: Signal::Const(w),
+                ..
+            } => *w != 0.0,
+            Self::Samples(_) => false,
+        }
     }
 }
 
@@ -408,8 +434,9 @@ impl Tzfm {
 
     /// One sample. `t0` is the absolute sample start, `timer_rises` the rising timer
     /// edges inside it (offsets), `syncs` the sync times inside it (offsets), `x` the
-    /// drive `depth·m`. Returns the moments when engaged, `None` when the reference ramp
-    /// drives the shaper.
+    /// external FM drive `depth·m`, and `self_phase_rate` the thru-zero phase-modulation
+    /// self-feedback derivative `d(β·m_lp)/dt` in cycles/s. Returns the moments when
+    /// engaged, `None` when the reference ramp drives the shaper.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn step(
         &mut self,
@@ -421,6 +448,7 @@ impl Tzfm {
         syncs: &[f64],
         depth: f64,
         x: f64,
+        self_phase_rate: f64,
         f0: Option<f64>,
     ) -> Option<Moments> {
         for &tau in timer_rises {
@@ -430,7 +458,14 @@ impl Tzfm {
             }
             self.last_rise = t;
         }
-        let period = f0.map_or(self.period, |f| 1.0 / f);
+        let period = match f0 {
+            Some(f) if f.is_finite() && f > 0.0 => {
+                let p = 1.0 / f;
+                self.period = p;
+                p
+            }
+            _ => self.period,
+        };
         let circuit = self.cfg.core == TzCore::Circuit;
         let p = if circuit {
             self.cfg.params
@@ -447,13 +482,22 @@ impl Tzfm {
             f64::NAN
         };
         // Rate knot at the sample end: dV_eq/dt = a·(α + βV) (circuit, a = (1+F)/C_Z)
-        // or dφ/dt = a (phase cores, a = f₀(1 + k·x)). When thru-zero is disabled,
-        // clamp at 0 Hz (classic non-thru-zero linear FM).
+        // or dφ/dt = a (phase cores, a = f₀(1 + k·x)). Self-modulation enters as exact
+        // thru-zero phase modulation (`dφ_self/dt` outside the OTA clamp) so its cycle
+        // integral telescopes to zero — zero pitch drift and no DC fixed-point stall.
+        // When thru-zero is disabled, clamp at 0 Hz (classic non-thru-zero linear FM).
         let mut a_end = if circuit {
             (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
         } else {
             (1.0 + p.k * x) / period
         };
+        if self_phase_rate != 0.0 && period.is_finite() && period > 0.0 {
+            a_end += if circuit {
+                self_phase_rate * period / (drive.c_t * p.c_ratio)
+            } else {
+                self_phase_rate
+            };
+        }
         if !self.cfg.thru_zero {
             a_end = a_end.max(0.0);
         }
@@ -462,6 +506,8 @@ impl Tzfm {
                 return None;
             }
             self.engage(drive.v_ref, v_pk, circuit, a_end);
+        } else if !v_pk.is_finite() || v_pk <= 0.0 {
+            return None;
         }
         self.pending_off = depth == 0.0;
         // The hand-back sync: the next rising timer edge once depth is back at 0.
@@ -966,14 +1012,14 @@ mod tests {
             params: TzfmParams::ideal(),
             thru_zero: false,
         });
-        let _ = tz.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
-        let _ = lin.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+        let _ = tz.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, 0.0, f0);
+        let _ = lin.step(0.0, h, &drive, &shaper, &[], &[], 1.0, -1.0, 0.0, f0);
         let tz_start = tz.v_eq();
         let lin_start = lin.v_eq();
         for k in 1..20u32 {
             let t = f64::from(k) * h;
-            let _ = tz.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
-            let _ = lin.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, f0);
+            let _ = tz.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, 0.0, f0);
+            let _ = lin.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, 0.0, f0);
         }
         assert!(tz.v_eq() < tz_start - 0.1, "thru-zero should run backwards");
         assert!(
@@ -981,6 +1027,50 @@ mod tests {
             "non-thru-zero should hold phase at 0 Hz: {} vs {}",
             lin.v_eq(),
             lin_start
+        );
+    }
+
+    #[test]
+    fn zero_f0_while_engaged_keeps_last_period_and_stays_finite() {
+        let drive = Drive {
+            i0: 2.5e-6,
+            i_os: 0.0,
+            v_a: 60.0,
+            c_t: 1e-9,
+            v_ref: 1.0,
+            resetting: false,
+            v_pw: 2.5,
+        };
+        let mut d = Draw::new(Rng::stream(0, "t"), Tolerances::typical());
+        let shaper = Shaper::new(&crate::dco::ConverterParams::draw(&mut d, 12.0));
+        let h = 1.0 / 384_000.0;
+        let mut tz = Tzfm::new(TzfmConfig {
+            core: TzCore::Circuit,
+            params: TzfmParams::draw(1, Tolerances::typical()),
+            thru_zero: true,
+        });
+        let m0 = tz.step(
+            0.0,
+            h,
+            &drive,
+            &shaper,
+            &[],
+            &[],
+            1.0,
+            0.5,
+            0.0,
+            Some(500.0),
+        );
+        assert!(m0.is_some() && tz.engaged());
+        // Idle frame arrives with depth=0 and f0=0 while waiting for the hand-back edge.
+        let m1 = tz.step(h, h, &drive, &shaper, &[], &[], 0.0, 0.0, 0.0, Some(0.0));
+        assert!(
+            m1.is_some(),
+            "should remain engaged until rising timer edge"
+        );
+        assert!(
+            tz.v_eq().is_finite() && m1.unwrap().slope[0].is_finite(),
+            "zero f0 must not poison Tzfm with NaN"
         );
     }
 }

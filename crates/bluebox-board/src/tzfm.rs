@@ -163,6 +163,10 @@ pub mod addr {
     ];
     /// The TMR1 interrupt's commit of the 5 µs sync-restart period into TMR0.
     pub const SYNC_RESTART_COMMIT: u32 = 0x01D3;
+    /// Osc 1 level timer enable/disable (`IO(0x200) = AR`: `0x0100` on, `0x0200` off).
+    pub const TMR0_GSR_WRITE: u32 = 0x15FC;
+    /// Osc 2 level timer enable/disable (`IO(0x208) = AR`: `0x0400` on, `0x0800` off).
+    pub const TMR1_GSR_WRITE: u32 = 0x1616;
 }
 
 /// A rising TMR0 edge less than this after a rising TMR1 edge is a hard-sync restart
@@ -182,21 +186,67 @@ pub const SLOTS: [(u32, u32, u32); 4] = [(85, 86, 87), (90, 91, 92), (93, 94, 95
 /// - `0..6`: native TZFM destinations 69–74 (`3→1`, `4→2`, `4→3`, `3→4`, `2→1`, `1→2`)
 /// - `6`: cross-side digital→analog `4→1`
 /// - `7`: cross-side digital→analog `3→2`
+/// - `8..12`: audio-rate self-TZPM (`8`: `1→1`, `9`: `2→2`, `10`: `3→3`, `11`: `4→4`)
+/// - `12..16`: audio-rate analog→digital TZFM in `MathOsc` (`12`: `1→3`, `13`: `1→4`, `14`: `2→3`, `15`: `2→4`)
+///
+/// When `math_osc` is `false` (stock DSP Osc 3/4), lanes targeting Osc 3/4 (`2, 3, 10..16`)
+/// are omitted so single-oscillator routings into Osc 3/4 stay active on the stock DSP mod
+/// matrix instead of being silently dropped.
 #[must_use]
-pub const fn osc_freq_redirect(src: u16, dst: u16) -> &'static [usize] {
+pub const fn osc_freq_redirect_for(src: u16, dst: u16, math_osc: bool) -> &'static [usize] {
     match (src, dst) {
-        (23, 1) => &[0],       // OSC 3 -> OSC 1 FREQ => TZFM 3->1
-        (24, 2) => &[1],       // OSC 4 -> OSC 2 FREQ => TZFM 4->2
-        (24, 3) => &[2],       // OSC 4 -> OSC 3 FREQ => TZFM 4->3
-        (23, 4) => &[3],       // OSC 3 -> OSC 4 FREQ => TZFM 3->4
-        (26, 1) => &[4],       // OSC 2 -> OSC 1 FREQ => TZFM 2->1
-        (25, 2) => &[5],       // OSC 1 -> OSC 2 FREQ => TZFM 1->2
-        (24, 1) => &[6],       // OSC 4 -> OSC 1 FREQ => TZFM 4->1
-        (23, 2) => &[7],       // OSC 3 -> OSC 2 FREQ => TZFM 3->2
-        (23, 5) => &[0, 7, 3], // OSC 3 -> OSC ALL FREQ => 3->1, 3->2, 3->4
-        (24, 5) => &[6, 1, 2], // OSC 4 -> OSC ALL FREQ => 4->1, 4->2, 4->3
+        (23, 1) => &[0],              // OSC 3 -> OSC 1 FREQ => TZFM 3->1
+        (24, 2) => &[1],              // OSC 4 -> OSC 2 FREQ => TZFM 4->2
+        (24, 3) if math_osc => &[2],  // OSC 4 -> OSC 3 FREQ => TZFM 4->3
+        (23, 4) if math_osc => &[3],  // OSC 3 -> OSC 4 FREQ => TZFM 3->4
+        (26, 1) => &[4],              // OSC 2 -> OSC 1 FREQ => TZFM 2->1
+        (25, 2) => &[5],              // OSC 1 -> OSC 2 FREQ => TZFM 1->2
+        (24, 1) => &[6],              // OSC 4 -> OSC 1 FREQ => TZFM 4->1
+        (23, 2) => &[7],              // OSC 3 -> OSC 2 FREQ => TZFM 3->2
+        (25, 1) => &[8],              // OSC 1 -> OSC 1 FREQ => self-TZPM 1->1
+        (26, 2) => &[9],              // OSC 2 -> OSC 2 FREQ => self-TZPM 2->2
+        (23, 3) if math_osc => &[10], // OSC 3 -> OSC 3 FREQ => self-TZPM 3->3
+        (24, 4) if math_osc => &[11], // OSC 4 -> OSC 4 FREQ => self-TZPM 4->4
+        (25, 3) if math_osc => &[12], // OSC 1 -> OSC 3 FREQ => TZFM 1->3
+        (25, 4) if math_osc => &[13], // OSC 1 -> OSC 4 FREQ => TZFM 1->4
+        (26, 3) if math_osc => &[14], // OSC 2 -> OSC 3 FREQ => TZFM 2->3
+        (26, 4) if math_osc => &[15], // OSC 2 -> OSC 4 FREQ => TZFM 2->4
+        (23, 5) => {
+            if math_osc {
+                &[0, 7, 10, 3]
+            } else {
+                &[0, 7]
+            }
+        }
+        (24, 5) => {
+            if math_osc {
+                &[6, 1, 2, 11]
+            } else {
+                &[6, 1]
+            }
+        }
+        (25, 5) => {
+            if math_osc {
+                &[8, 5, 12, 13]
+            } else {
+                &[8, 5]
+            }
+        }
+        (26, 5) => {
+            if math_osc {
+                &[4, 9, 14, 15]
+            } else {
+                &[4, 9]
+            }
+        }
         _ => &[],
     }
+}
+
+/// Convenience wrapper for [`osc_freq_redirect_for`] with `math_osc = true`.
+#[must_use]
+pub const fn osc_freq_redirect(src: u16, dst: u16) -> &'static [usize] {
+    osc_freq_redirect_for(src, dst, true)
 }
 
 /// PIC parameters holding a non-sequencer mod destination (their max is raised).
@@ -248,6 +298,8 @@ pub struct TzFrame {
     /// populated when a mod slot routes `OSC 4 → OSC 1 FREQ` or `OSC 3 → OSC 2 FREQ` with
     /// TZFM enabled.
     pub cross_dig: [i16; 2],
+    /// Analog self-TZFM depths (`[0]` = osc 1 → osc 1, `[1]` = osc 2 → osc 2).
+    pub self_fm: [i16; 2],
     /// Osc 1 and osc 2 `f₀` from the committed timer periods, Hz (NaN until the
     /// firmware wrote one).
     pub f0: [f64; 2],
@@ -259,7 +311,7 @@ impl TzFrame {
     /// Whether every depth is 0.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.depth.iter().all(|&d| d == 0) && self.cross_dig == [0; 2]
+        self.depth.iter().all(|&d| d == 0) && self.cross_dig == [0; 2] && self.self_fm == [0; 2]
     }
 }
 
@@ -277,10 +329,21 @@ pub struct TzTap {
     acc: [AtomicI32; DESTS],
     published: [AtomicI32; DESTS],
     cross_dig: [AtomicI32; 2],
+    /// Audio-rate self-TZFM depths (`0`: `1→1`, `1`: `2→2`, `2`: `3→3`, `3`: `4→4`).
+    self_fm: [AtomicI32; 4],
+    /// Audio-rate analog→digital TZFM depths (`0`: `1→3`, `1`: `1→4`, `2`: `2→3`, `3`: `2→4`).
+    analog_to_dig: [AtomicI32; 4],
+    /// Latest `[osc 1, osc 2]` analog oscillator samples (±32767) for analog→digital TZFM.
+    analog_osc: [AtomicI32; 2],
     /// Accumulated / published 12 kHz modulation deltas for Mod Slots 1–4 amounts (`75..=79`).
     mod_amt_acc: [AtomicI32; 4],
     mod_amt_pub: [AtomicI32; 4],
     osc: [AtomicI32; 2],
+    /// Whether `MathOsc` (Osc 3/4 extension) is active on this board.
+    math_osc: AtomicBool,
+    /// Whether TMR0 (osc 1) / TMR1 (osc 2) must stay running even at Osc Level = 0
+    /// because that analog oscillator is actively used as a modulator.
+    osc_keep_alive: [AtomicBool; 2],
     /// TMR0/TMR1 period: written (not yet committed) and committed, HCLK cycles.
     prd_written: [AtomicU32; 2],
     prd: [AtomicU32; 2],
@@ -303,9 +366,14 @@ impl Default for TzTap {
             acc: std::array::from_fn(|_| AtomicI32::new(0)),
             published: std::array::from_fn(|_| AtomicI32::new(0)),
             cross_dig: std::array::from_fn(|_| AtomicI32::new(0)),
+            self_fm: std::array::from_fn(|_| AtomicI32::new(0)),
+            analog_to_dig: std::array::from_fn(|_| AtomicI32::new(0)),
+            analog_osc: std::array::from_fn(|_| AtomicI32::new(0)),
             mod_amt_acc: std::array::from_fn(|_| AtomicI32::new(0)),
             mod_amt_pub: std::array::from_fn(|_| AtomicI32::new(0)),
             osc: std::array::from_fn(|_| AtomicI32::new(0)),
+            math_osc: AtomicBool::new(false),
+            osc_keep_alive: [AtomicBool::new(false), AtomicBool::new(false)],
             prd_written: std::array::from_fn(|_| AtomicU32::new(0)),
             prd: std::array::from_fn(|_| AtomicU32::new(0)),
             hclk: AtomicU64::new(0),
@@ -334,6 +402,7 @@ impl TzTap {
             osc: [0, 1].map(|k| self.osc[k].load(Ordering::Relaxed) as i16),
             depth: std::array::from_fn(|k| self.published[k].load(Ordering::Relaxed) as i16),
             cross_dig: [0, 1].map(|k| self.cross_dig[k].load(Ordering::Relaxed) as i16),
+            self_fm: [0, 1].map(|k| self.self_fm[k].load(Ordering::Relaxed) as i16),
             f0: [0, 1].map(|k| match self.prd[k].load(Ordering::Relaxed) {
                 0 => f64::NAN,
                 p => hclk / f64::from(p),
@@ -428,6 +497,53 @@ impl TzTap {
         self.published[k].load(Ordering::Relaxed)
     }
 
+    /// Sets whether the `MathOsc` extension is active on this board.
+    pub fn set_math_osc(&self, on: bool) {
+        self.math_osc.store(on, Ordering::Release);
+    }
+
+    /// Whether the `MathOsc` extension is active on this board.
+    #[must_use]
+    pub fn math_osc(&self) -> bool {
+        self.math_osc.load(Ordering::Acquire)
+    }
+
+    /// Updates the latest `[osc 1, osc 2]` analog oscillator samples (±32767) for
+    /// audio-rate analog→digital TZFM inside `MathOsc`.
+    #[inline]
+    pub fn set_analog_osc(&self, samples: [i16; 2]) {
+        self.analog_osc[0].store(i32::from(samples[0]), Ordering::Relaxed);
+        self.analog_osc[1].store(i32::from(samples[1]), Ordering::Relaxed);
+    }
+
+    /// Latest analog oscillator sample (`k = 0`: osc 1, `k = 1`: osc 2), ±32767.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn analog_osc(&self, k: usize) -> i16 {
+        self.analog_osc[k].load(Ordering::Relaxed) as i16
+    }
+
+    /// Published audio-rate analog→digital TZFM depth (`0`: `1→3`, `1`: `1→4`, `2`: `2→3`, `3`: `2→4`).
+    #[must_use]
+    pub fn analog_to_dig_depth(&self, k: usize) -> i32 {
+        self.analog_to_dig[k].load(Ordering::Relaxed)
+    }
+
+    /// Whether osc 1 (`k = 0`) or osc 2 (`k = 1`) must keep its timer running even when
+    /// its mixer level is 0 because it is feeding an active modulation routing.
+    #[must_use]
+    #[inline]
+    pub fn osc_keep_alive(&self, k: usize) -> bool {
+        self.osc_keep_alive[k].load(Ordering::Relaxed)
+    }
+
+    /// The published audio-rate self-TZFM depth (`0`: `1→1`, `1`: `2→2`, `2`: `3→3`, `3`: `4→4`).
+    #[must_use]
+    pub fn self_depth(&self, k: usize) -> i32 {
+        self.self_fm[k].load(Ordering::Relaxed)
+    }
+
     /// The published amount modulation delta (±32767) for mod slot `slot` (`0..4`).
     #[must_use]
     pub fn mod_amt(&self, slot: usize) -> i32 {
@@ -467,25 +583,19 @@ impl TzTap {
         #[allow(clippy::cast_possible_wrap)]
         let v = i32::from(core.regs().ax0 as i16);
         if is_fm {
-            let a = &self.acc[usize::from(dest - FIRST_DEST)];
-            a.store(
-                (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
-                Ordering::Relaxed,
-            );
+            // Accumulate unclamped into i32 so multi-source bipolar sums are exact and
+            // order-independent; final clamping to ±32767 happens once in `swap`.
+            self.acc[usize::from(dest - FIRST_DEST)].fetch_add(v, Ordering::Relaxed);
+            // Redirect past the stock 76-entry table (where 69..=74 are sequencer-only)
+            // to destination 0's RTS so Exact and Fast engines execute identical no-ops.
+            core.dag_mut().i[0] = addr::DISPATCH_RTS;
         } else {
             let idx = usize::from(dest - mod_base);
             if idx < 4 {
-                let a = &self.mod_amt_acc[idx];
-                a.store(
-                    (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
-                    Ordering::Relaxed,
-                );
+                self.mod_amt_acc[idx].fetch_add(v, Ordering::Relaxed);
             } else {
                 for a in &self.mod_amt_acc {
-                    a.store(
-                        (a.load(Ordering::Relaxed) + v).clamp(-32767, 32767),
-                        Ordering::Relaxed,
-                    );
+                    a.fetch_add(v, Ordering::Relaxed);
                 }
             }
             // Destinations 75–79 (non-seq) and 76–80 (seq) sit at/past the end of the
@@ -533,10 +643,21 @@ impl TzTap {
         }
         let mut stat = [0i32; DESTS];
         let mut cross_dig = [0i32; 2];
+        let mut self_fm = [0i32; 4];
+        let mut analog_to_dig = [0i32; 4];
+        let mut keep_alive = [false; 2];
+        let math_osc = self.math_osc();
         for (slot_idx, &(src, amt, dst)) in SLOTS.iter().enumerate() {
             let param = |n: u32| dm(addr::PARAMS + n);
             let src_val = param(src);
             let dst_val = param(dst);
+            if dst_val != 0 {
+                if src_val == 25 {
+                    keep_alive[0] = true;
+                } else if src_val == 26 {
+                    keep_alive[1] = true;
+                }
+            }
             let tz_idx = dst_val.wrapping_sub(u32::from(FIRST_DEST));
             if src_val == 0 && (tz_idx as usize) < DESTS {
                 let amt_idx = param(amt).min(198);
@@ -546,7 +667,7 @@ impl TzTap {
                 stat[tz_idx as usize] += val;
             } else if self.thru_zero() {
                 #[allow(clippy::cast_possible_truncation)]
-                let lanes = osc_freq_redirect(src_val as u16, dst_val as u16);
+                let lanes = osc_freq_redirect_for(src_val as u16, dst_val as u16, math_osc);
                 if !lanes.is_empty() {
                     let amt_idx = param(amt).min(198);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -555,20 +676,88 @@ impl TzTap {
                     for &lane in lanes {
                         if lane < DESTS {
                             stat[lane] += val;
-                        } else {
+                        } else if lane < DESTS + 2 {
                             cross_dig[lane - DESTS] += val;
+                        } else if lane < DESTS + 6 {
+                            self_fm[lane - (DESTS + 2)] += val;
+                        } else {
+                            analog_to_dig[lane - (DESTS + 6)] += val;
                         }
                     }
                 }
             }
         }
-        for ((acc, out), s) in self.acc.iter().zip(&self.published).zip(stat) {
-            let v = acc.swap(0, Ordering::Relaxed) + s;
-            out.store(v.clamp(-32767, 32767), Ordering::Relaxed);
+        let mut pub_vals = [0i32; DESTS];
+        for ((k, (acc, out)), s) in self.acc.iter().zip(&self.published).enumerate().zip(stat) {
+            let v = (acc.swap(0, Ordering::Relaxed) + s).clamp(-32767, 32767);
+            out.store(v, Ordering::Relaxed);
+            pub_vals[k] = v;
         }
         for (out, c) in self.cross_dig.iter().zip(cross_dig) {
             out.store(c.clamp(-32767, 32767), Ordering::Relaxed);
         }
+        for (out, s) in self.self_fm.iter().zip(self_fm) {
+            out.store(s.clamp(-32767, 32767), Ordering::Relaxed);
+        }
+        for (out, a) in self.analog_to_dig.iter().zip(analog_to_dig) {
+            out.store(a.clamp(-32767, 32767), Ordering::Relaxed);
+        }
+        self.update_keep_alive(
+            mem,
+            keep_alive,
+            &pub_vals,
+            cross_dig,
+            &self_fm,
+            &analog_to_dig,
+        );
+    }
+
+    fn update_keep_alive(
+        &self,
+        mem: &[u32],
+        mut keep_alive: [bool; 2],
+        pub_vals: &[i32; DESTS],
+        cross_dig: [i32; 2],
+        self_fm: &[i32; 4],
+        analog_to_dig: &[i32; 4],
+    ) {
+        // Keep Osc 1 / Osc 2 timers alive even at Level 0 whenever they participate in
+        // an active or configured FM / mod-matrix routing (as modulator OR carrier), so
+        // an LFO/Env sweeping Osc 1/2 Level or FM depth through 0 never stops and
+        // restarts TMR0/TMR1 mid-note.
+        for &p in &DEST_PARAMS {
+            match mem[addr::PARAMS as usize + p] & 0xFFFF {
+                69 => keep_alive[0] = true,
+                70 => keep_alive[1] = true,
+                73 | 74 => {
+                    keep_alive[0] = true;
+                    keep_alive[1] = true;
+                }
+                _ => {}
+            }
+        }
+        if pub_vals[0] != 0
+            || pub_vals[4] != 0
+            || pub_vals[5] != 0
+            || cross_dig[0] != 0
+            || self_fm[0] != 0
+            || analog_to_dig[0] != 0
+            || analog_to_dig[1] != 0
+        {
+            keep_alive[0] = true;
+        }
+        if pub_vals[1] != 0
+            || pub_vals[4] != 0
+            || pub_vals[5] != 0
+            || cross_dig[1] != 0
+            || self_fm[1] != 0
+            || analog_to_dig[2] != 0
+            || analog_to_dig[3] != 0
+        {
+            keep_alive[1] = true;
+        }
+        self.osc_keep_alive[0].store(keep_alive[0], Ordering::Relaxed);
+        self.osc_keep_alive[1].store(keep_alive[1], Ordering::Relaxed);
     }
 }
 
@@ -697,6 +886,8 @@ pub struct TzSample {
     pub d: [f64; DESTS],
     /// Cross-side digital→analog depths (`[0]` = osc 4 → osc 1, `[1]` = osc 3 → osc 2).
     pub cross_dig: [f64; 2],
+    /// Analog self-TZFM depths (`[0]` = osc 1 → osc 1, `[1]` = osc 2 → osc 2).
+    pub self_fm: [f64; 2],
     /// Osc 1 and osc 2 `f₀` (from the firmware's timer periods), Hz.
     pub f0: [f64; 2],
 }
@@ -705,7 +896,9 @@ impl TzSample {
     /// Whether every depth is 0.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.d.iter().all(|&d| d == 0.0) && self.cross_dig.iter().all(|&d| d == 0.0)
+        self.d.iter().all(|&d| d == 0.0)
+            && self.cross_dig.iter().all(|&d| d == 0.0)
+            && self.self_fm.iter().all(|&d| d == 0.0)
     }
 }
 
@@ -820,6 +1013,7 @@ pub struct TzUpsampler {
     interp: [Interp; 2],
     ramp: [DepthRamp; DESTS],
     ramp_cross: [DepthRamp; 2],
+    ramp_self: [DepthRamp; 2],
     buf: Vec<[f64; 2]>,
 }
 
@@ -838,6 +1032,7 @@ impl TzUpsampler {
             interp: [Interp::new(os), Interp::new(os)],
             ramp: [DepthRamp::default(); DESTS],
             ramp_cross: [DepthRamp::default(); 2],
+            ramp_self: [DepthRamp::default(); 2],
             buf: vec![[0.0; 2]; os.factor()],
         }
     }
@@ -855,6 +1050,7 @@ impl TzUpsampler {
         rec.idle()
             && self.ramp.iter().all(DepthRamp::idle)
             && self.ramp_cross.iter().all(DepthRamp::idle)
+            && self.ramp_self.iter().all(DepthRamp::idle)
     }
 
     /// Fast path when every depth is and stays 0: updates the modulator interpolator
@@ -896,18 +1092,25 @@ impl TzUpsampler {
         for (r, &d) in self.ramp_cross.iter_mut().zip(&rec.cross_dig) {
             r.set(f64::from(d) / 32768.0, span);
         }
+        for (r, &d) in self.ramp_self.iter_mut().zip(&rec.self_fm) {
+            r.set(f64::from(d) / 32768.0, span);
+        }
         out.clear();
         for b in &self.buf {
             let mut s = TzSample {
                 m: *b,
                 d: [0.0; DESTS],
                 cross_dig: [0.0; 2],
+                self_fm: [0.0; 2],
                 f0: rec.f0,
             };
             for (r, d) in self.ramp.iter_mut().zip(&mut s.d) {
                 *d = r.advance();
             }
             for (r, d) in self.ramp_cross.iter_mut().zip(&mut s.cross_dig) {
+                *d = r.advance();
+            }
+            for (r, d) in self.ramp_self.iter_mut().zip(&mut s.self_fm) {
                 *d = r.advance();
             }
             out.push(s);
@@ -990,6 +1193,7 @@ mod tests {
             osc: [16384, -32768],
             depth: [0; DESTS],
             cross_dig: [0; 2],
+            self_fm: [0; 2],
             f0: [100.0, 200.0],
             sync: false,
         };
@@ -1015,5 +1219,66 @@ mod tests {
         assert_eq!(all[31].d[0], 32767.0 / 32768.0);
         assert_eq!(all[39].d[4], -0.5);
         assert_eq!(all[39].d[1], 0.0);
+    }
+
+    #[test]
+    fn dispatch_bipolar_summation_is_order_independent_and_redirects_to_rts() {
+        let image = vec![0u32; 65536];
+        let mut core = Core::new(image.as_slice().try_into().expect("64K"));
+        let tap = TzTap::new();
+        tap.check.store(GOOD, Ordering::Relaxed);
+        tap.calls.store(1, Ordering::Relaxed);
+
+        // Two large positive modulators (+25000 each) followed by a negative (-25000)
+        // must sum to +25000 (not prematurely clamped to +32767 - 25000 = +7767).
+        for (dest, vals) in [
+            (73u16, [25_000i16, 25_000, -25_000]),
+            (75u16, [25_000i16, 25_000, -25_000]),
+        ] {
+            for v in vals {
+                core.regs_mut().ar = dest;
+                #[allow(clippy::cast_sign_loss)]
+                {
+                    core.regs_mut().ax0 = v as u16;
+                }
+                core.dag_mut().i[0] = addr::DISPATCH_RTS + dest;
+                tap.dispatch(&mut core);
+                assert_eq!(
+                    core.dag().i[0],
+                    addr::DISPATCH_RTS,
+                    "dest {dest} must redirect to DISPATCH_RTS"
+                );
+            }
+        }
+        tap.swap(&core);
+        assert_eq!(tap.depth(4), 25_000, "FM 2->1 bipolar sum");
+        assert_eq!(tap.mod_amt(0), 25_000, "MOD 1 AMT bipolar sum");
+    }
+
+    #[test]
+    fn osc_freq_redirect_covers_full_4x4_matrix_and_respects_math_osc() {
+        // With MathOsc ON: all 16 single-osc pairs and all 4 OSC ALL FREQ targets redirect.
+        for src in 23..=26u16 {
+            for dst in 1..=4u16 {
+                assert_eq!(
+                    osc_freq_redirect_for(src, dst, true).len(),
+                    1,
+                    "({src}, {dst}) with math_osc=true"
+                );
+            }
+            assert_eq!(
+                osc_freq_redirect_for(src, 5, true).len(),
+                4,
+                "({src}, ALL) with math_osc=true must hit all 4 oscillators"
+            );
+        }
+        // With MathOsc OFF (STOCK Osc 3/4): digital-only targets 3 & 4 must stay on stock DSP.
+        for src in 23..=26u16 {
+            assert!(osc_freq_redirect_for(src, 3, false).is_empty());
+            assert!(osc_freq_redirect_for(src, 4, false).is_empty());
+            assert_eq!(osc_freq_redirect_for(src, 1, false).len(), 1);
+            assert_eq!(osc_freq_redirect_for(src, 2, false).len(), 1);
+            assert_eq!(osc_freq_redirect_for(src, 5, false).len(), 2);
+        }
     }
 }

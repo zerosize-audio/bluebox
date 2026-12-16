@@ -432,10 +432,20 @@ pub struct MathOsc {
     phase: [f64; 2],
     /// Each oscillator's modulator value (20 kHz) of the last sub-step.
     modv: [f64; 2],
+    /// 6 kHz one-pole low-passed modulator value for stable thru-zero self-PM feedback.
+    self_lp: [f64; 2],
+    /// Previous sub-step evaluated phase (for instantaneous `eff_inc` under self-PM).
+    prev_eval_ph: [f64; 2],
     next_mod: [f64; 2],
     dec: Decimator,
     /// Thru-zero FM depths 71/72, ramped over each 12 kHz period.
     tz: [DepthRamp; 2],
+    /// Audio-rate self-TZPM depths (`3→3`, `4→4`), ramped over each 12 kHz period.
+    tz_self: [DepthRamp; 2],
+    /// Audio-rate analog→digital TZFM depths (`[dig_k][analog_src]`: `1→3, 2→3; 1→4, 2→4`).
+    tz_a2d: [[DepthRamp; 2]; 2],
+    /// Previous 48 kHz `[osc 1, osc 2]` analog samples for smooth 4× upsampling into 192 kHz.
+    analog_prev: [f64; 2],
     /// Pending DAC2 terms (MR1 units).
     dac: [f64; 2],
     tap: Option<Arc<TzTap>>,
@@ -453,6 +463,9 @@ pub struct MathOsc {
     pub fast: bool,
     /// Remaining 48 kHz samples to drain the 4× decimator after modulation turns off.
     dec_warm: usize,
+    /// Whether the 4× decimator path is currently active (kept active while audible so
+    /// LFO/Env zero-crossings never produce a 2.6-sample decimator group-delay click).
+    dec_active: bool,
     /// Lazy mip-mapped wavetable cache used when `fast` is enabled.
     wt: WavetableBank,
     /// x-gate VCA onsets: both oscillators restart at phase 0 where the VCA word opens
@@ -468,9 +481,14 @@ impl MathOsc {
             ctl: Controls::default(),
             phase: [0.0; 2],
             modv: [0.0; 2],
+            self_lp: [0.0; 2],
+            prev_eval_ph: [0.0; 2],
             next_mod: [0.0; 2],
             dec: Decimator::new(),
             tz: [DepthRamp::default(); 2],
+            tz_self: [DepthRamp::default(); 2],
+            tz_a2d: [[DepthRamp::default(); 2]; 2],
+            analog_prev: [0.0; 2],
             dac: [0.0; 2],
             tap,
             ok: None,
@@ -480,6 +498,7 @@ impl MathOsc {
             timing: false,
             fast: false,
             dec_warm: 0,
+            dec_active: false,
             wt: WavetableBank::new(),
             xgate: None,
         }
@@ -511,11 +530,13 @@ impl MathOsc {
 
     /// Runs the sample: four sub-steps, decimation; returns the oscillator samples and
     /// the DAC2 terms.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn run(&mut self, mem: &[u32]) -> [f64; 4] {
         let c = self.ctl;
         let waves = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
-        // Depths 71/72: a 12 kHz period is four samples of four sub-steps.
+        // Depths 71/72, self-TZPM 3->3 / 4->4, and analog->digital 1/2->3/4:
+        // a 12 kHz period is four samples of four sub-steps.
+        let mut analog_now = [0.0; 2];
         if let Some(t) = &self.tap {
             let d0 = t.depth(2);
             let d1 = t.depth(3);
@@ -523,16 +544,44 @@ impl MathOsc {
                 self.tz[0].set(f64::from(d0) / 32768.0, 4 * OS);
                 self.tz[1].set(f64::from(d1) / 32768.0, 4 * OS);
             }
+            let s0 = t.self_depth(2);
+            let s1 = t.self_depth(3);
+            if s0 != 0 || s1 != 0 || !self.tz_self[0].idle() || !self.tz_self[1].idle() {
+                self.tz_self[0].set(f64::from(s0) / 32768.0, 4 * OS);
+                self.tz_self[1].set(f64::from(s1) / 32768.0, 4 * OS);
+            }
+            // analog_to_dig indices: 0 = 1->3, 1 = 1->4, 2 = 2->3, 3 = 2->4.
+            let a2d = [
+                [t.analog_to_dig_depth(0), t.analog_to_dig_depth(2)],
+                [t.analog_to_dig_depth(1), t.analog_to_dig_depth(3)],
+            ];
+            for (ramps, vals) in self.tz_a2d.iter_mut().zip(a2d) {
+                for (ramp, val) in ramps.iter_mut().zip(vals) {
+                    if val != 0 || !ramp.idle() {
+                        ramp.set(f64::from(val) / 32768.0, 4 * OS);
+                    }
+                }
+            }
+            analog_now = [
+                f64::from(t.analog_osc(0)) / 32768.0,
+                f64::from(t.analog_osc(1)) / 32768.0,
+            ];
         }
-        let tz_on: [bool; 2] = std::array::from_fn(|k| !self.tz[k].idle());
+        let tz_on: [bool; 2] = std::array::from_fn(|k| {
+            !self.tz[k].idle()
+                || !self.tz_self[k].idle()
+                || !self.tz_a2d[k][0].idle()
+                || !self.tz_a2d[k][1].idle()
+        });
         let other = |k: usize| 1 - k;
         // Modulated oscillators keep their harmonics to 80 kHz; modulators feed 20 kHz.
         let modulated: [bool; 2] =
             std::array::from_fn(|k| c.fm[k] != 0.0 || c.rm[k] != 0.0 || tz_on[k]);
-        let modulating: [bool; 2] = std::array::from_fn(|k| modulated[other(k)]);
+        let modulating: [bool; 2] =
+            std::array::from_fn(|k| modulated[other(k)] || !self.tz_self[k].idle());
         let base = [0, 1].map(|k| Self::increment(mem, c.pitch[k]));
         if self.fast && !modulated[0] && !modulated[1] {
-            if self.dec_warm == 0 {
+            if !self.dec_active {
                 let mut v = [0.0; 2];
                 let mut out = [0.0; 2];
                 for k in 0..2 {
@@ -542,13 +591,40 @@ impl MathOsc {
                     self.phase[k] = ph - ph.floor();
                     v[k] = self.wt.eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
                     self.modv[k] = v[k];
+                    self.self_lp[k] = v[k];
+                    self.prev_eval_ph[k] = self.phase[k];
                     out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
                 }
+                self.analog_prev = analog_now;
                 self.samples += 1;
                 return [v[0], v[1], out[0], out[1]];
             }
-            self.dec_warm -= 1;
+            if c.level[0] == 0.0 && c.level[1] == 0.0 {
+                if self.dec_warm == 0 {
+                    self.dec_active = false;
+                } else {
+                    self.dec_warm -= 1;
+                }
+            }
         } else if self.fast {
+            if !self.dec_active {
+                // Prime the 4× decimator history from the current unmodulated waveform so
+                // the very first 1× -> 4× transition has no stale-history step click.
+                for j in 0..TAPS {
+                    #[allow(clippy::cast_precision_loss)]
+                    let back = (TAPS - j) as f64;
+                    let mut v = [0.0; 2];
+                    let mut out = [0.0; 2];
+                    for k in 0..2 {
+                        let p = self.phase[k] - back * base[k];
+                        let ph = p - p.floor();
+                        v[k] = self.wt.eval(waves[k], ph, base[k].abs() * 4.0) * I16_HEADROOM;
+                        out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
+                    }
+                    self.dec.push([v[0], v[1], out[0], out[1]]);
+                }
+                self.dec_active = true;
+            }
             self.dec_warm = TAPS / OS;
         }
         let sp = waves.map(spectrum);
@@ -562,10 +638,28 @@ impl MathOsc {
         };
         let mutual = modulated[0] && modulated[1];
         let thru_zero = self.tap.as_ref().is_none_or(|t| t.thru_zero());
-        for _ in 0..OS {
+        // 6 kHz one-pole lowpass at 192 kHz (4×48 kHz) matches the analog voice's self-PM path.
+        #[allow(clippy::cast_precision_loss)]
+        let self_lp_alpha = 1.0 - (-std::f64::consts::TAU * 6_000.0 / (48_000.0 * OS as f64)).exp();
+        let a_prev = self.analog_prev;
+        let a_diff = [analog_now[0] - a_prev[0], analog_now[1] - a_prev[1]];
+        #[allow(clippy::cast_precision_loss)]
+        let inv_os = 1.0 / OS as f64;
+        for sub in 0..OS {
+            #[allow(clippy::cast_precision_loss)]
+            let frac = (sub + 1) as f64 * inv_os;
+            let a_osc = [
+                a_diff[0].mul_add(frac, a_prev[0]),
+                a_diff[1].mul_add(frac, a_prev[1]),
+            ];
             let mut v = [0.0; 2];
             let mut out = [0.0; 2];
             let tz = [self.tz[0].advance(), self.tz[1].advance()];
+            let tz_self = [self.tz_self[0].advance(), self.tz_self[1].advance()];
+            let tz_a = [
+                [self.tz_a2d[0][0].advance(), self.tz_a2d[0][1].advance()],
+                [self.tz_a2d[1][0].advance(), self.tz_a2d[1][1].advance()],
+            ];
             for k in order {
                 let mo = self.modv[other(k)];
                 let mut inc = if c.fm[k] == 0.0 {
@@ -573,29 +667,45 @@ impl MathOsc {
                 } else {
                     Self::increment(mem, c.fm[k].mul_add(mo, c.pitch[k]))
                 };
-                if tz[k] != 0.0 {
-                    let scale = (4.0 * tz[k]).mul_add(mo, 1.0);
+                if tz[k] != 0.0 || tz_a[k][0] != 0.0 || tz_a[k][1] != 0.0 {
+                    let drive = tz[k] * mo + tz_a[k][0] * a_osc[0] + tz_a[k][1] * a_osc[1];
+                    let scale = 1.0 + 4.0 * drive;
                     inc *= if thru_zero { scale } else { scale.max(0.0) };
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();
+                let (eval_ph, eff_inc) = if tz_self[k] == 0.0 {
+                    (self.phase[k], inc)
+                } else {
+                    let p = self.phase[k]
+                        + bluebox_analog::tzfm::SELF_PM_CYCLES * tz_self[k] * self.self_lp[k];
+                    let ep = p - p.floor();
+                    let mut dp = ep - self.prev_eval_ph[k];
+                    if dp > 0.5 {
+                        dp -= 1.0;
+                    } else if dp < -0.5 {
+                        dp += 1.0;
+                    }
+                    (ep, dp)
+                };
+                self.prev_eval_ph[k] = eval_ph;
                 let (wide, narrow) = if self.fast {
-                    let ai = inc.abs();
+                    let ai = eff_inc.abs();
                     if modulating[k] && modulated[k] {
                         (
-                            self.wt.eval(waves[k], self.phase[k], ai),
-                            self.wt.eval(waves[k], self.phase[k], ai * 4.0),
+                            self.wt.eval(waves[k], eval_ph, ai),
+                            self.wt.eval(waves[k], eval_ph, ai * 4.0),
                         )
                     } else {
                         let eff = if modulated[k] { ai } else { ai * 4.0 };
-                        let x = self.wt.eval(waves[k], self.phase[k], eff);
+                        let x = self.wt.eval(waves[k], eval_ph, eff);
                         (x, x)
                     }
                 } else if modulating[k] && modulated[k] {
-                    sp[k].eval_pair(self.phase[k], inc, &WIDE, &NARROW)
+                    sp[k].eval_pair(eval_ph, eff_inc, &WIDE, &NARROW)
                 } else {
                     let limit = if modulated[k] { &WIDE } else { &NARROW };
-                    let x = sp[k].eval_with(self.phase[k], inc, limit);
+                    let x = sp[k].eval_with(eval_ph, eff_inc, limit);
                     (x, x)
                 };
                 v[k] = wide * I16_HEADROOM;
@@ -606,13 +716,18 @@ impl MathOsc {
                     self.next_mod[k] = nm;
                 } else {
                     self.modv[k] = nm;
+                    self.self_lp[k] += self_lp_alpha * (nm - self.self_lp[k]);
                 }
             }
             if mutual {
                 self.modv = self.next_mod;
+                for k in 0..2 {
+                    self.self_lp[k] += self_lp_alpha * (self.modv[k] - self.self_lp[k]);
+                }
             }
             self.dec.push([v[0], v[1], out[0], out[1]]);
         }
+        self.analog_prev = analog_now;
         self.samples += 1;
         self.dec.output()
     }
@@ -621,6 +736,7 @@ impl MathOsc {
         let t0 = self.timing.then(std::time::Instant::now);
         if self.xgate.as_ref().is_some_and(|t| t.observe(core.mem())) {
             self.phase = [0.0; 2];
+            self.prev_eval_ph = [0.0; 2];
         }
         let r = self.run(core.mem());
         for (k, v) in r[..2].iter().enumerate() {

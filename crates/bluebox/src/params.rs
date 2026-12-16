@@ -3,14 +3,16 @@
 //! machine (see [`crate::settings`]), and only mirrored here.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
+use bluebox_analog::filter::FilterType;
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::engine::{Control, Shared};
-use crate::settings::Settings;
+use crate::settings::{PolyphonyMode, Settings};
 use crate::table::{self, Fmt};
 
 /// The editor's design size; the window scales it to fit.
@@ -24,8 +26,15 @@ pub struct BlueboxParams {
     pub editor_state: Arc<EguiState>,
     /// Parameters 0–191 in `SysEx` order.
     pub values: Vec<IntParam>,
+    /// Automatable, project-saved analog filter topology (`FilterType` index `0..12`).
+    pub filter_type: IntParam,
     /// The machine's global settings, loaded at start and saved whenever they change.
     pub settings: RwLock<Settings>,
+    /// Per-instance project-level polyphony mode (`Off` / `X4` / `X8`), saved with the DAW project.
+    polyphony: AtomicU8,
+    /// Per-instance project-level polyphonic voice stereo spread (`0..=100`%), saved per project.
+    voice_spread: AtomicU8,
+    shared: Arc<Shared>,
     ids: Vec<String>,
 }
 
@@ -73,10 +82,34 @@ impl BlueboxParams {
                 format!("s{:02}", n - 128)
             });
         }
+        let sh = shared.clone();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let max_filter = (FilterType::COUNT - 1) as i32;
+        let filter_type = IntParam::new(
+            "Filter Type",
+            FilterType::default() as i32,
+            IntRange::Linear {
+                min: 0,
+                max: max_filter,
+            },
+        )
+        .with_value_to_string(Arc::new(|v| {
+            let ty = FilterType::from_u8(u8::try_from(v).unwrap_or(0));
+            ty.name().to_owned()
+        }))
+        .with_callback(Arc::new(move |v| {
+            let ty = FilterType::from_u8(u8::try_from(v).unwrap_or(0));
+            sh.set_filter_type(ty);
+            sh.send(Control::FilterType(ty));
+        }));
         Self {
             editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
             values,
+            filter_type,
             settings: RwLock::new(Settings::load()),
+            polyphony: AtomicU8::new(PolyphonyMode::default() as u8),
+            voice_spread: AtomicU8::new(0),
+            shared: shared.clone(),
             ids,
         }
     }
@@ -96,13 +129,48 @@ impl BlueboxParams {
     pub fn settings(&self) -> Settings {
         self.settings.read().map(|s| s.clone()).unwrap_or_default()
     }
+
+    /// This plugin instance's polyphony mode (saved per project).
+    #[must_use]
+    pub fn polyphony(&self) -> PolyphonyMode {
+        PolyphonyMode::from_u8(self.polyphony.load(Ordering::Acquire))
+    }
+
+    /// Sets this plugin instance's polyphony mode and notifies the engine if it changed.
+    pub fn set_polyphony(&self, mode: PolyphonyMode) {
+        let prev = self.polyphony.swap(mode as u8, Ordering::AcqRel);
+        self.shared.set_polyphony(mode);
+        if prev != mode as u8 {
+            self.shared.send(Control::Polyphony(mode));
+        }
+    }
+
+    /// This plugin instance's polyphonic voice stereo spread (`0..=100`%, saved per project).
+    #[must_use]
+    pub fn voice_spread(&self) -> u8 {
+        self.voice_spread.load(Ordering::Acquire).min(100)
+    }
+
+    /// Sets this plugin instance's polyphonic voice stereo spread (`0..=100`%, live / no restart).
+    pub fn set_voice_spread(&self, pct: u8) {
+        let pct = pct.min(100);
+        self.voice_spread.store(pct, Ordering::Release);
+        self.shared.set_voice_spread(pct);
+    }
+
+    /// This plugin instance's active analog filter topology (automatable, saved per project).
+    #[must_use]
+    pub fn filter_type(&self) -> FilterType {
+        FilterType::from_u8(u8::try_from(self.filter_type.value()).unwrap_or(0))
+    }
 }
 
-// SAFETY: every `ParamPtr` points into `values`, which is never resized after
-// construction, and the struct lives in an `Arc` for the plugin's lifetime.
+// SAFETY: every `ParamPtr` points into `values` (never resized after construction) or
+// `filter_type`, and the struct lives in an `Arc` for the plugin's lifetime.
 unsafe impl Params for BlueboxParams {
     fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
-        self.values
+        let mut map: Vec<(String, ParamPtr, String)> = self
+            .values
             .iter()
             .zip(&self.ids)
             .enumerate()
@@ -120,13 +188,25 @@ unsafe impl Params for BlueboxParams {
                 };
                 (id.clone(), p.as_ptr(), group.to_owned())
             })
-            .collect()
+            .collect();
+        map.push((
+            "filter_type".to_owned(),
+            self.filter_type.as_ptr(),
+            "Filter".to_owned(),
+        ));
+        map
     }
 
     fn serialize_fields(&self) -> BTreeMap<String, String> {
         let mut m = BTreeMap::new();
         if let Ok(s) = serde_json::to_string(&*self.editor_state) {
             m.insert("editor-state".into(), s);
+        }
+        if let Ok(s) = serde_json::to_string(&self.polyphony()) {
+            m.insert("polyphony".into(), s);
+        }
+        if let Ok(s) = serde_json::to_string(&self.voice_spread()) {
+            m.insert("voice-spread".into(), s);
         }
         m
     }
@@ -138,6 +218,16 @@ unsafe impl Params for BlueboxParams {
         {
             PersistentField::set(&self.editor_state, state);
         }
+        let poly = serialized
+            .get("polyphony")
+            .and_then(|s| serde_json::from_str::<PolyphonyMode>(s).ok())
+            .unwrap_or_default();
+        self.set_polyphony(poly);
+        let spread = serialized
+            .get("voice-spread")
+            .and_then(|s| serde_json::from_str::<u8>(s).ok())
+            .unwrap_or(0);
+        self.set_voice_spread(spread);
     }
 }
 
@@ -166,14 +256,15 @@ mod tests {
         // Hosts store automation and state by these ids: they must never change.
         let p = params();
         let map = p.param_map();
-        assert_eq!(map.len(), 192);
+        assert_eq!(map.len(), 193);
         let ids: Vec<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
         assert_eq!(ids[0], "p000");
         assert_eq!(ids[9], "p009");
         assert_eq!(ids[127], "p127");
         assert_eq!(ids[128], "s00");
         assert_eq!(ids[191], "s63");
-        for (n, id) in ids.iter().enumerate() {
+        assert_eq!(ids[192], "filter_type");
+        for (n, id) in ids[..192].iter().enumerate() {
             let want = if n < 128 {
                 format!("p{n:03}")
             } else {
@@ -184,15 +275,17 @@ mod tests {
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 192);
+        assert_eq!(unique.len(), 193);
     }
 
     #[test]
     fn the_map_points_at_the_values_in_order() {
         let p = params();
-        for (n, (_, ptr, _)) in p.param_map().iter().enumerate() {
+        let map = p.param_map();
+        for (n, (_, ptr, _)) in map[..192].iter().enumerate() {
             assert_eq!(*ptr, p.values[n].as_ptr(), "{n}");
         }
+        assert_eq!(map[192].1, p.filter_type.as_ptr());
     }
 
     #[test]
@@ -210,7 +303,7 @@ mod tests {
                 ("Amp", 10),
                 ("Effects", 13),
                 ("Envelope 3", 8),
-                ("Filter", 13),
+                ("Filter", 14),
                 ("LFOs", 16),
                 ("Misc", 26),
                 ("Modulation", 26),
@@ -314,22 +407,45 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_size_is_saved_and_restored() {
-        let p = params();
+    fn the_editor_size_and_polyphony_are_saved_and_restored() {
+        let shared = engine::shared();
+        let p = BlueboxParams::new(&shared);
         let saved = p.serialize_fields();
-        assert_eq!(saved.keys().collect::<Vec<_>>(), ["editor-state"]);
+        assert_eq!(
+            saved.keys().collect::<Vec<_>>(),
+            ["editor-state", "polyphony", "voice-spread"]
+        );
         assert_eq!(saved["editor-state"], r#"{"size":[800,600]}"#);
+        assert_eq!(saved["polyphony"], r#""Off""#);
+        assert_eq!(saved["voice-spread"], "0");
         let mut restored = BTreeMap::new();
         restored.insert(
             "editor-state".to_owned(),
             r#"{"size":[1024,768]}"#.to_owned(),
         );
+        restored.insert("polyphony".to_owned(), r#""X4""#.to_owned());
+        restored.insert("voice-spread".to_owned(), "75".to_owned());
         p.deserialize_fields(&restored);
         assert_eq!(p.editor_state.size(), (1024, 768));
-        // Unreadable or missing state leaves the size alone.
+        assert_eq!(p.polyphony(), PolyphonyMode::X4);
+        assert_eq!(shared.polyphony(), PolyphonyMode::X4);
+        assert_eq!(p.voice_spread(), 75);
+        assert_eq!(shared.voice_spread(), 75);
+        assert!(matches!(
+            shared.controls.pop(),
+            Some(Control::Polyphony(PolyphonyMode::X4))
+        ));
+        // Unreadable or missing state leaves the size alone and defaults polyphony/spread.
         restored.insert("editor-state".to_owned(), "nonsense".to_owned());
+        restored.insert("polyphony".to_owned(), "nonsense".to_owned());
+        restored.insert("voice-spread".to_owned(), "nonsense".to_owned());
         p.deserialize_fields(&restored);
+        assert_eq!(p.editor_state.size(), (1024, 768));
+        assert_eq!(p.polyphony(), PolyphonyMode::Off);
+        assert_eq!(p.voice_spread(), 0);
         p.deserialize_fields(&BTreeMap::new());
         assert_eq!(p.editor_state.size(), (1024, 768));
+        assert_eq!(p.polyphony(), PolyphonyMode::Off);
+        assert_eq!(p.voice_spread(), 0);
     }
 }

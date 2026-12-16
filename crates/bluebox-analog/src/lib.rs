@@ -201,6 +201,7 @@ pub mod comparator;
 pub mod cv;
 pub mod dco;
 pub mod filter;
+pub mod filter_models;
 pub mod linalg;
 pub mod output;
 pub mod phase_reset;

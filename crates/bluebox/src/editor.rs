@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use bluebox_analog::filter::FilterType;
 use nih_plug::prelude::{Editor, ParamSetter};
 use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
@@ -29,10 +30,11 @@ use nih_plug_egui::egui::{
 };
 use nih_plug_egui::{EguiState, create_egui_editor};
 
+use crate::bg3d::{Bg3d, BgParams, BgView};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
-use crate::settings::{GateMode, OversamplingMode, SeqMode, Settings};
+use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 
 // Palette.
@@ -103,6 +105,22 @@ enum Page {
     Seq,
     Fx,
     Setup,
+}
+
+impl Page {
+    const fn bg_view(self) -> BgView {
+        match self {
+            Self::Home => BgView::Home,
+            Self::Programs => BgView::Programs,
+            Self::Osc => BgView::Osc,
+            Self::Filter => BgView::Filter,
+            Self::Amp => BgView::Amp,
+            Self::Mod => BgView::Mod,
+            Self::Seq => BgView::Seq,
+            Self::Fx => BgView::Fx,
+            Self::Setup => BgView::Setup,
+        }
+    }
 }
 
 const PAGES: [(Page, &str); 9] = [
@@ -214,16 +232,18 @@ struct Gui {
     import_msg: Option<String>,
     drag: Option<(usize, f32)>,
     rng: Rng,
+    bg3d: Bg3d,
 }
 
 /// Builds the editor.
 impl Gui {
     fn new(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Self {
-        let fw_text = params
-            .settings()
+        let settings = params.settings();
+        let fw_text = settings
             .firmware_dir
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let bg3d = Bg3d::new(settings.bg_animation);
         let reference = params.program();
         Gui {
             params,
@@ -252,6 +272,7 @@ impl Gui {
             import_msg: None,
             drag: None,
             rng: Rng::new(),
+            bg3d,
         }
     }
 }
@@ -688,6 +709,178 @@ impl Cx<'_> {
         keep && !escape && !outside
     }
 
+    /// Sets the automatable `filter_type` plugin parameter.
+    fn set_filter_type(&self, ty: FilterType) {
+        let param = &self.params.filter_type;
+        let v = i32::from(ty as u8);
+        self.setter.begin_set_parameter(param);
+        self.setter.set_parameter(param, v);
+        self.setter.end_set_parameter(param);
+    }
+
+    /// A Blueprint stepper + popup picker for [`FilterType`] on the Filter page.
+    fn filter_type_picker(&mut self, pos: Pos2, size: f32) {
+        let id = egui::Id::new("filter_type_picker");
+        let cur = self.params.filter_type();
+        let cur_idx = cur as usize;
+        let count = FilterType::COUNT;
+        let left = self.text(pos, Align2::LEFT_CENTER, "‹", size * 1.3, INK2, false, 0.0);
+        let label_text = cur.name().to_uppercase();
+        let mid = self.text(
+            pos2(left.max.x + 12.0, pos.y),
+            Align2::LEFT_CENTER,
+            &label_text,
+            size,
+            if cur == FilterType::Cem3396 {
+                INK
+            } else {
+                ACCENT
+            },
+            true,
+            1.5,
+        );
+        let right = self.text(
+            pos2(mid.max.x + 12.0, pos.y),
+            Align2::LEFT_CENTER,
+            "›",
+            size * 1.3,
+            INK2,
+            false,
+            0.0,
+        );
+        let pad = vec2(6.0, 6.0);
+        let lr = self
+            .ui
+            .interact(left.expand2(pad), id.with("l"), Sense::click());
+        let rr = self
+            .ui
+            .interact(right.expand2(pad), id.with("r"), Sense::click());
+        let mr = self
+            .ui
+            .interact(mid.expand2(vec2(4.0, 6.0)), id.with("m"), Sense::click());
+        if lr.clicked() {
+            let next = (cur_idx + count - 1) % count;
+            self.set_filter_type(FilterType::ALL[next]);
+        }
+        if rr.clicked() {
+            let next = (cur_idx + 1) % count;
+            self.set_filter_type(FilterType::ALL[next]);
+        }
+        if mr.double_clicked() {
+            self.set_filter_type(FilterType::Cem3396);
+        }
+        if mr.hovered() {
+            let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                let step = if scroll > 0.0 { 1 } else { count - 1 };
+                self.set_filter_type(FilterType::ALL[(cur_idx + step) % count]);
+            }
+        }
+        let c = pos2(right.max.x + 12.0, pos.y + size * CAP_DROP);
+        self.painter().add(Shape::convex_polygon(
+            vec![
+                pos2(c.x - 5.0, c.y - 3.0),
+                pos2(c.x + 5.0, c.y - 3.0),
+                pos2(c.x, c.y + 3.0),
+            ],
+            INK2,
+            Stroke::NONE,
+        ));
+        let mark = Rect::from_center_size(c, vec2(18.0, 18.0));
+        let mark_clicked = self
+            .ui
+            .interact(mark, id.with("mark"), Sense::click())
+            .clicked();
+        let mut open = self
+            .ui
+            .memory(|m| m.data.get_temp::<bool>(id))
+            .unwrap_or(false);
+        if mr.clicked() || mark_clicked {
+            open = !open;
+        }
+        if open {
+            const ITEM_SIZE: f32 = 13.0;
+            const ROW: f32 = 28.0;
+            const PAD: f32 = 8.0;
+            const ROWS: usize = 6;
+            let anchor = mid.union(mark);
+            let cols = FilterType::COUNT.div_ceil(ROWS);
+            let col_w = FilterType::ALL
+                .iter()
+                .map(|t| self.text_width(&t.name().to_uppercase(), ITEM_SIZE, true, 1.0))
+                .fold(0.0, f32::max)
+                + 32.0;
+            let sz = vec2(
+                cols as f32 * col_w + 2.0 * PAD,
+                ROWS.min(FilterType::COUNT) as f32 * ROW + 2.0 * PAD,
+            );
+            let min = pos2(
+                (anchor.min.x - PAD).min(W - 20.0 - sz.x).max(20.0),
+                anchor.max.y + 8.0,
+            );
+            let panel = Rect::from_min_size(min, sz);
+            let layer = egui::LayerId::new(egui::Order::Foreground, id);
+            let mut ui = self
+                .ui
+                .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(panel));
+            let cx = Cx {
+                ui: &mut ui,
+                setter: self.setter,
+                params: self.params,
+            };
+            let _ = cx.ui.interact(panel, id.with("panel"), Sense::click());
+            cx.painter().rect(
+                panel,
+                CornerRadius::same(6),
+                BG,
+                st(1.0, ink(0.45)),
+                StrokeKind::Inside,
+            );
+            let mut keep = true;
+            for (k, &ty) in FilterType::ALL.iter().enumerate() {
+                let (col, row) = (k / ROWS, k % ROWS);
+                let cell = Rect::from_min_size(
+                    pos2(
+                        panel.min.x + PAD + col as f32 * col_w,
+                        panel.min.y + PAD + row as f32 * ROW,
+                    ),
+                    vec2(col_w - 4.0, ROW),
+                );
+                let resp = cx.ui.interact(cell, id.with(k), Sense::click());
+                let chosen = ty == cur;
+                if chosen {
+                    cx.painter().rect_filled(cell, 3.0, ink(0.12));
+                } else if resp.hovered() {
+                    cx.painter().rect_filled(cell, 3.0, ink(0.06));
+                }
+                cx.text(
+                    pos2(cell.min.x + 10.0, cell.center().y + ITEM_SIZE * CAP_DROP),
+                    Align2::LEFT_CENTER,
+                    &ty.name().to_uppercase(),
+                    ITEM_SIZE,
+                    if chosen { ACCENT } else { INK },
+                    true,
+                    1.0,
+                );
+                if resp.clicked() {
+                    cx.set_filter_type(ty);
+                    keep = false;
+                }
+            }
+            let (escape, outside) = cx.ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.pointer.any_click()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !panel.contains(p) && !anchor.contains(p)),
+                )
+            });
+            open = keep && !escape && !outside;
+        }
+        self.ui.memory_mut(|m| m.data.insert_temp(id, open));
+    }
+
     /// Draws a stepper; returns whether its value was clicked, the value's rect and the
     /// rect of the whole control.
     fn stepper_parts(&mut self, pos: Pos2, n: usize, size: f32) -> (bool, Rect, Rect) {
@@ -762,8 +955,63 @@ fn format_param(n: usize, v: i32) -> String {
 }
 
 impl Gui {
+    fn update_bg3d(&mut self, ctx: &egui::Context) {
+        let settings = self.params.settings();
+        self.bg3d.set_enabled(settings.bg_animation);
+        if !self.bg3d.is_visible() {
+            return;
+        }
+        self.bg3d.set_view(self.page.bg_view());
+
+        let cutoff = self.params.values[16].value() as f32 / 164.0;
+        let resonance = self.params.values[22].value() as f32 / 100.0;
+        let volume = self.params.values[30].value() as f32 / 100.0;
+        let fm_depth = self.params.values[73]
+            .value()
+            .max(self.params.values[77].value()) as f32
+            / 100.0;
+        let tzfm = if settings.tzfm {
+            0.32_f32.max(fm_depth)
+        } else {
+            fm_depth * 0.5
+        };
+        let rms = self.shared.level_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+        let energy = (0.25 + 0.25 * volume + 0.50 * rms).clamp(0.0, 1.0);
+        let host_bpm = self.shared.host_bpm_milli.load(Ordering::Relaxed);
+        let bpm = if settings.host_sync && host_bpm > 0 {
+            host_bpm as f32 / 1000.0
+        } else {
+            self.params.values[66].value() as f32
+        };
+
+        self.bg3d.set_params(BgParams {
+            cutoff: cutoff.clamp(0.0, 1.0),
+            resonance: resonance.clamp(0.0, 1.0),
+            tzfm: tzfm.clamp(0.0, 1.0),
+            energy,
+            speed: 0.65,
+            bpm: bpm.clamp(30.0, 250.0),
+            pointer_parallax: true,
+        });
+
+        if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
+            let nx = (p.x / W) * 2.0 - 1.0;
+            let ny = (p.y / H) * 2.0 - 1.0;
+            self.bg3d.set_pointer(nx, ny);
+        } else {
+            self.bg3d.set_pointer(0.0, 0.0);
+        }
+
+        self.bg3d.step_realtime();
+    }
+
     fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
-        ctx.request_repaint_after(Duration::from_millis(100));
+        self.update_bg3d(ctx);
+        if self.bg3d.needs_repaint() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let state = self.params.editor_state.clone();
         // Zoom the design grid to the window the host gave (see `scale`).
         scale::apply_zoom(ctx, &state);
@@ -776,7 +1024,7 @@ impl Gui {
                     setter,
                     params: &params,
                 };
-                background(&cx);
+                background(&cx, &self.bg3d);
                 self.header(&mut cx);
                 self.poll_pick(&cx);
                 let needs_os = self.shared.status() == Status::NoFirmware;
@@ -1644,6 +1892,7 @@ impl Gui {
             }
         }
         Self::set_program(cx, &init);
+        cx.set_filter_type(FilterType::Cem3396);
         self.reference = init;
         self.loaded = None;
         self.seq_hist.clear();
@@ -2119,21 +2368,27 @@ impl Gui {
 
     fn filter(&mut self, cx: &mut Cx) {
         let four = cx.value(80) != 0;
-        if let Some(i) = cx.selector(
-            pos2(48.0, 100.0),
-            &["2-POLE", "4-POLE"],
-            usize::from(four),
-            14.0,
-            "poles",
-        ) {
+        let ft = cx.params.filter_type();
+        let sw = ft.switch_labels();
+        if let Some(i) = cx.selector(pos2(48.0, 100.0), &sw, usize::from(four), 14.0, "poles") {
             cx.set(80, i as i32);
         }
+        cx.text(
+            pos2(280.0, 100.0),
+            Align2::LEFT_CENTER,
+            "MODEL",
+            12.0,
+            INK2,
+            true,
+            2.0,
+        );
+        cx.filter_type_picker(pos2(356.0, 100.0), 14.0);
         let cut = cx.value(16);
         let reso = cx.value(22);
         cx.text(
             pos2(48.0, 140.0),
             Align2::LEFT_TOP,
-            if four { "LOW-PASS 24" } else { "LOW-PASS 12" },
+            ft.hero_title(four),
             52.0,
             INK,
             false,
@@ -2141,11 +2396,7 @@ impl Gui {
         );
         let sub = format!(
             "{} · CUTOFF {} · RESO {}",
-            if four {
-                "4-POLE · 24 DB/OCT"
-            } else {
-                "2-POLE · 12 DB/OCT"
-            },
+            ft.hero_subtitle(four),
             cut,
             reso
         );
@@ -2161,20 +2412,10 @@ impl Gui {
         let pts: Vec<Pos2> = (0..=296)
             .map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / 296.0);
-                let x = f / fc;
-                let (re, im) = if four {
-                    let k = 3.8 * reso as f32 / 100.0;
-                    let r = (1.0 + x * x).powi(2);
-                    let th = 4.0 * x.atan();
-                    ((r * th.cos() + k) / (1.0 + k), r * th.sin() / (1.0 + k))
-                } else {
-                    let q = 0.6 + reso as f32 / 12.0;
-                    (1.0 - x * x, x / q)
-                };
-                let db = -10.0 * (re * re + im * im).log10();
+                let db = filter_response_db(ft, four, f, fc, reso as f32);
                 pos2(
                     rect.min.x + i as f32 * 4.0,
-                    (rect.min.y + 40.0 - db * 1.6).clamp(rect.min.y + 4.0, rect.max.y - 4.0),
+                    (rect.min.y + 48.0 - db * 1.6).clamp(rect.min.y + 4.0, rect.max.y - 4.0),
                 )
             })
             .collect();
@@ -2841,7 +3082,7 @@ impl Gui {
 
         cx.hline(280.0);
         cx.caption(pos2(48.0, 300.0), "EXTENSIONS", INK);
-        let row = |i: f32| 340.0 + i * 48.0;
+        let row = |i: f32| 328.0 + i * 36.0;
         cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
@@ -2918,10 +3159,87 @@ impl Gui {
         ) {
             settings.host_sync = i == 1;
         }
+        let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
+        let poly = self.params.polyphony();
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "POLYPHONY", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(7.0)),
+            &["OFF", "4×", "8×"],
+            poly as usize,
+            13.0,
+            "s-poly",
+        ) {
+            self.params.set_polyphony(poly_modes[i]);
+        }
+        let poly_now = self.params.polyphony();
+        let mut next_row = 8.0;
+        if poly_now != PolyphonyMode::Off {
+            let y = row(next_row);
+            cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD", INK2);
+            let mut spread = self.params.voice_spread();
+            let track = Rect::from_min_size(pos2(300.0, y - 1.0), vec2(220.0, 2.0));
+            let resp = cx.ui.interact(
+                track.expand2(vec2(8.0, 10.0)),
+                egui::Id::new("s-voice-spread"),
+                Sense::click_and_drag(),
+            );
+            if let Some(ptr) = resp.interact_pointer_pos()
+                && (resp.dragged() || resp.clicked())
+            {
+                let frac = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+                spread = (frac * 100.0).round() as u8;
+                self.params.set_voice_spread(spread);
+            }
+            if resp.double_clicked() {
+                spread = 0;
+                self.params.set_voice_spread(0);
+            }
+            if resp.hovered() {
+                let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
+                if scroll.abs() > 0.5 {
+                    let delta = if scroll > 0.0 { 5i16 } else { -5i16 };
+                    spread = (i16::from(spread) + delta).clamp(0, 100) as u8;
+                    self.params.set_voice_spread(spread);
+                }
+            }
+            let frac = f32::from(spread) / 100.0;
+            let p = cx.painter();
+            p.rect_filled(track, 0.0, white(0.25));
+            p.rect_filled(
+                Rect::from_min_size(track.min, vec2(track.width() * frac, 2.0)),
+                0.0,
+                ACCENT,
+            );
+            p.circle_filled(
+                pos2(track.min.x + track.width() * frac, y),
+                5.5,
+                if resp.dragged() { ACCENT } else { INK },
+            );
+            cx.text(
+                pos2(track.max.x + 16.0, y),
+                Align2::LEFT_CENTER,
+                &format!("{spread}%"),
+                13.0,
+                INK,
+                true,
+                1.0,
+            );
+            next_row += 1.0;
+        }
+        cx.caption(pos2(48.0, row(next_row) - 8.0), "3D ANIMATION", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(next_row)),
+            &["OFF", "ON"],
+            usize::from(settings.bg_animation),
+            13.0,
+            "s-bg3d-anim",
+        ) {
+            settings.bg_animation = i == 1;
+        }
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, the core, osc 3/4 and realtime oversampling\nrestart the emulator (a second or two of silence).\nOffline oversampling engages automatically during DAW\nrenders. VCA gate and host clock switch at once.",
+            "Thru-zero FM, the core, osc 3/4 and realtime oversampling\nrestart the emulator (a second or two of silence).\nPolyphony and voice spread are saved per project;\nchanging polyphony restarts this instance. VCA gate,\nhost clock, voice spread and 3D animation switch at once.",
             14.0,
             INK2,
             false,
@@ -2929,6 +3247,11 @@ impl Gui {
         );
         let rt_os = settings.oversampling.factor();
         let off_os = settings.offline_oversampling.factor();
+        let poly_label = match self.params.polyphony() {
+            PolyphonyMode::Off => "MONO",
+            PolyphonyMode::X4 => "4× POLY",
+            PolyphonyMode::X8 => "8× POLY",
+        };
         self.apply_settings(settings);
 
         cx.hline(690.0);
@@ -2944,7 +3267,9 @@ impl Gui {
                 "UNDERRUNS     {}",
                 self.shared.dropouts.load(Ordering::Relaxed)
             ),
-            format!("ENGINE        FAST (CYCLE-EXACT DSP, {rt_os}× RT / {off_os}× OFFLINE)"),
+            format!(
+                "ENGINE        FAST (CYCLE-EXACT DSP, {rt_os}× RT / {off_os}× OFFLINE, {poly_label})"
+            ),
         ];
         for (i, l) in lines.iter().enumerate() {
             cx.text(
@@ -3044,11 +3369,173 @@ fn mod_row(
     cx.picker(pos2(bx + 204.0, y), dest, 12.0);
 }
 
-/// The scanlines and faceplate edge behind every screen.
-fn background(cx: &Cx) {
+/// Analytic small-signal magnitude response (dB) of `(ty, four_pole)` at frequency `f` Hz
+/// for the Filter page's live frequency-response plot.
+fn filter_response_db(ty: FilterType, four_pole: bool, f: f32, fc: f32, reso: f32) -> f32 {
+    // Small complex arithmetic helpers `(re, im)`.
+    let cmul = |a: (f32, f32), b: (f32, f32)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let cadd = |a: (f32, f32), b: (f32, f32)| (a.0 + b.0, a.1 + b.1);
+    let cscale = |s: f32, a: (f32, f32)| (s * a.0, s * a.1);
+    let cdiv = |a: (f32, f32), b: (f32, f32)| {
+        let d = (b.0 * b.0 + b.1 * b.1).max(1e-12);
+        ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+    };
+    let cmag2 = |a: (f32, f32)| a.0 * a.0 + a.1 * a.1;
+
+    let x = (f / fc.max(10.0)).max(1e-4);
+    let r = (reso / 100.0).clamp(0.0, 1.0);
+    // One-pole low-pass H(jx) = 1 / (1 + jx).
+    let h1 = cdiv((1.0, 0.0), (1.0, x));
+    let h2 = cmul(h1, h1);
+    let h3 = cmul(h2, h1);
+    let h4 = cmul(h2, h2);
+
+    let mag2 = match ty {
+        FilterType::Cem3396 => {
+            if four_pole {
+                let k = 3.8 * r;
+                let den = cadd((1.0, 0.0), cscale(k, h4));
+                cmag2(cdiv(cscale(1.0 + k, h4), den))
+            } else {
+                let q = 0.6 + reso / 12.0;
+                1.0 / ((1.0 - x * x).powi(2) + (x / q).powi(2)).max(1e-12)
+            }
+        }
+        FilterType::CemHighPass
+        | FilterType::CemBandPass
+        | FilterType::CemNotch
+        | FilterType::CemPhaser => {
+            let k = 3.8 * r;
+            let (s0, s1, s2, s3, s4, den) = if four_pole {
+                ((1.0, 0.0), h1, h2, h3, h4, cadd((1.0, 0.0), cscale(k, h4)))
+            } else {
+                (
+                    (1.0, 0.0),
+                    (1.0, 0.0),
+                    (1.0, 0.0),
+                    h1,
+                    h2,
+                    cadd((1.0, 0.0), cscale(k, h2)),
+                )
+            };
+            let num = match (ty, four_pole) {
+                (FilterType::CemHighPass, true) => cadd(
+                    cadd(cadd(s0, cscale(-4.0, s1)), cscale(6.0, s2)),
+                    cadd(cscale(-4.0, s3), s4),
+                ),
+                (FilterType::CemHighPass, false) => cadd(cadd(s2, cscale(-2.0, s3)), s4),
+                (FilterType::CemBandPass, true) => {
+                    let g = 4.0 / (1.0 + 0.5 * k);
+                    cscale(g, cadd(cadd(s2, cscale(-2.0, s3)), s4))
+                }
+                (FilterType::CemBandPass, false) => cscale(2.0, cadd(s3, cscale(-1.0, s4))),
+                (FilterType::CemNotch, true) => cadd(
+                    cadd(cadd(s0, cscale(-4.0, s1)), cscale(8.0, s2)),
+                    cadd(cscale(-8.0, s3), cscale(4.0, s4)),
+                ),
+                (FilterType::CemNotch, false) => cadd(cadd(s2, cscale(-2.0, s3)), cscale(2.0, s4)),
+                (FilterType::CemPhaser, true) => cadd(
+                    cadd(cadd(s0, cscale(-4.0, s1)), cscale(12.0, s2)),
+                    cadd(cscale(-16.0, s3), cscale(8.0, s4)),
+                ),
+                _ => cadd(cadd(s2, cscale(-4.0, s3)), cscale(4.0, s4)),
+            };
+            cmag2(cdiv(num, den))
+        }
+        FilterType::Ladder => {
+            // Classic uncompensated Moog ladder (bass drops by 1/(1+k) as resonance rises).
+            let k = 3.85 * r;
+            let den = cadd((1.0, 0.0), cscale(k, h4));
+            let tap = if four_pole { h4 } else { h2 };
+            cmag2(cdiv(tap, den))
+        }
+        FilterType::SemLpHp | FilterType::SemBpNotch => {
+            let k = (2.0 * (1.0 - 0.96 * r)).max(0.06);
+            let den = (1.0 - x * x, k * x);
+            let num = match (ty, four_pole) {
+                (FilterType::SemLpHp, false) => (1.0, 0.0),
+                (FilterType::SemLpHp, true) => (-x * x, 0.0),
+                (FilterType::SemBpNotch, false) => (0.0, x),
+                _ => (1.0 - x * x, 0.0),
+            };
+            cmag2(cdiv(num, den))
+        }
+        FilterType::Ms20 => {
+            let k = 1.92 * r;
+            let den = (1.0 - x * x, (2.0 - k) * x);
+            let num = if four_pole { (1.0, 0.0) } else { (-x * x, 0.0) };
+            cmag2(cdiv(num, den))
+        }
+        FilterType::Diode303 => {
+            // Coupled Chebyshev diode ladder: d1(p) = 8p^4 - 8p^2 + 1 with p = 1 + j(x/√2).
+            let w = x / std::f32::consts::SQRT_2;
+            let p = (1.0, w);
+            let p2 = cmul(p, p);
+            let p4 = cmul(p2, p2);
+            let d1 = cadd(cadd(cscale(8.0, p4), cscale(-8.0, p2)), (1.0, 0.0));
+            let k = 16.3 * r;
+            let comp = (1.0 + 0.55 * k).min(6.0);
+            let den = cadd(d1, (k, 0.0));
+            let num = if four_pole {
+                (comp, 0.0)
+            } else {
+                cscale(comp, p)
+            };
+            cmag2(cdiv(num, den))
+        }
+        FilterType::Comb => {
+            let fb = (0.90 * (1.0 - (-2.8 * r).exp())).min(0.92);
+            let sign = if four_pole { 1.0 } else { -1.0 };
+            let phase = std::f32::consts::TAU * if four_pole { x } else { 0.5 * x };
+            let den = (1.0 - sign * fb * phase.cos(), sign * fb * phase.sin());
+            0.30 / cmag2(den).max(1e-6)
+        }
+        FilterType::Formant => {
+            const VOWELS: [([f32; 3], [f32; 3]); 5] = [
+                ([730.0, 1090.0, 2440.0], [1.0, 0.72, 0.36]),
+                ([530.0, 1840.0, 2480.0], [1.0, 0.68, 0.42]),
+                ([270.0, 2290.0, 3010.0], [0.95, 0.65, 0.45]),
+                ([570.0, 840.0, 2410.0], [1.0, 0.70, 0.28]),
+                ([300.0, 870.0, 2240.0], [1.0, 0.58, 0.24]),
+            ];
+            let pos = ((fc / 80.0).log2() * 0.5).clamp(0.0, 4.0);
+            let idx = (pos.floor() as usize).min(3);
+            let frac = pos - idx as f32;
+            let (f_a, a_a) = VOWELS[idx];
+            let (f_b, a_b) = VOWELS[idx + 1];
+            let q = if four_pole {
+                9.0 + 16.0 * r
+            } else {
+                4.5 + 10.0 * r
+            };
+            let mut sum = if four_pole { (0.0, 0.0) } else { (0.03, 0.0) };
+            for b in 0..3 {
+                let fb = f_a[b] * (f_b[b] / f_a[b]).powf(frac);
+                let ab = a_a[b] + frac * (a_b[b] - a_a[b]);
+                let xb = f / fb;
+                let pres = if four_pole && b > 0 { 1.35 } else { 1.0 };
+                let bp = cdiv((0.0, xb / q), (1.0 - xb * xb, xb / q));
+                sum = cadd(
+                    sum,
+                    cscale(ab * pres * if four_pole { 1.45 } else { 1.35 }, bp),
+                );
+            }
+            cmag2(sum)
+        }
+    };
+    (10.0 * mag2.max(1e-6).log10()).clamp(-54.0, 24.0)
+}
+
+/// The 3D blueprint hardware background, scanlines and faceplate edge behind every screen.
+fn background(cx: &Cx, bg3d: &Bg3d) {
     let p = cx.painter();
     let full = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
     p.rect_filled(full, 0.0, BG);
+    if bg3d.is_visible() {
+        p.add(Shape::Callback(bg3d.paint_callback(full)));
+    } else if bg3d.has_gl_resources() {
+        p.add(Shape::Callback(bg3d.release_callback(full)));
+    }
     // Scanlines on the display's pixel grid: one pixel thick, every third pixel, at any
     // zoom. Spaced in design points instead, they fall on fractional pixels and the
     // antialiasing bunches them into visible groups.
@@ -3417,21 +3904,44 @@ mod tests {
             std::iter::from_fn(|| self.shared.controls.pop()).collect()
         }
 
-        /// The parameters the host was asked to change, as indices and plain values.
+        /// The program parameters (`0..192`) the host was asked to change, as indices and plain values.
         fn sets(&self) -> Vec<(usize, i32)> {
+            let ft_ptr = self.params.filter_type.as_ptr();
             self.host
                 .sets
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(p, v)| {
+                .filter_map(|(p, v)| {
+                    if *p == ft_ptr {
+                        return None;
+                    }
                     let n = self
                         .params
                         .values
                         .iter()
                         .position(|q| q.as_ptr() == *p)
                         .expect("one of ours");
-                    (n, self.params.values[n].preview_plain(*v))
+                    Some((n, self.params.values[n].preview_plain(*v)))
+                })
+                .collect()
+        }
+
+        /// The [`FilterType`] changes the host was asked to apply.
+        fn filter_type_sets(&self) -> Vec<FilterType> {
+            let ft_ptr = self.params.filter_type.as_ptr();
+            self.host
+                .sets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(p, v)| {
+                    if *p == ft_ptr {
+                        let raw = self.params.filter_type.preview_plain(*v);
+                        Some(FilterType::from_u8(u8::try_from(raw).unwrap_or(0)))
+                    } else {
+                        None
+                    }
                 })
                 .collect()
         }
@@ -4104,12 +4614,12 @@ mod tests {
         ("HOME", 4_193_383_017_694_646_907),
         ("PROGRAMS", 15_347_755_755_420_381_824),
         ("OSC", 200_332_924_613_611_752),
-        ("FILTER", 17_437_246_676_897_274_376),
+        ("FILTER", 6_731_861_223_366_587_835),
         ("AMP", 6_329_825_176_745_864_700),
         ("MOD", 9_664_103_519_370_375_716),
         ("SEQ", 13_514_458_178_341_538_981),
         ("FX", 1_208_913_721_590_940_383),
-        ("SETUP", 1_400_044_181_739_142_849),
+        ("SETUP", 17_789_638_085_727_361_697),
     ];
 
     #[test]
@@ -4273,9 +4783,10 @@ mod tests {
         ));
         assert_eq!(h.params.settings().gate, GateMode::ZeroCross);
         let texts = h.settle();
+        let host_clock_y = find(&texts, "HOST CLOCK").rect.center().y;
         let off = texts
             .iter()
-            .rfind(|d| d.text == "OFF")
+            .find(|d| d.text == "OFF" && (d.rect.center().y - host_clock_y).abs() < 14.0)
             .expect("HOST CLOCK OFF")
             .rect
             .center();
@@ -4299,6 +4810,80 @@ mod tests {
             [Control::Main(engine::MAIN_MIDI_CLOCK, 2)]
         ));
         assert!(h.shared.host_sync.load(Ordering::Relaxed));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn bg3d_settings_switch_without_a_restart() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        h.gui.page = Page::Setup;
+        assert!(h.params.settings().bg_animation);
+
+        let texts = h.settle();
+        let anim_y = find(&texts, "3D ANIMATION").rect.center().y;
+        let anim_off = texts
+            .iter()
+            .find(|d| d.text == "OFF" && (d.rect.center().y - anim_y).abs() < 14.0)
+            .expect("3D ANIMATION OFF")
+            .rect
+            .center();
+        h.click(anim_off);
+        assert!(h.controls().is_empty(), "3D animation switches live");
+        assert!(!h.params.settings().bg_animation);
+        assert!(!h.gui.bg3d.is_visible());
+        assert!(!h.gui.bg3d.needs_repaint());
+
+        let anim_on = texts
+            .iter()
+            .find(|d| d.text == "ON" && (d.rect.center().y - anim_y).abs() < 14.0)
+            .expect("3D ANIMATION ON")
+            .rect
+            .center();
+        h.click(anim_on);
+        assert!(h.params.settings().bg_animation);
+        assert!(h.gui.bg3d.needs_repaint());
+
+        // Switching POLYPHONY to 4x or 8x is per-instance (saved with project, not global
+        // settings) and reveals the per-project VOICE SPREAD slider.
+        assert!(!has(&texts, "VOICE SPREAD"));
+        let poly_y = find(&texts, "POLYPHONY").rect.center().y;
+        let poly_4x = texts
+            .iter()
+            .find(|d| d.text == "4×" && (d.rect.center().y - poly_y).abs() < 14.0)
+            .expect("POLYPHONY 4×")
+            .rect
+            .center();
+        h.click(poly_4x);
+        assert_eq!(h.params.polyphony(), PolyphonyMode::X4);
+        assert!(matches!(
+            h.controls()[..],
+            [Control::Polyphony(PolyphonyMode::X4)]
+        ));
+
+        let poly_texts = h.settle();
+        let spread_y = find(&poly_texts, "VOICE SPREAD").rect.center().y;
+        assert!(has(&poly_texts, "0%"));
+        // Click halfway along the VOICE SPREAD track (x = 300..520 -> midpoint 410 = 50%).
+        h.click(pos2(410.0, spread_y));
+        assert!(h.controls().is_empty(), "voice spread updates live");
+        assert_eq!(h.params.voice_spread(), 50);
+        assert_eq!(h.shared.voice_spread(), 50);
+        assert!(has(&h.settle(), "50%"));
+
+        let poly_8x = poly_texts
+            .iter()
+            .find(|d| d.text == "8×" && (d.rect.center().y - poly_y).abs() < 14.0)
+            .expect("POLYPHONY 8×")
+            .rect
+            .center();
+        h.click(poly_8x);
+        assert_eq!(h.params.polyphony(), PolyphonyMode::X8);
+        assert!(matches!(
+            h.controls()[..],
+            [Control::Polyphony(PolyphonyMode::X8)]
+        ));
+
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -4327,11 +4912,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(Settings::load().oversampling, OversamplingMode::X16);
-        // Last "8×" is OFFLINE OS: updates shared/settings without restarting realtime playback.
+        // OFFLINE OS "8×": updates shared/settings without restarting realtime playback.
         let texts = h.settle();
+        let off_y = find(&texts, "OFFLINE OS").rect.center().y;
         let off_8x = texts
             .iter()
-            .rfind(|d| d.text == "8×")
+            .find(|d| d.text == "8×" && (d.rect.center().y - off_y).abs() < 14.0)
             .expect("OFFLINE OS 8×")
             .rect
             .center();
@@ -4451,5 +5037,42 @@ mod tests {
             "{}",
             h.gui.last
         );
+    }
+
+    #[test]
+    fn filter_type_picker_switches_models_and_draws_every_curve() {
+        // Verify analytic plot response is finite and bounded for all 24 (FilterType, four_pole) modes.
+        for &ty in &FilterType::ALL {
+            for fp in [false, true] {
+                assert!(!ty.hero_title(fp).is_empty());
+                assert!(!ty.hero_subtitle(fp).is_empty());
+                for i in 0..=40 {
+                    let f = 20.0 * 1000f32.powf(i as f32 / 40.0);
+                    let db = filter_response_db(ty, fp, f, 1200.0, 70.0);
+                    assert!(
+                        db.is_finite() && (-54.0..=24.0).contains(&db),
+                        "{ty:?} {fp} {db}"
+                    );
+                }
+            }
+        }
+        let mut h = Harness::new();
+        h.gui.page = Page::Filter;
+        // Clicking the stepper arrow `›` advances from Cem3396 to CemHighPass.
+        h.click_text("›");
+        assert_eq!(h.filter_type_sets(), [FilterType::CemHighPass]);
+        // Clicking the model label opens the 12-model popup list; picking LADDER (MOOG) sets Ladder.
+        h.host.sets.lock().unwrap().clear();
+        let opened = h.click_text("CEM3396 LP");
+        assert!(has(&opened, "LADDER (MOOG)"));
+        assert!(has(&opened, "MS-20 SALLEN-KEY"));
+        assert!(has(&opened, "VOCAL FORMANT"));
+        let ladder_pos = find(&opened, "LADDER (MOOG)").rect.center();
+        h.click(ladder_pos);
+        assert_eq!(h.filter_type_sets(), [FilterType::Ladder]);
+        // Init patch resets filter type back to CEM3396.
+        h.host.sets.lock().unwrap().clear();
+        h.click_text("INIT");
+        assert_eq!(h.filter_type_sets(), [FilterType::Cem3396]);
     }
 }
