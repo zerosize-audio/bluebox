@@ -437,7 +437,7 @@ impl Tzfm {
     /// external FM drive `depth·m`, and `self_phase_rate` the thru-zero phase-modulation
     /// self-feedback derivative `d(β·m_lp)/dt` in cycles/s. Returns the moments when
     /// engaged, `None` when the reference ramp drives the shaper.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
         t0: f64,
@@ -450,6 +450,165 @@ impl Tzfm {
         x: f64,
         self_phase_rate: f64,
         f0: Option<f64>,
+    ) -> Option<Moments> {
+        self.step_impl(
+            t0,
+            h,
+            drive,
+            shaper,
+            timer_rises,
+            syncs,
+            depth,
+            x,
+            self_phase_rate,
+            f0,
+            false,
+        )
+    }
+
+    /// Like [`Self::step`], but integrates over `h` at the constant midpoint rate `a_end`
+    /// (`a₁ = 0`) instead of ramping from `a_prev`. Used by the coupled 2nd-order RK2
+    /// oscillator solver so closed feedback loops have zero `a_prev` integration lag.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_constant_rate(
+        &mut self,
+        t0: f64,
+        h: f64,
+        drive: &Drive,
+        shaper: &Shaper,
+        timer_rises: &[f64],
+        syncs: &[f64],
+        depth: f64,
+        x: f64,
+        self_phase_rate: f64,
+        f0: Option<f64>,
+    ) -> Option<Moments> {
+        self.step_impl(
+            t0,
+            h,
+            drive,
+            shaper,
+            timer_rises,
+            syncs,
+            depth,
+            x,
+            self_phase_rate,
+            f0,
+            true,
+        )
+    }
+
+    /// Reference ramp span `V_pk` for `drive` and period `f0` (or the last measured timer
+    /// period), V; `NaN` when no period is known yet.
+    #[inline]
+    pub(crate) fn v_pk(&self, drive: &Drive, f0: Option<f64>) -> f64 {
+        let period = match f0 {
+            Some(f) if f.is_finite() && f > 0.0 => 1.0 / f,
+            _ => self.period,
+        };
+        if !period.is_finite() || period <= 0.0 {
+            return f64::NAN;
+        }
+        let circuit = self.cfg.core == TzCore::Circuit;
+        let p = if circuit {
+            self.cfg.params
+        } else {
+            TzfmParams::ideal()
+        };
+        let alpha = drive.i0 + drive.i_os;
+        let beta = if p.early { drive.i0 / drive.v_a } else { 0.0 };
+        alpha * period / drive.c_t * exprel(beta * period / drive.c_t)
+    }
+
+    /// Instantaneous equivalent ramp voltage `V_eq` in `[0, v_pk)` for coupled ODE
+    /// evaluation (falls back to `drive.v_ref` while disengaged).
+    #[inline]
+    pub(crate) fn current_v_eq(&self, drive: &Drive, v_pk: f64) -> f64 {
+        if !self.engaged || !v_pk.is_finite() || v_pk <= 0.0 {
+            return drive.v_ref;
+        }
+        let v = match self.state {
+            State::Circuit { v, .. } => v,
+            State::Phase { phi } => phi * v_pk,
+        };
+        v - v_pk * (v / v_pk).floor()
+    }
+
+    /// Lightweight half-step predictor of `V_eq(t + dt)` for 2nd-order midpoint (RK2)
+    /// coupled oscillator integration. Does not mutate `self`.
+    #[inline]
+    pub(crate) fn predict_v_eq(
+        &self,
+        dt: f64,
+        drive: &Drive,
+        v_pk: f64,
+        x: f64,
+        self_phase_rate: f64,
+        f0: Option<f64>,
+    ) -> f64 {
+        if !v_pk.is_finite() || v_pk <= 0.0 {
+            return drive.v_ref;
+        }
+        let period = match f0 {
+            Some(f) if f.is_finite() && f > 0.0 => 1.0 / f,
+            _ => self.period,
+        };
+        if !period.is_finite() || period <= 0.0 {
+            return drive.v_ref;
+        }
+        let circuit = self.cfg.core == TzCore::Circuit;
+        let p = if circuit {
+            self.cfg.params
+        } else {
+            TzfmParams::ideal()
+        };
+        let mut a = if circuit {
+            (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
+        } else {
+            (1.0 + p.k * x) / period
+        };
+        if self_phase_rate != 0.0 {
+            a += if circuit {
+                self_phase_rate * period / (drive.c_t * p.c_ratio)
+            } else {
+                self_phase_rate
+            };
+        }
+        if !self.cfg.thru_zero {
+            a = a.max(0.0);
+        }
+        let v0 = self.current_v_eq(drive, v_pk);
+        let v1 = if circuit {
+            let alpha = drive.i0 + drive.i_os;
+            let beta = if p.early { drive.i0 / drive.v_a } else { 0.0 };
+            let g = beta.mul_add(v0, alpha);
+            let q = a * dt;
+            if beta == 0.0 {
+                g.mul_add(q, v0)
+            } else {
+                (g * q).mul_add(exprel(beta * q), v0)
+            }
+        } else {
+            let phi = v0 / v_pk + a * dt;
+            (phi - phi.floor()) * v_pk
+        };
+        v1 - v_pk * (v1 / v_pk).floor()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_impl(
+        &mut self,
+        t0: f64,
+        h: f64,
+        drive: &Drive,
+        shaper: &Shaper,
+        timer_rises: &[f64],
+        syncs: &[f64],
+        depth: f64,
+        x: f64,
+        self_phase_rate: f64,
+        f0: Option<f64>,
+        constant_rate: bool,
     ) -> Option<Moments> {
         for &tau in timer_rises {
             let t = t0 + tau;
@@ -517,8 +676,11 @@ impl Tzfm {
             None
         };
         let mut m = Moments::default();
-        let a0 = self.a_prev;
-        let a1 = (a_end - a0) / h;
+        let (a0, a1) = if constant_rate {
+            (a_end, 0.0)
+        } else {
+            (self.a_prev, (a_end - self.a_prev) / h)
+        };
         match self.cfg.core {
             TzCore::Naive => {
                 let State::Phase { phi } = &mut self.state else {
