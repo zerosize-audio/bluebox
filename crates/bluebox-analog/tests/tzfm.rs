@@ -812,3 +812,222 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
         assert!(outs.iter().all(|o| o.adc1.iter().all(|v| v.is_finite())));
     }
 }
+
+/// Mutual cross-TZFM (`Osc 1 <-> Osc 2`) solved by the 2nd-order coupled midpoint ODE
+/// stays tonal (free of discrete-delay chaos and Filippov discontinuity chatter/stall)
+/// across Sawtooth, Triangle, and Pulse waveforms at 2× OS (96 kHz) and agrees closely
+/// with 8× OS (384 kHz).
+#[test]
+fn mutual_cross_tzfm_stays_tonal_and_matches_across_oversampling() {
+    #[allow(clippy::many_single_char_names)]
+    fn tonality_db_and_periodicity(x: &[f64], fs: f64) -> (f64, f64) {
+        let n = x.len().min(4096);
+        let s = &x[x.len() - n..];
+        #[allow(clippy::cast_precision_loss)]
+        let mean = s.iter().sum::<f64>() / n as f64;
+        let ac: Vec<f64> = s.iter().map(|&v| v - mean).collect();
+        let e0: f64 = ac.iter().map(|&v| v * v).sum();
+        if e0 < 1e-12 {
+            return (0.0, 0.0);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let min_lag = (fs / 2_000.0) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let max_lag = ((fs / 50.0) as usize).min(n / 2);
+        let mut best_per = 0.0_f64;
+        for lag in min_lag..max_lag {
+            let mut num = 0.0;
+            let mut ea = 0.0;
+            let mut eb = 0.0;
+            for i in 0..(n - lag).min(1024) {
+                num += ac[i] * ac[i + lag];
+                ea += ac[i] * ac[i];
+                eb += ac[i + lag] * ac[i + lag];
+            }
+            let c = num / (ea * eb).sqrt().max(1e-15);
+            best_per = best_per.max(c);
+        }
+        let m = 2048usize;
+        let mut re = vec![0.0_f64; m];
+        let mut im = vec![0.0_f64; m];
+        for i in 0..m {
+            #[allow(clippy::cast_precision_loss)]
+            let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / m as f64).cos());
+            re[i] = ac[n - m + i] * w;
+        }
+        let mut j = 0usize;
+        for i in 1..m {
+            let mut bit = m >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            if i < j {
+                re.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= m {
+            #[allow(clippy::cast_precision_loss)]
+            let ang = -std::f64::consts::TAU / len as f64;
+            let (wr0, wi0) = (ang.cos(), ang.sin());
+            for i in (0..m).step_by(len) {
+                let (mut wr, mut wi) = (1.0, 0.0);
+                for k in 0..(len / 2) {
+                    let ur = re[i + k];
+                    let ui = im[i + k];
+                    let vr = re[i + k + len / 2] * wr - im[i + k + len / 2] * wi;
+                    let vi = re[i + k + len / 2] * wi + im[i + k + len / 2] * wr;
+                    re[i + k] = ur + vr;
+                    im[i + k] = ui + vi;
+                    re[i + k + len / 2] = ur - vr;
+                    im[i + k + len / 2] = ui - vi;
+                    let nwr = wr * wr0 - wi * wi0;
+                    wi = wr * wi0 + wi * wr0;
+                    wr = nwr;
+                }
+            }
+            len <<= 1;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let max_k = ((16_000.0 * m as f64 / fs) as usize).min(m / 2 - 1);
+        let mut pows: Vec<f64> = (2..=max_k)
+            .map(|k| (re[k] * re[k] + im[k] * im[k]).max(1e-20))
+            .collect();
+        pows.sort_by(f64::total_cmp);
+        let median = pows[pows.len() / 2];
+        let peak = *pows.last().unwrap();
+        (10.0 * (peak / median.max(1e-20)).log10(), best_per)
+    }
+
+    let run_pair =
+        |fs: f64, core: TzCore, shape: Shape, depth: f64, f1: f64, f2: f64| -> (f64, f64) {
+            let mk = |seed: u64| {
+                let mut v = Voice::new(VoiceParams {
+                    sample_rate_hz: fs,
+                    seed,
+                    noise: false,
+                    thermal: Thermal::off(),
+                    ..VoiceParams::default()
+                });
+                v.set_tzfm(Some(TzfmConfig {
+                    core,
+                    params: TzfmParams::ideal(),
+                    thru_zero: true,
+                }));
+                v
+            };
+            #[allow(clippy::large_stack_arrays)]
+            let mut voices = [mk(1), mk(2)];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let dec = (fs / 48_000.0).round() as usize;
+            let block = 64 * dec;
+            let blocks = 150;
+            let n = block * blocks;
+            #[allow(clippy::cast_precision_loss)]
+            let dur = n as f64 / fs;
+            let r1 = reset_train(0.5 / f1, 1.0 / f1, 2e-6, dur);
+            let r2 = reset_train(0.5 / f2, 1.0 / f2, 2e-6, dur);
+            let (wsel, pw_off) = match shape {
+                Shape::Saw | Shape::Tri => (4.0, -1.0),
+                Shape::Pulse(d) => (0.0, d * 5.0),
+            };
+            let cv_for = |f: f64, voice: &Voice| {
+                let p = &voice.components().converter_a;
+                let v_pk = match shape {
+                    Shape::Saw => 2.5,
+                    Shape::Tri | Shape::Pulse(_) => 5.0,
+                };
+                let wsa = v_pk * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
+                CvInputs {
+                    wave_shape_a: Signal::Const(wsa),
+                    pulse_width_a: Signal::Const(pw_off),
+                    wave_select: Signal::Const(wsel),
+                    balance: Signal::Const(5.0),
+                    frequency: Signal::Const(4.0),
+                    gain: Signal::Const(4.0),
+                    ..CvInputs::stock()
+                }
+            };
+            let cv1 = cv_for(f1, &voices[0]);
+            let cv2 = cv_for(f2, &voices[1]);
+            let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+            let mut audio48 = Vec::with_capacity(n / dec);
+            for b in 0..blocks {
+                #[allow(clippy::cast_precision_loss)]
+                let t0 = (b * block) as f64 / fs;
+                #[allow(clippy::cast_precision_loss)]
+                let t1 = ((b + 1) * block) as f64 / fs;
+                let e1: Vec<_> = r1
+                    .iter()
+                    .copied()
+                    .filter(|e| e.time >= t0 && e.time < t1)
+                    .collect();
+                let e2: Vec<_> = r2
+                    .iter()
+                    .copied()
+                    .filter(|e| e.time >= t0 && e.time < t1)
+                    .collect();
+                let i1 = VoiceInputs {
+                    cv: cv1,
+                    reset: &e1,
+                    ..VoiceInputs::default()
+                };
+                let i2 = VoiceInputs {
+                    cv: cv2,
+                    reset: &e2,
+                    ..VoiceInputs::default()
+                };
+                let t1_in = TzfmInputs {
+                    depth: Signal::Const(depth),
+                    modulator: Modulator::OtherVoice,
+                    f0: Some(Signal::Const(f1)),
+                    sync: &[],
+                };
+                let t2_in = TzfmInputs {
+                    depth: Signal::Const(depth),
+                    modulator: Modulator::OtherVoice,
+                    f0: Some(Signal::Const(f2)),
+                    sync: &[],
+                };
+                process_pair(
+                    &mut voices,
+                    block,
+                    [&i1, &i2],
+                    [Some(&t1_in), Some(&t2_in)],
+                    &mut outs,
+                    None,
+                );
+                for chunk in outs[0].adc1.chunks_exact(dec) {
+                    #[allow(clippy::cast_precision_loss)]
+                    audio48.push(chunk.iter().sum::<f64>() / dec as f64);
+                }
+            }
+            tonality_db_and_periodicity(&audio48, 48_000.0)
+        };
+
+    for (core, shape, depth, f1, f2, min_db) in [
+        (TzCore::Circuit, Shape::Saw, 0.85, 260.0, 390.0, 45.0),
+        (TzCore::Circuit, Shape::Saw, 1.0, 260.0, 390.0, 45.0),
+        (TzCore::Ideal, Shape::Saw, 1.0, 260.0, 390.0, 45.0),
+        (TzCore::Circuit, Shape::Tri, 1.0, 260.0, 390.0, 55.0),
+        (TzCore::Circuit, Shape::Pulse(0.5), 0.85, 260.0, 390.0, 45.0),
+        (TzCore::Circuit, Shape::Saw, 0.85, 261.63, 392.0, 40.0),
+    ] {
+        let (db2, per2) = run_pair(96_000.0, core, shape, depth, f1, f2);
+        let (db8, per8) = run_pair(384_000.0, core, shape, depth, f1, f2);
+        assert!(
+            db2 > min_db && db8 > min_db,
+            "{core:?} {shape:?} d={depth} ({f1}/{f2} Hz) too noisy: 2x={db2:.1} dB, 8x={db8:.1} dB (want > {min_db:.1})"
+        );
+        assert!(
+            (db2 - db8).abs() < 3.0 && (per2 - per8).abs() < 0.05,
+            "{core:?} {shape:?} d={depth} diverged between 2x and 8x OS: 2x=({db2:.1} dB, per={per2:.2}) vs 8x=({db8:.1} dB, per={per8:.2})"
+        );
+    }
+}
