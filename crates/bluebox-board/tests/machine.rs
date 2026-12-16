@@ -222,3 +222,20 @@ fn nvram_round_trips_through_its_directory() {
     assert!(Machine::with_nvram(&fw, &[], &dir, p).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The native DSP kernels skip the routines they replace with a jump that only the fast
+/// engine honours, so the exact engine must never get them, even with the lean JIT on.
+#[test]
+fn native_kernels_only_with_the_fast_engine() {
+    const HPF_KERNEL_PC: u32 = 0x0886;
+    let with = |engine| {
+        let mut p = BoardParams {
+            engine,
+            ..BoardParams::default()
+        };
+        p.dsp.lean_jit = true;
+        blank(p).dsp().chip.core.has_hook(HPF_KERNEL_PC)
+    };
+    assert!(with(bluebox_board::Engine::Fast));
+    assert!(!with(bluebox_board::Engine::Exact));
+}

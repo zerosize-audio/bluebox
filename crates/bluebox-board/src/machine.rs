@@ -172,6 +172,9 @@ impl Machine {
         {
             let tz = tz.clone();
             let analog_mod = std::sync::Arc::clone(&analog_mod);
+            // The native kernels skip the routines they replace with `HookAction::Jump`,
+            // which only the fast engine honours: never install them on the exact engine.
+            let kernels = p.engine == crate::params::Engine::Fast;
             let setup = move |core: &mut adsp219x::core::Core| {
                 if let Some(tap) = &tz {
                     // With the math oscillators on they report osc 3/4 to the tap.
@@ -181,7 +184,9 @@ impl Machine {
                 if let Some(m) = &math {
                     crate::mathosc::install(core, m);
                 }
-                crate::dsp_kernels::install(core, math.as_ref());
+                if kernels {
+                    crate::dsp_kernels::install(core, math.as_ref());
+                }
             };
             setup(&mut dsp.chip.core);
             dsp.core_setup = Some(Box::new(setup));

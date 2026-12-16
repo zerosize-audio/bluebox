@@ -490,7 +490,7 @@ impl Spi {
             self.load();
         }
         let out = if self.ctl & (ctl::LSBF | ctl::SIZE) == 0 {
-            // Fast path: 8-bit MSB-first slave exchange (the Evolver's PIC<->DSP link).
+            // Fast path: 8-bit MSB-first slave exchange (the board's PIC<->DSP link).
             let out = self.tx & 0xFF;
             self.rx = mosi & 0xFF;
             out
