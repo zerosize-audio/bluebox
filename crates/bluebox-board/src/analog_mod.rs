@@ -126,6 +126,56 @@ pub fn norm_to_i16(x: f64) -> i16 {
     (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
+/// 4th-order Butterworth low-pass anti-aliasing filter (4.5 kHz @ 48 kHz) applied to
+/// `[osc 1, osc 2]` before feeding the 12 kHz DSP mod matrix (`AnalogModTap`), preventing
+/// 6–24 kHz analog oscillator harmonics from folding back into the 0–6 kHz modulation band.
+#[derive(Debug, Clone, Default)]
+pub struct AnalogModFilter {
+    /// Two cascaded transposed direct-form-II biquad sections per channel (`[ch][sec]`).
+    z1: [[f64; 2]; 2],
+    z2: [[f64; 2]; 2],
+}
+
+impl AnalogModFilter {
+    // 4th-order Butterworth LPF at fc = 4.5 kHz, fs = 48 kHz (pre-warped bilinear):
+    // Section 0: Q = 1 / (2 cos(pi/8)) = 0.5411961001
+    // Section 1: Q = 1 / (2 cos(3*pi/8)) = 1.3065629649
+    const B0: [f64; 2] = [0.055_683_809_788_948_9, 0.069_490_904_684_625_3];
+    const B1: [f64; 2] = [0.111_367_619_577_897_8, 0.138_981_809_369_250_6];
+    const B2: [f64; 2] = [0.055_683_809_788_948_9, 0.069_490_904_684_625_3];
+    const A1: [f64; 2] = [-1.098_897_269_965_641_4, -1.371_374_655_125_205_3];
+    const A2: [f64; 2] = [0.321_632_509_121_437_1, 0.649_338_273_863_706_4];
+
+    /// Creates a zeroed filter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            z1: [[0.0; 2]; 2],
+            z2: [[0.0; 2]; 2],
+        }
+    }
+
+    /// Filters one 48 kHz `[osc 1, osc 2]` pair in `i16` full scale and returns the
+    /// anti-aliased `i16` pair ready for the 12 kHz DSP mod matrix.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn step_i16(&mut self, input: [i16; 2]) -> [i16; 2] {
+        let mut out = [0i16; 2];
+        for ch in 0..2 {
+            let mut x = f64::from(input[ch]);
+            for sec in 0..2 {
+                let y = Self::B0[sec].mul_add(x, self.z1[ch][sec]);
+                self.z1[ch][sec] =
+                    Self::B1[sec].mul_add(x, (-Self::A1[sec]).mul_add(y, self.z2[ch][sec]));
+                self.z2[ch][sec] = Self::B2[sec].mul_add(x, -Self::A2[sec] * y);
+                x = y;
+            }
+            out[ch] = x.clamp(-32767.0, 32767.0).round() as i16;
+        }
+        out
+    }
+}
+
 /// Installs the analog mod-source hooks on the DSP core.
 ///
 /// If `tz_tap` is `Some`, the shared `LOAD_CHECK` hook raises both the FM destination
@@ -221,4 +271,53 @@ pub(crate) fn osc_mod_keep_alive(core: &Core, tz: Option<&tzfm::TzTap>, k: usize
         let d = mem[(tzfm::addr::PARAMS + dst) as usize] & 0xFFFF;
         s == want_src && d != 0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter_gain_db(freq_hz: f64) -> f64 {
+        let mut lpf = AnalogModFilter::new();
+        let fs = 48_000.0;
+        let len = 4096usize;
+        let (mut cos_sum, mut sin_sum) = (0.0, 0.0);
+        for i in 0..len {
+            #[allow(clippy::cast_precision_loss)]
+            let ph = std::f64::consts::TAU * freq_hz * i as f64 / fs;
+            let inp = norm_to_i16(0.8 * ph.sin());
+            let out = f64::from(lpf.step_i16([inp, -inp])[0]) / (0.8 * 32767.0);
+            if i >= len / 2 {
+                cos_sum += out * ph.cos();
+                sin_sum += out * ph.sin();
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let amp = cos_sum.hypot(sin_sum) / (len as f64 / 4.0);
+        20.0 * amp.max(1e-12).log10()
+    }
+
+    #[test]
+    fn analog_mod_filter_passes_low_band_and_rejects_above_12k_nyquist() {
+        let pass_db = filter_gain_db(1_000.0);
+        let corner_db = filter_gain_db(4_500.0);
+        let nyq_db = filter_gain_db(6_000.0);
+        let alias_db = filter_gain_db(12_000.0);
+        assert!(
+            pass_db.abs() < 0.1,
+            "1 kHz passband gain drifted: {pass_db:.2} dB"
+        );
+        assert!(
+            (corner_db + 3.0).abs() < 0.25,
+            "4.5 kHz corner should be -3 dB, got {corner_db:.2} dB"
+        );
+        assert!(
+            nyq_db < -10.0,
+            "6 kHz Nyquist attenuation weak: {nyq_db:.2} dB"
+        );
+        assert!(
+            alias_db < -40.0,
+            "12 kHz alias rejection weak: {alias_db:.2} dB"
+        );
+    }
 }

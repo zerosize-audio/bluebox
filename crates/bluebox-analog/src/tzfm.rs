@@ -344,6 +344,25 @@ pub struct TzfmInputs<'a> {
     pub sync: &'a [f64],
 }
 
+/// Smooth `C¹` unipolar frequency multiplier for non-thru-zero linear FM.
+///
+/// Exact identity (`u`) for `u >= 0.15` so zero modulation and normal positive linear FM
+/// stay exact; below `0.15` it bends smoothly toward a 5% diode-clamp floor (`0.05`)
+/// instead of hard-clamping at `0.0`, preventing coupled non-thru-zero oscillators from
+/// deadlocking at 0 Hz when both waveforms sit negative simultaneously.
+#[must_use]
+#[inline]
+pub fn unipolar_scale(u: f64) -> f64 {
+    const U0: f64 = 0.15;
+    const U_MIN: f64 = 0.05;
+    if u >= U0 {
+        u
+    } else {
+        let d = U0 - U_MIN;
+        U_MIN + (d * d) / (d + (U0 - u))
+    }
+}
+
 /// Converter-side quantities the add-on needs for one sample.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Drive {
@@ -562,21 +581,22 @@ impl Tzfm {
         } else {
             TzfmParams::ideal()
         };
-        let mut a = if circuit {
-            (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
+        let mut scale = if circuit {
+            1.0 + p.fm_gain(x)
         } else {
-            (1.0 + p.k * x) / period
+            1.0 + p.k * x
         };
         if self_phase_rate != 0.0 {
-            a += if circuit {
-                self_phase_rate * period / (drive.c_t * p.c_ratio)
-            } else {
-                self_phase_rate
-            };
+            scale += self_phase_rate * period;
         }
         if !self.cfg.thru_zero {
-            a = a.max(0.0);
+            scale = unipolar_scale(scale);
         }
+        let a = if circuit {
+            scale / (drive.c_t * p.c_ratio)
+        } else {
+            scale / period
+        };
         let v0 = self.current_v_eq(drive, v_pk);
         let v1 = if circuit {
             let alpha = drive.i0 + drive.i_os;
@@ -644,22 +664,24 @@ impl Tzfm {
         // or dφ/dt = a (phase cores, a = f₀(1 + k·x)). Self-modulation enters as exact
         // thru-zero phase modulation (`dφ_self/dt` outside the OTA clamp) so its cycle
         // integral telescopes to zero — zero pitch drift and no DC fixed-point stall.
-        // When thru-zero is disabled, clamp at 0 Hz (classic non-thru-zero linear FM).
-        let mut a_end = if circuit {
-            (1.0 + p.fm_gain(x)) / (drive.c_t * p.c_ratio)
+        // When thru-zero is disabled, bend smoothly to a positive diode-clamp floor
+        // (`unipolar_scale`) so mutual non-thru-zero cross-FM never deadlocks at 0 Hz.
+        let mut scale = if circuit {
+            1.0 + p.fm_gain(x)
         } else {
-            (1.0 + p.k * x) / period
+            1.0 + p.k * x
         };
         if self_phase_rate != 0.0 && period.is_finite() && period > 0.0 {
-            a_end += if circuit {
-                self_phase_rate * period / (drive.c_t * p.c_ratio)
-            } else {
-                self_phase_rate
-            };
+            scale += self_phase_rate * period;
         }
         if !self.cfg.thru_zero {
-            a_end = a_end.max(0.0);
+            scale = unipolar_scale(scale);
         }
+        let a_end = if circuit {
+            scale / (drive.c_t * p.c_ratio)
+        } else {
+            scale / period
+        };
         if !self.engaged {
             if depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting {
                 return None;
@@ -1184,11 +1206,14 @@ mod tests {
             let _ = lin.step(t, h, &drive, &shaper, &[], &[], 1.0, -1.0, 0.0, f0);
         }
         assert!(tz.v_eq() < tz_start - 0.1, "thru-zero should run backwards");
+        // Non-thru-zero bends smoothly to the ~5% diode-clamp floor (`unipolar_scale(-3.0)`)
+        // instead of reversing or hard-stalling at 0 Hz (which would deadlock mutual cross-FM).
+        assert_eq!(unipolar_scale(1.0), 1.0);
+        let delta = lin.v_eq() - lin_start;
+        let expected = unipolar_scale(-3.0) * 500.0 * 19.0 * h * 5.0;
         assert!(
-            (lin.v_eq() - lin_start).abs() < 1e-9,
-            "non-thru-zero should hold phase at 0 Hz: {} vs {}",
-            lin.v_eq(),
-            lin_start
+            delta > 0.0 && (delta - expected).abs() < 1e-4,
+            "non-thru-zero should crawl forward at the unipolar floor: delta={delta}, expected={expected}"
         );
     }
 

@@ -76,6 +76,8 @@ pub struct CodecSide {
     /// Analog oscillator samples (`[osc 1, osc 2]`) fed back to the DSP mod matrix
     /// (sources 25 and 26).
     pub analog_mod: Option<std::sync::Arc<crate::analog_mod::AnalogModTap>>,
+    /// 4.5 kHz Butterworth anti-aliasing filter before the 12 kHz DSP mod matrix.
+    pub(crate) analog_mod_filter: crate::analog_mod::AnalogModFilter,
     /// The math oscillators' state ([`crate::mathosc`]), if on.
     pub math_osc: Option<std::sync::Arc<std::sync::Mutex<crate::mathosc::MathOsc>>>,
     /// x-gate VCA onsets ([`crate::xgate`]), if on, and the count passed on so far.
@@ -148,6 +150,7 @@ impl CodecSide {
             epochs: 0,
             tz_tap: None,
             analog_mod: None,
+            analog_mod_filter: crate::analog_mod::AnalogModFilter::new(),
             math_osc: None,
             xgate: None,
             xgate_seen: 0,
@@ -406,13 +409,22 @@ impl CodecSide {
                     self.codec.adc_in(std::iter::once(ci));
                 }
             }
-            if let Some(last) = v.take_osc_a().next_back() {
+            let mut osc_sum = [0.0_f64; 2];
+            let mut osc_n = 0usize;
+            for sample in v.take_osc_a() {
+                osc_sum[0] += sample[0];
+                osc_sum[1] += sample[1];
+                osc_n += 1;
+            }
+            if osc_n > 0 {
+                #[allow(clippy::cast_precision_loss)]
+                let inv = 1.0 / osc_n as f64;
                 let s = [
-                    crate::analog_mod::norm_to_i16(last[0]),
-                    crate::analog_mod::norm_to_i16(last[1]),
+                    crate::analog_mod::norm_to_i16(osc_sum[0] * inv),
+                    crate::analog_mod::norm_to_i16(osc_sum[1] * inv),
                 ];
                 if let Some(tap) = &self.analog_mod {
-                    tap.set_osc(s);
+                    tap.set_osc(self.analog_mod_filter.step_i16(s));
                 }
                 if let Some(tap) = &self.tz_tap {
                     tap.set_analog_osc(s);
