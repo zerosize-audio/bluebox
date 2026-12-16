@@ -153,19 +153,30 @@ impl CodecSide {
                             taken += 1;
                         }
                     }
-                    let last = v.take_osc_a().next_back();
+                    let mut osc_sum = [0.0_f64; 2];
+                    let mut osc_n = 0usize;
+                    for sample in v.take_osc_a() {
+                        osc_sum[0] += sample[0];
+                        osc_sum[1] += sample[1];
+                        osc_n += 1;
+                    }
+                    let avg = (osc_n > 0).then(|| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let inv = 1.0 / osc_n as f64;
+                        [osc_sum[0] * inv, osc_sum[1] * inv]
+                    });
                     for (tc, level) in v.take_comparator() {
                         self.comp_out.drive(tc, level);
                     }
-                    last
+                    avg
                 };
-                if let Some(last) = last_osc {
+                if let Some(avg) = last_osc {
                     let s = [
-                        crate::analog_mod::norm_to_i16(last[0]),
-                        crate::analog_mod::norm_to_i16(last[1]),
+                        crate::analog_mod::norm_to_i16(avg[0]),
+                        crate::analog_mod::norm_to_i16(avg[1]),
                     ];
                     if let Some(tap) = &self.analog_mod {
-                        tap.set_osc(s);
+                        tap.set_osc(self.analog_mod_filter.step_i16(s));
                     }
                     if let Some(tap) = &self.tz_tap {
                         tap.set_analog_osc(s);
@@ -355,7 +366,7 @@ impl CodecSide {
         let (adc, peaks) = fm.pipeline.adc_words(h);
         let analog_osc = fm.pipeline.analog_osc();
         if let Some(tap) = &self.analog_mod {
-            tap.set_osc(analog_osc);
+            tap.set_osc(self.analog_mod_filter.step_i16(analog_osc));
         }
         if let Some(tap) = &self.tz_tap {
             tap.set_analog_osc(analog_osc);

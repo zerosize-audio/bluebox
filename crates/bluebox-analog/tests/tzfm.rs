@@ -1031,3 +1031,118 @@ fn mutual_cross_tzfm_stays_tonal_and_matches_across_oversampling() {
         );
     }
 }
+
+/// Non-thru-zero linear FM (`thru_zero = false`) with mutual cross-modulation must not
+/// deadlock both oscillators at 0 Hz when both waveforms sit negative simultaneously.
+#[test]
+fn mutual_non_thru_zero_cross_fm_does_not_deadlock() {
+    for core in [TzCore::Circuit, TzCore::Ideal] {
+        for depth in [0.5, 1.0] {
+            let fs = 96_000.0;
+            let mk = |seed: u64| {
+                let mut v = Voice::new(VoiceParams {
+                    sample_rate_hz: fs,
+                    seed,
+                    noise: false,
+                    thermal: Thermal::off(),
+                    ..VoiceParams::default()
+                });
+                v.set_tzfm(Some(TzfmConfig {
+                    core,
+                    params: TzfmParams::ideal(),
+                    thru_zero: false,
+                }));
+                v
+            };
+            #[allow(clippy::large_stack_arrays)]
+            let mut voices = [mk(1), mk(2)];
+            let (f1, f2) = (260.0, 390.0);
+            let block = 128;
+            let blocks = 120;
+            #[allow(clippy::cast_precision_loss)]
+            let dur = (block * blocks) as f64 / fs;
+            let r1 = reset_train(0.5 / f1, 1.0 / f1, 2e-6, dur);
+            let r2 = reset_train(0.2 / f2, 1.0 / f2, 2e-6, dur);
+            let cv_for = |f: f64, voice: &Voice| {
+                let p = &voice.components().converter_a;
+                let wsa = 2.5 * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
+                CvInputs {
+                    wave_shape_a: Signal::Const(wsa),
+                    pulse_width_a: Signal::Const(-1.0),
+                    wave_select: Signal::Const(4.0),
+                    balance: Signal::Const(5.0),
+                    frequency: Signal::Const(4.0),
+                    gain: Signal::Const(4.0),
+                    ..CvInputs::stock()
+                }
+            };
+            let cv1 = cv_for(f1, &voices[0]);
+            let cv2 = cv_for(f2, &voices[1]);
+            let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+            let mut osc1 = Vec::new();
+            let mut osc2 = Vec::new();
+            for b in 0..blocks {
+                #[allow(clippy::cast_precision_loss)]
+                let t0 = (b * block) as f64 / fs;
+                #[allow(clippy::cast_precision_loss)]
+                let t1 = ((b + 1) * block) as f64 / fs;
+                let e1: Vec<_> = r1
+                    .iter()
+                    .copied()
+                    .filter(|e| e.time >= t0 && e.time < t1)
+                    .collect();
+                let e2: Vec<_> = r2
+                    .iter()
+                    .copied()
+                    .filter(|e| e.time >= t0 && e.time < t1)
+                    .collect();
+                let i1 = VoiceInputs {
+                    cv: cv1,
+                    reset: &e1,
+                    ..VoiceInputs::default()
+                };
+                let i2 = VoiceInputs {
+                    cv: cv2,
+                    reset: &e2,
+                    ..VoiceInputs::default()
+                };
+                let t1_in = TzfmInputs {
+                    depth: Signal::Const(depth),
+                    modulator: Modulator::OtherVoice,
+                    f0: Some(Signal::Const(f1)),
+                    sync: &[],
+                };
+                let t2_in = TzfmInputs {
+                    depth: Signal::Const(depth),
+                    modulator: Modulator::OtherVoice,
+                    f0: Some(Signal::Const(f2)),
+                    sync: &[],
+                };
+                process_pair(
+                    &mut voices,
+                    block,
+                    [&i1, &i2],
+                    [Some(&t1_in), Some(&t2_in)],
+                    &mut outs,
+                    None,
+                );
+                if b >= blocks / 2 {
+                    osc1.extend_from_slice(&outs[0].osc_a);
+                    osc2.extend_from_slice(&outs[1].osc_a);
+                }
+            }
+            let ac_rms = |xs: &[f64]| {
+                #[allow(clippy::cast_precision_loss)]
+                let m = xs.iter().sum::<f64>() / xs.len() as f64;
+                #[allow(clippy::cast_precision_loss)]
+                (xs.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt()
+            };
+            let r_osc1 = ac_rms(&osc1);
+            let r_osc2 = ac_rms(&osc2);
+            assert!(
+                r_osc1 > 0.25 && r_osc2 > 0.25,
+                "non-TZFM {core:?} d={depth} deadlocked: osc1_rms={r_osc1:.4}, osc2_rms={r_osc2:.4}"
+            );
+        }
+    }
+}

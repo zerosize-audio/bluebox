@@ -670,7 +670,11 @@ impl MathOsc {
                 if tz[k] != 0.0 || tz_a[k][0] != 0.0 || tz_a[k][1] != 0.0 {
                     let drive = tz[k] * mo + tz_a[k][0] * a_osc[0] + tz_a[k][1] * a_osc[1];
                     let scale = 1.0 + 4.0 * drive;
-                    inc *= if thru_zero { scale } else { scale.max(0.0) };
+                    inc *= if thru_zero {
+                        scale
+                    } else {
+                        bluebox_analog::tzfm::unipolar_scale(scale)
+                    };
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();

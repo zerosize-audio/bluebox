@@ -1395,3 +1395,67 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
         );
     }
 }
+
+/// Direct `FM 1->2` (dest 74) + `FM 2->1` (dest 73) with `THRU-ZERO FM = OFF` must keep
+/// oscillating cleanly instead of deadlocking at 0 Hz.
+#[test]
+fn direct_fm_cross_mod_with_tzfm_off_does_not_stall() {
+    use ad1836::dsp::Oversampling;
+    use bluebox_analog::tzfm::TzCore;
+
+    for amt in [149u8, 198] {
+        let mut params = BoardParams {
+            engine: bluebox_board::Engine::Fast,
+            ..BoardParams::default()
+        };
+        params.codec.oversampling = Oversampling::X2;
+        params.extensions.tzfm = true;
+        let Some(mut b) = Machine::from_private(params).expect("firmware parses") else {
+            eprintln!("skipping: no private firmware");
+            return;
+        };
+        if let Some(tap) = &b.codec().tz_tap {
+            tap.set_thru_zero(false);
+        }
+        let mut link = VoiceLinkParams::default();
+        link.analog.precision = bluebox_analog::precision::Precision::Fast;
+        link.tz_core = TzCore::Circuit;
+        link.tz_thru_zero = false;
+        b.connect_voices(link);
+        b.run_until(Time::from_ms(1500.0));
+
+        let mut p = clean_init_program();
+        p[0] = 24;
+        p[2] = 0; // SAW
+        p[3] = 100;
+        p[4] = 31; // +7st
+        p[6] = 0; // SAW
+        p[7] = 100;
+        p[16] = 164;
+        // Static Mod 1 -> FM 1->2 (74), Static Mod 2 -> FM 2->1 (73)
+        p[85] = 0;
+        p[86] = amt;
+        p[87] = 74;
+        p[90] = 0;
+        p[91] = amt;
+        p[92] = 73;
+
+        let end = b.midi_send(&edit_buffer_dump(&p));
+        b.run_until(end + Time::from_ms(80.0));
+        let _ = b.take_audio();
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(150.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(120.0));
+        let audio: Vec<f64> = b.take_audio().into_iter().map(|f| f.main[0]).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let mean = audio.iter().sum::<f64>() / audio.len() as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let rms =
+            (audio.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / audio.len() as f64).sqrt();
+        assert!(
+            rms > 0.15,
+            "non-TZFM direct FM 1<->2 (amt={amt}) stalled to silence: rms={rms:.4}"
+        );
+    }
+}
