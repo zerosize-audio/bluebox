@@ -93,12 +93,12 @@ impl OversamplingMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PolyphonyMode {
-    /// Monophonic: single Evolver board (default).
+    /// Monophonic: single emulated board (default).
     #[default]
     Off = 0,
-    /// 4-voice polyphony (4 parallel Evolver boards).
+    /// 4-voice polyphony (4 parallel emulated boards).
     X4 = 1,
-    /// 8-voice polyphony (8 parallel Evolver boards).
+    /// 8-voice polyphony (8 parallel emulated boards).
     X8 = 2,
 }
 

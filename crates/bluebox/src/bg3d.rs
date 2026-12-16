@@ -1,6 +1,6 @@
 //! Native OpenGL 3.2 Core architectural blueprint 3D background renderer.
 //!
-//! Renders the embedded Dave Smith Evolver hardware model (`assets/evolver.glb`)
+//! Renders the embedded hardware model (`assets/hardware.glb`)
 //! behind the Bluebox egui faceplate with:
 //! - Matte cobalt (`#1e4da8`) hidden-line occluder pass
 //! - Vertex-welded architectural crease lines with clip-space Z-bias
@@ -30,7 +30,7 @@ use nih_plug_egui::egui_glow::{self, glow};
 
 // --------------------------------------------------------------------------- palette & constants
 
-const EVOLVER_GLB: &[u8] = include_bytes!("../assets/evolver.glb");
+const HARDWARE_GLB: &[u8] = include_bytes!("../assets/hardware.glb");
 
 const COBALT: [f32; 3] = [
     0x1e as f32 / 255.0,
@@ -483,7 +483,7 @@ struct SilVertex {
     n_b: [f32; 3],
 }
 
-struct EvolverGeometry {
+struct HardwareGeometry {
     occluder_verts: Vec<PosVertex>,
     occluder_indices: Vec<u32>,
     lit_orange_verts: Vec<PosVertex>,
@@ -506,11 +506,7 @@ struct EvolverGeometry {
 fn is_primary_mesh(name: &str) -> bool {
     matches!(
         name,
-        "chassis_body"
-            | "chassis_bottom_tray"
-            | "top_lexan_panel"
-            | "display_lens"
-            | "front_dsi_badge"
+        "chassis_body" | "chassis_bottom_tray" | "top_lexan_panel" | "display_lens" | "front_badge"
     )
 }
 
@@ -530,7 +526,7 @@ fn skip_occlude(name: &str) -> bool {
             | "display_segs_off"
             | "leds_lit"
             | "leds_off"
-            | "rear_evolver_sticker"
+            | "rear_model_sticker"
             | "rear_serial_sticker"
     )
 }
@@ -542,7 +538,7 @@ fn skip_edges(name: &str) -> bool {
             | "display_segs_off"
             | "leds_lit"
             | "leds_off"
-            | "rear_evolver_sticker"
+            | "rear_model_sticker"
             | "rear_serial_sticker"
     )
 }
@@ -801,8 +797,8 @@ fn push_seg(out: &mut Vec<PosVertex>, a: [f32; 3], b: [f32; 3]) {
     out.push(PosVertex(b));
 }
 
-fn build_evolver_geometry() -> EvolverGeometry {
-    let raw_meshes = parse_glb(EVOLVER_GLB);
+fn build_hardware_geometry() -> HardwareGeometry {
+    let raw_meshes = parse_glb(HARDWARE_GLB);
 
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
@@ -945,7 +941,7 @@ fn build_evolver_geometry() -> EvolverGeometry {
         }
     }
 
-    // 3. Rotating CAD dimension witness lines & orthographic footprint around the Evolver.
+    // 3. Rotating CAD dimension witness lines & orthographic footprint around the instrument.
     let hw = BOX_W * 0.5;
     let hd = BOX_D * 0.5;
     let dim_gap = 0.65_f32;
@@ -1024,7 +1020,7 @@ fn build_evolver_geometry() -> EvolverGeometry {
         [0.0, foot_y, slice_d],
     );
 
-    EvolverGeometry {
+    HardwareGeometry {
         occluder_verts,
         occluder_indices,
         lit_orange_verts,
@@ -1045,9 +1041,9 @@ fn build_evolver_geometry() -> EvolverGeometry {
     }
 }
 
-fn shared_geometry() -> &'static EvolverGeometry {
-    static GEOM: OnceLock<EvolverGeometry> = OnceLock::new();
-    GEOM.get_or_init(build_evolver_geometry)
+fn shared_geometry() -> &'static HardwareGeometry {
+    static GEOM: OnceLock<HardwareGeometry> = OnceLock::new();
+    GEOM.get_or_init(build_hardware_geometry)
 }
 
 fn build_focus_bracket_vertices(w: f32, h: f32, d: f32) -> [PosVertex; 48] {
@@ -1103,7 +1099,7 @@ struct FrameSnapshot {
     focus_bracket_alpha: f32,
 }
 
-/// CPU-side animation state & GL renderer handle for the 3D Evolver blueprint background.
+/// CPU-side animation state & GL renderer handle for the 3D blueprint background.
 pub struct Bg3d {
     target_params: BgParams,
     params: BgParams,
@@ -1132,6 +1128,9 @@ pub struct Bg3d {
     spin_accum: f32,
     last_instant: Option<Instant>,
     gl_state: Arc<Mutex<Option<GlScene>>>,
+    /// The GL context on which setting up the scene failed (0: none). Setup is not
+    /// retried on it: a retry every frame would recompile and leak each time.
+    gl_failed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Bg3d {
@@ -1172,6 +1171,7 @@ impl Bg3d {
             spin_accum: 0.0,
             last_instant: None,
             gl_state: Arc::new(Mutex::new(None)),
+            gl_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1404,6 +1404,7 @@ impl Bg3d {
     pub fn paint_callback(&self, rect: Rect) -> PaintCallback {
         let snap = self.snapshot();
         let gl_state = Arc::clone(&self.gl_state);
+        let gl_failed = Arc::clone(&self.gl_failed);
         PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -1413,10 +1414,14 @@ impl Bg3d {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let needs_init = guard.as_ref().is_none_or(|s| s.ctx_id != ctx_id);
-                if needs_init {
+                let failed = gl_failed.load(std::sync::atomic::Ordering::Relaxed) == ctx_id;
+                if needs_init && !failed {
                     // The previous GL context (if any) was closed when the editor closed;
                     // replace the handle cleanly on the new context.
                     *guard = GlScene::new(gl, ctx_id).ok();
+                    if guard.is_none() {
+                        gl_failed.store(ctx_id, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 if let Some(scene) = guard.as_mut() {
                     scene.render(gl, &info, painter.intermediate_fbo(), &snap);
@@ -2395,7 +2400,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evolver_glb_extracts_all_blueprint_layers() {
+    fn hardware_glb_extracts_all_blueprint_layers() {
         let g = shared_geometry();
         // Solid occluder covers main hardware meshes (knobs, buttons, chassis, jacks, etc.).
         assert!(g.occluder_indices.len() / 3 > 20_000);

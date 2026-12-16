@@ -499,7 +499,7 @@ fn seq_state(intent: &mut Option<(bool, Time)>, panel: bool, now: Time) -> bool 
     }
 }
 
-/// One full Evolver synth voice (digital board + analog voices + decimator + DC blocker +
+/// One full emulated synth voice (digital board + analog voices + decimator + DC blocker +
 /// anti-click voice-stealing envelope).
 struct VoiceSlot {
     board: Machine,
@@ -698,9 +698,18 @@ struct VoiceWorkerShared {
     posted: AtomicU64,
     done: AtomicU64,
     exit: AtomicBool,
+    /// Set once stepping this voice panicked: it stays silent, but the worker keeps
+    /// acknowledging steps so the engine thread (and the host) never waits forever.
+    dead: AtomicBool,
     worker_parked: AtomicBool,
     coord_parked: AtomicBool,
     coord_thread: Thread,
+}
+
+/// Locks a voice slot, also after a panic on its worker poisoned the lock.
+fn lock_slot(slot: &Mutex<VoiceSlot>) -> std::sync::MutexGuard<'_, VoiceSlot> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Persistent worker thread owning one extra polyphonic voice (`1..N`).
@@ -718,6 +727,7 @@ impl VoiceWorker {
             posted: AtomicU64::new(0),
             done: AtomicU64::new(0),
             exit: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             worker_parked: AtomicBool::new(false),
             coord_parked: AtomicBool::new(false),
             coord_thread: std::thread::current(),
@@ -752,9 +762,13 @@ impl VoiceWorker {
             seen = sh.posted.load(Ordering::Acquire);
             let target_sched = sh.target_sched.load(Ordering::Relaxed);
             let flush = sh.flush.load(Ordering::Relaxed);
-            {
-                let mut slot = sh.slot.lock().expect("voice slot lock");
-                slot.step_to(target_sched, flush);
+            if !sh.dead.load(Ordering::Relaxed) {
+                let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    lock_slot(&sh.slot).step_to(target_sched, flush);
+                }));
+                if stepped.is_err() {
+                    sh.dead.store(true, Ordering::Relaxed);
+                }
             }
             sh.done.store(seen, Ordering::SeqCst);
             if sh.coord_parked.load(Ordering::SeqCst) {
@@ -800,7 +814,7 @@ impl Drop for VoiceWorker {
     }
 }
 
-/// Manages `N` full Evolver voices (`1` mono inline, or `4`/`8` in parallel across cores).
+/// Manages `N` full emulated voices (`1` mono inline, or `4`/`8` in parallel across cores).
 struct VoicePool {
     primary: VoiceSlot,
     helpers: Vec<VoiceWorker>,
@@ -838,7 +852,7 @@ impl VoicePool {
     fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
         let seq = self.primary.apply_control(c, seq_mode);
         for h in &self.helpers {
-            let mut slot = h.shared.slot.lock().expect("voice slot lock");
+            let mut slot = lock_slot(&h.shared.slot);
             let _ = slot.apply_control(c, seq_mode);
         }
         seq
@@ -849,7 +863,7 @@ impl VoicePool {
             if msg.voice == 0 {
                 self.primary.enqueue_routed(msg);
             } else if let Some(h) = self.helpers.get(msg.voice - 1) {
-                let mut slot = h.shared.slot.lock().expect("voice slot lock");
+                let mut slot = lock_slot(&h.shared.slot);
                 slot.enqueue_routed(msg);
             }
         }
@@ -891,7 +905,7 @@ impl VoicePool {
 
         let mut guards = Vec::with_capacity(self.helpers.len());
         for h in &self.helpers {
-            let g = h.shared.slot.lock().expect("voice slot lock");
+            let g = lock_slot(&h.shared.slot);
             rms_out.push(g.rms);
             guards.push(g);
         }
@@ -1124,7 +1138,7 @@ impl Worker {
         self.shared.parked.store(false, Ordering::Relaxed);
     }
 
-    /// Builds and boots one full Evolver voice slot.
+    /// Builds and boots one full emulated voice slot.
     fn boot_one(
         shared: &Shared,
         fw: &pic18::FirmwareImage,
