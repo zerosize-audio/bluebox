@@ -131,7 +131,7 @@ impl Board for TraceBoard {
 }
 
 #[test]
-fn jit_matches_interpreter_on_evolver_firmware() {
+fn jit_matches_interpreter_on_the_real_firmware() {
     let Ok(dir) = std::env::var("BLUEBOX_OS_DIR") else {
         return;
     };
@@ -184,4 +184,97 @@ fn jit_matches_interpreter_on_evolver_firmware() {
             "board mismatch at chunk {k}"
         );
     }
+}
+
+/// Compiles asynchronously on a worker thread: run in short chunks, giving the worker
+/// time between them, so the endless test loop is executed compiled for most chunks.
+/// Compares every GPR with the interpreter after each chunk.
+fn run_pair_compiled(prepare: impl Fn(&mut Pic18<NullBoard>), words: &[u16]) {
+    let make = |jit: bool| {
+        let mut p = Pic18::new(NullBoard, ConfigWords::default());
+        p.set_jit(jit);
+        prepare(&mut p);
+        p.load_words(0, words);
+        p
+    };
+    let (mut a, mut b) = (make(true), make(false));
+    for k in 0..200u64 {
+        let t = a.now() + 4 * 200;
+        a.run_until(t);
+        b.run_until(t);
+        assert_eq!(
+            (a.now(), a.pc(), a.w()),
+            (b.now(), b.pc(), b.w()),
+            "chunk {k}"
+        );
+        for addr in 0..0x600u16 {
+            assert_eq!(
+                a.peek_data(addr),
+                b.peek_data(addr),
+                "GPR 0x{addr:03X}, chunk {k}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The USART status registers are computed (live TRMT, FERR, OERR, RX9D), not stored:
+/// compiled reads and bit read-modify-writes of them must see what the interpreter sees.
+/// The overrun-clear idiom (`BCF RCSTA,CREN` / `BSF RCSTA,CREN`) must keep SPEN set.
+#[test]
+fn jit_reads_and_modifies_usart_status_like_the_interpreter() {
+    let txsta = (sfr::TXSTA & 0xFF) as u8;
+    let rcsta = (sfr::RCSTA & 0xFF) as u8;
+    let prog = asm::program([
+        asm::movlw(sfr::TXSTA_TXEN | sfr::TXSTA_BRGH).into(),
+        asm::movwf(txsta, asm::ACCESS).into(),
+        asm::movlw(sfr::RCSTA_SPEN | sfr::RCSTA_CREN).into(),
+        asm::movwf(rcsta, asm::ACCESS).into(),
+        // Endless loop from word 4 (byte 0x08).
+        asm::bcf(rcsta, 4, asm::ACCESS).into(),
+        asm::bsf(rcsta, 4, asm::ACCESS).into(),
+        asm::bsf(txsta, 5, asm::ACCESS).into(),
+        asm::movf(rcsta, asm::W, asm::ACCESS).into(),
+        asm::movwf(0x30, asm::ACCESS).into(),
+        asm::movf(txsta, asm::W, asm::ACCESS).into(),
+        asm::movwf(0x31, asm::ACCESS).into(),
+        asm::incf(0x32, asm::F, asm::ACCESS).into(),
+        asm::goto(0x08).into(),
+    ]);
+    run_pair_compiled(|_| {}, &prog);
+    let mut p = Pic18::new(NullBoard, ConfigWords::default());
+    p.load_words(0, &prog);
+    p.run_until(4 * 200);
+    assert_eq!(p.peek_data(0x30), sfr::RCSTA_SPEN | sfr::RCSTA_CREN);
+    assert_eq!(
+        p.peek_data(0x31),
+        sfr::TXSTA_TXEN | sfr::TXSTA_BRGH | sfr::TXSTA_TRMT
+    );
+}
+
+/// A power-on reset clears the output latches; compiled code reading `LATx` afterwards must
+/// see 0, as the interpreter does, even though RAM survives the reset.
+#[test]
+fn jit_sees_cleared_latches_after_power_on_reset() {
+    let latb = (sfr::LATB & 0xFF) as u8;
+    let set = asm::program([
+        asm::movlw(0x55).into(),
+        asm::movwf(latb, asm::ACCESS).into(),
+        asm::bra(-1).into(),
+    ]);
+    let read = asm::program([
+        // Endless loop from word 0.
+        asm::movf(latb, asm::W, asm::ACCESS).into(),
+        asm::movwf(0x30, asm::ACCESS).into(),
+        asm::incf(0x31, asm::F, asm::ACCESS).into(),
+        asm::bra(-4).into(),
+    ]);
+    run_pair_compiled(
+        |p| {
+            p.load_words(0, &set);
+            p.run_until(400);
+            p.reset(pic18::ResetKind::PowerOn);
+        },
+        &read,
+    );
 }

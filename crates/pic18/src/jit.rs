@@ -33,8 +33,8 @@ use crate::sfr::{
     BSR, EECON1, EECON2, FSR0H, FSR0L, FSR1H, FSR1L, FSR2H, FSR2L, INDF0, INDF1, INDF2, INTCON,
     INTCON2, INTCON3, IPR1, IPR2, LATA, LATE, PCL, PIE1, PIE2, PIR1, PIR2, PLUSW0, PLUSW1, PLUSW2,
     POSTDEC0, POSTDEC1, POSTDEC2, POSTINC0, POSTINC1, POSTINC2, PR2, PREINC0, PREINC1, PREINC2,
-    PRODH, PRODL, RCON, RCSTA, SSPCON1, SSPSTAT, STATUS, STATUS_C, STATUS_N, STATUS_Z, STKPTR,
-    T0CON, T1CON, T2CON, T3CON, TOSH, TOSL, TOSU, TXSTA, WREG,
+    PRODH, PRODL, RCON, SSPCON1, SSPSTAT, STATUS, STATUS_C, STATUS_N, STATUS_Z, STKPTR, T0CON,
+    T1CON, T2CON, T3CON, TOSH, TOSL, TOSU, WREG,
 };
 
 const FLASH_WORDS: usize = FLASH_SIZE / 2;
@@ -677,14 +677,14 @@ const fn classify_abs(ea: u16) -> FileLoc {
         | SSPSTAT
         | SSPCON1
         | RCON
-        | TXSTA
-        | RCSTA
         | T0CON
         | T1CON
         | T2CON
         | T3CON
         | PR2 => FileLoc::ReadOnlyRam(ea),
         PCL | TOSL | TOSH | TOSU | STKPTR | EECON1 | EECON2 => FileLoc::Fallback,
+        // Includes TXSTA and RCSTA: they live in the USART (with live TRMT, FERR, OERR
+        // and RX9D bits), not in RAM, so they are read through `h_read_sfr`.
         0xF80..=0xFFF => FileLoc::DirectSfr(ea),
         _ => FileLoc::Fallback,
     }
@@ -2494,6 +2494,12 @@ impl<B: Board> Pic18<B> {
         let w = (self.pc >> 1) as usize;
         if w >= FLASH_WORDS || self.now >= stop {
             return false;
+        }
+        if self.jit_dirty {
+            // Flash changed outside compiled code (`load_*`): drop the old translations
+            // before entering, so the cache is rebuilt for the new flash contents.
+            self.jit = None;
+            self.jit_dirty = false;
         }
         let jit = self.jit.get_or_insert_with(|| {
             Box::new(PicJit::for_firmware(&self.flash_words, self.ff_enabled))

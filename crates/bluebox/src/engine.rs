@@ -485,6 +485,20 @@ struct ScheduledMidi {
     len: u8,
 }
 
+/// How long a START/STOP sent by a voice outranks the panel's (lagging) state.
+const SEQ_SETTLE_MS: f64 = 150.0;
+
+/// The sequencer state to decide from: the voice's recent intent, else the panel.
+fn seq_state(intent: &mut Option<(bool, Time)>, panel: bool, now: Time) -> bool {
+    match *intent {
+        Some((want, until)) if now < until => want,
+        _ => {
+            *intent = None;
+            panel
+        }
+    }
+}
+
 /// One full Evolver synth voice (digital board + analog voices + decimator + DC blocker +
 /// anti-click voice-stealing envelope).
 struct VoiceSlot {
@@ -499,6 +513,10 @@ struct VoiceSlot {
     pending_midi: VecDeque<ScheduledMidi>,
     out_buf: VecDeque<[f32; 2]>,
     rms: f32,
+    /// The sequencer state this slot last asked for, and the board time until which it
+    /// is trusted over the panel: the firmware takes tens of ms to act on START/STOP, and
+    /// deciding from the stale panel would toggle a second time.
+    seq_intent: Option<(bool, Time)>,
 }
 
 impl VoiceSlot {
@@ -545,34 +563,29 @@ impl VoiceSlot {
                 b.midi_send(&program_message(p));
                 None
             }
-            Control::StartStop => {
-                if seq_mode == SeqMode::Disabled {
-                    if b.panel().start_stop {
+            Control::StartStop | Control::SeqSet(_) | Control::SeqRestart => {
+                let now = b.now();
+                let running = seq_state(&mut self.seq_intent, b.panel().start_stop, now);
+                let want = match c {
+                    Control::StartStop if seq_mode == SeqMode::Disabled => false,
+                    Control::StartStop => !running,
+                    Control::SeqSet(want) => *want,
+                    _ => true,
+                };
+                // A restart stops a running sequencer first, so it starts again at step 1.
+                let toggles = match c {
+                    Control::SeqRestart => 1 + usize::from(running),
+                    _ => usize::from(running != want),
+                };
+                if toggles > 0 {
+                    for _ in 0..toggles {
                         b.midi_send(&START_STOP);
-                        Some(false)
-                    } else {
-                        None
                     }
+                    self.seq_intent = Some((want, now + Time::from_ms(SEQ_SETTLE_MS)));
+                    Some(want)
                 } else {
-                    let next = !b.panel().start_stop;
-                    b.midi_send(&START_STOP);
-                    Some(next)
-                }
-            }
-            Control::SeqSet(want) => {
-                if b.panel().start_stop == *want {
                     None
-                } else {
-                    b.midi_send(&START_STOP);
-                    Some(*want)
                 }
-            }
-            Control::SeqRestart => {
-                if b.panel().start_stop {
-                    b.midi_send(&START_STOP);
-                }
-                b.midi_send(&START_STOP);
-                Some(true)
             }
             Control::Gate(g) => {
                 b.set_vca_gate(gate(*g));
@@ -585,8 +598,10 @@ impl VoiceSlot {
             Control::Panic => {
                 self.pending_midi.clear();
                 self.steal_env.reset();
-                let stopped = if b.panel().start_stop {
+                let now = b.now();
+                let stopped = if seq_state(&mut self.seq_intent, b.panel().start_stop, now) {
                     b.midi_send(&START_STOP);
+                    self.seq_intent = Some((false, now + Time::from_ms(SEQ_SETTLE_MS)));
                     Some(false)
                 } else {
                     None
@@ -603,6 +618,14 @@ impl VoiceSlot {
             }
             Control::Restart(_) | Control::Polyphony(_) => None,
         }
+    }
+
+    fn seq_running(&mut self) -> bool {
+        seq_state(
+            &mut self.seq_intent,
+            self.board.panel().start_stop,
+            self.board.now(),
+        )
     }
 
     fn step_to(&mut self, target_sched: u64, flush: bool) {
@@ -1194,6 +1217,7 @@ impl Worker {
             pending_midi: VecDeque::with_capacity(32),
             out_buf: VecDeque::with_capacity(512),
             rms: 0.0,
+            seq_intent: None,
         })
     }
 
@@ -1370,9 +1394,8 @@ impl Worker {
         }
         pool.step_all(chunk_end, false);
         self.sched = chunk_end;
-        self.shared
-            .seq_running
-            .store(pool.primary.board.panel().start_stop, Ordering::Relaxed);
+        let running = pool.primary.seq_running();
+        self.shared.seq_running.store(running, Ordering::Relaxed);
         let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
         pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, false);
         if pool.len() > 1 {
@@ -1730,6 +1753,90 @@ mod tests {
         let end = b.midi_send(&[0x80, 60, 0, 0x80, 64, 0, 0xFC]);
         b.run_until(end + Time::from_ms(80.0));
         assert!(!b.panel().start_stop, "NoteOff + 0xFC stops seq");
+    }
+
+    /// START/STOP is a toggle the firmware takes tens of ms to act on. Controls that
+    /// arrive before it has must not decide from the stale panel: two quick restarts keep
+    /// the sequencer running, and a stop right after a start stops it.
+    #[test]
+    fn quick_sequencer_controls_do_not_undo_each_other() {
+        let Some(mut b) = Machine::from_private(BoardParams {
+            engine: BoardEngine::Fast,
+            log_limit: 0,
+            ..BoardParams::default()
+        })
+        .expect("parse firmware") else {
+            return;
+        };
+        b.run_until(Time::from_ms(BOOT_MS));
+        let mut prog = crate::table::init_program();
+        prog[54] = 0; // Trigger Select = ALL
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CHANNEL, 0, 0, 0xF7]);
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CLOCK, 0, 0, 0xF7]);
+        let end = b.midi_send(&program_message(&prog));
+        b.run_until(end + Time::from_ms(300.0));
+
+        let sh = Arc::new(Shared::new());
+        let (_tx, midi) = rtrb::RingBuffer::new(16);
+        let (audio, _rx) = rtrb::RingBuffer::new(16);
+        let mut w = Worker::new(sh.clone(), midi, audio);
+        let t0 = b.now();
+        let slot = VoiceSlot {
+            board: b,
+            t0,
+            base: 0,
+            sched: 0,
+            out_sample_idx: 0,
+            dec: [
+                Decimator::new(ad1836::dsp::Oversampling::X2),
+                Decimator::new(ad1836::dsp::Oversampling::X2),
+            ],
+            dc: [
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+            ],
+            steal_env: StealEnvelope::default(),
+            pending_midi: VecDeque::new(),
+            out_buf: VecDeque::new(),
+            rms: 0.0,
+            seq_intent: None,
+        };
+        w.pool = Some(VoicePool::new(vec![slot], 0.0));
+        let settle = |w: &mut Worker, ms: f64| {
+            let b = &mut w.pool.as_mut().expect("pool").primary.board;
+            let t = b.now() + Time::from_ms(ms);
+            b.run_until(t);
+        };
+        let running = |w: &Worker| {
+            w.pool
+                .as_ref()
+                .expect("pool")
+                .primary
+                .board
+                .panel()
+                .start_stop
+        };
+
+        // Two restarts 10 ms apart (an arpeggio in Note mode).
+        w.apply(&Control::SeqRestart);
+        settle(&mut w, 10.0);
+        w.apply(&Control::SeqRestart);
+        settle(&mut w, 300.0);
+        assert!(
+            running(&w),
+            "the second restart must not stop the sequencer"
+        );
+
+        // A stop 10 ms after a start.
+        w.apply(&Control::SeqSet(false));
+        settle(&mut w, 300.0);
+        assert!(!running(&w));
+        w.apply(&Control::SeqRestart);
+        settle(&mut w, 10.0);
+        w.apply(&Control::SeqSet(false));
+        settle(&mut w, 300.0);
+        assert!(!running(&w), "a quick stop after a start must stop it");
+        assert!(!sh.seq_running.load(Ordering::Relaxed));
     }
 
     #[test]
