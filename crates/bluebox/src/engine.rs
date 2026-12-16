@@ -421,6 +421,24 @@ struct Worker {
     dec: [Decimator; 2],
     dc: [DcBlocker; 2],
     active_os: Option<OversamplingMode>,
+    /// The sequencer state the worker last asked for, and the board time until which it
+    /// is trusted over the panel: the firmware takes tens of ms to act on START/STOP, and
+    /// deciding from the stale panel would toggle a second time.
+    seq_intent: Option<(bool, Time)>,
+}
+
+/// How long a START/STOP sent by the worker outranks the panel's (lagging) state.
+const SEQ_SETTLE_MS: f64 = 150.0;
+
+/// The sequencer state to decide from: the worker's recent intent, else the panel.
+fn seq_state(intent: &mut Option<(bool, Time)>, panel: bool, now: Time) -> bool {
+    match *intent {
+        Some((want, until)) if now < until => want,
+        _ => {
+            *intent = None;
+            panel
+        }
+    }
 }
 
 impl Worker {
@@ -446,6 +464,7 @@ impl Worker {
                 DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             ],
             active_os: None,
+            seq_intent: None,
         }
     }
 
@@ -681,6 +700,7 @@ impl Worker {
         self.base = self.sched;
         self.t0 = b.now();
         while self.midi.pop().is_ok() {}
+        self.seq_intent = None;
         self.shared
             .seq_running
             .store(b.panel().start_stop, Ordering::Relaxed);
@@ -704,34 +724,34 @@ impl Worker {
             Control::Load(p) => {
                 b.midi_send(&program_message(&p));
             }
-            Control::StartStop => {
-                if self.shared.seq_mode() == SeqMode::Disabled {
-                    if b.panel().start_stop {
+            Control::StartStop | Control::SeqSet(_) | Control::SeqRestart => {
+                let now = b.now();
+                let running = seq_state(&mut self.seq_intent, b.panel().start_stop, now);
+                let want = match c {
+                    Control::StartStop if self.shared.seq_mode() == SeqMode::Disabled => false,
+                    Control::StartStop => !running,
+                    Control::SeqSet(want) => want,
+                    _ => true,
+                };
+                // A restart stops a running sequencer first, so it starts again at step 1.
+                let toggles = match c {
+                    Control::SeqRestart => 1 + usize::from(running),
+                    _ => usize::from(running != want),
+                };
+                if toggles > 0 {
+                    for _ in 0..toggles {
                         b.midi_send(&START_STOP);
-                        self.shared.seq_running.store(false, Ordering::Relaxed);
                     }
-                } else {
-                    b.midi_send(&START_STOP);
-                    self.shared.seq_running.fetch_xor(true, Ordering::Relaxed);
-                }
-            }
-            Control::SeqSet(want) => {
-                if b.panel().start_stop != want {
-                    b.midi_send(&START_STOP);
+                    self.seq_intent = Some((want, now + Time::from_ms(SEQ_SETTLE_MS)));
                     self.shared.seq_running.store(want, Ordering::Relaxed);
                 }
             }
-            Control::SeqRestart => {
-                if b.panel().start_stop {
-                    b.midi_send(&START_STOP);
-                }
-                b.midi_send(&START_STOP);
-                self.shared.seq_running.store(true, Ordering::Relaxed);
-            }
             Control::Gate(g) => b.set_vca_gate(gate(g)),
             Control::Panic => {
-                if b.panel().start_stop {
+                let now = b.now();
+                if seq_state(&mut self.seq_intent, b.panel().start_stop, now) {
                     b.midi_send(&START_STOP);
+                    self.seq_intent = Some((false, now + Time::from_ms(SEQ_SETTLE_MS)));
                     self.shared.seq_running.store(false, Ordering::Relaxed);
                 }
                 b.midi_send(&[0xB0, 123, 0]);
@@ -819,9 +839,8 @@ impl Worker {
             board.run_until(t);
             self.sched = target;
         }
-        self.shared
-            .seq_running
-            .store(board.panel().start_stop, Ordering::Relaxed);
+        let running = seq_state(&mut self.seq_intent, board.panel().start_stop, board.now());
+        self.shared.seq_running.store(running, Ordering::Relaxed);
         self.drain_audio(false);
         true
     }
@@ -1175,6 +1194,61 @@ mod tests {
         let end = b.midi_send(&[0x80, 60, 0, 0x80, 64, 0, 0xFC]);
         b.run_until(end + Time::from_ms(80.0));
         assert!(!b.panel().start_stop, "NoteOff + 0xFC stops seq");
+    }
+
+    /// START/STOP is a toggle the firmware takes tens of ms to act on. Controls that
+    /// arrive before it has must not decide from the stale panel: two quick restarts keep
+    /// the sequencer running, and a stop right after a start stops it.
+    #[test]
+    fn quick_sequencer_controls_do_not_undo_each_other() {
+        let Some(mut b) = Machine::from_private(BoardParams {
+            engine: BoardEngine::Fast,
+            log_limit: 0,
+            ..BoardParams::default()
+        })
+        .expect("parse firmware") else {
+            return;
+        };
+        b.run_until(Time::from_ms(BOOT_MS));
+        let mut prog = crate::table::init_program();
+        prog[54] = 0; // Trigger Select = ALL
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CHANNEL, 0, 0, 0xF7]);
+        b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, MAIN_MIDI_CLOCK, 0, 0, 0xF7]);
+        let end = b.midi_send(&program_message(&prog));
+        b.run_until(end + Time::from_ms(300.0));
+
+        let sh = Arc::new(Shared::new());
+        let (_tx, midi) = rtrb::RingBuffer::new(16);
+        let (audio, _rx) = rtrb::RingBuffer::new(16);
+        let mut w = Worker::new(sh.clone(), midi, audio);
+        w.board = Some(b);
+        let settle = |w: &mut Worker, ms: f64| {
+            let b = w.board.as_mut().expect("board");
+            let t = b.now() + Time::from_ms(ms);
+            b.run_until(t);
+        };
+        let running = |w: &Worker| w.board.as_ref().expect("board").panel().start_stop;
+
+        // Two restarts 10 ms apart (an arpeggio in Note mode).
+        w.apply(Control::SeqRestart);
+        settle(&mut w, 10.0);
+        w.apply(Control::SeqRestart);
+        settle(&mut w, 300.0);
+        assert!(
+            running(&w),
+            "the second restart must not stop the sequencer"
+        );
+
+        // A stop 10 ms after a start.
+        w.apply(Control::SeqSet(false));
+        settle(&mut w, 300.0);
+        assert!(!running(&w));
+        w.apply(Control::SeqRestart);
+        settle(&mut w, 10.0);
+        w.apply(Control::SeqSet(false));
+        settle(&mut w, 300.0);
+        assert!(!running(&w), "a quick stop after a start must stop it");
+        assert!(!sh.seq_running.load(Ordering::Relaxed));
     }
 
     #[test]
