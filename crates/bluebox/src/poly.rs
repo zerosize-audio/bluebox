@@ -1,6 +1,6 @@
 //! Polyphonic voice allocator and click-free voice-stealing crossfade envelope.
 //!
-//! Each voice in Bluebox's polyphonic mode is a complete independent Evolver board.
+//! Each voice in Bluebox's polyphonic mode is a complete independent emulated board.
 //! [`PolyRouter`] assigns incoming MIDI Note On/Off messages across `N` voices (`1`, `4`,
 //! or `8`), manages sustain pedal (`CC 64`) and All Notes/Sound Off (`CC 120`/`123`), and
 //! broadcasts global controllers, pitch bend, aftertouch, clock, and `SysEx` to every voice.
@@ -342,7 +342,7 @@ impl PolyRouter {
             }
         }
         if !matched {
-            // Fallback: match regardless of channel (the Evolver receives omni by default).
+            // Fallback: match regardless of channel (the firmware receives omni by default).
             for idx in 0..self.voices.len() {
                 if self.voices[idx].state == VoiceState::Held && self.voices[idx].note == Some(note)
                 {
