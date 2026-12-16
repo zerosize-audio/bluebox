@@ -1525,6 +1525,8 @@ impl<B: Board> Pic18<B> {
         self.osc_off = false;
         if por {
             self.ports = Ports::default();
+            // The JIT reads LATx from its RAM mirror; clear it with the latches.
+            self.ram[LATA as usize..=LATE as usize].fill(0);
         }
         self.apply_timer_config(c);
         self.schedule_wdt();
