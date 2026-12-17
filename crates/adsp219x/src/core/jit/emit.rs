@@ -2751,7 +2751,7 @@ impl Em<'_, '_> {
             self.exit(code, pc, Ds::None);
             return;
         }
-        let Some((site, slot)) = self.ic.take() else {
+        let Some(site) = self.ic.take() else {
             self.exit(code, pc, Ds::None);
             return;
         };
@@ -2814,8 +2814,15 @@ impl Em<'_, '_> {
         let look = self.b.create_block();
         self.b.ins().brif(over, leave, &[], look, &[]);
         self.b.switch_to_block(look);
-        let base = self.b.ins().iconst(self.ptr, slot as i64);
         let off = |o: usize| i32::try_from(o).expect("offset");
+        let ic_base = self
+            .b
+            .ins()
+            .load(self.ptr, fx(), self.p_ctx, off(offset_of!(Ctx, ic_base)));
+        let base = self.b.ins().iadd_imm_s(
+            ic_base,
+            i64::try_from(site as usize * size_of::<IcSlot>()).expect("small"),
+        );
         let spc = self
             .b
             .ins()
@@ -2874,7 +2881,10 @@ impl Em<'_, '_> {
                     .b
                     .ins()
                     .imul_imm_s(w, i64::try_from(size_of::<GSlot>()).expect("small"));
-                let gb = self.b.ins().iconst(self.ptr, self.ic.gent as i64);
+                let gb =
+                    self.b
+                        .ins()
+                        .load(self.ptr, fx(), self.p_ctx, off(offset_of!(Ctx, gent_base)));
                 Some(self.b.ins().iadd(gb, o))
             }
         };
@@ -2982,8 +2992,16 @@ impl Em<'_, '_> {
         self.b.set_cold_block(leave);
         self.b.ins().brif(over, leave, &[], look, &[]);
         self.b.switch_to_block(look);
-        let g_addr = self.ic.gent + target as usize * size_of::<GSlot>();
-        let g = self.b.ins().iconst(self.ptr, g_addr as i64);
+        let gb = self.b.ins().load(
+            self.ptr,
+            fx(),
+            self.p_ctx,
+            i32::try_from(offset_of!(Ctx, gent_base)).expect("offset"),
+        );
+        let g = self.b.ins().iadd_imm_s(
+            gb,
+            i64::try_from(target as usize * size_of::<GSlot>()).expect("small"),
+        );
         let go = self.b.create_block();
         let fv = self.b.append_block_param(go, self.ptr);
         let iv = self.b.append_block_param(go, I32);

@@ -70,8 +70,15 @@ impl MidiIn {
     }
 
     /// RX level at `t` (at or after the last [`Self::prune`] time).
+    #[inline]
     #[must_use]
     pub fn level_at(&self, t: Time) -> bool {
+        let Some(&(first_t, _)) = self.changes.front() else {
+            return self.level;
+        };
+        if t < first_t {
+            return self.level;
+        }
         let n = self.changes.partition_point(|&(tc, _)| tc <= t);
         n.checked_sub(1).map_or(self.level, |i| self.changes[i].1)
     }

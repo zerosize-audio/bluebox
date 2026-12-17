@@ -136,6 +136,8 @@ pub struct PicSide {
     pins: [u8; 5],
     /// Decoder outputs as seen at their destinations.
     decoder: u8,
+    /// Last decoder output value queued into `glue_q` (deduplicates no-op `Glue::Decoder` pushes).
+    last_decoder_out: u8,
     buffers: u8,
     /// Times PORTB's driver changes, until the PIC has sampled past them.
     buffer_edges: std::collections::VecDeque<Time>,
@@ -192,6 +194,7 @@ impl PicSide {
             seq: 0,
             pins: [0xFF; 5],
             decoder: 0xFF,
+            last_decoder_out: 0xFF,
             buffers: 0,
             buffer_edges: std::collections::VecDeque::new(),
             cv: CvBank::new(p.cv),
@@ -375,11 +378,15 @@ impl PicSide {
         }
     }
 
+    #[inline]
     fn decoder_inputs(&mut self, t: Time) {
         let enabled = self.pins[0] & ra::DEC_EN == 0;
         let addr = self.pins[2] & rc::ADDR;
         let out = if enabled { !(1u8 << addr) } else { 0xFF };
-        self.push(t + self.p.gates.ahc138, Glue::Decoder(out));
+        if out != self.last_decoder_out {
+            self.last_decoder_out = out;
+            self.push(t + self.p.gates.ahc138, Glue::Decoder(out));
+        }
     }
 
     fn mux_inputs(&mut self, t: Time) {
@@ -538,6 +545,14 @@ impl PicSide {
         // not the (sck=1, cke=0) mode where the first falling edge sees the prior SDO.
         let dac_only =
             (x.cke || !sck) && led_off && !self.dac.sync_high() && !dsp_sel && !codec_sel;
+        // MM5450-only byte (front-panel LED refresh): no codec, DSP or DAC active, and
+        // not the (sck=0, cke=0) mode where the first rising edge sees the prior SDO.
+        let led_only = (x.cke || sck)
+            && !led_off
+            && self.mm5450.clk() == sck
+            && self.dac.sync_high()
+            && !dsp_sel
+            && !codec_sel;
         let mut dsp_edge = [t_end + inv; 2];
         if dsp_only {
             let (last1, last2) = if x.cke {
@@ -565,6 +580,18 @@ impl PicSide {
                 if let Some((tk, g)) = self.cv.dac_write(t, frame) {
                     self.push(tk, Glue::DacKnee(g));
                 }
+            }
+        } else if led_only {
+            sdo = x.mosi & 1 != 0;
+            let _ = self.dac.set_sclk(sck, sdo);
+            if let Some(k) = self.mm5450.shift_byte(x.mosi, sck) {
+                let s = 2 * u64::from(k) + if x.cke && sck { 2 } else { 1 };
+                let t = if s == 16 {
+                    t_end
+                } else {
+                    self.time_of(x.t_start + s * x.half_period)
+                };
+                self.log_panel(t);
             }
         } else {
             let mut k = 0;
@@ -657,6 +684,7 @@ impl PicSide {
 }
 
 impl Board for PicSide {
+    #[inline]
     fn read_port(&mut self, port: Port, t: u64) -> u8 {
         match port {
             Port::A => 0xFF,
@@ -744,6 +772,7 @@ impl Board for PicSide {
         res
     }
 
+    #[inline]
     fn pin_event(&mut self, ev: &PinEvent) {
         let i = ev.port.index();
         // Undriven pins float high (pull-ups on RA4 and RD7; elsewhere ASSUMPTION).
@@ -794,26 +823,31 @@ impl Board for PicSide {
         }
     }
 
+    #[inline]
     fn pin_event_refresh(&mut self, ev: &PinEvent) -> bool {
         let before = self.buffer_edges.len();
         self.pin_event(ev);
         self.buffer_edges.len() != before
     }
 
+    #[inline]
     fn spi_byte_mode(&self) -> bool {
         self.byte_mode
     }
 
+    #[inline]
     fn spi_byte(&mut self, x: &SpiTransfer) -> u8 {
         self.spi_byte_edges(x)
     }
 
+    #[inline]
     fn spi_byte_refresh(&mut self, x: &SpiTransfer) -> (u8, bool) {
         let before = self.buffer_edges.len();
         let rx = self.spi_byte_edges(x);
         (rx, self.buffer_edges.len() != before)
     }
 
+    #[inline]
     fn spi_transfer(&mut self, x: &SpiTransfer) {
         if self.spi_log.len() < self.p.log_limit {
             let t = self.time_of(x.t_start);

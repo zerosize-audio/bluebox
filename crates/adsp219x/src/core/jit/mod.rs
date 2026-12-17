@@ -91,10 +91,11 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
+use cranelift_codegen::isa::{OwnedTargetIsa, TargetFrontendConfig, TargetIsa};
 use cranelift_codegen::{Context, ir, settings, settings::Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
@@ -202,6 +203,10 @@ pub(super) struct Ctx {
     pub ic: u32,
     /// Packed `(mstat, l_mask)` tag written by [`Core::step_gone`] for dynamic chains.
     pub tag: u32,
+    /// Base address of this core's private [`IcSlot`] array.
+    pub ic_base: usize,
+    /// Base address of this core's private [`GSlot`] array.
+    pub gent_base: usize,
 }
 
 /// An exit's inline cache: the entry last used from it (`pc` = `u32::MAX` if none).
@@ -248,22 +253,18 @@ impl GSlot {
 
 /// Inline-cache slots handed out to the exits of regions being built.
 pub(super) struct IcAlloc {
-    /// Address of slot 0.
-    pub base: usize,
     pub next: u32,
-    /// Address of the [`GSlot`] of address 0.
-    pub gent: usize,
 }
 
 impl IcAlloc {
-    /// The index and address of a fresh slot, if any is left.
-    pub fn take(&mut self) -> Option<(u32, usize)> {
+    /// The index of a fresh slot, if any is left.
+    pub fn take(&mut self) -> Option<u32> {
         let k = self.next;
         if k as usize >= IC_SLOTS {
             return None;
         }
         self.next += 1;
-        Some((k, self.base + k as usize * std::mem::size_of::<IcSlot>()))
+        Some(k)
     }
 }
 
@@ -552,14 +553,146 @@ struct Pending {
     vers: Vec<(usize, u32)>,
 }
 
-struct Job {
+struct SharedJob {
     id: u32,
+    hash: u128,
     func: ir::Function,
+    reply: Sender<Done>,
 }
 
 struct Done {
     id: u32,
-    code: Option<(Vec<u8>, u64)>,
+    code: Option<(RegionFn, u64)>,
+}
+
+// SAFETY: `JITModule` lives inside a process-wide `'static` `Mutex` and is never freed;
+// finalized code pointers remain valid for `'static`.
+struct SendMod(ManuallyDrop<JITModule>);
+unsafe impl Send for SendMod {}
+
+struct SharedModule {
+    module: SendMod,
+    names: u32,
+    cache: HashMap<u128, (RegionFn, u64)>,
+}
+
+impl SharedModule {
+    fn publish(&mut self, hash: u128, bytes: &[u8], align: u64) -> (RegionFn, u64) {
+        if let Some(&hit) = self.cache.get(&hash) {
+            return hit;
+        }
+        self.names += 1;
+        let name = format!("r{}", self.names);
+        let sig = region_signature(&*self.module.0);
+        let fid = self
+            .module
+            .0
+            .declare_function(&name, Linkage::Local, &sig)
+            .expect("declare region");
+        self.module
+            .0
+            .define_function_bytes(fid, align, bytes, &[])
+            .expect("define region");
+        self.module
+            .0
+            .finalize_definitions()
+            .expect("finalize region");
+        let code = self.module.0.get_finalized_function(fid);
+        let f = RegionFn(
+            std::num::NonZeroUsize::new(code as usize).expect("finalized function pointer"),
+        );
+        let entry = (f, bytes.len() as u64);
+        self.cache.insert(hash, entry);
+        entry
+    }
+}
+
+/// Process-wide Cranelift ISA, entry trampoline, executable code cache, and single shared
+/// background compiler thread. All polyphonic voices and reboots share compiled machine
+/// code while keeping per-core inline-cache tables (`ic`/`gent`) private via `Ctx`.
+struct SharedJit {
+    isa: OwnedTargetIsa,
+    target_cfg: TargetFrontendConfig,
+    enter: EnterFn,
+    mod_state: Mutex<SharedModule>,
+    worker_tx: Mutex<Sender<SharedJob>>,
+}
+
+impl SharedJit {
+    fn get() -> &'static Self {
+        static SHARED: OnceLock<SharedJit> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            let mut flags = settings::builder();
+            flags.set("opt_level", "speed").expect("flag");
+            flags.set("use_colocated_libcalls", "false").expect("flag");
+            flags.set("is_pic", "false").expect("flag");
+            flags
+                .set(
+                    "enable_verifier",
+                    if cfg!(debug_assertions) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .expect("flag");
+            let isa = cranelift_native::builder()
+                .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
+                .finish(settings::Flags::new(flags))
+                .expect("ISA");
+            let mut module =
+                JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
+            let target_cfg = module.target_config();
+            let mut ctx = module.make_context();
+            let mut fctx = FunctionBuilderContext::new();
+            let enter = compile_enter_trampoline(&mut module, &mut ctx, &mut fctx);
+            let (tx, jobs) = channel::<SharedJob>();
+            let worker_isa = isa.clone();
+            std::thread::Builder::new()
+                .name("dsp-jit".into())
+                .spawn(move || {
+                    let mut ctx = Context::new();
+                    while let Ok(job) = jobs.recv() {
+                        let shared = SharedJit::get();
+                        let code = if let Some(hit) = shared.lookup(job.hash) {
+                            Some(hit)
+                        } else {
+                            compile_bytes(&mut ctx, &*worker_isa, job.func)
+                                .map(|(bytes, align)| shared.publish(job.hash, &bytes, align))
+                        };
+                        let _ = job.reply.send(Done { id: job.id, code });
+                    }
+                })
+                .expect("spawn the compiler thread");
+            Self {
+                isa,
+                target_cfg,
+                enter,
+                mod_state: Mutex::new(SharedModule {
+                    module: SendMod(ManuallyDrop::new(module)),
+                    names: 0,
+                    cache: HashMap::new(),
+                }),
+                worker_tx: Mutex::new(tx),
+            }
+        })
+    }
+
+    fn lookup(&self, hash: u128) -> Option<(RegionFn, u64)> {
+        self.mod_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache
+            .get(&hash)
+            .copied()
+    }
+
+    fn publish(&self, hash: u128, bytes: &[u8], align: u64) -> (RegionFn, u64) {
+        self.mod_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(hash, bytes, align)
+    }
 }
 
 /// FNV-style hasher for region keys (the default `SipHash` shows up in profiles).
@@ -589,30 +722,44 @@ impl Hasher for KeyHasher {
 type KeyMap<V> = HashMap<Key, V, BuildHasherDefault<KeyHasher>>;
 type KeySet = std::collections::HashSet<Key, BuildHasherDefault<KeyHasher>>;
 
-/// Compiles functions on a worker thread.
-struct Worker {
-    tx: Sender<Job>,
-    rx: Receiver<Done>,
-}
-
-impl Worker {
-    fn new(isa: OwnedTargetIsa) -> Self {
-        let (tx, jobs) = channel::<Job>();
-        let (done, rx) = channel::<Done>();
-        std::thread::Builder::new()
-            .name("dsp-jit".into())
-            .spawn(move || {
-                let mut ctx = Context::new();
-                while let Ok(job) = jobs.recv() {
-                    let code = compile_bytes(&mut ctx, &*isa, job.func);
-                    if done.send(Done { id: job.id, code }).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn the compiler thread");
-        Self { tx, rx }
+/// Computes a 128-bit content fingerprint for an emitted region so identical regions
+/// across polyphonic voices and reboots share one finalized executable allocation.
+fn region_fingerprint(
+    core: &Core,
+    key: Key,
+    lean: bool,
+    ic_start: u32,
+    ic_end: u32,
+    built: &emit::Built,
+) -> u128 {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4_u64;
+    let mut mix = |v: u64| {
+        h1 = (h1 ^ v).wrapping_mul(0x0100_0000_01b3);
+        h2 = (h2.rotate_left(7) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    };
+    mix(u64::from(key.pc));
+    mix(u64::from(key.tag()));
+    mix(u64::from(key.loop_end));
+    mix(u64::from(key.loop_begin));
+    mix(u64::from(lean));
+    mix(u64::from(ic_start));
+    mix(u64::from(ic_end));
+    mix(built.entries.len() as u64);
+    for &(pc, ms, lm) in &built.entries {
+        mix(u64::from(pc) | (u64::from(ms) << 32) | (u64::from(lm) << 48));
     }
+    mix(built.covered.len() as u64);
+    for &a in &built.covered {
+        let ai = a as usize;
+        let w0 = core.mem.get(ai).copied().unwrap_or(0);
+        let w1 = core.mem.get(ai + 1).copied().unwrap_or(0);
+        let hk = u64::from(core.has_hook(a));
+        mix(u64::from(a) | (u64::from(w0) << 24) | (hk << 56));
+        mix(u64::from(w1));
+    }
+    (u128::from(h1) << 64) | u128::from(h2)
 }
 
 /// Compiles `func` to position-independent bytes (regions have no relocations: helper
@@ -634,16 +781,16 @@ fn compile_bytes(
     Some((code.code_buffer().to_vec(), align))
 }
 
-/// Compiled code and its bookkeeping.
+/// Compiled code and its per-core bookkeeping.
 struct State {
-    module: ManuallyDrop<JITModule>,
-    isa: OwnedTargetIsa,
+    shared: &'static SharedJit,
     /// `extern "C"` trampoline calling into `CallConv::Tail` regions.
     enter: EnterFn,
     /// For synchronous compilation.
     ctx: Context,
     fctx: FunctionBuilderContext,
-    worker: Option<Worker>,
+    /// Reply channel from the shared background compiler (`None` in synchronous mode).
+    reply: Option<(Sender<Done>, Receiver<Done>)>,
     regions: Vec<Region>,
     map: KeyMap<Entry>,
     /// Per address: the entry most recently used there.
@@ -659,45 +806,22 @@ struct State {
     jobs: HashMap<u32, Pending>,
     next_job: u32,
     dead: usize,
-    names: u32,
-    /// The exits' inline caches (compiled code holds their addresses: never moved).
+    /// The exits' inline caches (private to this core; addressed via `Ctx::ic_base`).
     ic: Box<[IcSlot]>,
     ic_alloc: IcAlloc,
-    /// Per address: [`Self::entry`] as compiled code reads it (never moved either).
+    /// Per address: [`Self::entry`] as compiled code reads it (private to this core).
     gent: Box<[GSlot]>,
 }
 
 impl State {
     fn new(sync: bool) -> Self {
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").expect("flag");
-        flags.set("use_colocated_libcalls", "false").expect("flag");
-        flags.set("is_pic", "false").expect("flag");
-        flags
-            .set(
-                "enable_verifier",
-                if cfg!(debug_assertions) {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
-            .expect("flag");
-        let isa = cranelift_native::builder()
-            .unwrap_or_else(|e| panic!("host not supported by Cranelift: {e}"))
-            .finish(settings::Flags::new(flags))
-            .expect("ISA");
-        let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
-        let mut ctx = module.make_context();
-        let mut fctx = FunctionBuilderContext::new();
-        let enter = compile_enter_trampoline(&mut module, &mut ctx, &mut fctx);
+        let shared = SharedJit::get();
         Self {
-            ctx,
-            module: ManuallyDrop::new(module),
-            enter,
-            worker: (!sync).then(|| Worker::new(isa.clone())),
-            isa,
-            fctx,
+            shared,
+            enter: shared.enter,
+            ctx: Context::new(),
+            fctx: FunctionBuilderContext::new(),
+            reply: (!sync).then(channel),
             regions: Vec::new(),
             map: KeyMap::default(),
             entry: vec![None; JIT_WORDS].into_boxed_slice(),
@@ -709,24 +833,10 @@ impl State {
             jobs: HashMap::new(),
             next_job: 0,
             dead: 0,
-            names: 0,
-            ic: Box::new([]),
-            ic_alloc: IcAlloc {
-                base: 0,
-                next: 0,
-                gent: 0,
-            },
-            gent: Box::new([]),
+            ic: vec![IcSlot::EMPTY; IC_SLOTS].into_boxed_slice(),
+            ic_alloc: IcAlloc { next: 0 },
+            gent: vec![GSlot::EMPTY; JIT_WORDS].into_boxed_slice(),
         }
-        .with_ic()
-    }
-
-    fn with_ic(mut self) -> Self {
-        self.ic = vec![IcSlot::EMPTY; IC_SLOTS].into_boxed_slice();
-        self.ic_alloc.base = self.ic.as_ptr() as usize;
-        self.gent = vec![GSlot::EMPTY; JIT_WORDS].into_boxed_slice();
-        self.ic_alloc.gent = self.gent.as_ptr() as usize;
-        self
     }
 
     /// Page `p` was written: discards the regions built from it; returns how many
@@ -775,30 +885,21 @@ impl State {
         pages.into_iter().map(|p| (p, self.page_ver[p])).collect()
     }
 
-    /// Puts compiled bytes into executable memory and registers the region, unless
-    /// the code it was built from changed meanwhile.
-    fn install(&mut self, job: Pending, bytes: &[u8], align: u64, stats: &mut JitStats) -> bool {
+    /// Registers a finalized region pointer in this core's tables, unless the code it was
+    /// built from changed meanwhile.
+    fn install_fn(
+        &mut self,
+        job: Pending,
+        f: RegionFn,
+        code_len: u64,
+        stats: &mut JitStats,
+    ) -> bool {
         self.unqueue(&job);
         if job.vers.iter().any(|&(p, v)| self.page_ver[p] != v) || self.map.contains_key(&job.key) {
             return false;
         }
-        self.names += 1;
-        let name = format!("r{}", self.names);
-        let sig = region_signature(&*self.module);
-        let fid = self
-            .module
-            .declare_function(&name, Linkage::Local, &sig)
-            .expect("declare region");
-        self.module
-            .define_function_bytes(fid, align, bytes, &[])
-            .expect("define region");
-        self.module.finalize_definitions().expect("finalize region");
-        let code = self.module.get_finalized_function(fid);
-        let f = RegionFn(
-            std::num::NonZeroUsize::new(code as usize).expect("finalized function pointer"),
-        );
         stats.compiled += 1;
-        stats.code_bytes += bytes.len() as u64;
+        stats.code_bytes += code_len;
         stats.translated += job.built.covered.len() as u64;
         let id = u32::try_from(self.regions.len()).expect("region count");
         let keys: Vec<Key> = job
@@ -854,16 +955,16 @@ impl State {
         if self.jobs.is_empty() {
             return;
         }
-        let Some(w) = &self.worker else {
+        let Some((_, rx)) = &self.reply else {
             return;
         };
-        let done: Vec<Done> = w.rx.try_iter().collect();
+        let done: Vec<Done> = rx.try_iter().collect();
         for d in done {
             let Some(job) = self.jobs.remove(&d.id) else {
                 continue;
             };
-            if let Some((bytes, align)) = d.code {
-                self.install(job, &bytes, align, stats);
+            if let Some((f, code_len)) = d.code {
+                self.install_fn(job, f, code_len, stats);
             } else {
                 self.unqueue(&job);
                 self.nojit[job.key.pc as usize] = true;
@@ -872,8 +973,8 @@ impl State {
     }
 }
 
-fn region_signature(m: &dyn Module) -> ir::Signature {
-    let ptr = m.target_config().pointer_type();
+fn region_signature_cfg(cfg: TargetFrontendConfig) -> ir::Signature {
+    let ptr = cfg.pointer_type();
     let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
     sig.params = vec![
         ir::AbiParam::new(ptr),            // 0: core
@@ -887,6 +988,10 @@ fn region_signature(m: &dyn Module) -> ir::Signature {
     ];
     sig.returns = vec![ir::AbiParam::new(ir::types::I64)];
     sig
+}
+
+fn region_signature(m: &dyn Module) -> ir::Signature {
+    region_signature_cfg(m.target_config())
 }
 
 /// Compiles the tiny `extern "C"` → `CallConv::Tail` entry trampoline once per [`State`].
@@ -968,17 +1073,6 @@ fn compile_enter_trampoline(
     let code = module.get_finalized_function(fid);
     // SAFETY: compiled with the exact C ABI signature of `EnterFn` for this host.
     unsafe { std::mem::transmute::<*const u8, EnterFn>(code) }
-}
-
-impl Drop for State {
-    fn drop(&mut self) {
-        // SAFETY: taken once, here.
-        let module = unsafe { ManuallyDrop::take(&mut self.module) };
-        // SAFETY: no function pointer into this module survives: regions are dropped
-        // with the state, and no compiled code is running (the state is only dropped
-        // through `&mut Core` outside of compiled code).
-        unsafe { module.free_memory() };
-    }
 }
 
 /// The translator attached to a core.
@@ -1160,7 +1254,8 @@ impl Core {
         let Some((mut f, mut idx)) = self.jit_lookup(key) else {
             return JitRun::No;
         };
-        let enter = self.jit.st.as_deref().expect("state").enter;
+        let st_ref = self.jit.st.as_deref().expect("state");
+        let enter = st_ref.enter;
         let mut ctx = Ctx {
             mem: self.mem.as_mut_ptr(),
             dm16: self.dm16.as_mut_ptr(),
@@ -1176,6 +1271,8 @@ impl Core {
             chained: 0,
             ic: NO_IC,
             tag: 0,
+            ic_base: st_ref.ic.as_ptr() as usize,
+            gent_base: st_ref.gent.as_ptr() as usize,
         };
         let before = self.stats.instructions;
         let run = loop {
@@ -1326,16 +1423,18 @@ impl Core {
         found
     }
 
-    /// Builds the region for `key` and compiles it (or hands it to the worker).
+    /// Builds the region for `key` and compiles it (or reuses it from the process-wide
+    /// shared cache).
     fn request(&mut self, st: &mut State, key: Key) {
         let lean = self.jit.lean;
+        let cfg = st.shared.target_cfg;
         let mut func = ir::Function::with_name_signature(
             ir::UserFuncName::default(),
-            region_signature(&*st.module),
+            region_signature_cfg(cfg),
         );
-        let cfg = st.module.target_config();
         let (map, queued) = (&st.map, &st.queued);
         let elsewhere = |k: Key| STOP_AT_COVERED && (map.contains_key(&k) || queued.contains(&k));
+        let ic_start = st.ic_alloc.next;
         let Some(built) = emit::build(
             self,
             &mut func,
@@ -1349,15 +1448,33 @@ impl Core {
             st.nojit[key.pc as usize] = true;
             return;
         };
+        let ic_end = st.ic_alloc.next;
+        let hash = region_fingerprint(self, key, lean, ic_start, ic_end, &built);
         let job = Pending {
             key,
             vers: st.page_versions(&built.covered),
             built,
         };
-        if let Some(w) = &st.worker {
+        if let Some((f, code_len)) = st.shared.lookup(hash) {
+            st.install_fn(job, f, code_len, &mut self.jit.stats);
+            return;
+        }
+        if let Some((reply_tx, _)) = &st.reply {
             let id = st.next_job;
             st.next_job = st.next_job.wrapping_add(1);
-            if w.tx.send(Job { id, func }).is_ok() {
+            let sent = st
+                .shared
+                .worker_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(SharedJob {
+                    id,
+                    hash,
+                    func,
+                    reply: reply_tx.clone(),
+                })
+                .is_ok();
+            if sent {
                 for k in State::job_keys(&job) {
                     st.queued.insert(k);
                 }
@@ -1368,11 +1485,11 @@ impl Core {
             }
             return;
         }
-        let isa = st.isa.clone();
-        let Some((bytes, align)) = compile_bytes(&mut st.ctx, &*isa, func) else {
+        let Some((bytes, align)) = compile_bytes(&mut st.ctx, &*st.shared.isa, func) else {
             st.nojit[key.pc as usize] = true;
             return;
         };
-        st.install(job, &bytes, align, &mut self.jit.stats);
+        let (f, code_len) = st.shared.publish(hash, &bytes, align);
+        st.install_fn(job, f, code_len, &mut self.jit.stats);
     }
 }

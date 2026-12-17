@@ -61,7 +61,7 @@
 //! everything on one thread.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -73,7 +73,9 @@ use bluebox_analog::linalg::{Discretised, Matrix};
 use bluebox_analog::physics::{fast_exp, fast_exp_m1};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
-use bluebox_analog::voice::{Probes, Supplies, Voice, VoiceOutput, process_pair_split};
+use bluebox_analog::voice::{
+    Probes, StagedBlock, Supplies, Voice, VoiceOutput, process_pair_split, stage_pair_split,
+};
 
 use crate::cv::{CvCause, CvEvent, CvLoad, Segment, Side};
 use crate::time::{TICK_HZ, Time};
@@ -1223,6 +1225,8 @@ struct Half {
     late: u64,
     /// Thru-zero FM of the chunk.
     tz: HalfTz,
+    /// Pending staged filter/VCA/output block during parallel cross-TZFM chunks.
+    staged: Option<StagedBlock>,
 }
 
 /// One voice's thru-zero FM inputs for a chunk.
@@ -1309,6 +1313,7 @@ impl Half {
             probes: None,
             late: 0,
             tz: HalfTz::default(),
+            staged: None,
         }
     }
 
@@ -1319,6 +1324,29 @@ impl Half {
         self.four_pole.clone_from(&other.four_pole);
         self.dac2_in.clear();
         self.dac2_in.extend_from_slice(dac2);
+    }
+
+    /// Runs the filter, VCA and output stage for a block staged by [`stage_pair`].
+    fn finish_staged(&mut self) {
+        let Some(staged) = self.staged.take() else {
+            return;
+        };
+        let inputs = voice_inputs(
+            &self.cv_buf,
+            &self.dac2_buf,
+            self.window.v5a,
+            &self.reset_buf,
+            &self.range_buf,
+            &self.four_pole,
+            &self.onset_buf,
+        );
+        self.voice.finish_staged_block(
+            self.window.n,
+            &inputs,
+            staged,
+            &mut self.out,
+            self.probes.as_deref_mut(),
+        );
     }
 
     /// Computes the chunk set up in the inputs.
@@ -1443,6 +1471,40 @@ impl Half {
     }
 }
 
+/// Runs the coupled oscillator staging pass after both halves have been prepared.
+fn stage_pair(l: &mut Half, r: &mut Half) {
+    let n = l.window.n;
+    let il = voice_inputs(
+        &l.cv_buf,
+        &l.dac2_buf,
+        l.window.v5a,
+        &l.reset_buf,
+        &l.range_buf,
+        &l.four_pole,
+        &l.onset_buf,
+    );
+    let ir = voice_inputs(
+        &r.cv_buf,
+        &r.dac2_buf,
+        r.window.v5a,
+        &r.reset_buf,
+        &r.range_buf,
+        &r.four_pole,
+        &r.onset_buf,
+    );
+    let (tl, tr) = (l.tz.inputs(), r.tz.inputs());
+    let [sl, sr] = stage_pair_split(
+        [&mut l.voice, &mut r.voice],
+        n,
+        [&il, &ir],
+        [tl.as_ref(), tr.as_ref()],
+        [&mut l.out, &mut r.out],
+        [l.probes.as_deref_mut(), r.probes.as_deref_mut()],
+    );
+    l.staged = Some(sl);
+    r.staged = Some(sr);
+}
+
 /// Runs both voices' chunks together (one takes the other's output as its modulator).
 fn run_pair(l: &mut Half, r: &mut Half) {
     l.prepare();
@@ -1498,9 +1560,15 @@ fn take_edges(
     late
 }
 
+const JOB_RUN: u8 = 0;
+const JOB_PREPARE: u8 = 1;
+const JOB_FINISH: u8 = 2;
+
 /// The right voice's half, shared with the helper thread that computes it.
 struct Shared {
     half: Mutex<Half>,
+    /// Job kind for the next posted chunk (`JOB_RUN`, `JOB_PREPARE`, or `JOB_FINISH`).
+    job: AtomicU8,
     /// Chunks posted to the helper / completed by it.
     posted: AtomicU64,
     done: AtomicU64,
@@ -1582,6 +1650,7 @@ impl Helper {
         Self {
             shared: Arc::new(Shared {
                 half: Mutex::new(half),
+                job: AtomicU8::new(JOB_RUN),
                 posted: AtomicU64::new(0),
                 done: AtomicU64::new(0),
                 exit: AtomicBool::new(false),
@@ -1613,7 +1682,11 @@ impl Helper {
             }
             seen = posted();
             let _done = DoneGuard(shared, seen);
-            shared.half().run();
+            match shared.job.load(Ordering::Acquire) {
+                JOB_PREPARE => shared.half().prepare(),
+                JOB_FINISH => shared.half().finish_staged(),
+                _ => shared.half().run(),
+            }
         }
     }
 
@@ -1622,6 +1695,11 @@ impl Helper {
     /// # Panics
     /// If the thread cannot be spawned.
     fn post(&mut self) {
+        self.post_job(JOB_RUN);
+    }
+
+    /// Starts a specific phase (`JOB_RUN`, `JOB_PREPARE`, `JOB_FINISH`) on the helper thread.
+    fn post_job(&mut self, job: u8) {
         let thread = self.thread.get_or_insert_with(|| {
             let shared = Arc::clone(&self.shared);
             std::thread::Builder::new()
@@ -1629,6 +1707,7 @@ impl Helper {
                 .spawn(move || Self::worker(&shared))
                 .expect("spawning the right voice's thread")
         });
+        self.shared.job.store(job, Ordering::Release);
         self.shared.posted.fetch_add(1, Ordering::SeqCst);
         if self.shared.parked.load(Ordering::SeqCst) {
             thread.thread().unpark();
@@ -2302,7 +2381,18 @@ impl VoiceLink {
             r.tz.cross || left.tz.cross
         };
         if cross {
-            run_pair(left, &mut self.right.shared.half());
+            let parallel = self.parallel && n >= PARALLEL_MIN;
+            if parallel {
+                self.right.post_job(JOB_PREPARE);
+                left.prepare();
+                self.right.wait();
+                stage_pair(left, &mut self.right.shared.half());
+                self.right.post_job(JOB_FINISH);
+                left.finish_staged();
+                self.right.wait();
+            } else {
+                run_pair(left, &mut self.right.shared.half());
+            }
             self.tz_pair_chunks += 1;
         } else {
             let parallel = self.parallel && n >= PARALLEL_MIN;

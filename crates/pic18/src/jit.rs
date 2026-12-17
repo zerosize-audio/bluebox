@@ -2388,6 +2388,22 @@ unsafe extern "C" fn h_write_sfr<B: Board>(st: *mut JitState, ea: u16, val: u8) 
             crate::board::Port::ALL[(ea - crate::sfr::PORTA) as usize],
             val,
         );
+    } else if ea == crate::sfr::PIR1 {
+        pic.stats.sfr_writes[(crate::sfr::PIR1 - 0xF80) as usize] += 1;
+        let ro = crate::sfr::PIR1_TXIF | crate::sfr::PIR1_RCIF;
+        let old = pic.ram[crate::sfr::PIR1 as usize];
+        let new = (old & ro) | (val & !ro);
+        if new != old {
+            pic.ram[crate::sfr::PIR1 as usize] = new;
+            if (old ^ new) & pic.ram[crate::sfr::PIE1 as usize] != 0 {
+                pic.update_irq();
+            }
+        }
+    } else if ea == crate::sfr::INTCON {
+        pic.stats.sfr_writes[(crate::sfr::INTCON - 0xF80) as usize] += 1;
+        pic.ram[crate::sfr::INTCON as usize] = val;
+        pic.rb_mismatch_check();
+        pic.update_irq();
     } else {
         pic.write(ea, val);
     }

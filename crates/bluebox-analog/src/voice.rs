@@ -501,6 +501,15 @@ fn gate_for(mode: VcaGate, fs: f64) -> Option<Box<ZeroCrossGate>> {
     })
 }
 
+/// Opaque state handed from [`stage_pair_split`] to [`Voice::finish_staged_block`] so
+/// the two voices' filters, VCAs and output stages can run in parallel after the coupled
+/// oscillator pass.
+#[derive(Clone, Copy)]
+pub struct StagedBlock {
+    cur: Cursor,
+    reset_len: usize,
+}
+
 /// [`process_pair`] for two voices (and their outputs and probes) held apart, e.g. in
 /// different structures.
 ///
@@ -515,6 +524,38 @@ pub fn process_pair_split(
     outs: [&mut VoiceOutput; 2],
     probes: [Option<&mut Probes>; 2],
 ) {
+    let [mut pl, mut pr] = probes;
+    let [vl, vr] = voices;
+    let [ol, or] = outs;
+    let [sl, sr] = stage_pair_split(
+        [vl, vr],
+        n,
+        inputs,
+        tz,
+        [ol, or],
+        [pl.as_deref_mut(), pr.as_deref_mut()],
+    );
+    vl.finish_staged_block(n, inputs[0], sl, ol, pl);
+    vr.finish_staged_block(n, inputs[1], sr, or, pr);
+}
+
+/// Runs the coupled oscillator / mixer staging pass of [`process_pair_split`] without
+/// running either voice's filter, VCA or output stage. Follow with
+/// [`Voice::finish_staged_block`] on each voice (which are independent and may run in
+/// parallel).
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+#[allow(clippy::too_many_lines)]
+pub fn stage_pair_split(
+    voices: [&mut Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: [&mut VoiceOutput; 2],
+    probes: [Option<&mut Probes>; 2],
+) -> [StagedBlock; 2] {
     for t in tz.iter().flatten() {
         assert!(tz_len_ok(t, n), "TZFM streams shorter than the block");
     }
@@ -525,7 +566,7 @@ pub fn process_pair_split(
     } else {
         [0, 1]
     };
-    let [mut pl, mut pr] = probes;
+    let [pl, pr] = probes;
     let [vl, vr] = voices;
     let [ol, or] = outs;
     let scratch = [
@@ -548,9 +589,10 @@ pub fn process_pair_split(
         std::array::from_fn(|k| retimed[k].as_ref().map_or(inputs[k], |r| &r.0));
     let tz: [Option<&TzfmInputs<'_>>; 2] =
         std::array::from_fn(|k| retimed[k].as_ref().map_or(tz[k], |r| r.1.as_ref()));
+    let reset_lens = [inputs[0].reset.len(), inputs[1].reset.len()];
     let mut cur = [
-        vl.begin_block(n, inputs[0], ol, pl.as_deref_mut()),
-        vr.begin_block(n, inputs[1], or, pr.as_deref_mut()),
+        vl.begin_block(n, inputs[0], ol, pl),
+        vr.begin_block(n, inputs[1], or, pr),
     ];
     if cross[0]
         && cross[1]
@@ -607,11 +649,19 @@ pub fn process_pair_split(
         vl.last_self_phase = self_ph[0];
         vr.last_self_phase = self_ph[1];
     }
-    vl.finish_block(n, inputs[0], &cur[0], ol, pl);
-    vr.finish_block(n, inputs[1], &cur[1], or, pr);
     let [sl, sr] = scratch;
     vl.restore_phase(sl);
     vr.restore_phase(sr);
+    [
+        StagedBlock {
+            cur: cur[0],
+            reset_len: reset_lens[0],
+        },
+        StagedBlock {
+            cur: cur[1],
+            reset_len: reset_lens[1],
+        },
+    ]
 }
 
 /// Per-sample converter state extracted ahead of coupled TZFM sub-stepping.
@@ -629,9 +679,15 @@ struct PreparedConverter {
     v_pw: f64,
 }
 
-/// Target internal coupled ODE integration rate for mutually cross-modulated analog
-/// thru-zero oscillators, Hz (gives 8 sub-steps at 2× OS, 4 at 4×, 2 at 8×, 1 at 16×).
+/// Target internal coupled ODE integration rate for high-frequency / extreme-FM coupled
+/// thru-zero oscillators, Hz (8 sub-steps at 2× OS, 4 at 4×, 2 at 8×, 1 at 16×).
 const COUPLED_TARGET_HZ: f64 = 768_000.0;
+/// Base coupled ODE integration rate for moderate instantaneous frequency (`<= 6 kHz`),
+/// Hz (4 sub-steps at 2× OS, 2 at 4×, 1 at 8×/16×; RK2 phase error `< 1e-4` cycles).
+const COUPLED_BASE_HZ: f64 = 384_000.0;
+/// Peak instantaneous frequency threshold (Hz) above which the coupled RK2 solver steps
+/// up from [`COUPLED_BASE_HZ`] to [`COUPLED_TARGET_HZ`].
+const COUPLED_HIGH_FREQ_HZ: f64 = 6_000.0;
 /// Memoryless continuous flyback/comparator transition width (fraction of one cycle) for
 /// instantaneous coupled FM evaluation. Models the finite analog reset/comparator ramp
 /// without adding extra filter states or phase lag, keeping the coupled pair strictly 2D
@@ -722,9 +778,14 @@ fn process_pair_coupled(
     let h = vl.h;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let sub_max = (COUPLED_TARGET_HZ / vl.fs).round().clamp(1.0, 8.0) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let sub_mid = (COUPLED_BASE_HZ / vl.fs).round().clamp(1.0, sub_max as f64) as usize;
     #[allow(clippy::cast_precision_loss)]
     let dt_max = h / sub_max as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let dt_mid = h / sub_mid as f64;
     let self_alpha_max = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_max).exp();
+    let self_alpha_mid = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_mid).exp();
     let self_alpha_1 = vl.self_fb_alpha;
 
     let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
@@ -784,11 +845,25 @@ fn process_pair_coupled(
     ];
 
     for i in 0..n {
-        let prep = [
-            vl.prepare_converter_sample(i, inputs[0], &mut cur[0], tz[0]),
-            vr.prepare_converter_sample(i, inputs[1], &mut cur[1], tz[1]),
-        ];
         let cur_w = [sample_mod_weights(tz[0], i), sample_mod_weights(tz[1], i)];
+        let skip_dco = [
+            vl.tz.as_deref().is_some_and(|t| {
+                prev_w[0].0 > 0.0
+                    && cur_w[0].0 > 0.0
+                    && t.will_stay_engaged(prev_w[0].0, prev_w[0].4)
+                    && t.will_stay_engaged(cur_w[0].0, cur_w[0].4)
+            }),
+            vr.tz.as_deref().is_some_and(|t| {
+                prev_w[1].0 > 0.0
+                    && cur_w[1].0 > 0.0
+                    && t.will_stay_engaged(prev_w[1].0, prev_w[1].4)
+                    && t.will_stay_engaged(cur_w[1].0, cur_w[1].4)
+            }),
+        ];
+        let prep = [
+            vl.prepare_converter_sample(i, inputs[0], &mut cur[0], tz[0], skip_dco[0]),
+            vr.prepare_converter_sample(i, inputs[1], &mut cur[1], tz[1], skip_dco[1]),
+        ];
         let v_active = [
             vl.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[0].0 != 0.0 || cur_w[0].0 != 0.0,
             vr.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[1].0 != 0.0 || cur_w[1].0 != 0.0,
@@ -800,7 +875,32 @@ fn process_pair_coupled(
         let has_self =
             prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0 || prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0;
         let (sub, dt, self_alpha) = if coupling_active {
-            (sub_max, dt_max, self_alpha_max)
+            let est_peak = |tz_opt: Option<&Tzfm>,
+                            w0: (f64, f64, f64, f64, Option<f64>),
+                            w1: (f64, f64, f64, f64, Option<f64>)|
+             -> f64 {
+                let f0 =
+                    w1.4.filter(|f| f.is_finite() && *f > 0.0)
+                        .or_else(|| {
+                            let p = tz_opt.map_or(f64::NAN, Tzfm::measured_period);
+                            (p.is_finite() && p > 0.0).then_some(1.0 / p)
+                        })
+                        .unwrap_or(COUPLED_HIGH_FREQ_HZ);
+                let d_max = (w0.0 * (w0.2.abs() + w0.1.abs()))
+                    .abs()
+                    .max((w1.0 * (w1.2.abs() + w1.1.abs())).abs());
+                f0 * (1.0 + 4.0 * d_max)
+            };
+            let peak_hz = est_peak(vl.tz.as_deref(), prev_w[0], cur_w[0]).max(est_peak(
+                vr.tz.as_deref(),
+                prev_w[1],
+                cur_w[1],
+            ));
+            if peak_hz > COUPLED_HIGH_FREQ_HZ {
+                (sub_max, dt_max, self_alpha_max)
+            } else {
+                (sub_mid, dt_mid, self_alpha_mid)
+            }
         } else {
             (1, h, self_alpha_1)
         };
@@ -971,6 +1071,11 @@ fn process_pair_coupled(
 
                 let v = if k == 0 { &mut *vl } else { &mut *vr };
                 let core = v.tz.as_deref_mut().expect("tz checked above");
+                let known_v_pk = if const_f0[k] && nsr == 0 {
+                    Some(v_pk[k])
+                } else {
+                    None
+                };
                 if let Some(mt) = core.step_constant_rate(
                     prep[k].t0 + t_s,
                     dt,
@@ -982,6 +1087,7 @@ fn process_pair_coupled(
                     depth * m_in,
                     self_rate[k],
                     f0,
+                    known_v_pk,
                     s == 0,
                     s + 1 == sub,
                 ) {
@@ -1674,7 +1780,18 @@ impl Voice {
 
         // Converter A over the sample, converter B with its CT pin grounded.
         let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
-        let mut ma: Moments = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
+        let skip_dco_moments = v_ws_a > self.conv_a.params().vi_offset + 0.05
+            && tz.is_some_and(|(tzi, _, _)| {
+                self.tz.as_deref().is_some_and(|core| {
+                    core.will_stay_engaged(tzi.depth.at(i), tzi.f0.map(|f| f.at(i)))
+                })
+            });
+        let mut ma: Moments = if skip_dco_moments {
+            self.conv_a.advance_state_only(h, v_ws_a, &self.events);
+            Moments::default()
+        } else {
+            self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events)
+        };
         if noise {
             self.conv_a.add_shot_noise(h, self.noise_dco[i]);
         }
@@ -1848,6 +1965,7 @@ impl Voice {
         inputs: &VoiceInputs<'_>,
         cur: &mut Cursor,
         tzi: &TzfmInputs<'_>,
+        skip_dco_moments: bool,
     ) -> PreparedConverter {
         let h = self.h;
         let cv = &inputs.cv;
@@ -1888,7 +2006,12 @@ impl Voice {
         let v_wsel = cv.wave_select.at(i);
 
         let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
-        let ma_dco = self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events);
+        let ma_dco = if skip_dco_moments && v_ws_a > self.conv_a.params().vi_offset + 0.05 {
+            self.conv_a.advance_state_only(h, v_ws_a, &self.events);
+            Moments::default()
+        } else {
+            self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events)
+        };
         if cur.noise {
             self.conv_a.add_shot_noise(h, self.noise_dco[i]);
         }
@@ -2030,12 +2153,37 @@ impl Voice {
         mod_out
     }
 
+    /// Completes a block staged by [`stage_pair_split`]: runs the filter, VCA and return
+    /// path independently for this voice.
+    pub fn finish_staged_block(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        staged: StagedBlock,
+        out: &mut VoiceOutput,
+        probes: Option<&mut Probes>,
+    ) {
+        self.finish_block_with_reset_len(n, inputs, &staged.cur, staged.reset_len, out, probes);
+    }
+
     /// End of a block: filter, VCA and return path over the staged samples.
     fn finish_block(
         &mut self,
         n: usize,
         inputs: &VoiceInputs<'_>,
         cur: &Cursor,
+        out: &mut VoiceOutput,
+        probes: Option<&mut Probes>,
+    ) {
+        self.finish_block_with_reset_len(n, inputs, cur, inputs.reset.len(), out, probes);
+    }
+
+    fn finish_block_with_reset_len(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        cur: &Cursor,
+        reset_len: usize,
         out: &mut VoiceOutput,
         mut probes: Option<&mut Probes>,
     ) {
@@ -2133,7 +2281,7 @@ impl Voice {
             self.last_cv = CvPin::ALL.map(|p| cv.pin(p).at(last));
         }
         // Edges past the block end belong to the next block.
-        debug_assert!(cur.ri == inputs.reset.len(), "reset edges beyond the block");
+        debug_assert!(cur.ri == reset_len, "reset edges beyond the block");
         debug_assert!(cur.gi == inputs.range.len(), "range edges beyond the block");
         self.sample += n as u64;
     }
