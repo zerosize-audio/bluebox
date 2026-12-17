@@ -1418,3 +1418,163 @@ fn standalone_self_pm_and_ext_mod_2x_matches_8x_regression_guard() {
         );
     }
 }
+
+/// Regression guard for mutual cross-TZFM (`Mod 2: Osc 1 -> +67 -> Osc 2 FREQ`,
+/// `Mod 3: Osc 2 -> d2 -> Osc 1 FREQ`): verifies that neither oscillator ever locks
+/// into a static DC equilibrium fixed point ("almost no mod" / stalled oscillator)
+/// or chatters across a sawtooth reset cliff across frequency ratios, waveforms,
+/// oversampling rates, and both TZFM cores.
+#[test]
+fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
+    let cv_for = |f: f64, shape: Shape, voice: &Voice| {
+        let p = &voice.components().converter_a;
+        let span = match shape {
+            Shape::Saw | Shape::Pulse(_) => 2.5,
+            Shape::Tri => 5.0,
+        };
+        let (wsel, pw) = match shape {
+            Shape::Saw | Shape::Tri => (4.0, -1.0),
+            Shape::Pulse(w) => (2.0, w * 2.5),
+        };
+        let wsa = span * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
+        CvInputs {
+            wave_shape_a: Signal::Const(wsa),
+            pulse_width_a: Signal::Const(pw),
+            wave_select: Signal::Const(wsel),
+            balance: Signal::Const(5.0),
+            frequency: Signal::Const(-5.0),
+            gain: Signal::Const(4.0),
+            ..CvInputs::stock()
+        }
+    };
+
+    let run_case = |os: usize, core: TzCore, s1: Shape, s2: Shape, f1: f64, f2: f64, d1: f64, d2: f64| -> (f64, f64, f64, f64) {
+        let fs = 48_000.0 * os as f64;
+        let dur = 0.20;
+        let block = 64 * os;
+        let blocks = (dur * fs) as usize / block;
+        let mk = |seed: u64| {
+            let mut v = Voice::new(VoiceParams {
+                sample_rate_hz: fs,
+                seed,
+                noise: false,
+                thermal: Thermal::off(),
+                precision: bluebox_analog::precision::Precision::Fast,
+                ..VoiceParams::default()
+            });
+            v.set_tzfm(Some(TzfmConfig {
+                core,
+                params: TzfmParams::ideal(),
+                thru_zero: true,
+            }));
+            v
+        };
+        #[allow(clippy::large_stack_arrays)]
+        let mut voices = [mk(31), mk(37)];
+        let r1 = reset_train(0.31 / f1, 1.0 / f1, 2e-6, dur);
+        let r2 = reset_train(0.67 / f2, 1.0 / f2, 2e-6, dur);
+        let cv1 = cv_for(f1, s1, &voices[0]);
+        let cv2 = cv_for(f2, s2, &voices[1]);
+        let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+        let mut y1 = Vec::with_capacity(blocks * 64);
+        let mut y2 = Vec::with_capacity(blocks * 64);
+        for b in 0..blocks {
+            let t0 = (b * block) as f64 / fs;
+            let t1 = ((b + 1) * block) as f64 / fs;
+            let e1: Vec<_> = r1.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            let e2: Vec<_> = r2.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            let i1 = VoiceInputs {
+                cv: cv1,
+                reset: &e1,
+                ..VoiceInputs::default()
+            };
+            let i2 = VoiceInputs {
+                cv: cv2,
+                reset: &e2,
+                ..VoiceInputs::default()
+            };
+            let t1_in = TzfmInputs {
+                depth: Signal::Const(d2),
+                modulator: Modulator::OtherVoice,
+                f0: Some(Signal::Const(f1)),
+                sync: &[],
+            };
+            let t2_in = TzfmInputs {
+                depth: Signal::Const(d1),
+                modulator: Modulator::OtherVoice,
+                f0: Some(Signal::Const(f2)),
+                sync: &[],
+            };
+            process_pair(
+                &mut voices,
+                block,
+                [&i1, &i2],
+                [Some(&t1_in), Some(&t2_in)],
+                &mut outs,
+                None,
+            );
+            for ch in outs[0].adc1.chunks_exact(os) {
+                y1.push(ch.iter().sum::<f64>() / os as f64);
+            }
+            for ch in outs[1].adc1.chunks_exact(os) {
+                y2.push(ch.iter().sum::<f64>() / os as f64);
+            }
+        }
+        // Analyze steady-state second half (100 ms..200 ms).
+        let a = y1.len() / 2;
+        let metrics = |xs: &[f64]| -> (f64, f64) {
+            let m = xs.iter().sum::<f64>() / xs.len() as f64;
+            let rms = (xs.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt();
+            let mut zc = 0usize;
+            for w in xs.windows(2) {
+                if (w[0] - m <= 0.0 && w[1] - m > 0.0) || (w[0] - m >= 0.0 && w[1] - m < 0.0) {
+                    zc += 1;
+                }
+            }
+            let zc_hz = (zc as f64 * 0.5) / (xs.len() as f64 / 48_000.0);
+            (rms, zc_hz)
+        };
+        let (rms1, zc1) = metrics(&y1[a..]);
+        let (rms2, zc2) = metrics(&y2[a..]);
+        (rms1, rms2, zc1, zc2)
+    };
+
+    // Baseline unmodulated AC RMS for each waveform (for relative lock-up detection).
+    let d1 = 67.0 / 99.0; // Mod 2: Osc 1 -> +67 -> Osc 2 FREQ
+    let shapes = [
+        ("Saw/Saw", Shape::Saw, Shape::Saw),
+        ("Saw/Tri", Shape::Saw, Shape::Tri),
+        ("Tri/Tri", Shape::Tri, Shape::Tri),
+        ("Pls50/Saw", Shape::Pulse(0.5), Shape::Saw),
+        ("Pls20/Saw", Shape::Pulse(0.2), Shape::Saw),
+    ];
+    let ratios = [
+        ("1:1", 220.0, 220.0),
+        ("detune", 220.0, 222.2),
+        ("3:2", 220.0, 330.0),
+        ("sqrt2", 220.0, 220.0 * std::f64::consts::SQRT_2),
+    ];
+    let depths = [0.20, 0.35, 0.44, 0.60, 0.75, 0.90, 0.99];
+
+    for (os, core) in [(2, TzCore::Ideal), (8, TzCore::Ideal), (2, TzCore::Circuit)] {
+        for &(sname, s1, s2) in &shapes {
+            let (base_r1, base_r2, _, _) = run_case(os, core, s1, s2, 220.0, 220.0, 0.0, 0.0);
+            for &(rname, f1, f2) in &ratios {
+                for &d2 in &depths {
+                    let (rms1, rms2, zc1, zc2) = run_case(os, core, s1, s2, f1, f2, d1, d2);
+                    let max_f = f1.max(f2);
+                    // Neither oscillator may stall / lock up into a near-DC fixed point.
+                    assert!(
+                        rms1 > 0.35 * base_r1 && rms2 > 0.35 * base_r2,
+                        "os={os} {core:?} {sname} {rname} d2={d2:.2}: oscillator locked up! rms1={rms1:.4} (base {base_r1:.4}), rms2={rms2:.4} (base {base_r2:.4})"
+                    );
+                    // Zero-crossing rate must stay musical (no high-kHz sawtooth-cliff buzz).
+                    assert!(
+                        zc1 < max_f * 5.0 && zc2 < max_f * 5.0,
+                        "os={os} {core:?} {sname} {rname} d2={d2:.2}: chaotic buzz! zc1={zc1:.0} Hz, zc2={zc2:.0} Hz (max_f={max_f:.0})"
+                    );
+                }
+            }
+        }
+    }
+}
