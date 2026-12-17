@@ -1,5 +1,9 @@
 //! An event loop implementation for macOS.
 
+// objc 0.2's `msg_send!` expands to `cfg(feature = "cargo-clippy")`, which current compilers
+// report as an unexpected cfg in this crate.
+#![allow(unexpected_cfgs)]
+
 use core_foundation::base::kCFAllocatorDefault;
 use core_foundation::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopRemoveSource,
