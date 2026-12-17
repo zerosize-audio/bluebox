@@ -906,7 +906,7 @@ fn complex_nested_modulation_matrix_stress() {
         b.run_for(Time::from_ms(150.0));
 
         let audio: Vec<[f64; 2]> = b.take_audio().into_iter().map(|f| f.main).collect();
-        assert!(!audio.is_empty());
+        assert_ne!(audio, [] as [[f64; 2]; 0]);
         assert!(
             audio.iter().all(|f| f[0].is_finite() && f[1].is_finite()),
             "{engine:?}: non-finite sample in complex nested modulation stress test"
@@ -1667,7 +1667,7 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
 
             #[allow(clippy::cast_precision_loss)]
             let d48: Vec<f64> = audio
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| 0.5 * (c[0] + c[1]))
                 .collect();
             let (rms, _per, _) = tonality_and_periodicity(&d48, 48_000.0);

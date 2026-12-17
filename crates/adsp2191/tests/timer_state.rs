@@ -135,7 +135,7 @@ fn quiet_edges_and_advance_match_ticking() {
             },
         ]
     );
-    assert!(a.take_events().is_empty());
+    assert_eq!(a.take_events(), [] as [adsp2191::TimerEvent; 0]);
     assert_eq!(a.events(), &[]);
 }
 

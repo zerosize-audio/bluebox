@@ -278,7 +278,7 @@ fn dac_tap_records_frames_until_stopped() {
     assert_eq!(c.dac_words(), f(4));
     c.set_dac_tap(false);
     c.dac_frame(f(5));
-    assert!(c.take_dac_tap().is_empty());
+    assert_eq!(c.take_dac_tap(), [] as [[i32; 6]; 0]);
 }
 
 #[test]

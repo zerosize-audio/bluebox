@@ -661,11 +661,9 @@ pub struct Interpolator {
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
     let mut s = [0.0f64; 8];
-    let ac = a.chunks_exact(8);
-    let bc = b.chunks_exact(8);
-    let ar = ac.remainder();
-    let br = bc.remainder();
-    for (x, y) in ac.zip(bc) {
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (x, y) in ac.iter().zip(bc) {
         s[0] = x[0].mul_add(y[0], s[0]);
         s[1] = x[1].mul_add(y[1], s[1]);
         s[2] = x[2].mul_add(y[2], s[2]);

@@ -18,3 +18,7 @@ newer compilers report as an unused import; CI builds with warnings as errors.
 
 `src/event_loop/macos.rs` allows `unexpected_cfgs`: objc 0.2's `msg_send!` expands to
 `cfg(feature = "cargo-clippy")`, which current compilers warn about on macOS.
+
+`src/wrapper/vst3/{view,wrapper}.rs` allow `semicolon_in_expressions_from_non_local_macros`:
+the external `vst3_com` `#[VST3]` macro emits a trailing semicolon in expression position,
+which Rust 1.100 warns about.

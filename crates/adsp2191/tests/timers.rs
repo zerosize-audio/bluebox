@@ -92,7 +92,7 @@ fn pwm_plausibility_error() {
         0x11,
         "OVF_ERR0 and TIMIL0 after two HCLK"
     );
-    assert!(r.p.timers.events().is_empty());
+    assert_eq!(r.p.timers.events(), []);
 }
 
 #[test]

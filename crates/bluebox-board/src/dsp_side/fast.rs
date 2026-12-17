@@ -1096,10 +1096,10 @@ fn flush_sport_batch(f: &mut FastDsp, core: &mut adsp219x::core::Core) {
     let mut i1 = f.batch.i1;
     let mut i2 = f.batch.i2;
     let (l1, b1, l2, b2) = (f.batch.l1, f.batch.b1, f.batch.l2, f.batch.b2);
-    for k in 0..n {
+    for &w in &f.batch.rx_words[..n] {
         let a2 = dag_inc(&mut i2, l2, b2);
         let _ = dag_inc(&mut i1, l1, b1);
-        core.write_dm16_fast(a2, f.batch.rx_words[k]);
+        core.write_dm16_fast(a2, w);
     }
     {
         let d = core.dag_bank_mut(1);

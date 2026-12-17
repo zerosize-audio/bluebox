@@ -254,7 +254,7 @@ fn call_returns_to_next_instruction() {
     assert_eq!(c.pc_stack(), [1]);
     let t = trace(&mut c, &mut NullBus, 6);
     assert_eq!(t, [X(11), B, B, B, B, X(1)]);
-    assert!(c.pc_stack().is_empty());
+    assert_eq!(c.pc_stack(), []);
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn nested_loops() {
     let mut c = load(&[(0, &prog)]);
     run_to(&mut c, &mut NullBus, 11, 10_000);
     assert_eq!(c.reg(AR), 3 * 4 * 5);
-    assert!(c.loop_stack().is_empty());
+    assert_eq!(c.loop_stack(), []);
     assert_ne!(c.reg(SSTAT) & sstat::LPSTKEMPTY, 0);
 }
 
@@ -405,7 +405,7 @@ fn forever_loop_exits_by_jump_and_pop_loop() {
     assert_eq!(c.loop_stack().len(), 1);
     assert_eq!(c.reg(LPSTACKP) & 0x8000, 0x8000, "FOREVER bit mirrored");
     c.step(&mut NullBus);
-    assert!(c.loop_stack().is_empty());
+    assert_eq!(c.loop_stack(), []);
     assert_eq!(c.reg(STACKA), 3, "POP LOOP returns the loop start");
     assert_eq!(c.reg(LPSTACKA), 7, "POP LOOP returns the loop end");
 }
@@ -950,7 +950,7 @@ fn push_pop_status_and_pc() {
     run_to(&mut c, &mut NullBus, 11, 50);
     assert_eq!((c.reg(ASTAT), c.reg(MSTAT)), (0x12, Mstat::AR_SAT));
     assert_eq!((c.reg(STACKA), c.reg(STACKP)), (0x1234, 0x56));
-    assert!(c.pc_stack().is_empty());
+    assert_eq!(c.pc_stack(), []);
     assert_eq!(
         c.reg(SSTAT) & 0xFF,
         0x55,

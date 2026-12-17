@@ -409,7 +409,7 @@ fn sampled_opcode_space_disassembles_to_a_pinned_listing() {
     for w in (0..1u32 << 24).step_by(97) {
         let i = decode(w, w.rotate_left(7));
         let text = i.to_string();
-        assert!(!text.is_empty());
+        assert_ne!(text, "");
         assert_eq!(
             matches!(i, Instr::Undefined(_)),
             text.starts_with(".word"),

@@ -1,0 +1,5 @@
+# Pinned so that new compiler and clippy lints do not break CI (warnings are errors).
+# Bump together with `dtolnay/rust-toolchain@…` in .github/workflows/ci.yml.
+[toolchain]
+channel = "1.100"
+components = ["clippy"]

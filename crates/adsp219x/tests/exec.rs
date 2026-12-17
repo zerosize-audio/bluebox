@@ -200,7 +200,7 @@ fn push_and_pop_pc_go_through_stacka_and_stackp() {
     c.set_reg(STACKA, 0);
     c.set_reg(STACKP, 0);
     run(&mut c, &[is(0x04_0040, "POP PC")]);
-    assert!(c.pc_stack().is_empty());
+    assert_eq!(c.pc_stack(), []);
     assert_eq!((c.reg(STACKP), c.reg(STACKA)), (0x01, 0x1234));
 }
 
@@ -223,7 +223,7 @@ fn push_and_pop_loop_go_through_the_loop_registers() {
     c.set_reg(LPSTACKP, 0);
     c.set_reg(CNTR, 0);
     run(&mut c, &[is(0x04_0010, "POP LOOP")]);
-    assert!(c.loop_stack().is_empty());
+    assert_eq!(c.loop_stack(), []);
     assert_eq!(c.reg(LPSTACKA), 0x5010);
     assert_eq!(c.reg(LPSTACKP), 0x8000);
     assert_eq!(c.reg(CNTR), 9);
@@ -242,7 +242,7 @@ fn push_and_pop_status() {
     c.set_reg(ASTAT, 0);
     c.set_reg(MSTAT, 0);
     run(&mut c, &[is(0x04_0002, "POP STS"), 0, 0, 0]);
-    assert!(c.status_stack().is_empty());
+    assert_eq!(c.status_stack(), []);
     assert_eq!((c.reg(ASTAT), c.reg(MSTAT)), (0x0055, 0x0004));
     assert_eq!(c.mstat_effective(), 0x0004);
     assert_eq!(c.astat_effective(), 0x0055);
@@ -346,7 +346,7 @@ fn false_conditions_do_nothing() {
             is(0x22_6001, "IF NE AR = AX0 + AY0"),
         ],
     );
-    assert!(c.pc_stack().is_empty());
+    assert_eq!(c.pc_stack(), []);
     assert_eq!(c.reg(SB), 0);
     assert_eq!(c.reg(AR), 0x0F00);
 }

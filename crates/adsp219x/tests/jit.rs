@@ -272,7 +272,7 @@ fn lockstep(a: &mut Core, b: &mut Core, seed: u64, runs: usize, check: usize) ->
 fn random_image(seed: u64) -> Box<[u32; INTERNAL_WORDS]> {
     let mut rng = Rng(seed.wrapping_mul(7919));
     let mut image = Box::new([0u32; INTERNAL_WORDS]);
-    for w in image.iter_mut() {
+    for w in &mut image {
         *w = rng.next() as u32 & 0xFF_FFFF;
     }
     // Common shapes: register loads, moves, ALU/MAC, DM accesses through DAGs and

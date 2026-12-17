@@ -255,8 +255,8 @@ mod gl {
             }
             px.chunks_exact(self.w * 4)
                 .rev()
-                .flat_map(|row| row.chunks_exact(4))
-                .map(|p| [0, 1, 2, 3].map(|c| f32::from(p[c]) / 255.0))
+                .flat_map(|row| row.as_chunks::<4>().0)
+                .map(|p| p.map(|c| f32::from(c) / 255.0))
                 .collect()
         }
     }
@@ -417,7 +417,7 @@ fn rasterise(
         let cy0 = (clip.min.y * ppp).max(0.0).floor() as usize;
         let cx1 = ((clip.max.x * ppp).ceil() as usize).min(w);
         let cy1 = ((clip.max.y * ppp).ceil() as usize).min(h);
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let v = [0, 1, 2].map(|k| &mesh.vertices[tri[k] as usize]);
             let pts = v.map(|v| (v.pos.x * ppp, v.pos.y * ppp));
             let area = edge(pts[0], pts[1], pts[2]);

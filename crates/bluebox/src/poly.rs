@@ -717,7 +717,7 @@ mod tests {
         out.clear();
         // Note Off while sustain is down must NOT release the board yet.
         r.route(note_off(120, 60), &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [RoutedMidi; 0]);
 
         // Mod wheel CC 1 broadcasts to all 4 voices.
         r.route(cc(130, 1, 80), &mut out);

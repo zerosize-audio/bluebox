@@ -1,3 +1,6 @@
+// vst3_com's `#[VST3]` macro expands to an expression statement with a trailing semicolon.
+#![allow(semicolon_in_expressions_from_non_local_macros)]
+
 use std::borrow::Borrow;
 use std::ffi::c_void;
 use std::mem::{self, MaybeUninit};

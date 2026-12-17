@@ -316,7 +316,7 @@ fn byte_program_reset_and_broken_sequences() {
     f.write(0, 0x00, Time::ZERO);
     assert_eq!(f.stats.bad_sequences, 2);
     assert_eq!(f.read(0, Time::from_ms(1.0)), 0x11);
-    assert!(f.ops().is_empty());
+    assert_eq!(f.ops(), []);
 }
 
 #[test]
@@ -511,7 +511,7 @@ fn page_write_chip_erase_and_unsupported_sector_erase() {
     // Sector erase is not in the page-write command set.
     erase_cmd(&mut f, Time::ZERO, 0x1000, 0x30);
     assert_eq!(f.stats.bad_sequences, 1);
-    assert!(f.ops().is_empty());
+    assert_eq!(f.ops(), []);
     // Chip erase is.
     erase_cmd(&mut f, Time::ZERO, 0x555, 0x10);
     assert_eq!(f.ops()[0].kind, FlashOpKind::ChipErase);
@@ -684,7 +684,7 @@ fn midi_decoder_samples_bit_centres() {
     }
     // Not complete before the stop bit's centre.
     dec.flush(Time(t0 + 9 * b + b / 2));
-    assert!(dec.bytes.is_empty());
+    assert_eq!(dec.bytes, [] as [bluebox_board::midi::MidiByte; 0]);
     dec.flush(Time(t0 + 9 * b + b / 2 + 1));
     assert_eq!(dec.bytes.len(), 1);
     assert_eq!((dec.bytes[0].data, dec.bytes[0].framed), (0x55, true));

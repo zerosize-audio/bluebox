@@ -80,9 +80,9 @@ fn unpack_inverts_pack_for_every_partial_length() {
 
 #[test]
 fn unpack_bit_assignment() {
-    assert!(unpack_8to7(&[]).is_empty());
+    assert_eq!(unpack_8to7(&[]), [] as [u8; 0]);
     // A lone header byte yields no data.
-    assert!(unpack_8to7(&[0x7F]).is_empty());
+    assert_eq!(unpack_8to7(&[0x7F]), [] as [u8; 0]);
     // Bit j of the header goes to byte j; bits past the packet are ignored.
     assert_eq!(
         unpack_8to7(&[0b0100_0001, 1, 2, 3, 4, 5, 6, 7]),
@@ -123,7 +123,7 @@ fn parses_a_synthetic_multi_block_message() {
 #[test]
 fn empty_payload_is_a_valid_zero_block_message() {
     let os = DspOs::parse(&[0xF0, 0x01, 0x20, 0x01, 0x77, 0x00, 0x00, 0xF7]).unwrap();
-    assert!(os.image.is_empty());
+    assert_eq!(os.image, [] as [u8; 0]);
     assert_eq!(os.trailer, [0, 0]);
     assert_eq!(os.words24().count(), 0);
 }

@@ -51,7 +51,7 @@ fn reset_values() {
         assert_eq!(u.read(a as u16), w, "reg {a}");
     }
     assert!(!u.rx_irq() && !u.tx_irq());
-    assert!(u.sent.is_empty());
+    assert_eq!(u.sent, [] as [u8; 0]);
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn divisor_latch_shadows_thr_and_ier() {
     assert_eq!(u.peek(IER), 7, "IER untouched by the latch writes");
     assert_eq!(u.peek(0), 0, "RBR visible again");
     assert_eq!(u.peek(LSR), lsr::THRE | lsr::TEMT, "THR untouched");
-    assert!(u.sent.is_empty());
+    assert_eq!(u.sent, [] as [u8; 0]);
 }
 
 #[test]

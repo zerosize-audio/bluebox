@@ -150,8 +150,8 @@ fn classic(morph: f64) -> Dense {
 fn harmonic(morph: f64) -> Dense {
     let (whole, frac, peak) = harmonic_partials(morph);
     let mut d = Dense::zero();
-    for k in 1..=whole {
-        d.sin[k] = 1.0 / (k as f64 * peak);
+    for (k, s) in d.sin.iter_mut().enumerate().take(whole + 1).skip(1) {
+        *s = 1.0 / (k as f64 * peak);
     }
     if frac > 0.0 && whole < d.sin.len() - 1 {
         d.sin[whole + 1] = frac / ((whole + 1) as f64 * peak);

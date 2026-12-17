@@ -635,7 +635,7 @@ impl Decimator {
                 let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
                 if do_out {
                     let (mut b0, mut b1, mut b2, mut b3) = (z, z, z, z);
-                    for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                    for (c, x) in self.h2.as_chunks::<4>().0.iter().zip(hist.as_chunks::<4>().0) {
                         let c0 = vdupq_n_f64(c[0]);
                         let c1 = vdupq_n_f64(c[1]);
                         let c2 = vdupq_n_f64(c[2]);
@@ -656,7 +656,7 @@ impl Decimator {
                     vst1q_f64(out.as_mut_ptr().add(2), sum23);
                     out
                 } else {
-                    for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                    for (c, x) in self.h2.as_chunks::<4>().0.iter().zip(hist.as_chunks::<4>().0) {
                         a0 = vfmaq_f64(a0, vdupq_n_f64(c[0]), vld1q_f64(x[0].as_ptr()));
                         a1 = vfmaq_f64(a1, vdupq_n_f64(c[1]), vld1q_f64(x[1].as_ptr()));
                         a2 = vfmaq_f64(a2, vdupq_n_f64(c[2]), vld1q_f64(x[2].as_ptr()));
@@ -673,7 +673,7 @@ impl Decimator {
         {
             if do_out {
                 let mut acc = [[0.0; 4]; 4];
-                for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                for (c, x) in self.h2.as_chunks::<4>().0.iter().zip(hist.as_chunks::<4>().0) {
                     for j in 0..4 {
                         for k in 0..4 {
                             acc[j][k] = c[j].mul_add(x[j][k], acc[j][k]);
@@ -683,7 +683,7 @@ impl Decimator {
                 std::array::from_fn(|k| (acc[0][k] + acc[1][k]) + (acc[2][k] + acc[3][k]))
             } else {
                 let mut acc = [[0.0; 2]; 4];
-                for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                for (c, x) in self.h2.as_chunks::<4>().0.iter().zip(hist.as_chunks::<4>().0) {
                     for j in 0..4 {
                         acc[j][0] = c[j].mul_add(x[j][0], acc[j][0]);
                         acc[j][1] = c[j].mul_add(x[j][1], acc[j][1]);

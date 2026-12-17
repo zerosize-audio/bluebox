@@ -2014,7 +2014,7 @@ mod tests {
                 out.extend(p.take_output());
                 let known = p.comparator_until(clock.frame_time(n), |t, l| edges.push((t, l)));
                 let (done, rest) = p.finish();
-                assert!(rest.is_empty());
+                assert_eq!(rest, [] as [(u64, std::vec::Vec<[f64; 6]>); 0]);
                 (
                     adc,
                     out,
@@ -2145,7 +2145,7 @@ mod tests {
             let mid_samples = pipe.voices().expect("voices present").samples();
             out.extend(pipe.take_output());
             let (done, rest) = pipe.finish();
-            assert!(rest.is_empty());
+            assert_eq!(rest, [] as [(u64, std::vec::Vec<[f64; 6]>); 0]);
             let end_samples = done.voices.expect("voices returned").samples();
             (adc, osc, out, cmp, horizons, mid_samples, end_samples)
         };
@@ -2266,7 +2266,7 @@ mod tests {
             let mid_samples = pipe.voices().expect("voices present").samples();
             out.extend(pipe.take_output());
             let (done, rest) = pipe.finish();
-            assert!(rest.is_empty());
+            assert_eq!(rest, [] as [(u64, std::vec::Vec<[f64; 6]>); 0]);
             let end_samples = done.voices.expect("voices returned").samples();
             (adc, osc, out, cmp, horizons, mid_samples, end_samples)
         };

@@ -318,8 +318,10 @@ fn run_voice_once(o: &Options, cfg: Config) -> (f64, Vec<f64>) {
 fn deviation_db(a: &[f64], path: &PathBuf) -> f64 {
     let bytes = std::fs::read(path).expect("reference dump");
     let max = bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .zip(a)
         .fold(0.0f64, |m, (r, x)| m.max((r - x).abs()));
     if max == 0.0 {
