@@ -90,6 +90,9 @@ fn make_isa(opt_level: &str) -> OwnedTargetIsa {
     flags.set("opt_level", opt_level).expect("flag");
     flags.set("use_colocated_libcalls", "false").expect("flag");
     flags.set("is_pic", "false").expect("flag");
+    // `CallConv::Tail` regions need frame pointers: Cranelift panics while emitting them
+    // without (x86-64 Linux and Windows; they are always on for Apple targets).
+    flags.set("preserve_frame_pointers", "true").expect("flag");
     flags
         .set(
             "enable_verifier",
