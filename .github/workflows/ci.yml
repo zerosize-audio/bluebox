@@ -1,8 +1,12 @@
-# Builds the Bluebox plugin on macOS, Windows and Linux.
+# Tests, formal proofs and plugin builds for macOS, Windows and Linux.
 #
-# No vendor firmware is involved: the plugin loads the user's OS files at run time, and
-# the tests that need them skip themselves when they are absent (as they are here).
-name: Bluebox plugin
+# The plugins are only built once every test (on all three platforms) and both proof
+# layers pass. Warnings are errors throughout.
+#
+# The tests that need the instrument's OS files get them from Sequential at run time
+# (.github/scripts/fetch-os-files.sh). They stay in the runner's temp folder: they are never
+# committed, cached or uploaded, and the plugins load the user's own copy at run time.
+name: CI
 
 on:
   push:
@@ -11,16 +15,108 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
 defaults:
   run:
     shell: bash
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  LINUX_DEPS: >-
+    libasound2-dev libgl-dev libegl-dev libjack-dev libx11-xcb-dev libxcb1-dev
+    libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev
+    libxcb-xfixes0-dev
 
 jobs:
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.name }}
+
+      - name: Fetch the OS files
+        run: |
+          .github/scripts/fetch-os-files.sh "$RUNNER_TEMP/os-files"
+          echo "BLUEBOX_OS_DIR=$RUNNER_TEMP/os-files" >> "$GITHUB_ENV"
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --release --locked
+
+  proofs:
+    name: formal proofs (Lean 4 + Anneal)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The image (pinned Lean, Rust nightly and Anneal built from source) is cached
+      # between runs; it is rebuilt only when the Dockerfile changes.
+      - name: Build the proof toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: proofs/anneal/Dockerfile
+          tags: bluebox-anneal
+          load: true
+          cache-from: type=gha,scope=bluebox-anneal
+          cache-to: type=gha,mode=max,scope=bluebox-anneal
+
+      - name: Check the proofs
+        run: |
+          cp proofs/anneal/receipt.json "$RUNNER_TEMP/committed-receipt.json"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+            bluebox-anneal ./proofs/verify.sh
+
+      # The receipt's capture and toolchain digests depend on the host architecture, so the
+      # fresh receipt is checked for what it proves rather than compared byte for byte.
+      - name: Check the receipt
+        run: |
+          r=proofs/anneal/receipt.json
+          c="$RUNNER_TEMP/committed-receipt.json"
+          jq -e '.status == "crate_verified"' "$r"
+          jq -e '.taint_reasons == [] and .spec_warnings == []' "$r"
+          jq -e '.audit.sorryDeclarations == [] and (.audit.axioms - ["propext"]) == []' "$r"
+          for k in request_sha256 specification_manifest_sha256 model_manifest_sha256; do
+            [[ "$(jq -r ".$k" "$r")" == "$(jq -r ".$k" "$c")" ]] \
+              || { echo "::error::$k differs from the committed receipt: run proofs/verify.sh and commit proofs/anneal/receipt.json"; exit 1; }
+          done
+
   package:
-    name: ${{ matrix.name }}
+    name: package (${{ matrix.name }})
+    needs: [test, proofs]
     strategy:
       fail-fast: false
       matrix:
@@ -29,31 +125,21 @@ jobs:
           - { name: macos-universal, os: macos-latest }
           - { name: windows-x86_64, os: windows-latest }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1-dev \
-            libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
           targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
-
-      - name: Lint
-        run: cargo clippy -p bluebox --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test -p bluebox --release --locked
+          key: package-${{ matrix.name }}
 
       - name: Bundle CLAP and VST3
         run: |
