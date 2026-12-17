@@ -42,6 +42,7 @@ const PCFG_ANALOG: [u8; 16] = [
 
 impl<B: Board> Pic18<B> {
     /// Implemented pins of `p`.
+    #[inline]
     pub(crate) const fn port_mask(&self, p: Port) -> u8 {
         match p {
             Port::A => {
@@ -57,6 +58,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Pins of `p` configured as analog inputs (they read 0).
+    #[inline]
     fn analog_pins(&self, p: Port) -> u8 {
         let an = PCFG_ANALOG[(self.ram[ADCON1 as usize] & 0x0F) as usize];
         match p {
@@ -167,6 +169,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Instruction read of PORTx.
+    #[inline]
     pub(crate) fn read_port_reg(&mut self, p: Port) -> u8 {
         let i = p.index();
         let t = self.board_time(self.ctx_t);
@@ -210,6 +213,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Sets RBIF while an RB7:RB4 input differs from the last PORTB read.
+    #[inline]
     pub(crate) fn rb_mismatch_check(&mut self) {
         let inputs = self.ports.tris[1] & 0xF0;
         if (self.ports.pin[1] ^ self.ports.rb_latch) & inputs != 0 {

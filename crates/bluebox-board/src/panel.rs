@@ -66,6 +66,42 @@ impl Mm5450 {
         false
     }
 
+    /// Current clock pin level.
+    #[must_use]
+    pub const fn clk(&self) -> bool {
+        self.clk
+    }
+
+    /// Shifts a full SPI byte (MSB first) when data enable is low and every rising edge
+    /// samples bits 7..0 of `mosi` (`clk == idle_sck`, and either `CKE = 1` or
+    /// `idle_sck = true`). Returns the 0-based bit index (`0..8`) at which a 35-bit frame
+    /// completed, if any.
+    #[inline]
+    pub fn shift_byte(&mut self, mosi: u8, idle_sck: bool) -> Option<u8> {
+        self.clk = idle_sck;
+        let mut loaded = None;
+        for k in 0..8u8 {
+            let data = (mosi >> (7 - k)) & 1 != 0;
+            if self.started {
+                self.count += 1;
+                if data {
+                    self.shift |= 1 << self.count;
+                }
+                if self.count == 35 {
+                    self.outputs = self.shift;
+                    self.started = false;
+                    self.frames += 1;
+                    loaded = Some(k);
+                }
+            } else if data {
+                self.started = true;
+                self.count = 0;
+                self.shift = 0;
+            }
+        }
+        loaded
+    }
+
     /// Whether a frame is partly shifted in.
     #[must_use]
     pub const fn in_frame(&self) -> bool {
@@ -353,6 +389,7 @@ impl PanelInputs {
     }
 
     /// Applies every input scheduled up to `t`.
+    #[inline]
     pub fn advance(&mut self, t: Time) {
         while let Some(&(tq, i)) = self.queue.front() {
             if tq > t {
@@ -448,6 +485,37 @@ mod tests {
         }
         assert!(loaded);
         assert_eq!(m.outputs, 1 << 2 | 1 << 35);
+    }
+
+    #[test]
+    fn mm5450_shift_byte_matches_bit_clock() {
+        for idle_sck in [false, true] {
+            let mut a = Mm5450::default();
+            let mut b = Mm5450::default();
+            a.clock(idle_sck, false, true);
+            b.clock(idle_sck, false, true);
+            let bytes = [0x00u8, 0x01, 0xA5, 0xFF, 0x3C, 0x7E, 0x81, 0x55, 0xF0, 0x0F];
+            for &byte in &bytes {
+                let mut bit_loaded = None;
+                for k in 0..8u8 {
+                    let bit = (byte >> (7 - k)) & 1 != 0;
+                    if idle_sck {
+                        assert!(!a.clock(false, bit, false));
+                        if a.clock(true, bit, false) {
+                            bit_loaded = Some(k);
+                        }
+                    } else {
+                        if a.clock(true, bit, false) {
+                            bit_loaded = Some(k);
+                        }
+                        assert!(!a.clock(false, bit, false));
+                    }
+                }
+                let byte_loaded = b.shift_byte(byte, idle_sck);
+                assert_eq!(byte_loaded, bit_loaded);
+                assert_eq!(a, b);
+            }
+        }
     }
 
     #[test]

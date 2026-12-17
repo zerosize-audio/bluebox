@@ -1046,6 +1046,7 @@ impl<B: Board> Pic18<B> {
     }
 
     /// Board time: never earlier than any time already given to the board.
+    #[inline]
     pub(crate) fn board_time(&mut self, t: u64) -> u64 {
         if t > self.board_t {
             self.board_t = t;
@@ -1219,6 +1220,7 @@ impl<B: Board> Pic18<B> {
 
     /// Recomputes the pending-interrupt state and wakes the chip from SLEEP if any
     /// enabled source has its flag set.
+    #[inline]
     pub(crate) fn update_irq(&mut self) {
         let ic = self.ram[INTCON as usize];
         let ic2 = self.ram[INTCON2 as usize];

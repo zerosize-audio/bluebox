@@ -158,10 +158,27 @@ pub(crate) fn fast_logistic(x: f64) -> f64 {
 }
 
 /// `(eˣ − 1)/x`, accurate near 0.
+#[inline]
 #[must_use]
 pub fn exprel(x: f64) -> f64 {
-    if x.abs() < 1e-5 {
-        x.mul_add(x.mul_add(1.0 / 6.0, 0.5), 1.0)
+    if x.abs() < 0.06 {
+        // Degree-7 Taylor polynomial: |R_7| <= 0.06^8 / 9! < 4.7e-16 (full f64 accuracy).
+        x.mul_add(
+            x.mul_add(
+                x.mul_add(
+                    x.mul_add(
+                        x.mul_add(
+                            x.mul_add(x.mul_add(1.0 / 40_320.0, 1.0 / 5_040.0), 1.0 / 720.0),
+                            1.0 / 120.0,
+                        ),
+                        1.0 / 24.0,
+                    ),
+                    1.0 / 6.0,
+                ),
+                0.5,
+            ),
+            1.0,
+        )
     } else {
         x.exp_m1() / x
     }

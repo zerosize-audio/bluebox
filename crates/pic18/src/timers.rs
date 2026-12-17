@@ -61,15 +61,23 @@ impl Counter {
     }
 
     /// Feeds `n` clock ticks through the prescaler; returns the number of overflows.
+    #[inline]
     pub(crate) fn add_ticks(&mut self, n: u64) -> u64 {
         let p = u64::from(self.presc.max(1));
         let total = u64::from(self.pre) + n;
-        self.pre = (total % p) as u32;
-        let m = self.modulus();
-        let v = (u64::from(self.value) & (m - 1)) + total / p;
+        let incs = if p.is_power_of_two() {
+            self.pre = (total & (p - 1)) as u32;
+            total >> p.trailing_zeros()
+        } else {
+            self.pre = (total % p) as u32;
+            total / p
+        };
+        let m_shift = if self.wide { 16u32 } else { 8u32 };
+        let m_mask = (1u64 << m_shift) - 1;
+        let v = (u64::from(self.value) & m_mask) + incs;
         let hi = if self.wide { 0 } else { self.value & 0xFF00 };
-        self.value = hi | (v % m) as u16;
-        v / m
+        self.value = hi | (v & m_mask) as u16;
+        v >> m_shift
     }
 
     /// Fosc time of the next overflow when counting instruction cycles.
@@ -95,42 +103,55 @@ pub(crate) struct Timer2 {
     pub on: bool,
 }
 
-const fn t2_prescale(t2con: u8) -> u32 {
+const fn t2_prescale_shift(t2con: u8) -> u32 {
     match t2con & 3 {
-        0 => 1,
-        1 => 4,
-        _ => 16,
+        0 => 0,
+        1 => 2,
+        _ => 4,
     }
+}
+
+const fn t2_prescale(t2con: u8) -> u32 {
+    1 << t2_prescale_shift(t2con)
 }
 
 impl Timer2 {
     /// Applies ticks of cycles `< c`; returns the number of PR2 matches.
-    fn sync(&mut self, c: u64, pr2: u8, presc: u32) -> u64 {
+    #[inline]
+    fn sync(&mut self, c: u64, pr2: u8, presc_shift: u32) -> u64 {
         let mut matches = 0;
         if self.on && c > self.synced {
-            let p = u64::from(presc);
+            let p_mask = (1u64 << presc_shift) - 1;
             let total = u64::from(self.pre) + (c - self.synced);
-            self.pre = (total % p) as u32;
-            let incs = total / p;
+            self.pre = (total & p_mask) as u32;
+            let incs = total >> presc_shift;
             let d = u64::from(pr2.wrapping_sub(self.tmr)) + 1;
-            if incs < d {
-                self.tmr = self.tmr.wrapping_add(incs as u8);
-            } else {
-                let period = u64::from(pr2) + 1;
-                matches = 1 + (incs - d) / period;
-                self.tmr = ((incs - d) % period) as u8;
+            match incs.cmp(&d) {
+                std::cmp::Ordering::Less => {
+                    self.tmr = self.tmr.wrapping_add(incs as u8);
+                }
+                std::cmp::Ordering::Equal => {
+                    matches = 1;
+                    self.tmr = 0;
+                }
+                std::cmp::Ordering::Greater => {
+                    let period = u64::from(pr2) + 1;
+                    matches = 1 + (incs - d) / period;
+                    self.tmr = ((incs - d) % period) as u8;
+                }
             }
         }
         self.synced = self.synced.max(c);
         matches
     }
 
-    fn next_match(&self, pr2: u8, presc: u32) -> Option<u64> {
+    #[inline]
+    fn next_match(&self, pr2: u8, presc_shift: u32) -> Option<u64> {
         if !self.on {
             return None;
         }
         let d = u64::from(pr2.wrapping_sub(self.tmr)) + 1;
-        let ticks = d * u64::from(presc) - u64::from(self.pre);
+        let ticks = (d << presc_shift) - u64::from(self.pre);
         Some(4 * (self.synced + ticks))
     }
 }
@@ -189,9 +210,14 @@ impl<B: Board> Pic18<B> {
         self.resched(Ev::Tmr0, self.tmr0.next_overflow());
         self.resched(Ev::Tmr1, self.tmr1.next_overflow());
         self.resched(Ev::Tmr3, self.tmr3.next_overflow());
+        self.resched_tmr2();
+    }
+
+    #[inline]
+    fn resched_tmr2(&mut self) {
         let pr2 = self.ram[PR2 as usize];
-        let presc = t2_prescale(self.ram[T2CON as usize]);
-        self.resched(Ev::Tmr2, self.tmr2.next_match(pr2, presc));
+        let shift = t2_prescale_shift(self.ram[T2CON as usize]);
+        self.resched(Ev::Tmr2, self.tmr2.next_match(pr2, shift));
     }
 
     fn resched(&mut self, ev: Ev, t: Option<u64>) {
@@ -387,16 +413,27 @@ impl<B: Board> Pic18<B> {
 
     // ------------------------------------------------------------------ Timer2
 
+    #[inline]
     fn sync_tmr2(&mut self, c: u64) {
         let pr2 = self.ram[PR2 as usize];
         let t2con = self.ram[T2CON as usize];
-        let matches = self.tmr2.sync(c, pr2, t2_prescale(t2con));
+        let matches = self.tmr2.sync(c, pr2, t2_prescale_shift(t2con));
         if matches > 0 {
             let postscale = u64::from((t2con >> 3) & 0x0F) + 1;
-            let total = u64::from(self.tmr2.post) + matches;
-            self.tmr2.post = (total % postscale) as u8;
-            if total >= postscale {
-                self.set_flag(PIR1, PIR1_TMR2IF);
+            if matches == 1 {
+                let post = u64::from(self.tmr2.post) + 1;
+                if post >= postscale {
+                    self.tmr2.post = 0;
+                    self.set_flag(PIR1, PIR1_TMR2IF);
+                } else {
+                    self.tmr2.post = post as u8;
+                }
+            } else {
+                let total = u64::from(self.tmr2.post) + matches;
+                self.tmr2.post = (total % postscale) as u8;
+                if total >= postscale {
+                    self.set_flag(PIR1, PIR1_TMR2IF);
+                }
             }
         }
     }
@@ -406,7 +443,7 @@ impl<B: Board> Pic18<B> {
         t.sync(
             c,
             self.ram[PR2 as usize],
-            t2_prescale(self.ram[T2CON as usize]),
+            t2_prescale_shift(self.ram[T2CON as usize]),
         );
         t.tmr
     }
@@ -421,13 +458,13 @@ impl<B: Board> Pic18<B> {
         self.tmr2.tmr = v;
         self.tmr2.pre = 0;
         self.tmr2.post = 0;
-        self.resched_timers();
+        self.resched_tmr2();
     }
 
     pub(crate) fn write_pr2(&mut self, c: u64, v: u8) {
         self.sync_tmr2(c);
         self.ram[PR2 as usize] = v;
-        self.resched_timers();
+        self.resched_tmr2();
     }
 
     pub(crate) fn write_t2con(&mut self, c: u64, v: u8) {
@@ -438,9 +475,10 @@ impl<B: Board> Pic18<B> {
         self.apply_timer_config(c);
     }
 
+    #[inline]
     pub(crate) fn tmr2_event(&mut self, t: u64) {
         self.sync_tmr2(t / 4);
-        self.resched_timers();
+        self.resched_tmr2();
     }
 
     /// TMR2 match period in Fosc cycles (MSSP clock source).

@@ -397,10 +397,87 @@ enum State {
     Phase { phi: f64 },
 }
 
+const FM_LUT_N: usize = 512;
+const FM_LUT_MAX_U: f64 = 0.90;
+const FM_LUT_STEP: f64 = (2.0 * FM_LUT_MAX_U) / FM_LUT_N as f64;
+const FM_LUT_INV_STEP: f64 = FM_LUT_N as f64 / (2.0 * FM_LUT_MAX_U);
+
+/// Precomputed cubic-Hermite lookup table for [`TzfmParams::fm_gain`] over
+/// `u = x_max * x ∈ [-FM_LUT_MAX_U, FM_LUT_MAX_U]`, eliminating `libm::atanh`/`tanh` calls
+/// on the coupled 768 kHz TZFM hot path while preserving `< 1e-11` accuracy.
+#[derive(Debug, Clone)]
+struct FmGainLut {
+    ideal: bool,
+    k_lin: f64,
+    x_max: f64,
+    scale: f64,
+    y: [f64; FM_LUT_N + 1],
+    m: [f64; FM_LUT_N + 1],
+}
+
+impl FmGainLut {
+    fn new(p: &TzfmParams) -> Self {
+        let ideal = p.is_ideal_ota();
+        let k_lin = p.k;
+        let x_max = p.x_max;
+        let k_eff = p.k * (1.0 + p.mirror_k);
+        let scale = if x_max == 0.0 { 0.0 } else { k_eff / x_max };
+        let mut y = [0.0; FM_LUT_N + 1];
+        let mut m = [0.0; FM_LUT_N + 1];
+        if !ideal {
+            let g1 = 1.0 + p.ota_gain;
+            for i in 0..=FM_LUT_N {
+                #[allow(clippy::cast_precision_loss)]
+                let u = (i as f64).mul_add(FM_LUT_STEP, -FM_LUT_MAX_U);
+                let yi = g1.mul_add(u.atanh(), p.ota_offset).tanh();
+                let dy_du = g1 * yi.mul_add(-yi, 1.0) / u.mul_add(-u, 1.0);
+                y[i] = yi;
+                m[i] = dy_du * FM_LUT_STEP;
+            }
+        }
+        Self {
+            ideal,
+            k_lin,
+            x_max,
+            scale,
+            y,
+            m,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, p: &TzfmParams, x: f64) -> f64 {
+        if self.ideal {
+            return self.k_lin * x;
+        }
+        let u = self.x_max * x;
+        if u.abs() < FM_LUT_MAX_U {
+            let pos = (u + FM_LUT_MAX_U) * FM_LUT_INV_STEP;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let idx = (pos as usize).min(FM_LUT_N - 1);
+            #[allow(clippy::cast_precision_loss)]
+            let t = pos - idx as f64;
+            let y0 = self.y[idx];
+            let y1 = self.y[idx + 1];
+            let m0 = self.m[idx];
+            let m1 = self.m[idx + 1];
+            let dy = y1 - y0;
+            // Cubic Hermite in Horner form: y0 + t*(m0 + t*(3*dy - 2*m0 - m1 + t*(m0 + m1 - 2*dy)))
+            let c2 = 3.0f64.mul_add(dy, -2.0f64.mul_add(m0, m1));
+            let c3 = (-2.0f64).mul_add(dy, m0 + m1);
+            let y = t.mul_add(t.mul_add(c3.mul_add(t, c2), m0), y0);
+            self.scale * y
+        } else {
+            p.fm_gain(x)
+        }
+    }
+}
+
 /// The add-on of one voice.
 #[derive(Debug, Clone)]
 pub struct Tzfm {
     cfg: TzfmConfig,
+    fm_lut: FmGainLut,
     engaged: bool,
     pending_off: bool,
     /// Disengage requested on an earlier sub-step of the current sample; applied at
@@ -424,8 +501,10 @@ impl Tzfm {
     /// A disengaged add-on.
     #[must_use]
     pub fn new(cfg: TzfmConfig) -> Self {
+        let fm_lut = FmGainLut::new(&cfg.params);
         Self {
             cfg,
+            fm_lut,
             engaged: false,
             pending_off: false,
             disengaging: false,
@@ -453,6 +532,17 @@ impl Tzfm {
     #[must_use]
     pub const fn engaged(&self) -> bool {
         self.engaged
+    }
+
+    /// Whether a subsequent step with `depth` and optional `f0` is guaranteed to remain
+    /// engaged and return `Some(Moments)` (provided the charging current is positive), so
+    /// the caller can skip computing reference-converter moments.
+    #[inline]
+    pub(crate) fn will_stay_engaged(&self, depth: f64, f0: Option<f64>) -> bool {
+        self.engaged
+            && depth != 0.0
+            && (f0.is_some_and(|f| f.is_finite() && f > 0.0)
+                || (self.period.is_finite() && self.period > 0.0))
     }
 
     /// CT pin voltage driven by the add-on (`V_eq`) at the end of the last engaged
@@ -498,6 +588,7 @@ impl Tzfm {
             x,
             self_phase_rate,
             f0,
+            None,
             false,
             true,
             true,
@@ -508,6 +599,8 @@ impl Tzfm {
     /// (`a₁ = 0`) instead of ramping from `a_prev`. Used by the coupled 2nd-order RK2
     /// oscillator solver so closed feedback loops have zero `a_prev` integration lag.
     ///
+    /// `known_v_pk`, when `Some` and `timer_rises` is empty, reuses the caller's already
+    /// computed reference span `V_pk` without recomputing `exprel(beta * period / c_t)`.
     /// `allow_engage` should be true only on the first sub-step of a sample (when
     /// `drive.v_ref` is exact at `t0`), and `allow_disengage` only on the last sub-step
     /// so a mid-sample hand-back sync integrates the rest of the sample cleanly at `f0`
@@ -525,6 +618,7 @@ impl Tzfm {
         x: f64,
         self_phase_rate: f64,
         f0: Option<f64>,
+        known_v_pk: Option<f64>,
         allow_engage: bool,
         allow_disengage: bool,
     ) -> Option<Moments> {
@@ -539,6 +633,7 @@ impl Tzfm {
             x,
             self_phase_rate,
             f0,
+            known_v_pk,
             true,
             allow_engage,
             allow_disengage,
@@ -616,7 +711,7 @@ impl Tzfm {
             TzfmParams::ideal()
         };
         let mut scale = if circuit {
-            1.0 + p.fm_gain(x)
+            1.0 + self.fm_lut.eval(&p, x)
         } else {
             1.0 + p.k * x
         };
@@ -662,6 +757,7 @@ impl Tzfm {
         x: f64,
         self_phase_rate: f64,
         f0: Option<f64>,
+        known_v_pk: Option<f64>,
         constant_rate: bool,
         allow_engage: bool,
         allow_disengage: bool,
@@ -691,10 +787,12 @@ impl Tzfm {
         // effect only where the core's current has it).
         let alpha = drive.i0 + drive.i_os;
         let beta = if p.early { drive.i0 / drive.v_a } else { 0.0 };
-        let v_pk = if period.is_finite() && period > 0.0 {
-            alpha * period / drive.c_t * exprel(beta * period / drive.c_t)
-        } else {
-            f64::NAN
+        let v_pk = match known_v_pk {
+            Some(v) if timer_rises.is_empty() && v.is_finite() && v > 0.0 => v,
+            _ if period.is_finite() && period > 0.0 => {
+                alpha * period / drive.c_t * exprel(beta * period / drive.c_t)
+            }
+            _ => f64::NAN,
         };
         // Rate knot at the sample end: dV_eq/dt = a·(α + βV) (circuit, a = (1+F)/C_Z)
         // or dφ/dt = a (phase cores, a = f₀(1 + k·x)). Self-modulation enters as exact
@@ -703,7 +801,7 @@ impl Tzfm {
         // When thru-zero is disabled, bend smoothly to a positive diode-clamp floor
         // (`unipolar_scale`) so mutual non-thru-zero cross-FM never deadlocks at 0 Hz.
         let mut scale = if circuit {
-            1.0 + p.fm_gain(x)
+            1.0 + self.fm_lut.eval(&p, x)
         } else {
             1.0 + p.k * x
         };
@@ -866,13 +964,45 @@ impl Ramp {
     }
 
     /// The time in `[ta, tb]` at which the (monotone) piece reaches `x`.
+    #[inline]
     fn t_at(&self, x: f64, ta: f64, tb: f64) -> f64 {
         let dx = x - self.x0;
+        let p_lin = dx / self.g;
         let p = if self.beta == 0.0 {
-            dx / self.g
+            p_lin
         } else {
-            (self.beta * dx / self.g).ln_1p() / self.beta
+            let z = self.beta * p_lin;
+            if z.abs() < 0.05 {
+                // ln(1 + z) / z = 1 - z/2 + z^2/3 - z^3/4 + z^4/5 - z^5/6 + z^6/7 - z^7/8 + z^8/9
+                // Error < 0.05^9 / 10 < 2e-13 with zero libm calls.
+                let ratio = z.mul_add(
+                    z.mul_add(
+                        z.mul_add(
+                            z.mul_add(
+                                z.mul_add(
+                                    z.mul_add(
+                                        z.mul_add(z.mul_add(1.0 / 9.0, -1.0 / 8.0), 1.0 / 7.0),
+                                        -1.0 / 6.0,
+                                    ),
+                                    1.0 / 5.0,
+                                ),
+                                -0.25,
+                            ),
+                            1.0 / 3.0,
+                        ),
+                        -0.5,
+                    ),
+                    1.0,
+                );
+                p_lin * ratio
+            } else {
+                z.ln_1p() / self.beta
+            }
         };
+        if self.a1 == 0.0 {
+            let d = if self.a0 == 0.0 { 0.0 } else { p / self.a0 };
+            return (self.t0 + d).clamp(ta, tb);
+        }
         // Root of a₁d²/2 + a₀d = p with d ≥ 0. The piece moves in the direction of `p`
         // (a₀ itself may carry the wrong sign by rounding when the piece starts at the
         // rate's zero), and the form 2p/(a₀ ± √·) avoids cancellation.
@@ -944,6 +1074,10 @@ impl Walker {
         v_pw: f64,
         m: &mut Moments,
     ) {
+        if syncs.is_empty() && off_at.is_none() && a1 == 0.0 {
+            self.piece(0.0, h, a0, 0.0, sh, v_pw, m);
+            return;
+        }
         let mut ev = [0.0f64; 8];
         let mut ne = 0;
         for &s in syncs.iter().chain(off_at.iter()) {
@@ -953,7 +1087,9 @@ impl Walker {
             }
         }
         let ev = &mut ev[..ne];
-        ev.sort_unstable_by(f64::total_cmp);
+        if ne > 1 {
+            ev.sort_unstable_by(f64::total_cmp);
+        }
         // The rate's zero (the frequency passes through zero there).
         let tz = if a1 == 0.0 { f64::NAN } else { -a0 / a1 };
         let mut t = 0.0;
@@ -1025,12 +1161,12 @@ impl Walker {
             let crossed = if s > 0.0 { xc >= target } else { xc <= target };
             if crossed {
                 let tx = ramp.t_at(target, t, c);
-                integrate(&ramp, self.scale, t, tx, sh, v_pw, m);
+                integrate(&ramp, self.scale, t, tx, self.x, target, sh, v_pw, m);
                 self.x = self.reflect - target;
                 self.d = -self.d;
                 t = tx;
             } else {
-                integrate(&ramp, self.scale, t, c, sh, v_pw, m);
+                integrate(&ramp, self.scale, t, c, self.x, xc, sh, v_pw, m);
                 self.x = xc;
                 return;
             }
@@ -1060,74 +1196,119 @@ impl Walker {
     }
 }
 
+/// Accumulates exact moments of one uncut monotone sub-segment `[a, b]` with known
+/// endpoint voltages `va = scale * r.x(a)` and `vb = scale * r.x(b)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn integrate_span(
+    r: &Ramp,
+    scale: f64,
+    a: f64,
+    b: f64,
+    va: f64,
+    vb: f64,
+    sh: &Shaper,
+    v_pw: f64,
+    m: &mut Moments,
+) {
+    let c = 0.5 * (a + b);
+    let w = 0.5 * (b - a);
+    let vm = if r.a1 == 0.0 && r.beta == 0.0 {
+        0.5 * (va + vb)
+    } else {
+        scale * r.x(c)
+    };
+    if let Some((k0, k1)) = sh.linear(sh.region(vm)) {
+        // Exact closed-form quadratic moments from `(va, vm, vb)` — mathematically
+        // identical to 3-point Gauss-Legendre for quadratic ramps on linear shaper
+        // segments, with zero additional `r.x()` / `exprel()` calls.
+        let ya = k1.mul_add(va, k0);
+        let ym = k1.mul_add(vm, k0);
+        let yb = k1.mul_add(vb, k0);
+        let d1 = 0.5 * (yb - ya);
+        let d2 = 0.5f64.mul_add(ya + yb, -ym);
+        let two_w = 2.0 * w;
+        let i0 = two_w * (d2 * (1.0 / 3.0) + ym);
+        let i_u = (2.0 / 3.0) * w * w * d1;
+        let i_u2 = two_w * w * w * (ym * (1.0 / 3.0) + d2 * 0.2);
+        m.slope[0] += i0;
+        m.slope[1] += c.mul_add(i0, i_u);
+        m.slope[2] += (c * c).mul_add(i0, (2.0 * c).mul_add(i_u, i_u2));
+    } else {
+        let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+        for (x, wt) in GAUSS5 {
+            let t = w.mul_add(x, c);
+            let y = wt * sh.eval(scale * r.x(t));
+            s0 += y;
+            s1 += y * t;
+            s2 += y * t * t;
+        }
+        m.slope[0] += w * s0;
+        m.slope[1] += w * s1;
+        m.slope[2] += w * s2;
+    }
+    if vm < v_pw {
+        m.pulse[0] += b - a;
+        m.pulse[1] += 0.5 * (b * b - a * a);
+        m.pulse[2] += cube_span(a, b);
+    }
+}
+
 /// Moments of the shaper and pulse outputs along a monotone piece on `[ta, tb]`, split at
-/// the shaper's corner edges and the pulse threshold: linear pieces by 3-point
-/// Gauss–Legendre (exact: the shaper is linear in `V_eq`, `V_eq` quadratic in `t`), the
-/// rounded corners by 5-point (exact for the quartic they are), the pulse exactly.
-fn integrate(r: &Ramp, scale: f64, ta: f64, tb: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
+/// the shaper's corner edges and the pulse threshold: linear pieces by closed-form
+/// quadratic integration (exact for linear shaper segments and quadratic ramps), the
+/// rounded corners by 5-point Gauss–Legendre, the pulse exactly.
+#[allow(clippy::too_many_arguments)]
+fn integrate(
+    r: &Ramp,
+    scale: f64,
+    ta: f64,
+    tb: f64,
+    xa: f64,
+    xb: f64,
+    sh: &Shaper,
+    v_pw: f64,
+    m: &mut Moments,
+) {
     if tb <= ta {
         return;
     }
-    let va = scale * r.x(ta);
-    let vb = scale * r.x(tb);
+    let va = scale * xa;
+    let vb = scale * xb;
     let (lo, hi) = if va <= vb { (va, vb) } else { (vb, va) };
-    let mut cuts = [0.0f64; 8];
+    let mut cuts = [(0.0f64, 0.0f64); 8];
     let mut n = 0;
     if hi > lo {
         for level in sh.edges() {
             if level > lo && level < hi {
-                cuts[n] = r.t_at(level / scale, ta, tb);
+                cuts[n] = (r.t_at(level / scale, ta, tb), level);
                 n += 1;
             }
         }
         if v_pw > lo && v_pw < hi {
-            cuts[n] = r.t_at(v_pw / scale, ta, tb);
+            cuts[n] = (r.t_at(v_pw / scale, ta, tb), v_pw);
             n += 1;
         }
     }
+    if n == 0 {
+        integrate_span(r, scale, ta, tb, va, vb, sh, v_pw, m);
+        return;
+    }
     let cuts = &mut cuts[..n];
-    cuts.sort_unstable_by(f64::total_cmp);
+    if n > 1 {
+        cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    }
     let mut a = ta;
-    for &b in cuts.iter().chain(std::iter::once(&tb)) {
+    let mut v_cur = va;
+    for &(b, v_next) in cuts.iter() {
         if b > a {
-            let (c, w) = (0.5 * (a + b), 0.5 * (b - a));
-            let vm = scale * r.x(c);
-            let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
-            match sh.linear(sh.region(vm)) {
-                Some((k0, k1)) => {
-                    const X: f64 = 0.774_596_669_241_483_4; // √(3/5)
-                    for (x, wt, v) in [
-                        (-X, 5.0 / 9.0, scale * r.x(w.mul_add(-X, c))),
-                        (0.0, 8.0 / 9.0, vm),
-                        (X, 5.0 / 9.0, scale * r.x(w.mul_add(X, c))),
-                    ] {
-                        let t = w.mul_add(x, c);
-                        let y = wt * k1.mul_add(v, k0);
-                        s0 += y;
-                        s1 += y * t;
-                        s2 += y * t * t;
-                    }
-                }
-                None => {
-                    for (x, wt) in GAUSS5 {
-                        let t = w.mul_add(x, c);
-                        let y = wt * sh.eval(scale * r.x(t));
-                        s0 += y;
-                        s1 += y * t;
-                        s2 += y * t * t;
-                    }
-                }
-            }
-            m.slope[0] += w * s0;
-            m.slope[1] += w * s1;
-            m.slope[2] += w * s2;
-            if vm < v_pw {
-                m.pulse[0] += b - a;
-                m.pulse[1] += 0.5 * (b * b - a * a);
-                m.pulse[2] += cube_span(a, b);
-            }
+            integrate_span(r, scale, a, b, v_cur, v_next, sh, v_pw, m);
         }
         a = b;
+        v_cur = v_next;
+    }
+    if tb > a {
+        integrate_span(r, scale, a, tb, v_cur, vb, sh, v_pw, m);
     }
 }
 
@@ -1179,6 +1360,12 @@ mod tests {
             let cap = DEPTH_LAW * (1.0 + p.mirror_k) / p.x_max;
             assert!(p.fm_gain(10.0) <= cap && p.fm_gain(10.0) > 0.99 * cap);
             assert!(p.fm_gain(-10.0) >= -cap && p.fm_gain(-10.0) < -0.99 * cap);
+            let lut = FmGainLut::new(&p);
+            for i in -200..=200 {
+                let x = f64::from(i) * 0.008;
+                let err = (lut.eval(&p, x) - p.fm_gain(x)).abs();
+                assert!(err < 1e-10, "seed {seed} x {x}: lut err {err}");
+            }
         }
     }
 
