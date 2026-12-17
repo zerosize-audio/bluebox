@@ -456,6 +456,7 @@ version = "0.1.0"
 dependencies = [
  "ad1836",
  "bluebox-mathosc",
+ "bluebox-mod-core",
 ]
 
 [[package]]
@@ -467,12 +468,17 @@ dependencies = [
  "adsp219x",
  "bluebox-analog",
  "bluebox-mathosc",
+ "bluebox-mod-core",
  "bluebox-os",
  "pic18",
 ]
 
 [[package]]
 name = "bluebox-mathosc"
+version = "0.1.0"
+
+[[package]]
+name = "bluebox-mod-core"
 version = "0.1.0"
 
 [[package]]

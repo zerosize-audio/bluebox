@@ -1,0 +1,10 @@
+[package]
+name = "bluebox-mod-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure scalar integer TZFM and modulation routing core verified with Anneal (Lean 4)"
+
+[lints]
+workspace = true

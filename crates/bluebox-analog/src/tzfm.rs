@@ -453,8 +453,8 @@ impl FmGainLut {
         let u = self.x_max * x;
         if u.abs() < FM_LUT_MAX_U {
             let pos = (u + FM_LUT_MAX_U) * FM_LUT_INV_STEP;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let idx = (pos as usize).min(FM_LUT_N - 1);
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = bluebox_mod_core::lut_bin_index(pos as i32, FM_LUT_N as u32) as usize;
             #[allow(clippy::cast_precision_loss)]
             let t = pos - idx as f64;
             let y0 = self.y[idx];

@@ -7,6 +7,7 @@ license.workspace = true
 description = "Component-level physical model of the instrument analog voice: Curtis-style DCO waveform converter with transistor reset, OTA-cascade VCF, current-mode VCA, I/V output stage and the autotune comparator"
 
 [dependencies]
+bluebox-mod-core = { path = "../bluebox-mod-core" }
 
 [dev-dependencies]
 ad1836 = { path = "../ad1836" }
