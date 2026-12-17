@@ -12,7 +12,18 @@ export HOME=/tmp/home
 export XDG_CACHE_HOME=/tmp/cache
 
 echo "=== [1/2] Lean 4 continuous analog TZFM math proofs ==="
-/opt/lean/bin/lean proofs/lean/BlueboxAnalogMath.lean
+# `lean` only warns about `sorry`, so its output is checked too: no warning, no `sorry`, and
+# no axiom beyond `propext` and `Quot.sound`.
+LEAN_OUT="$(/opt/lean/bin/lean proofs/lean/BlueboxAnalogMath.lean 2>&1)" || { echo "$LEAN_OUT"; exit 1; }
+echo "$LEAN_OUT"
+if grep -qiE "sorry|warning|error" <<<"$LEAN_OUT"; then
+  echo "error: the Lean proofs have warnings or use sorry" >&2
+  exit 1
+fi
+if grep -E "depends on axioms" <<<"$LEAN_OUT" | grep -vE "axioms: \[(propext|Quot\.sound)(, (propext|Quot\.sound))*\]$" | grep -q .; then
+  echo "error: a Lean proof depends on an axiom other than propext and Quot.sound" >&2
+  exit 1
+fi
 
 echo "=== [2/2] Anneal whole-crate Rust MIR -> Lean 4 verification (bluebox_mod_core) ==="
 SYSROOT="$(rustc --print sysroot)"
