@@ -1553,8 +1553,8 @@ mod tests {
         }
         // With MathOsc OFF (STOCK Osc 3/4): digital-only targets 3 & 4 must stay on stock DSP.
         for src in 23..=26u16 {
-            assert!(osc_freq_redirect_for(src, 3, false).is_empty());
-            assert!(osc_freq_redirect_for(src, 4, false).is_empty());
+            assert_eq!(osc_freq_redirect_for(src, 3, false), []);
+            assert_eq!(osc_freq_redirect_for(src, 4, false), []);
             assert_eq!(osc_freq_redirect_for(src, 1, false).len(), 1);
             assert_eq!(osc_freq_redirect_for(src, 2, false).len(), 1);
             assert_eq!(osc_freq_redirect_for(src, 5, false).len(), 2);

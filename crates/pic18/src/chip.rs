@@ -900,8 +900,8 @@ impl<B: Board> Pic18<B> {
     }
 
     pub(crate) fn sync_flash_words(&mut self) {
-        for (dst, src) in self.flash_words.iter_mut().zip(self.flash.chunks_exact(2)) {
-            *dst = u16::from_le_bytes([src[0], src[1]]);
+        for (dst, src) in self.flash_words.iter_mut().zip(self.flash.as_chunks::<2>().0) {
+            *dst = u16::from_le_bytes(*src);
         }
     }
 

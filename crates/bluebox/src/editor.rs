@@ -4971,7 +4971,7 @@ mod tests {
         assert!(matches!(h.controls()[..], [Control::Panic]));
         h.click_text("SEQ START");
         assert!(matches!(h.controls()[..], [Control::StartStop]));
-        assert!(h.sets().is_empty());
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
     }
 
     #[test]
@@ -5272,7 +5272,7 @@ mod tests {
         // Stepping down from the bottom of the range sets nothing.
         h.host.sets.lock().unwrap().clear();
         h.click_text("‹");
-        assert!(h.sets().is_empty());
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
     }
 
     #[test]
@@ -5280,7 +5280,7 @@ mod tests {
         let mut h = Harness::new();
         h.click_text("RANDOM");
         let sets = h.sets();
-        assert!(!sets.is_empty());
+        assert_ne!(sets, [] as [(usize, i32); 0]);
         let all = scope_params(0);
         for (n, v) in &sets {
             assert!(all.contains(n), "{n} is outside the ALL scope");
@@ -5301,8 +5301,8 @@ mod tests {
         // Verify analytic plot response is finite and bounded for all 24 (FilterType, four_pole) modes.
         for &ty in &FilterType::ALL {
             for fp in [false, true] {
-                assert!(!ty.hero_title(fp).is_empty());
-                assert!(!ty.hero_subtitle(fp).is_empty());
+                assert_ne!(ty.hero_title(fp), "");
+                assert_ne!(ty.hero_subtitle(fp), "");
                 for i in 0..=40 {
                     let f = 20.0 * 1000f32.powf(i as f32 / 40.0);
                     let db = filter_response_db(ty, fp, f, 1200.0, 70.0);

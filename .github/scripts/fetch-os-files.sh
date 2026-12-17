@@ -14,7 +14,11 @@ trap 'rm -rf "$work"' EXIT
 fetch() { # url, zip name
   curl --fail --silent --show-error --location --retry 4 --retry-delay 5 \
     --user-agent 'Mozilla/5.0 (CI)' -o "$work/$2" "$1"
-  unzip -q -o "$work/$2" -d "$work/${2%.zip}"
+  if command -v unzip >/dev/null; then
+    unzip -q -o "$work/$2" -d "$work/${2%.zip}"
+  else # Git Bash on Windows has no unzip; every runner has Python.
+    "$(command -v python3 || command -v python)" -m zipfile -e "$work/$2" "$work/${2%.zip}"
+  fi
 }
 
 fetch 'https://sequential.com/wp-content/uploads/2014/09/Evolver_OS+ReadMes.zip' os.zip

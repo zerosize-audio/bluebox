@@ -929,7 +929,14 @@ impl Vst3Plugin for Bluebox {
 }
 
 nih_export_clap!(Bluebox);
-nih_export_vst3!(Bluebox);
+// vst3_com's `#[VST3]` attribute, inside this export, emits a trailing semicolon in
+// expression position.
+#[allow(semicolon_in_expressions_from_non_local_macros)]
+mod vst3_export {
+    use super::Bluebox;
+    use nih_plug::nih_export_vst3;
+    nih_export_vst3!(Bluebox);
+}
 
 #[cfg(test)]
 // Samples pass through the queues unchanged, so they compare exactly.
@@ -1099,7 +1106,7 @@ mod tests {
         assert_eq!(drain(&mut midi), [(LATENCY, vec![0xFC])]);
         // Staying stopped sends nothing.
         b.host_clock(false, Some(120.0), Some(0.15), 1000);
-        assert!(drain(&mut midi).is_empty());
+        assert_eq!(drain(&mut midi), [] as [(u64, Vec<u8>); 0]);
     }
 
     #[test]
@@ -1134,7 +1141,7 @@ mod tests {
         b.host_clock(true, Some(120.0), None, 5000);
         b.host_clock(true, Some(0.0), Some(0.0), 5000);
         b.host_clock(true, Some(-5.0), Some(0.0), 5000);
-        assert!(drain(&mut midi).is_empty());
+        assert_eq!(drain(&mut midi), [] as [(u64, Vec<u8>); 0]);
         assert!(b.was_playing);
     }
 
@@ -1159,7 +1166,7 @@ mod tests {
             b.shared.controls.pop(),
             Some(engine::Control::SeqSet(false))
         ));
-        assert!(drain(&mut midi).is_empty());
+        assert_eq!(drain(&mut midi), [] as [(u64, Vec<u8>); 0]);
 
         // Switching to host_sync while playing sends 0xFA + clocks.
         b.sync_block(synced, (true, Some(120.0), Some(0.0)), 1500, &[]);

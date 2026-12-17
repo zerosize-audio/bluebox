@@ -382,12 +382,12 @@ impl Peripherals {
         let dma = self.dma.take_dirty() || fresh;
         if dma {
             let d = &self.dma;
-            for n in 0..3 {
-                self.sport[n].set_dma(d.enabled(ch::SP0R + n), d.enabled(ch::SP0T + n));
+            for (n, sport) in self.sport.iter_mut().enumerate() {
+                sport.set_dma(d.enabled(ch::SP0R + n), d.enabled(ch::SP0T + n));
             }
-            for n in 0..2 {
+            for (n, spi) in self.spi.iter_mut().enumerate() {
                 let c = ch::SPI0 + n;
-                self.spi[n].set_dma(d.enabled(c).then(|| d.enabled_rx(c)));
+                spi.set_dma(d.enabled(c).then(|| d.enabled_rx(c)));
             }
             self.uart
                 .set_dma(d.enabled(ch::UARTR), d.enabled(ch::UARTT));

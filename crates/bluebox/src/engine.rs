@@ -2454,7 +2454,7 @@ mod tests {
 
     #[test]
     fn packing_7_to_8_puts_the_high_bits_first() {
-        assert!(pack_7to8(&[]).is_empty());
+        assert_eq!(pack_7to8(&[]), [] as [u8; 0]);
         assert_eq!(pack_7to8(&[0x80]), [0x01, 0x00]);
         assert_eq!(pack_7to8(&[0x7F, 0xFF]), [0x02, 0x7F, 0x7F]);
         assert_eq!(

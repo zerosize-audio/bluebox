@@ -49,9 +49,9 @@ fn a_new_board_starts_at_zero_with_its_image_in_flash() {
     assert_eq!(b.now(), Time::ZERO);
     assert_eq!(b.params(), &p);
     assert_eq!(&b.flash().contents()[..3], &[0x12, 0x34, 0xFF]);
-    assert!(b.midi_out().is_empty());
-    assert!(b.spi_log().is_empty());
-    assert!(b.timer_edges().is_empty());
+    assert_eq!(b.midi_out(), []);
+    assert_eq!(b.spi_log(), []);
+    assert_eq!(b.timer_edges(), []);
     assert!(b.pic_pc_histogram().is_empty());
     let dbg = format!("{b:?}");
     assert!(dbg.starts_with("Machine {") && dbg.contains("now"));
@@ -90,8 +90,8 @@ fn a_blank_board_lights_nothing_and_sends_nothing() {
     let panel = b.panel();
     assert_eq!(panel.driver_outputs, 0);
     assert_eq!(panel.display(), "   ");
-    assert!(b.midi_out().is_empty());
-    assert!(b.take_cv_events().is_empty());
+    assert_eq!(b.midi_out(), []);
+    assert_eq!(b.take_cv_events(), [] as [bluebox_board::CvEvent; 0]);
     assert!(b.take_audio().is_empty(), "the codec is held in reset");
     assert!(b.logic_events().windows(2).all(|w| w[0].t <= w[1].t));
     assert!(

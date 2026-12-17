@@ -257,7 +257,7 @@ fn segment_moments(ad: &Antiderivatives, a: f64, b: f64, x: f64) -> (f64, f64, f
 fn contract(full: &[f64], p: &[f64; NN], q: usize) -> f64 {
     let c = &full[q * NN..(q + 1) * NN];
     let mut acc = [0.0; 8];
-    for (cc, pc) in c.chunks_exact(8).zip(p.chunks_exact(8)) {
+    for (cc, pc) in c.as_chunks::<8>().0.iter().zip(p.as_chunks::<8>().0) {
         for k in 0..8 {
             acc[k] = cc[k].mul_add(pc[k], acc[k]);
         }
@@ -342,7 +342,8 @@ impl Trajectory {
             if s.t.0 > b {
                 break;
             }
-            for (t, x) in [(s.t.1, s.x.1)] {
+            {
+                let (t, x) = (s.t.1, s.x.1);
                 if t <= b && sign * x.v < best.1 {
                     best = (t, sign * x.v);
                 }

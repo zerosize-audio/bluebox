@@ -174,8 +174,8 @@ fn sport0_exchanges_tdm_slots_with_the_codec() {
         "{} words",
         full.len()
     );
-    for (i, chunk) in full.chunks_exact(8).enumerate() {
-        assert_eq!(chunk, want, "RX frame {i}");
+    for (i, chunk) in full.as_chunks::<8>().0.iter().enumerate() {
+        assert_eq!(*chunk, want, "RX frame {i}");
     }
 
     // TX: each frame carries eight consecutive words in slots 0–3, 8–11; slots 4–7 and

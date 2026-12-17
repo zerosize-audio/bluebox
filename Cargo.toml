@@ -10,6 +10,9 @@ license = "MIT OR Apache-2.0"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# `f64::midpoint` adds overflow-guard branches to per-sample DSP loops for a result that is
+# bit-identical to `0.5 * (a + b)` at any level audio reaches.
+manual_midpoint = "allow"
 
 # Whole-program optimisation: the emulator's hot loop crosses every crate (board →
 # DSP peripherals → core) and depends on inlining across them.

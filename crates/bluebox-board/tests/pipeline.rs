@@ -277,6 +277,6 @@ fn pipeline_matches_codec_for_2x_and_4x_oversampling() {
         assert_eq!(samples, want.dac, "{os:?}");
         assert!(samples.iter().all(|s| s.len() == os.factor()));
         let (_done, rest) = p.finish();
-        assert!(rest.is_empty());
+        assert_eq!(rest, [] as [(u64, std::vec::Vec<[f64; 6]>); 0]);
     }
 }

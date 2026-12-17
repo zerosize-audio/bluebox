@@ -413,9 +413,9 @@ fn reset_clears_registers_but_keeps_memory_and_cycles() {
     for r in [AX0, I3, DMPG1, IMASK, ASTAT, MSTAT] {
         assert_eq!(c.reg(r), 0, "{r}");
     }
-    assert!(c.pc_stack().is_empty());
-    assert!(c.loop_stack().is_empty());
-    assert!(c.status_stack().is_empty());
+    assert_eq!(c.pc_stack(), []);
+    assert_eq!(c.loop_stack(), []);
+    assert_eq!(c.status_stack(), []);
     assert_eq!(c.in_service(), 0);
     assert!(!c.is_idle());
     assert!(c.effects_settled());

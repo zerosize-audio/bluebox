@@ -41,7 +41,7 @@ fn explore_follows_every_kind_of_control_flow() {
     assert_eq!(map.labels, BTreeSet::from([6, 8, 10]));
     assert_eq!(map.indirect, [6]);
     assert_eq!(map.undefined, [10]);
-    assert!(map.wild.is_empty());
+    assert_eq!(map.wild, [] as [(u32, u32); 0]);
     assert!(matches!(map.insns[&8], Instr::Do { offset: 2, .. }));
 }
 
@@ -68,7 +68,7 @@ fn two_word_instructions_take_their_second_word() {
     let at: Vec<u32> = map.insns.keys().copied().collect();
     assert_eq!(at, [0, 3]);
     assert_eq!(map.labels, BTreeSet::from([3]));
-    assert!(map.undefined.is_empty());
+    assert_eq!(map.undefined, [] as [u32; 0]);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn conditional_returns_fall_through_and_unconditional_ones_stop() {
     let pm = [0x0A_0000, NOP, RTS, UNDEFINED]; // IF EQ RTS; NOP; RTS
     let map = CodeMap::explore(&pm, [0]);
     assert_eq!(map.insns.len(), 3);
-    assert!(map.undefined.is_empty());
+    assert_eq!(map.undefined, [] as [u32; 0]);
 }
 
 #[test]

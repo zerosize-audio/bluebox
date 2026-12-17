@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(r.resets(), 2);
         assert_eq!(out.len(), 2);
         assert!((out[0].time - 4e-3).abs() < 1e-15 && out[0].high);
-        assert!(os.is_empty());
+        assert_eq!(os, [] as [f64; 0]);
         // The default width is used when no falling edge was seen.
         assert!((out[1].time - out[0].time - DEFAULT_WIDTH).abs() < 1e-15);
     }

@@ -134,9 +134,8 @@ impl Rng {
                 vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64, vshlq_n_u64,
                 vsriq_n_u64, vst1q_f64, vsubq_s64,
             };
-            let has_chunks = dst.len() >= 4;
-            let mut chunks = dst.chunks_exact_mut(4);
-            if has_chunks {
+            let (quads, rest) = dst.as_chunks_mut::<4>();
+            if !quads.is_empty() {
                 // Derive an independent lane-1 xoshiro256++ state from `self.s` while lane 0
                 // advances `self.s` directly in lock-step.
                 let mut seed1 = self.s[0]
@@ -153,8 +152,8 @@ impl Rng {
                 let a1 = [self.s[1], l1[1]];
                 let a2 = [self.s[2], l1[2]];
                 let a3 = [self.s[3], l1[3]];
-                // SAFETY: NEON is mandatory on aarch64; `chunks_exact_mut(4)` yields 4-element
-                // slices and `a0..a3` each contain two `u64` lanes.
+                // SAFETY: NEON is mandatory on aarch64; `as_chunks_mut::<4>` yields 4-element
+                // arrays and `a0..a3` each contain two `u64` lanes.
                 unsafe {
                     let mut s0 = vld1q_u64(a0.as_ptr());
                     let mut s1 = vld1q_u64(a1.as_ptr());
@@ -162,7 +161,7 @@ impl Rng {
                     let mut s3 = vld1q_u64(a3.as_ptr());
                     let scale = vdupq_n_f64(INV_STD);
                     let bias = vdupq_n_s64(510);
-                    for q in &mut chunks {
+                    for q in quads {
                         let sum = vaddq_u64(s0, s3);
                         let rot = vsriq_n_u64::<41>(vshlq_n_u64::<23>(sum), sum);
                         let v64 = vaddq_u64(rot, s0);
@@ -192,14 +191,14 @@ impl Rng {
                     ];
                 }
             }
-            for v in chunks.into_remainder() {
+            for v in rest {
                 *v = self.gaussian_fast();
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let mut chunks = dst.chunks_exact_mut(2);
-            for pair in &mut chunks {
+            let (pairs, rest) = dst.as_chunks_mut::<2>();
+            for pair in pairs {
                 let x = self.next_u64();
                 let lo = ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF))
                     as i32;
@@ -208,7 +207,7 @@ impl Rng {
                 pair[0] = f64::from(lo - 510) * INV_STD;
                 pair[1] = f64::from(hi - 510) * INV_STD;
             }
-            if let Some(last) = chunks.into_remainder().first_mut() {
+            if let Some(last) = rest.first_mut() {
                 *last = self.gaussian_fast();
             }
         }

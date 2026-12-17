@@ -33,7 +33,7 @@ fn adc_conversion_timing_and_right_justified_result() {
     pic.write_data(ADCON0, 3 << 3 | ADCON0_GO | ADCON0_ADON);
     assert_ne!(pic.peek_data(ADCON0) & ADCON0_GO, 0);
     pic.run_until(24);
-    assert!(pic.board().samples.is_empty());
+    assert_eq!(pic.board().samples, [] as [(u8, u64); 0]);
     assert_ne!(pic.peek_data(ADCON0) & ADCON0_GO, 0);
     pic.run_until(28);
     assert_eq!(pic.board().samples, [(3, 28)]);
@@ -90,7 +90,7 @@ fn adc_go_without_adon_and_abort() {
     pic.write_data(ADCON0, 2 << 3 | ADCON0_ADON);
     assert_eq!(pic.peek_data(ADCON0), 2 << 3 | ADCON0_ADON);
     pic.run_until(10_000);
-    assert!(pic.board().samples.is_empty());
+    assert_eq!(pic.board().samples, [] as [(u8, u64); 0]);
     assert_eq!(pic.peek_data(PIR1) & PIR1_ADIF, 0);
 }
 
@@ -156,7 +156,7 @@ fn byte_mode_spi_exchanges_the_whole_byte_at_the_end() {
     let before = pic.board().port_c.len();
     pic.write_data(SSPBUF, 0xA5); // ts = 404, end = 404 + 16·2
     pic.run_until(432);
-    assert!(pic.board().asked.is_empty());
+    assert_eq!(pic.board().asked, [] as [pic18::SpiTransfer; 0]);
     assert_eq!(pic.board().port_c.len(), before, "no edges during the byte");
     pic.run_until(436);
     let want = SpiTransfer {
@@ -215,7 +215,7 @@ fn disabling_the_mssp_cancels_a_transfer() {
     pic.run_until(100);
     pic.write_data(SSPCON1, 0x02);
     pic.run_until(2000);
-    assert!(pic.board().done.is_empty());
+    assert_eq!(pic.board().done, [] as [pic18::SpiTransfer; 0]);
     assert_eq!(pic.peek_data(PIR1) & PIR1_SSPIF, 0);
     // Re-enabled, the next write starts a fresh transfer without a collision.
     pic.write_data(SSPCON1, SSPCON1_SSPEN);
@@ -232,7 +232,7 @@ fn slave_mode_sspbuf_is_register_only() {
     pic.write_data(SSPCON1, SSPCON1_SSPEN | 0x04);
     pic.write_data(SSPBUF, 0x5A);
     pic.run_until(10_000);
-    assert!(pic.board().asked.is_empty());
+    assert_eq!(pic.board().asked, [] as [pic18::SpiTransfer; 0]);
     assert_eq!(pic.peek_data(SSPBUF), 0x5A);
     assert_eq!(pic.peek_data(PIR1) & PIR1_SSPIF, 0);
 }

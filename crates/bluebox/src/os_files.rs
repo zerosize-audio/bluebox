@@ -277,7 +277,7 @@ mod tests {
         report.imported.sort_by_key(|k| k.file_name());
         assert_eq!(report.imported, [Kind::Main, Kind::Programs]);
         assert_eq!(report.unknown, [incoming.join("notes.txt")]);
-        assert!(report.errors.is_empty());
+        assert_eq!(report.errors, [] as [String; 0]);
         assert_eq!(std::fs::read(dest.join(files::PROGRAMS_SYX)).unwrap(), dump);
         assert_eq!(std::fs::read(dest.join(files::PIC_HEX)).unwrap(), HEX_EOF);
         assert!(!crate::engine::firmware_in(&dest));
@@ -323,7 +323,7 @@ mod tests {
         std::fs::write(&blocker, b"").unwrap();
         let dest = blocker.join("data");
         let report = import(&[src], &dest);
-        assert!(report.imported.is_empty());
+        assert_eq!(report.imported, [] as [Kind; 0]);
         assert_eq!(report.errors.len(), 1);
         assert!(
             report.errors[0].starts_with(&format!("cannot create {}: ", dest.display())),
