@@ -169,7 +169,7 @@ fn reference_voice_run_is_bit_exact() {
         ..VoiceParams::default()
     });
     let hash = run(&mut voice, 0.5);
-    assert_eq!(hash, GOLDEN, "reference voice output changed: {hash:#018x}");
+    check("GOLDEN", hash, |g| g.analog);
 }
 
 #[test]
@@ -180,15 +180,12 @@ fn reference_quiet_voice_run_is_bit_exact() {
         ..VoiceParams::default()
     });
     let hash = run(&mut voice, 0.25);
-    assert_eq!(
-        hash, GOLDEN_QUIET,
-        "reference voice output changed: {hash:#018x}"
-    );
+    check("GOLDEN_QUIET", hash, |g| g.analog_quiet);
 }
 
 /// The stock output staging ([`Headroom::Stock`]). When the soft analog limit was added
 /// (commit 5faeb80) this reproduced the earlier model's output bit for bit
-/// (`0xb770_defc_67b1_76fa` and `0xcc6d_db6b_62f1_d2ae`); see [`GOLDEN_STOCK`] for what has
+/// (`0xb770_defc_67b1_76fa` and `0xcc6d_db6b_62f1_d2ae`); see [`GOLDENS`] for what has
 /// changed in the voice since.
 #[test]
 fn stock_headroom_run_is_bit_exact() {
@@ -198,10 +195,7 @@ fn stock_headroom_run_is_bit_exact() {
         ..VoiceParams::default()
     });
     let hash = run(&mut voice, 0.5);
-    assert_eq!(
-        hash, GOLDEN_STOCK,
-        "stock voice output changed: {hash:#018x}"
-    );
+    check("GOLDEN_STOCK", hash, |g| g.stock);
     let mut voice = Voice::new(VoiceParams {
         seed: 0x00C0_FFEE,
         noise: false,
@@ -209,10 +203,7 @@ fn stock_headroom_run_is_bit_exact() {
         ..VoiceParams::default()
     });
     let hash = run(&mut voice, 0.25);
-    assert_eq!(
-        hash, GOLDEN_STOCK_QUIET,
-        "stock voice output changed: {hash:#018x}"
-    );
+    check("GOLDEN_STOCK_QUIET", hash, |g| g.stock_quiet);
 }
 
 /// Recorded after the oscillator-reset rework: the reset is integrated to convergence
@@ -259,10 +250,55 @@ fn stock_headroom_run_is_bit_exact() {
 /// its corner to `0.3125·fs` at 2× OS. Aliasing drops by 20–28 dB across 2×–8× OS
 /// (2× OS 7.9 kHz saw −62.7 → −88.4 dBc; 2× OS hard TZFM −61.5 → −86.2 dBc; 8× OS 997 Hz
 /// saw −121 → −148 dBc) with flatter 20 kHz passband (−1.89 → −0.56 dB at 2× OS).
-const GOLDEN_STOCK: u64 = 0xa036_ca84_aeed_9d94;
-/// Recorded with the same numerics as [`GOLDEN_STOCK`].
-const GOLDEN_STOCK_QUIET: u64 = 0xad29_b0f4_6d96_d91d;
-/// The default staging ([`Headroom::Analog`]); otherwise as [`GOLDEN_STOCK`].
-const GOLDEN: u64 = 0xa5d2_c2ef_3288_f7f2;
-/// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0x5ae3_0094_a8ee_122b;
+///
+/// These are the Apple Silicon values; [`GOLDENS`] has them per platform.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const GOLDENS: Option<Golden> = Some(Golden {
+    stock: 0xa036_ca84_aeed_9d94,
+    stock_quiet: 0xad29_b0f4_6d96_d91d,
+    analog: 0xa5d2_c2ef_3288_f7f2,
+    analog_quiet: 0x5ae3_0094_a8ee_122b,
+});
+
+/// The same numerics on x86-64 Linux (the non-NEON paths, glibc's libm).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const GOLDENS: Option<Golden> = Some(Golden {
+    stock: 0x6813_7e06_f6bd_22ee,
+    stock_quiet: 0x3528_e10f_c093_07ac,
+    analog: 0xd6d7_4cfb_8463_cf73,
+    analog_quiet: 0x9318_8c96_0ebc_7be0,
+});
+
+/// No hashes recorded for this platform yet: the tests print them instead.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", target_os = "linux")
+)))]
+const GOLDENS: Option<Golden> = None;
+
+/// The golden hashes of one platform. They differ between platforms: aarch64 runs NEON
+/// paths with their own operation order, and each platform's libm rounds some
+/// transcendental functions differently in the last place.
+#[allow(dead_code)]
+struct Golden {
+    /// The stock output staging ([`Headroom::Stock`]).
+    stock: u64,
+    /// As `stock`, quiet run.
+    stock_quiet: u64,
+    /// The default staging ([`Headroom::Analog`]).
+    analog: u64,
+    /// As `analog`, quiet run.
+    analog_quiet: u64,
+}
+
+/// Checks `hash` against this platform's golden value, or prints it where none is recorded.
+fn check(name: &str, hash: u64, golden: fn(&Golden) -> u64) {
+    match &GOLDENS {
+        Some(g) => assert_eq!(
+            hash,
+            golden(g),
+            "{name}: voice output changed: {hash:#018x}"
+        ),
+        None => eprintln!("{name}: no golden hash for this platform; this run gives {hash:#018x}"),
+    }
+}
