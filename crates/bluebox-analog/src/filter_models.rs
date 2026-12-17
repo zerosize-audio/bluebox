@@ -693,7 +693,7 @@ impl AltFilterState {
         // with tiny thermal excitation so self-oscillation always ignites cleanly.
         let x = x_ac * (1.0 / CELL_DRIVE_REF) + 1e-6 * noise;
         let prev_x = self.prev_x;
-        let sub = self.fs < 150_000.0 && (r > 0.25 || x.abs() > 0.5 || (x - prev_x).abs() > 0.5);
+        let sub = self.fs < 150_000.0;
         let y = match ty {
             FilterType::Ladder => self.step_ladder(prev_x, x, fc, r, four_pole, sub),
             FilterType::SemLpHp => self.step_sem(prev_x, x, fc, r, false, four_pole, sub),

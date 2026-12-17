@@ -1184,8 +1184,8 @@ fn run_delay_hq(c: &mut Core, hq: &mut HqFxState) {
     } else {
         hq.delay_wr + 1
     };
-    let w_l = (in_l + fb_g * hq.delay_prev_fb[0]).tanh();
-    let w_r = (in_r + fb_g * hq.delay_prev_fb[1]).tanh();
+    let w_l = (0.5 * in_l + fb_g * hq.delay_prev_fb[0]).tanh();
+    let w_r = (0.5 * in_r + fb_g * hq.delay_prev_fb[1]).tanh();
     hq.delay_buf[0][wr_next] = w_l;
     hq.delay_buf[1][wr_next] = w_r;
     hq.delay_wr = wr_next;

@@ -944,21 +944,27 @@ impl<C: Cell> Filter<C> {
                 self.e_half_sub[fp][i] = e_s;
             }
         }
-        // At 2× OS (`fs < 150 kHz`), raise the grounded-cell θ = 0.5 ceiling from `a <= 1.0`
-        // (~15.3 kHz) to `a <= 4.0` (~61.1 kHz) so open/bright 4-pole patches stay on the
-        // trapezoidal `half_fast` branch without artificial HF damping, while keeping stiff
-        // floating 2-pole cells (`e_est ~ 10 pF`) and 8× OS (`fs >= 150 kHz`) at `a <= 1.0`.
-        let grounded_a_max = if self.fs < 150_000.0 { 4.0 } else { 1.0 };
+        // Keep grounded and floating cells strictly within the non-oscillatory `a <= 1.0`
+        // regime (`θ = 0.5` has strictly positive eigenvalue `(1 - a/2)/(1 + a/2) >= 1/3`).
+        // At 2× OS (`fs < 150 kHz`), `step_controlled_fast` always runs at 2× internal
+        // sub-stepping (`192 kHz`), so `a <= 1.0` already covers up to `~30.6 kHz` (well
+        // above the audible band) without ever risking trapezoidal Nyquist ringing.
+        // Reserve a small margin (`1.0 / 1.10`) at 2× OS so prewarped `h_w <= 1.093 * h_sub`
+        // keeps effective `a_eff <= 1.0` throughout the fast branch.
+        let half_a_max = if self.fs < 150_000.0 {
+            1.0 / 1.10
+        } else {
+            1.0
+        };
         for fp in 0..2 {
             self.e_half[fp][2] = self.e_23[0];
             self.e_half[fp][3] = self.e_23[1];
             self.e_half_sub[fp][2] = self.e_23[0];
             self.e_half_sub[fp][3] = self.e_23[1];
-            let a01_max = if fp == 1 { grounded_a_max } else { 1.0 };
-            let m0 = a01_max / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
-            let m1 = a01_max / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
-            let m2 = grounded_a_max / (self.h * p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0]);
-            let m3 = grounded_a_max
+            let m0 = half_a_max / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
+            let m1 = half_a_max / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
+            let m2 = half_a_max / (self.h * p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0]);
+            let m3 = half_a_max
                 / (self.h * p.gm_ratio[3] * self.inv_2vt * self.inv_k4 * self.inv_e_23[1]);
             self.i_f_half_max[fp] = m0.min(m1).min(m2).min(m3) * 0.999_999;
             self.i_f_half_max_sub[fp] = 2.0 * self.i_f_half_max[fp];
@@ -1590,11 +1596,13 @@ impl<C: Cell> Filter<C> {
             i_tail[2] * self.inv_va[2],
             i_tail[3] * self.inv_va[3],
         ];
+        let substep = self.fs < 150_000.0;
         let sig = if self.noise_scale > 0.0 {
             if (i_f - self.sig_i_f).abs() > 1e-4 * self.sig_i_f.max(1e-12) {
                 self.sig_i_f = i_f;
+                let fs_eff = if substep { 2.0 * self.fs } else { self.fs };
                 self.sig_cached =
-                    sample_sigma(2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * i_f, self.fs);
+                    sample_sigma(2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * i_f, fs_eff);
             }
             self.sig_cached
         } else {
@@ -1608,8 +1616,6 @@ impl<C: Cell> Filter<C> {
             self.alt.track_dc(x_in)
         };
 
-        let substep = self.fs < 150_000.0
-            && (k > 0.5 || v15.abs() > 0.35 || (x_in - self.v[0]).abs() > 0.018);
         if substep {
             let v15_mid = 0.5 * (self.prev_sig + v15);
             let x_mid = v15_mid * self.p.in_div;
@@ -1687,9 +1693,11 @@ impl<C: Cell> Filter<C> {
         let fast_2x = self.fs < 150_000.0;
         let fp = usize::from(four_pole);
         let h_w = if fast_2x {
+            // At 192 kHz internal sub-step rate, `x = π * f_c / 192_000 <= 0.5` covers
+            // up to 30.6 kHz with `tan(x)/x <= 1.093`, keeping prewarping smooth and
+            // strictly bounded without inflating `h_w` on wide-open filters.
             let base_x = i_f * h * self.warp_x_scale[fp];
-            let x = (base_x * self.warp_ron_scale[fp].mul_add(i_f, 1.0))
-                .min(0.45 * std::f64::consts::PI);
+            let x = (base_x * self.warp_ron_scale[fp].mul_add(i_f, 1.0)).min(0.5);
             h * fast_tan_ratio(x)
         } else {
             h
@@ -1755,7 +1763,7 @@ impl<C: Cell> Filter<C> {
             let mut ht_arr = [0.0; 4];
             let mut alpha = [0.0; 2];
             let mut beta = [0.0; 2];
-            let grounded_a_max = if fast_2x { 4.0 } else { 1.0 };
+            let grounded_a_max = 1.0;
             for i in 0..2 {
                 let c_ext = self.p.c_ext[i];
                 let cp = self.p.c_node[i];
@@ -2310,6 +2318,58 @@ mod tests {
             assert!(
                 cents.abs() < 2.0,
                 "fc={fc:.1} Hz (v_freq={v_freq}): 96k Fast={f_fast:.2} Hz vs cont={f_cont:.2} Hz ({cents:+.2} cents)"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_96k_open_filter_has_no_nyquist_ringing() {
+        let mut d = Draw::new(Rng::new(7), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        // Wide-open filter (v_freq = -3.0 V, f_c >> 20 kHz) must stay strictly non-oscillatory
+        // at 96 kHz Fast and closely match 384 kHz Reference RMS without Nyquist ringing.
+        for four_pole in [true, false] {
+            let mut f96 = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+            f96.set_precision(Precision::Fast);
+            let mut f384 = Filter::new(p, 384_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+            f384.set_precision(Precision::Reference);
+
+            let n96 = 4096usize;
+            let mut y96 = Vec::with_capacity(n96);
+            let mut y384 = Vec::with_capacity(n96);
+            for i in 0..n96 {
+                #[allow(clippy::cast_precision_loss)]
+                let ph = ((i as f64) * 261.63 / 96_000.0).fract();
+                let x = 0.6 * (2.0 * ph - 1.0);
+                let out96 = f96.step(x, -3.0, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q;
+                y96.push(out96);
+                let mut out384 = 0.0;
+                for s in 0..4 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let ph4 = (((4 * i + s) as f64) * 261.63 / 384_000.0).fract();
+                    let x4 = 0.6 * (2.0 * ph4 - 1.0);
+                    out384 = f384.step(x4, -3.0, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q;
+                }
+                y384.push(out384);
+            }
+            let rms = |xs: &[f64]| (xs.iter().map(|v| v * v).sum::<f64>() / xs.len() as f64).sqrt();
+            let r96 = rms(&y96[512..]);
+            let r384 = rms(&y384[512..]);
+            let ratio = r96 / r384;
+            assert!(
+                (0.95..1.05).contains(&ratio),
+                "four_pole={four_pole}: 96k Fast rms={r96:.4} vs 384k Ref rms={r384:.4} (ratio={ratio:.3})"
+            );
+            let max_step = |xs: &[f64]| {
+                xs.windows(2)
+                    .map(|w| (w[1] - w[0]).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            let s96 = max_step(&y96[512..]);
+            let s384 = max_step(&y384[512..]);
+            assert!(
+                s96 < s384 * 1.25,
+                "four_pole={four_pole}: 96k Fast max_step={s96:.4} vs 384k Ref max_step={s384:.4}"
             );
         }
     }
