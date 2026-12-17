@@ -55,7 +55,7 @@ sudo apt-get install libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1
   libxcb-xfixes0-dev
 ```
 
-`.github/workflows/plugin.yml` builds all three platforms.
+`.github/workflows/ci.yml` builds all three platforms once the tests and proofs pass.
 
 ## Installing
 

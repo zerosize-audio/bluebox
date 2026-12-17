@@ -12,6 +12,28 @@ It emulates the hardware, not the sound. The instrument's own firmware runs unmo
 The analog voices (oscillator cores, filter, VCA, output stage) are modelled at component
 level.
 
+### Beyond the hardware
+
+Thru-zero FM and the oscillator 3/4 model are switched on the SETUP page, and the filter
+model is chosen on the FILTER page, where the stock filter is the default.
+
+- **Emulated oscillators, with thru-zero FM.** Oscillators 1 and 2 are the analog cores
+  modelled at component level (timing capacitor, reset transistor, wave shaper, pulse
+  comparator). Oscillators 3 and 4 run on the DSP's own firmware, from its 128-sample
+  tables or (OSC 3/4: MATH) from closed-form waveforms that morph continuously, with the
+  firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
+  hardware does not have, is added on top, with a choice of a circuit-level or ideal core.
+- **Additional filters.** Besides the stock 2/4-pole low-pass, the FILTER page offers
+  pole-mixed high-pass, band-pass, notch and phaser responses of the same chip, plus a
+  transistor ladder, a 12 dB state-variable filter (low/high-pass and band-pass/notch), a
+  Sallen-Key filter with diode-clipped resonance, a diode ladder, a pitch-tracked comb
+  resonator and a vocal formant filter: twelve models in all.
+- **VCF and VCA saturation.** The filter's OTA cells slew and limit as the real ones do
+  when driven hard. The output VCA defaults to an "extended headroom" staging that
+  saturates softly in the analog chain, oversampled with anti-derivative anti-aliasing,
+  instead of clipping hard in the converter. The analog model keeps the stock staging bit
+  for bit as an alternative (`Headroom::Stock` in `bluebox-analog`).
+
 ![Bluebox, home screen](docs/screenshots/home.png)
 
 > Bluebox ships without the original operating system. The first time it starts it asks
@@ -135,8 +157,12 @@ cmake --build target/auv2                       # target/auv2/Bluebox.component
 ```
 
 On Linux, install the X11/GL headers listed in [crates/bluebox/README.md](crates/bluebox/README.md).
-[`.github/workflows/plugin.yml`](.github/workflows/plugin.yml) builds, lints and tests all
-three platforms.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) lints and tests the workspace on
+macOS, Windows and Linux with warnings as errors, checks the formal proofs
+([proofs/README.md](proofs/README.md)), and only then builds the plugins for all three
+platforms (CLAP and VST3, plus an Audio Unit on macOS) as downloadable artifacts. Its tests
+run with the OS files, which it downloads from Sequential for each run
+([`.github/scripts/fetch-os-files.sh`](.github/scripts/fetch-os-files.sh)) and never stores.
 
 Tests that need the OS files look in `$BLUEBOX_OS_DIR` for `main.hex`, `dsp.syx`,
 `programs.syx` and (for the older DSP OS) `dsp-3.4.syx`, and skip when they are not there:
