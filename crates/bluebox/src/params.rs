@@ -48,6 +48,14 @@ impl BlueboxParams {
     /// Builds the parameters starting from `init` (which is also each parameter's default).
     #[must_use]
     pub fn with_program(shared: &Arc<Shared>, init: &[u8; 192]) -> Self {
+        Self::with_program_and_filter(shared, init, FilterType::default())
+    }
+
+    pub(crate) fn with_program_and_filter(
+        shared: &Arc<Shared>,
+        init: &[u8; 192],
+        initial_filter: FilterType,
+    ) -> Self {
         let mut values = Vec::with_capacity(192);
         let mut ids = Vec::with_capacity(192);
         for n in 0..192u8 {
@@ -87,7 +95,7 @@ impl BlueboxParams {
         let max_filter = (FilterType::COUNT - 1) as i32;
         let filter_type = IntParam::new(
             "Filter Type",
-            FilterType::default() as i32,
+            initial_filter as i32,
             IntRange::Linear {
                 min: 0,
                 max: max_filter,

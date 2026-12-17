@@ -12,3 +12,6 @@ target/
 
 # Local agent worktrees and settings.
 .claude/
+
+# macOS Finder metadata.
+.DS_Store

@@ -538,6 +538,17 @@ impl TzTap {
         self.osc_keep_alive[k].load(Ordering::Relaxed)
     }
 
+    /// Whether osc 3 or osc 4 is currently feeding any analog TZFM lane (`3→1`, `4→2`,
+    /// `4→1`, or `3→2`).
+    #[must_use]
+    #[inline]
+    pub fn dig_modulating_analog(&self) -> bool {
+        self.published[0].load(Ordering::Relaxed) != 0
+            || self.published[1].load(Ordering::Relaxed) != 0
+            || self.cross_dig[0].load(Ordering::Relaxed) != 0
+            || self.cross_dig[1].load(Ordering::Relaxed) != 0
+    }
+
     /// The published audio-rate self-TZFM depth (`0`: `1→1`, `1`: `2→2`, `2`: `3→3`, `3`: `4→4`).
     #[must_use]
     pub fn self_depth(&self, k: usize) -> i32 {

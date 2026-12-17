@@ -408,6 +408,8 @@ pub struct Voice {
     self_fb_alpha: f64,
     /// Previous sample's self-PM phase offset (cycles), for exact derivative `dφ_self/dt`.
     last_self_phase: f64,
+    /// Previous sample's coupled-TZFM modulation weights across block boundaries.
+    coupled_prev_w: Option<(f64, f64, f64, f64, Option<f64>)>,
     /// Converter A's waveshaper (for the add-on).
     shaper_a: Shaper,
     /// Zero-cross VCA gate add-on.
@@ -558,6 +560,8 @@ pub fn process_pair_split(
     {
         process_pair_coupled([vl, vr], n, inputs, [tz0, tz1], &mut cur);
     } else {
+        vl.coupled_prev_w = None;
+        vr.coupled_prev_w = None;
         let mut last = [vl.last_mod, vr.last_mod];
         let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
         let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
@@ -647,6 +651,9 @@ fn instant_mod_out(v_eq: f64, v_pk: f64, shaper: &Shaper, ea: f64, v_pw: f64, v_
     let u = u - u.floor();
     if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
         let duty = (v_pw / v_zero).clamp(0.01, 0.99);
+        if v_pw >= v_pk {
+            return (1.0 - duty) / duty.max(1.0 - duty);
+        }
         let u_pw = (v_pw / v_pk).clamp(0.01, 0.99);
         let e = FLYBACK_EPS.min(0.45 * u_pw).min(0.45 * (1.0 - u_pw));
         let p = if u < e {
@@ -749,23 +756,31 @@ fn process_pair_coupled(
         let other_w = frac.mul_add(w1.2 - w0.2, w0.2);
         let own_w = frac.mul_add(w1.3 - w0.3, w0.3);
         let f0 = match (w0.4, w1.4) {
-            (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(frac.mul_add(b - a, a)),
+            (Some(a), Some(b)) if a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0 => {
+                Some(frac.mul_add(b - a, a))
+            }
+            (_, Some(b)) if b.is_finite() && b > 0.0 => Some(b),
+            (Some(a), _) if a.is_finite() && a > 0.0 => Some(a),
             (_, b) => b,
         };
         (depth, samp, other_w, own_w, f0)
     };
 
     let mut prev_w = [
-        if n > 0 {
-            sample_mod_weights(tz[0], 0)
-        } else {
-            (0.0, 0.0, 0.0, 0.0, None)
-        },
-        if n > 0 {
-            sample_mod_weights(tz[1], 0)
-        } else {
-            (0.0, 0.0, 0.0, 0.0, None)
-        },
+        vl.coupled_prev_w.unwrap_or_else(|| {
+            if n > 0 {
+                sample_mod_weights(tz[0], 0)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, None)
+            }
+        }),
+        vr.coupled_prev_w.unwrap_or_else(|| {
+            if n > 0 {
+                sample_mod_weights(tz[1], 0)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, None)
+            }
+        }),
     ];
 
     for i in 0..n {
@@ -774,8 +789,14 @@ fn process_pair_coupled(
             vr.prepare_converter_sample(i, inputs[1], &mut cur[1], tz[1]),
         ];
         let cur_w = [sample_mod_weights(tz[0], i), sample_mod_weights(tz[1], i)];
-        let coupling_active =
-            (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0) && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0);
+        let v_active = [
+            vl.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[0].0 != 0.0 || cur_w[0].0 != 0.0,
+            vr.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[1].0 != 0.0 || cur_w[1].0 != 0.0,
+        ];
+        let coupling_active = v_active[0]
+            && v_active[1]
+            && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0)
+            && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0);
         let has_self =
             prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0 || prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0;
         let (sub, dt, self_alpha) = if coupling_active {
@@ -790,6 +811,7 @@ fn process_pair_coupled(
             prev_w[0].4.map(f64::to_bits) == cur_w[0].4.map(f64::to_bits),
             prev_w[1].4.map(f64::to_bits) == cur_w[1].4.map(f64::to_bits),
         ];
+        let mut v_pk_dirty = [!const_f0[0], !const_f0[1]];
         let mut cached_v_pk = [
             vl.tz
                 .as_deref()
@@ -807,7 +829,8 @@ fn process_pair_coupled(
         for s in 0..sub {
             #[allow(clippy::cast_precision_loss)]
             let t_s = s as f64 * dt;
-            let t_e = t_s + dt;
+            #[allow(clippy::cast_precision_loss)]
+            let t_e = if s + 1 == sub { h } else { (s + 1) as f64 * dt };
             #[allow(clippy::cast_precision_loss)]
             let frac_start = s as f64 * inv_sub;
             #[allow(clippy::cast_precision_loss)]
@@ -835,19 +858,21 @@ fn process_pair_coupled(
 
             // Stage 1 (RK2 predictor): read instantaneous memoryless modulator outputs at
             // t_s and predict both cores' equivalent ramp voltages at the midpoint t_s+dt/2.
-            if !const_f0[0] {
+            if v_pk_dirty[0] || !const_f0[0] {
                 cached_v_pk[0] = vl
                     .tz
                     .as_deref()
                     .expect("tz checked above")
                     .v_pk(&prep[0].drive, ws[0].4);
+                v_pk_dirty[0] = false;
             }
-            if !const_f0[1] {
+            if v_pk_dirty[1] || !const_f0[1] {
                 cached_v_pk[1] = vr
                     .tz
                     .as_deref()
                     .expect("tz checked above")
                     .v_pk(&prep[1].drive, ws[1].4);
+                v_pk_dirty[1] = false;
             }
             let v_pk = cached_v_pk;
             let v_now = [
@@ -957,6 +982,8 @@ fn process_pair_coupled(
                     depth * m_in,
                     self_rate[k],
                     f0,
+                    s == 0,
+                    s + 1 == sub,
                 ) {
                     used_tz[k] = true;
                     accumulate_shifted_moments(&mut ma_tot[k], &mt, t_s);
@@ -983,6 +1010,9 @@ fn process_pair_coupled(
                         );
                     }
                 }
+                if f0.is_none() && nsr > 0 {
+                    v_pk_dirty[k] = true;
+                }
             }
 
             if has_self {
@@ -996,10 +1026,11 @@ fn process_pair_coupled(
         for k in 0..2 {
             let v = if k == 0 { &mut *vl } else { &mut *vr };
             let (ma, ct) = if used_tz[k] {
-                (
-                    ma_tot[k],
-                    v.tz.as_deref().map_or(prep[k].ct_dco, Tzfm::v_eq),
-                )
+                let ct = match v.tz.as_deref() {
+                    Some(tz) if tz.engaged() => tz.v_eq(),
+                    _ => prep[k].ct_dco,
+                };
+                (ma_tot[k], ct)
             } else {
                 (prep[k].ma_dco, prep[k].ct_dco)
             };
@@ -1017,6 +1048,11 @@ fn process_pair_coupled(
                 self_fb[k] += v.self_fb_alpha * (last[k] - self_fb[k]);
             }
         }
+    }
+
+    if n > 0 {
+        vl.coupled_prev_w = Some(prev_w[0]);
+        vr.coupled_prev_w = Some(prev_w[1]);
     }
 
     vl.last_mod = last[0];
@@ -1108,6 +1144,7 @@ impl Voice {
             last_self_fb: 0.0,
             self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).exp(),
             last_self_phase: 0.0,
+            coupled_prev_w: None,
             shaper_a: Shaper::new(&converter_a),
             gate: gate_for(params.vca_gate, fs),
             phase: params
@@ -1354,6 +1391,7 @@ impl Voice {
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
         self.last_self_phase = 0.0;
+        self.coupled_prev_w = None;
         for i in 0..n {
             let out_m = self.converter_sample(i, inputs, &mut cur, None);
             self.last_mod = out_m;
@@ -1399,6 +1437,7 @@ impl Voice {
             None => (inputs, tz),
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
+        self.coupled_prev_w = None;
         match tz.modulator {
             Modulator::Samples(ms) => {
                 self.last_self_phase = 0.0;
@@ -1431,6 +1470,15 @@ impl Voice {
     /// Enables (or with `None` removes) the thru-zero FM add-on on converter A.
     pub fn set_tzfm(&mut self, cfg: Option<TzfmConfig>) {
         self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
+        self.coupled_prev_w = None;
+    }
+
+    /// Toggles thru-zero frequency reversal on the active TZFM add-on without resetting
+    /// oscillator phase.
+    pub fn set_tzfm_thru_zero(&mut self, on: bool) {
+        if let Some(tz) = self.tz.as_deref_mut() {
+            tz.set_thru_zero(on);
+        }
     }
 
     /// Gain CV below which the VCA counts as closed (−90 dB), V.

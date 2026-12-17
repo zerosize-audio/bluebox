@@ -386,6 +386,17 @@ impl Machine {
         }
     }
 
+    /// Toggles thru-zero frequency reversal synchronously on both the DSP `TzTap` and the
+    /// analog voice board without restarting the emulator.
+    pub fn set_thru_zero(&mut self, on: bool) {
+        if let Some(tap) = &self.pic.board().dsp.side().codec.tz_tap {
+            tap.set_thru_zero(on);
+        }
+        if let Some(mut v) = self.voices_mut() {
+            v.set_thru_zero(on);
+        }
+    }
+
     /// Switches the VCA gate of the connected voices (a global setting; off by default,
     /// see [`bluebox_analog::vca_gate`]); `VcaGate::XGate` is the x-gate VCA. Does
     /// nothing without the voice board.

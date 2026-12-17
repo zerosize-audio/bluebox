@@ -48,6 +48,7 @@ const HIGHLIGHT: Color32 = Color32::from_rgb(0xff, 0xcb, 0x9a);
 /// A path for display, with the home folder shown as `~`.
 fn shown(p: &std::path::Path) -> String {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .and_then(|h| {
             p.strip_prefix(&h)
@@ -209,7 +210,7 @@ struct Gui {
     // Home random.
     amt: f32,
     scope: usize,
-    hist: Vec<[u8; 192]>,
+    hist: Vec<([u8; 192], FilterType)>,
     last: String,
     // Sequencer random.
     seq_amt: f32,
@@ -283,7 +284,10 @@ pub fn create(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Option<Box<dyn
     create_egui_editor(
         state,
         gui,
-        |ctx, _| setup(ctx),
+        |ctx, gui| {
+            gui.bg3d.reset_gl_context();
+            setup(ctx);
+        },
         |ctx, setter, gui| gui.frame(ctx, setter),
     )
 }
@@ -713,9 +717,11 @@ impl Cx<'_> {
     fn set_filter_type(&self, ty: FilterType) {
         let param = &self.params.filter_type;
         let v = i32::from(ty as u8);
-        self.setter.begin_set_parameter(param);
-        self.setter.set_parameter(param, v);
-        self.setter.end_set_parameter(param);
+        if param.value() != v {
+            self.setter.begin_set_parameter(param);
+            self.setter.set_parameter(param, v);
+            self.setter.end_set_parameter(param);
+        }
     }
 
     /// A Blueprint stepper + popup picker for [`FilterType`] on the Filter page.
@@ -965,7 +971,7 @@ impl Gui {
 
         let cutoff = self.params.values[16].value() as f32 / 164.0;
         let resonance = self.params.values[22].value() as f32 / 100.0;
-        let volume = self.params.values[30].value() as f32 / 100.0;
+        let volume = self.params.values[31].value() as f32 / 100.0;
         let fm_depth = self.params.values[73]
             .value()
             .max(self.params.values[77].value()) as f32
@@ -1464,10 +1470,12 @@ impl Gui {
         count
     }
 
-    fn apply_settings(&mut self, new: Settings) {
+    /// Persists and applies changed settings. Returns `true` if a `Control::Restart`
+    /// was already dispatched to the engine.
+    fn apply_settings(&mut self, new: Settings) -> bool {
         let old = self.params.settings();
         if new == old {
-            return;
+            return false;
         }
         if let Ok(mut s) = self.params.settings.write() {
             *s = new.clone();
@@ -1483,7 +1491,7 @@ impl Gui {
             .set_oversampling(new.oversampling, new.offline_oversampling);
         if old.needs_restart(&new) {
             self.shared.send(Control::Restart(Box::new(new)));
-            return;
+            return true;
         }
         if old.gate != new.gate {
             self.shared.send(Control::Gate(new.gate));
@@ -1494,6 +1502,7 @@ impl Gui {
                 if new.host_sync { 2 } else { 0 },
             ));
         }
+        false
     }
 
     /// Opens the dialog for the user's OS files.
@@ -1540,9 +1549,11 @@ impl Gui {
                     let mut settings = self.params.settings();
                     settings.firmware_dir = None;
                     self.fw_text.clear();
-                    self.apply_settings(settings.clone());
+                    let restarted = self.apply_settings(settings.clone());
                     self.factory = None;
-                    self.shared.send(Control::Restart(Box::new(settings)));
+                    if !restarted {
+                        self.shared.send(Control::Restart(Box::new(settings)));
+                    }
                 }
             }
         }
@@ -1760,8 +1771,9 @@ impl Gui {
         );
         if rnd {
             let before = cx.params.program();
+            let before_ft = cx.params.filter_type();
             let n = self.randomise(cx, &scope_params(self.scope), self.amt);
-            self.hist.push(before);
+            self.hist.push((before, before_ft));
             if self.hist.len() > 20 {
                 self.hist.remove(0);
             }
@@ -1772,8 +1784,9 @@ impl Gui {
                 self.amt * 100.0
             );
         }
-        if undo && let Some(p) = self.hist.pop() {
+        if undo && let Some((p, ft)) = self.hist.pop() {
             Self::set_program(cx, &p);
+            cx.set_filter_type(ft);
             self.last = "UNDONE".into();
         }
 
@@ -1884,9 +1897,10 @@ impl Gui {
 
     fn init_patch(&mut self, cx: &Cx) {
         let before = cx.params.program();
+        let before_ft = cx.params.filter_type();
         let init = table::init_program();
-        if before != init {
-            self.hist.push(before);
+        if before != init || before_ft != FilterType::Cem3396 {
+            self.hist.push((before, before_ft));
             if self.hist.len() > 20 {
                 self.hist.remove(0);
             }
@@ -3038,8 +3052,8 @@ impl Gui {
                 Some(PathBuf::from(t))
             };
             self.factory = None;
-            self.apply_settings(settings.clone());
-            if !settings.needs_restart(&self.params.settings()) {
+            let restarted = self.apply_settings(settings.clone());
+            if !restarted {
                 self.shared
                     .send(Control::Restart(Box::new(settings.clone())));
             }
@@ -4399,7 +4413,7 @@ mod tests {
         assert_eq!(h.gui.loaded, None);
         assert_eq!(h.gui.reference, init);
         assert_eq!(h.gui.hist.len(), 1);
-        assert_eq!(h.gui.hist[0][16], 41);
+        assert_eq!(h.gui.hist[0].0[16], 41);
     }
 
     #[test]
@@ -4974,7 +4988,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "suspected bug: APPLY with a new folder restarts the engine twice"]
     fn apply_with_a_new_folder_restarts_once() {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
@@ -5031,7 +5044,7 @@ mod tests {
             assert!((i32::from(lo)..=i32::from(hi)).contains(v), "{n} {v}");
         }
         assert_eq!(h.gui.hist.len(), 1);
-        assert_eq!(h.gui.hist[0], table::init_program());
+        assert_eq!(h.gui.hist[0], (table::init_program(), FilterType::Cem3396));
         assert!(
             h.gui.last.contains(&sets.len().to_string()),
             "{}",
@@ -5061,18 +5074,41 @@ mod tests {
         // Clicking the stepper arrow `›` advances from Cem3396 to CemHighPass.
         h.click_text("›");
         assert_eq!(h.filter_type_sets(), [FilterType::CemHighPass]);
-        // Clicking the model label opens the 12-model popup list; picking LADDER (MOOG) sets Ladder.
+        // Clicking the model label opens the 12-model popup list; picking TRANSISTOR LADDER sets Ladder.
         h.host.sets.lock().unwrap().clear();
         let opened = h.click_text("CEM3396 LP");
-        assert!(has(&opened, "LADDER (MOOG)"));
-        assert!(has(&opened, "MS-20 SALLEN-KEY"));
+        assert!(has(&opened, "TRANSISTOR LADDER"));
+        assert!(has(&opened, "SALLEN-KEY DIODE"));
         assert!(has(&opened, "VOCAL FORMANT"));
-        let ladder_pos = find(&opened, "LADDER (MOOG)").rect.center();
+        let ladder_pos = find(&opened, "TRANSISTOR LADDER").rect.center();
         h.click(ladder_pos);
         assert_eq!(h.filter_type_sets(), [FilterType::Ladder]);
-        // Init patch resets filter type back to CEM3396.
+        // Init patch resets a non-default filter type back to CEM3396 and records it in undo history.
+        let shared = engine::shared();
+        let params = Arc::new(BlueboxParams::with_program_and_filter(
+            &shared,
+            &table::init_program(),
+            FilterType::Ladder,
+        ));
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut h2 = Harness {
+            gui: Gui::new(params.clone(), shared.clone()),
+            ctx,
+            host: Recorder::default(),
+            time: 0.0,
+            params,
+            shared,
+        };
+        h2.click_text("INIT");
+        assert_eq!(h2.filter_type_sets(), [FilterType::Cem3396]);
+        assert_eq!(h2.gui.hist.len(), 1);
+        assert_eq!(h2.gui.hist[0].1, FilterType::Ladder);
+        // Undoing from CEM3396 restores Ladder.
+        h.gui.page = Page::Home;
+        h.gui.hist = h2.gui.hist;
         h.host.sets.lock().unwrap().clear();
-        h.click_text("INIT");
-        assert_eq!(h.filter_type_sets(), [FilterType::Cem3396]);
+        h.click_text("UNDO");
+        assert_eq!(h.filter_type_sets(), [FilterType::Ladder]);
     }
 }

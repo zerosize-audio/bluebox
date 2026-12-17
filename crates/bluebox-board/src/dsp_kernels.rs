@@ -1907,8 +1907,15 @@ where
         lv1_base,
         c.read_dm16_any(0x0006u16.wrapping_add(mod_base)),
     ));
-    let keep1 = crate::analog_mod::osc_mod_keep_alive(c, tz_tap, 0);
-    timer_write(0x200, if lv1 != 0 || keep1 { 0x0100 } else { 0x0200 });
+    let gsr1 = if let Some(tz) = tz_tap {
+        let keep1 = crate::analog_mod::osc_mod_keep_alive(c, Some(tz), 0);
+        if lv1 != 0 || keep1 { 0x0100 } else { 0x0200 }
+    } else {
+        c.regs_mut().ar = if lv1 != 0 { 0x0100 } else { 0x0200 };
+        let _ = c.run_hook(crate::tzfm::addr::TMR0_GSR_WRITE);
+        c.regs().ar
+    };
+    timer_write(0x200, gsr1);
     let (out1, ov1) = lv1.overflowing_add(0x3500);
     c.write_dm16_fast(0xF708, if ov1 { 0xFFFF } else { out1 });
 
@@ -1919,15 +1926,23 @@ where
         c.read_dm16_any(0x0007u16.wrapping_add(mod_base)),
     ));
     let sync = c.read_dm16_fast(0xF663);
-    let keep2 = crate::analog_mod::osc_mod_keep_alive(c, tz_tap, 1);
-    timer_write(
-        0x208,
+    let gsr2 = if let Some(tz) = tz_tap {
+        let keep2 = crate::analog_mod::osc_mod_keep_alive(c, Some(tz), 1);
         if lv2 != 0 || sync != 0 || keep2 {
             0x0400
         } else {
             0x0800
-        },
-    );
+        }
+    } else {
+        c.regs_mut().ar = if lv2 != 0 || sync != 0 {
+            0x0400
+        } else {
+            0x0800
+        };
+        let _ = c.run_hook(crate::tzfm::addr::TMR1_GSR_WRITE);
+        c.regs().ar
+    };
+    timer_write(0x208, gsr2);
     let (out2, ov2) = lv2.overflowing_add(0x3500);
     c.write_dm16_fast(0xF710, if ov2 { 0xFFFF } else { out2 });
 }

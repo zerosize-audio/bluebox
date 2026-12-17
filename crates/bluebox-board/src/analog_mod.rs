@@ -182,6 +182,7 @@ impl AnalogModFilter {
 /// limits (68 → 74) and the mod-source limits (24 → 26), since `adsp219x` keeps a single
 /// hook per PC, and redirects `OSC → OSC FREQ` mod slots to TZFM while `tz_tap.thru_zero()`
 /// is enabled.
+#[allow(clippy::too_many_lines)]
 pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, tz_tap: Option<&Arc<tzfm::TzTap>>) {
     let patch_tzfm_limits = tz_tap.is_some();
     let t = Arc::clone(tap);
@@ -205,14 +206,56 @@ pub fn install(core: &mut Core, tap: &Arc<AnalogModTap>, tz_tap: Option<&Arc<tzf
             let src = c.regs().ar;
             if tz.as_ref().is_some_and(|z| z.thru_zero()) && t.firmware_ok(c) {
                 let i5 = u32::from(c.dag().i[5]);
-                let is_mod_slot = tzfm::SLOTS
+                if let Some(slot_idx) = tzfm::SLOTS
                     .iter()
-                    .any(|&(_, amt, _)| i5 == tzfm::addr::PARAMS + amt);
-                if is_mod_slot {
+                    .position(|&(_, amt, _)| i5 == tzfm::addr::PARAMS + amt)
+                {
                     #[allow(clippy::cast_possible_truncation)]
                     let dst = (c.mem()[(i5 + 1) as usize] & 0xFFFF) as u16;
                     let math_osc = tz.as_ref().is_some_and(|z| z.math_osc());
                     if !tzfm::osc_freq_redirect_for(src, dst, math_osc).is_empty() {
+                        // When `dst == 5` (OSC ALL FREQ) and `math_osc` is OFF, only
+                        // Osc 1 & Osc 2 are redirected to TZFM; forward the 12 kHz mod
+                        // directly to Osc 3 & Osc 4 so stock digital oscillators are not
+                        // silently dropped.
+                        if dst == 5 && !math_osc {
+                            let my0: i16 = match src {
+                                23 => c.read_dm16_fast(0xF7D0).cast_signed(),
+                                24 => c.read_dm16_fast(0xF7D2).cast_signed(),
+                                25 => {
+                                    t.routed.fetch_add(1, Ordering::Relaxed);
+                                    t.osc(0)
+                                }
+                                26 => {
+                                    t.routed.fetch_add(1, Ordering::Relaxed);
+                                    t.osc(1)
+                                }
+                                _ => 0,
+                            };
+                            #[allow(clippy::cast_possible_truncation)]
+                            let amt_idx = (c.mem()[i5 as usize] & 0xFFFF) as u16;
+                            let mx0 = c
+                                .read_dm16_any(0x1B3Cu16.wrapping_add(amt_idx))
+                                .cast_signed();
+                            let delta = tz.as_ref().map_or(0, |z| z.mod_amt(slot_idx));
+                            let mx0_eff = (i32::from(mx0) + delta).clamp(-32767, 32767);
+                            let prod = (i64::from(mx0_eff) * i64::from(my0)) << 1;
+                            let sat = prod.clamp(-0x8000_0000, 0x7FFF_FFFF);
+                            #[allow(clippy::cast_possible_truncation)]
+                            let ax0 = (sat >> 16) as i16;
+                            if ax0 != 0 {
+                                let base = c.read_dm16_fast(0xF812);
+                                for off in [3u16, 4u16] {
+                                    let a = off.wrapping_add(base);
+                                    let cur = c.read_dm16_fast(a).cast_signed();
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    let next = (i32::from(cur) + i32::from(ax0))
+                                        .clamp(-32768, 32767)
+                                        as i16;
+                                    c.write_dm16_fast(a, next.cast_unsigned());
+                                }
+                            }
+                        }
                         // Redirected to thru-zero FM in TzTap::swap; suppress the 12 kHz
                         // exponential DSP dispatch by feeding 0 into SOURCE_AFTER.
                         c.regs_mut().my0 = 0;

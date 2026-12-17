@@ -53,6 +53,8 @@ pub struct Bluebox {
     held_counts: [u8; 128],
     held_total: u16,
     last_boot_gen: u32,
+    last_panic_gen: u32,
+    last_midi_stamp: u64,
     last_host_sync: bool,
     last_seq_mode: SeqMode,
     /// Whether the host is rendering offline (pull waits for the engine instead of
@@ -77,6 +79,8 @@ impl Default for Bluebox {
             held_counts: [0; 128],
             held_total: 0,
             last_boot_gen: 0,
+            last_panic_gen: 0,
+            last_midi_stamp: 0,
             last_host_sync: false,
             last_seq_mode: SeqMode::default(),
             offline: false,
@@ -140,6 +144,13 @@ enum ClockPlan {
 }
 
 impl Bluebox {
+    /// Replaces the in-memory settings read by [`Plugin::initialize`].
+    pub fn set_settings(&self, settings: settings::Settings) {
+        if let Ok(mut guard) = self.params.settings.write() {
+            *guard = settings;
+        }
+    }
+
     /// Updates whether the host is rendering offline and notifies the engine thread.
     fn set_offline(&mut self, offline: bool) {
         if self.offline != offline {
@@ -155,6 +166,9 @@ impl Bluebox {
     /// (or finish switching oversampling to the configured offline ratio).
     fn needs_offline_wait(&self) -> bool {
         if !self.offline {
+            return false;
+        }
+        if self.engine.as_ref().is_some_and(|e| e.audio.is_abandoned()) {
             return false;
         }
         match self.shared.status() {
@@ -192,7 +206,9 @@ impl Bluebox {
         data[..len].copy_from_slice(&bytes[..len]);
         let consumed = self.shared.consumed.load(Ordering::Relaxed);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let stamp = consumed + (f64::from(offset) * self.step) as u64 + LATENCY;
+        let raw_stamp = consumed + (f64::from(offset) * self.step) as u64 + LATENCY;
+        let stamp = raw_stamp.max(self.last_midi_stamp);
+        self.last_midi_stamp = stamp;
         #[allow(clippy::cast_possible_truncation)]
         let mut ev = MidiEvent {
             stamp,
@@ -207,7 +223,8 @@ impl Bluebox {
         let start = Instant::now();
         while let Err(rtrb::PushError::Full(returned)) = e.midi.push(ev) {
             ev = returned;
-            if matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
+            if e.midi.is_abandoned()
+                || matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
                 || start.elapsed() >= OFFLINE_WAIT_LIMIT
             {
                 break;
@@ -225,6 +242,7 @@ impl Bluebox {
     /// MIDI clock from the host transport, 24 ticks per quarter note.
     #[cfg(test)]
     fn host_clock(&mut self, playing: bool, tempo: Option<f64>, beats: Option<f64>, frames: usize) {
+        self.last_midi_stamp = 0;
         if playing != self.was_playing {
             self.queue_midi(0, if playing { &[0xFA] } else { &[0xFC] });
             self.was_playing = playing;
@@ -249,7 +267,7 @@ impl Bluebox {
         let (Some(tempo), Some(beats)) = (tempo, beats) else {
             return None;
         };
-        if !playing || tempo <= 0.0 {
+        if !playing || !tempo.is_finite() || tempo <= 0.0 || !beats.is_finite() {
             return None;
         }
         let samples_per_tick = self.host_rate * 60.0 / tempo / 24.0;
@@ -281,7 +299,7 @@ impl Bluebox {
     /// Emits free-running 24 PPQN `0xF8` MIDI clock ticks at `tempo` BPM across `[from, to)`.
     fn free_clock_slice(&mut self, tempo: f64, from: usize, to: usize) {
         let frames = to.saturating_sub(from);
-        if tempo <= 0.0 || frames == 0 {
+        if !tempo.is_finite() || tempo <= 0.0 || frames == 0 {
             return;
         }
         let ticks_per_sample = tempo * 24.0 / (60.0 * self.host_rate);
@@ -377,7 +395,7 @@ impl Bluebox {
                     self.free_tick_phase = 0.0;
                 }
             } else {
-                self.shared.send(engine::Control::SeqRestart);
+                self.queue_midi(timing, &[engine::INTERNAL_SEQ_RESTART]);
             }
         }
 
@@ -421,7 +439,7 @@ impl Bluebox {
         if host_sync {
             self.queue_midi(offset, &[0xFC]);
         } else {
-            self.shared.send(engine::Control::SeqSet(false));
+            self.queue_midi(offset, &[engine::INTERNAL_SEQ_STOP]);
         }
     }
 
@@ -441,6 +459,7 @@ impl Bluebox {
                 samples_per_tick,
             }
         } else if let Some(bpm) = tempo
+            && bpm.is_finite()
             && bpm > 0.0
         {
             if started_now {
@@ -470,6 +489,12 @@ impl Bluebox {
             self.last_boot_gen = boot_gen;
             self.was_playing = false;
             self.free_tick_phase = 0.0;
+            self.last_midi_stamp = 0;
+        }
+        let panic_gen = self.shared.panic_gen.load(Ordering::Acquire);
+        if panic_gen != self.last_panic_gen {
+            self.last_panic_gen = panic_gen;
+            self.clear_held_notes();
         }
         if seq_mode != self.last_seq_mode {
             self.last_seq_mode = seq_mode;
@@ -480,7 +505,7 @@ impl Bluebox {
                 SeqMode::Enabled => self.was_playing = false,
             }
         }
-        let free_tempo = tempo.filter(|&t| t > 0.0).unwrap_or(120.0);
+        let free_tempo = tempo.filter(|&t| t.is_finite() && t > 0.0).unwrap_or(120.0);
         match seq_mode {
             SeqMode::Enabled => {
                 if !host_sync {
@@ -558,6 +583,7 @@ impl Bluebox {
         frames: usize,
         midi: &[(u32, &[u8])],
     ) {
+        self.last_midi_stamp = 0;
         let (host_sync, seq_mode) = cfg;
         let (playing, tempo, beats) = transport;
         let plan = self.begin_block_transport(host_sync, seq_mode, playing, tempo, beats);
@@ -621,7 +647,9 @@ impl Bluebox {
                 self.shared.consumed.fetch_add(1, Ordering::Release);
                 return s;
             }
-            if matches!(self.shared.status(), Status::NoFirmware | Status::Failed) {
+            if e.audio.is_abandoned()
+                || matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
+            {
                 return [0.0; 2];
             }
             if start.elapsed() >= OFFLINE_WAIT_LIMIT {
@@ -683,12 +711,13 @@ impl Plugin for Bluebox {
     ) -> bool {
         self.host_rate = f64::from(buffer_config.sample_rate);
         self.step = CODEC_RATE / self.host_rate;
+        self.last_midi_stamp = 0;
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
-        context.set_latency_samples((LATENCY as f64 / self.step) as u32 + 2);
+        context.set_latency_samples(((LATENCY as f64 + 2.0) / self.step).round() as u32);
         let settings = self.params.settings();
         self.shared
             .host_sync
@@ -727,6 +756,19 @@ impl Plugin for Bluebox {
         self.clear_held_notes();
         self.was_playing = false;
         self.free_tick_phase = 0.0;
+        self.last_midi_stamp = 0;
+        if self.offline
+            && let Some(e) = self.engine.as_mut()
+        {
+            let mut drained = 0u64;
+            while e.audio.pop().is_ok() {
+                drained += 1;
+            }
+            if drained > 0 {
+                self.shared.consumed.fetch_add(drained, Ordering::Release);
+                e.wake();
+            }
+        }
     }
 
     fn process(
@@ -748,6 +790,7 @@ impl Plugin for Bluebox {
         let t = context.transport();
         let (playing, tempo, beats) = (t.playing, t.tempo, t.pos_beats());
         if let Some(bpm) = tempo
+            && bpm.is_finite()
             && bpm > 0.0
         {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -975,8 +1018,9 @@ mod tests {
         b.queue_midi(10, &[0xC0, 5]);
         // Longer messages keep their first three bytes.
         b.queue_midi(20, &[0xB0, 1, 2, 3, 4]);
-        // Host samples convert to codec samples.
+        // Host samples convert to codec samples (new sample rate resets stamp floor as in initialize).
         b.step = 0.5;
+        b.last_midi_stamp = 0;
         b.queue_midi(11, &[0x80, 60, 0]);
         assert_eq!(
             drain(&mut midi),

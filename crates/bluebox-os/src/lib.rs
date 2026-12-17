@@ -6,7 +6,7 @@
 //! F0 01 20 01 77 | 60 × block | checksum[2] | F7
 //! ```
 //!
-//! Each block is 1024 data bytes packed with DSI's 8:7 scheme (a leading byte carries the
+//! Each block is 1024 data bytes packed with the 8:7 `SysEx` scheme (a leading byte carries the
 //! high bits of the next seven bytes, bit `j` → byte `j`), which takes 1171 MIDI bytes
 //! because the final packet is partial. Blocks are packed independently, so decoding the
 //! whole stream as one 8:7 run corrupts every block after the first.
@@ -16,7 +16,7 @@ pub mod locate;
 
 use thiserror::Error;
 
-/// DSI manufacturer ID.
+/// Hardware manufacturer ID (`0x01`).
 pub const DSI_ID: u8 = 0x01;
 /// Device ID.
 pub const MODEL_ID: u8 = 0x20;
@@ -45,13 +45,13 @@ pub enum SyxError {
     Checksum { computed: u16, stored: u16 },
 }
 
-/// Number of MIDI bytes needed to carry `n` data bytes in DSI 8:7 packing.
+/// Number of MIDI bytes needed to carry `n` data bytes in 8:7 `SysEx` packing.
 #[must_use]
 pub const fn packed_len(n: usize) -> usize {
     n / 7 * 8 + if n.is_multiple_of(7) { 0 } else { n % 7 + 1 }
 }
 
-/// Unpacks DSI 8:7 data. A trailing partial packet is allowed.
+/// Unpacks 8:7 `SysEx` data. A trailing partial packet is allowed.
 ///
 /// # Examples
 /// ```

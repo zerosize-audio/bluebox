@@ -198,17 +198,11 @@ fn offline_render_faster_than_realtime_has_zero_dropouts() {
     }
 
     let mut plugin = bluebox::Bluebox::default();
-    // Point the plugin at the local firmware folder via serialized persistent settings.
-    let params = plugin.params();
-    let settings_json = serde_json::to_string(&Settings {
+    // Point the plugin at the local firmware folder before initialize().
+    plugin.set_settings(Settings {
         firmware_dir: Some(dir),
         ..Settings::default()
-    })
-    .expect("serialize settings");
-    params.deserialize_fields(&std::collections::BTreeMap::from([(
-        "settings".to_owned(),
-        settings_json,
-    )]));
+    });
 
     let sample_rate_hz = 44_100usize;
     let sample_rate = sample_rate_hz as f32;
