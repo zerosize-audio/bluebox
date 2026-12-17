@@ -80,9 +80,10 @@ pub fn remez(taps: usize, bands: &[Band]) -> Result<Vec<f64>, RemezError> {
     }
     let x: Vec<f64> = freq.iter().map(|f| (2.0 * PI * f).cos()).collect();
 
-    let mut ext: Vec<usize> = (0..=r).map(|k| k * (g - 1) / r).collect();
-    let mut interp = Interp::default();
     let mut err = vec![0.0; g];
+    let mut ext = initial_reference(bands, m, &freq, &want, &wt, &mut err, r + 1)
+        .unwrap_or_else(|| (0..=r).map(|k| k * (g - 1) / r).collect());
+    let mut interp = Interp::default();
     for _ in 0..MAX_ITER {
         interp.fit(&ext, &x, &want, &wt);
         for i in 0..g {
@@ -129,6 +130,99 @@ pub fn remez(taps: usize, bands: &[Band]) -> Result<Vec<f64>, RemezError> {
         h[m + k] = a[k] / 2.0;
     }
     Ok(h)
+}
+
+/// A starting reference for the exchange: the alternating peaks of the weighted error of a
+/// Kaiser-windowed design (the best of a few window shapes).
+///
+/// Starting from evenly spaced points, the first levelled error of a long filter (several
+/// hundred taps) can be many orders of magnitude below the optimum and below the rounding
+/// noise of the interpolant, so the alternation is lost and the exchange never settles. A
+/// near-optimal windowed design starts it close to the optimum instead.
+fn initial_reference(
+    bands: &[Band],
+    m: usize,
+    freq: &[f64],
+    want: &[f64],
+    wt: &[f64],
+    err: &mut [f64],
+    count: usize,
+) -> Option<Vec<usize>> {
+    // Piecewise-constant ideal response over [0, π], each transition band split at its middle.
+    let mut sorted: Vec<Band> = bands.to_vec();
+    sorted.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    let mut edges = Vec::with_capacity(sorted.len() + 1);
+    edges.push(0.0);
+    for w in sorted.windows(2) {
+        edges.push(PI * (w[0].hi + w[1].lo));
+    }
+    edges.push(PI);
+    // Cosine coefficients of the ideal response: A(ω) = Σ c_k cos kω.
+    let ideal: Vec<f64> = (0..=m)
+        .map(|k| {
+            let s: f64 = sorted
+                .iter()
+                .zip(edges.windows(2))
+                .map(|(b, e)| {
+                    if k == 0 {
+                        b.gain * (e[1] - e[0])
+                    } else {
+                        let kf = k as f64;
+                        b.gain * ((kf * e[1]).sin() - (kf * e[0]).sin()) / kf
+                    }
+                })
+                .sum();
+            if k == 0 { s / PI } else { 2.0 * s / PI }
+        })
+        .collect();
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    for beta in [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0] {
+        let i0b = bessel_i0(beta);
+        let c: Vec<f64> = ideal
+            .iter()
+            .enumerate()
+            .map(|(k, &a)| {
+                let t = k as f64 / (m + 1) as f64;
+                a * bessel_i0(beta * (1.0 - t * t).sqrt()) / i0b
+            })
+            .collect();
+        let mut peak = 0.0f64;
+        let e: Vec<f64> = freq
+            .iter()
+            .zip(want.iter().zip(wt))
+            .map(|(&f, (&d, &w))| {
+                let x = 2.0 * PI * f;
+                let a: f64 = c
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &ck)| ck * (k as f64 * x).cos())
+                    .sum();
+                let v = w * (d - a);
+                peak = peak.max(v.abs());
+                v
+            })
+            .collect();
+        if best.as_ref().is_none_or(|(p, _)| peak < *p) {
+            best = Some((peak, e));
+        }
+    }
+    let (_, e) = best?;
+    err.copy_from_slice(&e);
+    extremals(err, count)
+}
+
+/// The modified Bessel function of the first kind, order 0 (power series).
+fn bessel_i0(x: f64) -> f64 {
+    let q = 0.25 * x * x;
+    let (mut sum, mut term) = (1.0, 1.0);
+    for k in 1..200 {
+        term *= q / f64::from(k * k);
+        sum += term;
+        if term < 1e-17 * sum {
+            break;
+        }
+    }
+    sum
 }
 
 /// The levelled interpolant through the current extremals (barycentric form).
