@@ -49,16 +49,20 @@
 //!   what they make above 164 kHz folds into the audio band, −75 dBc for full ring
 //!   modulation alone (−137 dBc while the clamp does not act; see the tests).
 //!
-//! Decimation: a 180-tap minimum-phase FIR on all four streams (osc 3, osc 4 and their
-//! level-scaled outputs): the minimum-phase equivalent (same magnitude, by the cepstral
-//! method) of a Kaiser-windowed (β 11.4) sinc at 24 kHz. Passband flat to 20 kHz within
-//! 0.0001 dB, ≥ 112 dB down from 28 kHz. Group delay 10.4 sub-steps (2.6 samples,
-//! 54 µs) at low frequencies, rising to 12.1 at 10 kHz and 24.9 at 20 kHz (the
-//! linear-phase design it replaces had 85.5 sub-steps, 21.4 samples, at every
-//! frequency).
+//! Decimation: a 2-stage 4:1 cascade on all four streams (osc 3, osc 4 and their
+//! level-scaled outputs):
+//! * Stage 1 (192 → 96 kHz): 27-tap symmetric equiripple half-band FIR (`K = 7` non-zero
+//!   odd pairs, >115 dB stopband on 71–96 kHz, 14 pair-FMAs + 2 center multiplies per
+//!   48 kHz output);
+//! * Stage 2 (96 → 48 kHz): 92-tap minimum-phase FIR (cepstral minimum-phase equivalent of
+//!   a Kaiser-windowed β 11.4 sinc at 24 kHz).
+//!
+//! Composite passband is flat to 20 kHz within 0.00004 dB, ≥ 112.5 dB down across
+//! 28–96 kHz. Group delay is 20.86 sub-steps (5.22 samples, 109 µs) at low frequencies,
+//! rising to 22.54 at 10 kHz and 35.05 at 20 kHz.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
@@ -94,13 +98,32 @@ pub mod addr {
 
 /// Sub-steps per sample.
 pub const OS: usize = 4;
-/// Decimator length.
-const TAPS: usize = 180;
-/// Kaiser β of the decimator's linear-phase prototype.
+/// Stage-1 (192 → 96 kHz) symmetric equiripple half-band FIR length (`4 * HB1_K - 1`).
+const HB1_K: usize = 7;
+const HB1_TAPS: usize = 4 * HB1_K - 1;
+const HB1_MID: usize = HB1_TAPS / 2;
+/// Stage-1 half-band odd-pair coefficients (`fp = 25.0 kHz`, −115.1 dB stopband on
+/// 71–96 kHz), normalised with [`HB1_CENTER`] so DC gain is exact 1.0.
+const HB1_CENTER: f64 = 0.499_999_113_614_644_3;
+const HB1_ODD: [f64; HB1_K] = [
+    0.310_906_155_617_694_3,
+    -0.085_695_580_153_286_9,
+    0.034_797_787_484_439_1,
+    -0.013_444_617_989_335_0,
+    0.004_315_621_536_689_6,
+    -0.001_010_007_193_168_0,
+    0.000_131_077_660_784_8,
+];
+/// Stage-2 (96 → 48 kHz) minimum-phase FIR length (multiple of 4 for 4-way unroll).
+const S2_TAPS: usize = 92;
+/// Composite 192 kHz impulse support rounded up to a multiple of [`OS`], used for
+/// priming on 1× → 4× transitions and drain counting.
+const PRIME_SUBS: usize = (HB1_TAPS + 2 * (S2_TAPS - 1)).div_ceil(OS) * OS;
+/// Kaiser β of the Stage-2 decimator's linear-phase prototype.
 const BETA: f64 = 11.4;
-/// Decimator group delay at low frequencies, 48 kHz samples (it rises towards 20 kHz:
-/// see the module documentation).
-pub const LATENCY: f64 = 10.37 / 4.0;
+/// Decimator group delay at low frequencies, 48 kHz samples (20.86 sub-steps = 5.22
+/// samples at 100 Hz; rises to 22.54 at 10 kHz and 35.05 at 20 kHz).
+pub const LATENCY: f64 = 20.865 / 4.0;
 /// Highest semitone the firmware's pitch split allows.
 const MAX_SEMI: f64 = 126.0;
 
@@ -136,19 +159,16 @@ const WT_BASE_INC: f64 = 8.0 / 48_000.0;
 const WT_MIPS: usize = 48;
 const WT_WAVES: usize = 128;
 
-/// Lazy mip-mapped wavetable cache built from the exact Fourier [`Spectrum`] coefficients.
-#[derive(Debug)]
-struct WavetableBank {
-    tables: Box<[Option<Box<[f32; WT_LEN + 4]>>]>,
-}
+/// Process-global lazy mip-mapped wavetable cache shared across all voices, eliminating
+/// redundant per-voice RAM and FFT build stalls across polyphonic voices 2–8.
+static WT_BANK: [OnceLock<Box<[f32; WT_LEN + 4]>>; WT_WAVES * WT_MIPS] =
+    [const { OnceLock::new() }; WT_WAVES * WT_MIPS];
+
+/// Stateless accessor for the shared process-global mip-mapped wavetable cache built
+/// from the exact Fourier [`Spectrum`] coefficients.
+struct WavetableBank;
 
 impl WavetableBank {
-    fn new() -> Self {
-        Self {
-            tables: (0..WT_WAVES * WT_MIPS).map(|_| None).collect(),
-        }
-    }
-
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn sample_table(tab: &[f32; WT_LEN + 4], phase: f64) -> f64 {
@@ -214,29 +234,29 @@ impl WavetableBank {
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn table(&mut self, wave: u8, mip: usize) -> &[f32; WT_LEN + 4] {
+    fn table(wave: u8, mip: usize) -> &'static [f32; WT_LEN + 4] {
         let idx = usize::from(wave & 0x7F) * WT_MIPS + mip;
-        if self.tables[idx].is_none() {
-            self.build_slot(idx, wave, mip);
+        if let Some(tab) = WT_BANK[idx].get() {
+            return tab;
         }
-        self.tables[idx].as_deref().expect("built")
+        Self::build_slot(idx, wave, mip)
     }
 
     #[cold]
     #[inline(never)]
-    fn build_slot(&mut self, idx: usize, wave: u8, mip: usize) {
-        self.tables[idx] = Some(Self::build_mip(wave, mip));
+    fn build_slot(idx: usize, wave: u8, mip: usize) -> &'static [f32; WT_LEN + 4] {
+        WT_BANK[idx].get_or_init(|| Self::build_mip(wave, mip))
     }
 
     /// Evaluates `wave` at `phase` (`0..1`) band-limited to `NARROW_1X` at fundamental
     /// `abs_inc` cycles/sample (pass `4 * |inc|` for `NARROW` at 4× oversampling).
     #[inline]
-    fn eval(&mut self, wave: u8, phase: f64, abs_inc: f64) -> f64 {
+    fn eval(wave: u8, phase: f64, abs_inc: f64) -> f64 {
         if abs_inc >= NARROW_1X.stop {
             return spectrum(wave).dc();
         }
         if abs_inc <= WT_BASE_INC {
-            return Self::sample_table(self.table(wave, 0), phase);
+            return Self::sample_table(Self::table(wave, 0), phase);
         }
         // Fast IEEE-754 `log2(abs_inc / WT_BASE_INC)` (cubic minimax on m in [1, 2),
         // max error < 1.5e-4 octaves, zero `libm::log2` calls).
@@ -257,22 +277,29 @@ impl WavetableBank {
         let m1 = (m0 + 1).min(WT_MIPS - 1);
         #[allow(clippy::cast_precision_loss)]
         let frac = (pos - m0 as f64).clamp(0.0, 1.0);
-        let v0 = Self::sample_table(self.table(wave, m0), phase);
+        let v0 = Self::sample_table(Self::table(wave, m0), phase);
         if frac == 0.0 || m0 == m1 {
             return v0;
         }
-        let v1 = Self::sample_table(self.table(wave, m1), phase);
+        let v1 = Self::sample_table(Self::table(wave, m1), phase);
         (v1 - v0).mul_add(frac, v0)
     }
 }
 
-/// Polyphase 4:1 decimator on four streams.
+/// 2-stage 4:1 decimator on four streams (192 → 96 kHz half-band + 96 → 48 kHz minimum-phase).
 #[derive(Debug, Clone)]
 struct Decimator {
-    h: &'static [f64],
-    /// Newest first, twice over.
-    hist: Vec<[f64; 4]>,
-    pos: usize,
+    h2: &'static [f64],
+    /// Stage-1 (192 kHz) ring buffer, newest first, twice over.
+    hist1: [[f64; 4]; 2 * HB1_TAPS],
+    pos1: usize,
+    /// Stage-1 decimate-by-2 phase toggle (fires Stage 1 every 2nd 192 kHz push).
+    parity: bool,
+    /// Stage-2 (96 kHz) ring buffer, newest first, twice over.
+    hist2: Vec<[f64; 4]>,
+    pos2: usize,
+    /// Remaining 96 kHz samples during which streams 2 & 3 may still hold non-zero history.
+    out_active: usize,
 }
 
 fn bessel_i0(x: f64) -> f64 {
@@ -283,6 +310,43 @@ fn bessel_i0(x: f64) -> f64 {
         k += 1.0;
     }
     sum
+}
+
+/// Packed per-stage positive-angle FFT twiddle table `(cos, sin)` for `WT_LEN = 4096`
+/// (4095 entries = 64 KB, stride-1 sequential access, computed once).
+#[allow(clippy::cast_precision_loss)]
+fn wt_fft_twiddles() -> &'static [(f64, f64)] {
+    static TW: OnceLock<Box<[(f64, f64)]>> = OnceLock::new();
+    TW.get_or_init(|| {
+        let mut out = Vec::with_capacity(WT_LEN - 1);
+        let mut len = 2usize;
+        while len <= WT_LEN {
+            let w = std::f64::consts::TAU / len as f64;
+            for k in 0..len / 2 {
+                let (s, c) = (w * k as f64).sin_cos();
+                out.push((c, s));
+            }
+            len *= 2;
+        }
+        out.into_boxed_slice()
+    })
+}
+
+/// Cached half-turn FFT twiddle table `(cos, sin)` for sizes up to `1 << 16` (`minimum_phase`).
+#[allow(clippy::cast_precision_loss)]
+fn big_fft_twiddles() -> &'static [(f64, f64)] {
+    const MAX_N: usize = 1 << 16;
+    static TW: OnceLock<Box<[(f64, f64)]>> = OnceLock::new();
+    TW.get_or_init(|| {
+        let w = std::f64::consts::TAU / MAX_N as f64;
+        (0..MAX_N / 2)
+            .map(|k| {
+                let (s, c) = (w * k as f64).sin_cos();
+                (c, s)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
 }
 
 /// In-place radix-2 FFT (`re.len()` a power of two); `inverse` without the 1/N.
@@ -298,21 +362,64 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
         }
     }
     let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2;
-    while len <= n {
-        let w = sign * std::f64::consts::TAU / len as f64;
-        for start in (0..n).step_by(len) {
-            for k in 0..len / 2 {
-                let (s, c) = (w * k as f64).sin_cos();
-                let (a, b) = (start + k, start + k + len / 2);
-                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+    if n <= WT_LEN {
+        let tw = wt_fft_twiddles();
+        let mut off = 0usize;
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let stage_tw = &tw[off..off + half];
+            for start in (0..n).step_by(len) {
+                for (k, &(c, s_pos)) in stage_tw.iter().enumerate() {
+                    let s = sign * s_pos;
+                    let (a, b) = (start + k, start + k + half);
+                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
             }
+            off += half;
+            len *= 2;
         }
-        len *= 2;
+    } else if n <= (1 << 16) {
+        let tw = big_fft_twiddles();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let step = (1 << 16) / len;
+            for start in (0..n).step_by(len) {
+                for k in 0..half {
+                    let (c, s_pos) = tw[k * step];
+                    let s = sign * s_pos;
+                    let (a, b) = (start + k, start + k + half);
+                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            len *= 2;
+        }
+    } else {
+        let mut len = 2;
+        while len <= n {
+            let w = sign * std::f64::consts::TAU / len as f64;
+            for start in (0..n).step_by(len) {
+                for k in 0..len / 2 {
+                    let (s, c) = (w * k as f64).sin_cos();
+                    let (a, b) = (start + k, start + k + len / 2);
+                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            len *= 2;
+        }
     }
 }
 
@@ -356,14 +463,14 @@ fn minimum_phase(h: &[f64]) -> Vec<f64> {
     out
 }
 
-/// The decimator's coefficients (computed once).
-fn decimator_taps() -> &'static [f64] {
-    static H: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
-    H.get_or_init(|| {
+/// Stage-2 (96 → 48 kHz) minimum-phase FIR coefficients (computed once).
+fn stage2_taps() -> &'static [f64] {
+    static H2: OnceLock<Vec<f64>> = OnceLock::new();
+    H2.get_or_init(|| {
         #[allow(clippy::cast_precision_loss)]
-        let m = (TAPS - 1) as f64 / 2.0;
-        let fc = 24_000.0 / 192_000.0;
-        let h: Vec<f64> = (0..TAPS)
+        let m = (S2_TAPS - 1) as f64 / 2.0;
+        let fc = 24_000.0 / 96_000.0;
+        let h: Vec<f64> = (0..S2_TAPS)
             .map(|i| {
                 #[allow(clippy::cast_precision_loss)]
                 let t = i as f64 - m;
@@ -380,39 +487,221 @@ fn decimator_taps() -> &'static [f64] {
     })
 }
 
+/// Equivalent 192 kHz composite impulse response `conv(h1, upsample2(h2))` for testing.
+#[cfg(test)]
+fn decimator_composite_taps() -> Vec<f64> {
+    let mut h1 = [0.0; HB1_TAPS];
+    h1[HB1_MID] = HB1_CENTER;
+    for (m, &c) in HB1_ODD.iter().enumerate() {
+        let off = 2 * m + 1;
+        h1[HB1_MID - off] = c;
+        h1[HB1_MID + off] = c;
+    }
+    let h2 = stage2_taps();
+    let mut comp = vec![0.0; HB1_TAPS + 2 * (S2_TAPS - 1)];
+    for (i, &c1) in h1.iter().enumerate() {
+        if c1 == 0.0 {
+            continue;
+        }
+        for (j, &c2) in h2.iter().enumerate() {
+            comp[i + 2 * j] += c1 * c2;
+        }
+    }
+    comp
+}
+
 impl Decimator {
     fn new() -> Self {
         Self {
-            h: decimator_taps(),
-            hist: vec![[0.0; 4]; 2 * TAPS],
-            pos: 0,
+            h2: stage2_taps(),
+            hist1: [[0.0; 4]; 2 * HB1_TAPS],
+            pos1: 0,
+            parity: false,
+            hist2: vec![[0.0; 4]; 2 * S2_TAPS],
+            pos2: 0,
+            out_active: 0,
         }
     }
 
-    fn push(&mut self, x: [f64; 4]) {
-        self.pos = if self.pos == 0 {
-            TAPS - 1
-        } else {
-            self.pos - 1
-        };
-        self.hist[self.pos] = x;
-        self.hist[self.pos + TAPS] = x;
-    }
-
-    /// The four streams' outputs. Four interleaved partial sums keep the
-    /// multiply-adds independent (a single chain per stream would wait on each one).
-    fn output(&self) -> [f64; 4] {
-        const _: () = assert!(TAPS.is_multiple_of(4));
-        let mut acc = [[0.0; 4]; 4];
-        let hist = &self.hist[self.pos..self.pos + TAPS];
-        for (c, x) in self.h.chunks_exact(4).zip(hist.chunks_exact(4)) {
-            for j in 0..4 {
-                for k in 0..4 {
-                    acc[j][k] = c[j].mul_add(x[j][k], acc[j][k]);
+    #[inline]
+    fn eval_stage1(&self, do_out: bool) -> [f64; 4] {
+        let h1 = &self.hist1[self.pos1..self.pos1 + HB1_TAPS];
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on all aarch64 targets; `h1` has length `HB1_TAPS`
+            // and every index `HB1_MID ± (2*m + 1)` is in `0..HB1_TAPS`.
+            unsafe {
+                use std::arch::aarch64::{
+                    vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64,
+                };
+                let c_mid = vdupq_n_f64(HB1_CENTER);
+                let mut acc01 = vmulq_f64(c_mid, vld1q_f64(h1[HB1_MID].as_ptr()));
+                if do_out {
+                    let mut acc23 = vmulq_f64(c_mid, vld1q_f64(h1[HB1_MID].as_ptr().add(2)));
+                    for (m, &coeff) in HB1_ODD.iter().enumerate() {
+                        let off = 2 * m + 1;
+                        let cv = vdupq_n_f64(coeff);
+                        let a = &h1[HB1_MID - off];
+                        let b = &h1[HB1_MID + off];
+                        let s01 = vaddq_f64(vld1q_f64(a.as_ptr()), vld1q_f64(b.as_ptr()));
+                        let s23 =
+                            vaddq_f64(vld1q_f64(a.as_ptr().add(2)), vld1q_f64(b.as_ptr().add(2)));
+                        acc01 = vfmaq_f64(acc01, cv, s01);
+                        acc23 = vfmaq_f64(acc23, cv, s23);
+                    }
+                    let mut out = [0.0; 4];
+                    vst1q_f64(out.as_mut_ptr(), acc01);
+                    vst1q_f64(out.as_mut_ptr().add(2), acc23);
+                    out
+                } else {
+                    for (m, &coeff) in HB1_ODD.iter().enumerate() {
+                        let off = 2 * m + 1;
+                        let cv = vdupq_n_f64(coeff);
+                        let a = &h1[HB1_MID - off];
+                        let b = &h1[HB1_MID + off];
+                        let s01 = vaddq_f64(vld1q_f64(a.as_ptr()), vld1q_f64(b.as_ptr()));
+                        acc01 = vfmaq_f64(acc01, cv, s01);
+                    }
+                    let mut out = [0.0; 4];
+                    vst1q_f64(out.as_mut_ptr(), acc01);
+                    out
                 }
             }
         }
-        std::array::from_fn(|k| (acc[0][k] + acc[1][k]) + (acc[2][k] + acc[3][k]))
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mid = h1[HB1_MID];
+            let mut acc = [
+                HB1_CENTER * mid[0],
+                HB1_CENTER * mid[1],
+                if do_out { HB1_CENTER * mid[2] } else { 0.0 },
+                if do_out { HB1_CENTER * mid[3] } else { 0.0 },
+            ];
+            let lanes = if do_out { 4 } else { 2 };
+            for (m, &coeff) in HB1_ODD.iter().enumerate() {
+                let off = 2 * m + 1;
+                let a = h1[HB1_MID - off];
+                let b = h1[HB1_MID + off];
+                for k in 0..lanes {
+                    acc[k] = coeff.mul_add(a[k] + b[k], acc[k]);
+                }
+            }
+            acc
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: [f64; 4]) {
+        if x[2] != 0.0 || x[3] != 0.0 {
+            self.out_active = S2_TAPS + HB1_TAPS / 2 + 2;
+        }
+        self.pos1 = if self.pos1 == 0 {
+            HB1_TAPS - 1
+        } else {
+            self.pos1 - 1
+        };
+        self.hist1[self.pos1] = x;
+        self.hist1[self.pos1 + HB1_TAPS] = x;
+        self.parity = !self.parity;
+        if !self.parity {
+            let do_out = self.out_active > 0;
+            if do_out {
+                self.out_active -= 1;
+            }
+            let y96 = self.eval_stage1(do_out);
+            self.pos2 = if self.pos2 == 0 {
+                S2_TAPS - 1
+            } else {
+                self.pos2 - 1
+            };
+            self.hist2[self.pos2] = y96;
+            self.hist2[self.pos2 + S2_TAPS] = y96;
+        }
+    }
+
+    /// Stage-2 (96 → 48 kHz) four-stream dot product. When `compute_out` is `false` and
+    /// streams 2 & 3 have drained to zero, streams 2 & 3 are bypassed completely.
+    fn output_with(&self, compute_out: bool) -> [f64; 4] {
+        const _: () = assert!(S2_TAPS.is_multiple_of(4));
+        let do_out = compute_out || self.out_active > 0;
+        let hist = &self.hist2[self.pos2..self.pos2 + S2_TAPS];
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on all aarch64 targets; `self.h2` and `hist` both
+            // have length `S2_TAPS` (multiple of 4), and each element is `[f64; 4]`.
+            unsafe {
+                use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+                let z = vdupq_n_f64(0.0);
+                let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                if do_out {
+                    let (mut b0, mut b1, mut b2, mut b3) = (z, z, z, z);
+                    for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                        let c0 = vdupq_n_f64(c[0]);
+                        let c1 = vdupq_n_f64(c[1]);
+                        let c2 = vdupq_n_f64(c[2]);
+                        let c3 = vdupq_n_f64(c[3]);
+                        a0 = vfmaq_f64(a0, c0, vld1q_f64(x[0].as_ptr()));
+                        b0 = vfmaq_f64(b0, c0, vld1q_f64(x[0].as_ptr().add(2)));
+                        a1 = vfmaq_f64(a1, c1, vld1q_f64(x[1].as_ptr()));
+                        b1 = vfmaq_f64(b1, c1, vld1q_f64(x[1].as_ptr().add(2)));
+                        a2 = vfmaq_f64(a2, c2, vld1q_f64(x[2].as_ptr()));
+                        b2 = vfmaq_f64(b2, c2, vld1q_f64(x[2].as_ptr().add(2)));
+                        a3 = vfmaq_f64(a3, c3, vld1q_f64(x[3].as_ptr()));
+                        b3 = vfmaq_f64(b3, c3, vld1q_f64(x[3].as_ptr().add(2)));
+                    }
+                    let sum01 = vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3));
+                    let sum23 = vaddq_f64(vaddq_f64(b0, b1), vaddq_f64(b2, b3));
+                    let mut out = [0.0; 4];
+                    vst1q_f64(out.as_mut_ptr(), sum01);
+                    vst1q_f64(out.as_mut_ptr().add(2), sum23);
+                    out
+                } else {
+                    for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                        a0 = vfmaq_f64(a0, vdupq_n_f64(c[0]), vld1q_f64(x[0].as_ptr()));
+                        a1 = vfmaq_f64(a1, vdupq_n_f64(c[1]), vld1q_f64(x[1].as_ptr()));
+                        a2 = vfmaq_f64(a2, vdupq_n_f64(c[2]), vld1q_f64(x[2].as_ptr()));
+                        a3 = vfmaq_f64(a3, vdupq_n_f64(c[3]), vld1q_f64(x[3].as_ptr()));
+                    }
+                    let sum01 = vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3));
+                    let mut out = [0.0; 4];
+                    vst1q_f64(out.as_mut_ptr(), sum01);
+                    out
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if do_out {
+                let mut acc = [[0.0; 4]; 4];
+                for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                    for j in 0..4 {
+                        for k in 0..4 {
+                            acc[j][k] = c[j].mul_add(x[j][k], acc[j][k]);
+                        }
+                    }
+                }
+                std::array::from_fn(|k| (acc[0][k] + acc[1][k]) + (acc[2][k] + acc[3][k]))
+            } else {
+                let mut acc = [[0.0; 2]; 4];
+                for (c, x) in self.h2.chunks_exact(4).zip(hist.chunks_exact(4)) {
+                    for j in 0..4 {
+                        acc[j][0] = c[j].mul_add(x[j][0], acc[j][0]);
+                        acc[j][1] = c[j].mul_add(x[j][1], acc[j][1]);
+                    }
+                }
+                [
+                    (acc[0][0] + acc[1][0]) + (acc[2][0] + acc[3][0]),
+                    (acc[0][1] + acc[1][1]) + (acc[2][1] + acc[3][1]),
+                    0.0,
+                    0.0,
+                ]
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn output(&self) -> [f64; 4] {
+        self.output_with(true)
     }
 }
 
@@ -436,8 +725,6 @@ pub struct MathOsc {
     phase: [f64; 2],
     /// Each oscillator's modulator value (20 kHz) of the last sub-step.
     modv: [f64; 2],
-    /// 6 kHz one-pole low-passed modulator value for stable thru-zero self-PM feedback.
-    self_lp: [f64; 2],
     /// Previous sub-step evaluated phase (for instantaneous `eff_inc` under self-PM).
     prev_eval_ph: [f64; 2],
     next_mod: [f64; 2],
@@ -474,8 +761,6 @@ pub struct MathOsc {
     dec_xfade: usize,
     /// Parallel 1× unmodulated reference phase used during `dec_xfade`.
     xfade_phase: [f64; 2],
-    /// Lazy mip-mapped wavetable cache used when `fast` is enabled.
-    wt: WavetableBank,
     /// Previous sub-step's raw ring-modulator gain input `level + rm·m` per oscillator,
     /// for zero-phase `B₁`-convolved clamp anti-aliasing (`gain_smooth`).
     prev_rm_x: [f64; 2],
@@ -495,7 +780,6 @@ impl MathOsc {
             ctl: Controls::default(),
             phase: [0.0; 2],
             modv: [0.0; 2],
-            self_lp: [0.0; 2],
             prev_eval_ph: [0.0; 2],
             next_mod: [0.0; 2],
             dec: Decimator::new(),
@@ -515,7 +799,6 @@ impl MathOsc {
             dec_active: false,
             dec_xfade: 0,
             xfade_phase: [0.0; 2],
-            wt: WavetableBank::new(),
             prev_rm_x: [0.0; 2],
             last_sub_v: None,
             xgate: None,
@@ -611,9 +894,8 @@ impl MathOsc {
                     let inc = base[k] * OS as f64;
                     let ph = self.phase[k] + inc;
                     self.phase[k] = ph - ph.floor();
-                    v[k] = self.wt.eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
+                    v[k] = WavetableBank::eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
                     self.modv[k] = v[k];
-                    self.self_lp[k] = v[k];
                     self.prev_eval_ph[k] = self.phase[k];
                     self.prev_rm_x[k] = c.level[k];
                     out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
@@ -640,15 +922,16 @@ impl MathOsc {
             if !self.dec_active {
                 // Prime the 4× decimator history from the current unmodulated waveform so
                 // the very first 1× -> 4× transition has no stale-history step click.
-                for j in 0..TAPS {
+                for j in 0..PRIME_SUBS {
                     #[allow(clippy::cast_precision_loss)]
-                    let back = (TAPS - 1 - j) as f64;
+                    let back = (PRIME_SUBS - 1 - j) as f64;
                     let mut v = [0.0; 2];
                     let mut out = [0.0; 2];
                     for k in 0..2 {
                         let p = self.phase[k] - back * base[k];
                         let ph = p - p.floor();
-                        v[k] = self.wt.eval(waves[k], ph, base[k].abs() * 4.0) * I16_HEADROOM;
+                        v[k] = WavetableBank::eval(waves[k], ph, base[k].abs() * 4.0)
+                            * I16_HEADROOM;
                         out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
                     }
                     self.dec.push([v[0], v[1], out[0], out[1]]);
@@ -657,7 +940,7 @@ impl MathOsc {
                 self.dec_xfade = 16;
                 self.dec_active = true;
             }
-            self.dec_warm = TAPS / OS;
+            self.dec_warm = PRIME_SUBS / OS;
         }
         let sp = waves.map(spectrum);
         // An unmodulated oscillator runs first, so that the other one sees its value of
@@ -670,9 +953,10 @@ impl MathOsc {
         };
         let mutual = modulated[0] && modulated[1];
         let thru_zero = self.tap.as_ref().is_none_or(|t| t.thru_zero());
-        // 6 kHz one-pole lowpass at 192 kHz (4×48 kHz) matches the analog voice's self-PM path.
-        #[allow(clippy::cast_precision_loss)]
-        let self_lp_alpha = 1.0 - (-std::f64::consts::TAU * 6_000.0 / (48_000.0 * OS as f64)).exp();
+        let need_out = [
+            c.level[0] != 0.0 || c.rm[0] != 0.0,
+            c.level[1] != 0.0 || c.rm[1] != 0.0,
+        ];
         let a_prev = self.analog_prev;
         let a_diff = [analog_now[0] - a_prev[0], analog_now[1] - a_prev[1]];
         #[allow(clippy::cast_precision_loss)]
@@ -714,8 +998,22 @@ impl MathOsc {
                 let (eval_ph, eff_inc) = if tz_self[k] == 0.0 {
                     (self.phase[k], inc)
                 } else {
-                    let p = self.phase[k]
-                        + bluebox_analog::tzfm::SELF_PM_CYCLES * tz_self[k] * self.self_lp[k];
+                    // Zero-delay 2-stage Picard averaging at 192 kHz (single-valued,
+                    // chaos-free, no 6 kHz LP dulling across octaves).
+                    let beta = bluebox_analog::tzfm::SELF_PM_CYCLES * tz_self[k];
+                    let eval_mod = |p: f64| -> f64 {
+                        let pw = p - p.floor();
+                        let raw = if self.fast {
+                            WavetableBank::eval(waves[k], pw, inc.abs() * 4.0)
+                        } else {
+                            sp[k].eval_with(pw, inc, &NARROW)
+                        };
+                        raw * I16_HEADROOM
+                    };
+                    let s0 = eval_mod(self.phase[k]);
+                    let ph1 = (0.5 * beta).mul_add(s0, self.phase[k]);
+                    let s1 = eval_mod(ph1);
+                    let p = (0.5 * beta).mul_add(s0 + s1, self.phase[k]);
                     let ep = p - p.floor();
                     let mut dp = ep - self.prev_eval_ph[k];
                     if dp > 0.5 {
@@ -730,12 +1028,12 @@ impl MathOsc {
                     let ai = eff_inc.abs();
                     if modulating[k] && modulated[k] {
                         (
-                            self.wt.eval(waves[k], eval_ph, ai),
-                            self.wt.eval(waves[k], eval_ph, ai * 4.0),
+                            WavetableBank::eval(waves[k], eval_ph, ai),
+                            WavetableBank::eval(waves[k], eval_ph, ai * 4.0),
                         )
                     } else {
                         let eff = if modulated[k] { ai } else { ai * 4.0 };
-                        let x = self.wt.eval(waves[k], eval_ph, eff);
+                        let x = WavetableBank::eval(waves[k], eval_ph, eff);
                         (x, x)
                     }
                 } else if modulating[k] && modulated[k] {
@@ -748,21 +1046,21 @@ impl MathOsc {
                 v[k] = wide * I16_HEADROOM;
                 sub_slot[k] = v[k];
                 let nm = narrow * I16_HEADROOM;
-                out[k] =
-                    v[k] * 32767.0 * gain_smooth(c.level[k], c.rm[k], mo, &mut self.prev_rm_x[k]);
+                out[k] = if need_out[k] {
+                    v[k] * 32767.0 * gain_smooth(c.level[k], c.rm[k], mo, &mut self.prev_rm_x[k])
+                } else {
+                    self.prev_rm_x[k] = 0.0;
+                    0.0
+                };
                 if mutual {
                     // Taken by the other oscillator from the next sub-step on.
                     self.next_mod[k] = nm;
                 } else {
                     self.modv[k] = nm;
-                    self.self_lp[k] += self_lp_alpha * (nm - self.self_lp[k]);
                 }
             }
             if mutual {
                 self.modv = self.next_mod;
-                for k in 0..2 {
-                    self.self_lp[k] += self_lp_alpha * (self.modv[k] - self.self_lp[k]);
-                }
             }
             self.dec.push([v[0], v[1], out[0], out[1]]);
         }
@@ -772,7 +1070,7 @@ impl MathOsc {
         ]);
         self.analog_prev = analog_now;
         self.samples += 1;
-        let dec_out = self.dec.output();
+        let dec_out = self.dec.output_with(need_out[0] || need_out[1]);
         if self.dec_xfade > 0 {
             const DEC_XFADE_LEN: usize = 16;
             let mut v1x = [0.0; 2];
@@ -782,7 +1080,8 @@ impl MathOsc {
                 let inc = base[k] * OS as f64;
                 let ph = self.xfade_phase[k] + inc;
                 self.xfade_phase[k] = ph - ph.floor();
-                v1x[k] = self.wt.eval(waves[k], self.xfade_phase[k], inc.abs()) * I16_HEADROOM;
+                v1x[k] = WavetableBank::eval(waves[k], self.xfade_phase[k], inc.abs())
+                    * I16_HEADROOM;
                 out1x[k] = v1x[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
             }
             let ref1x = [v1x[0], v1x[1], out1x[0], out1x[1]];
@@ -1293,7 +1592,7 @@ mod tests {
     /// low frequencies is [`LATENCY`]).
     #[test]
     fn decimator_response() {
-        let h = decimator_taps();
+        let h = decimator_composite_taps();
         let resp = |f: f64| {
             let w = std::f64::consts::TAU * f / 192_000.0;
             let (mut re, mut im) = (0.0, 0.0);
@@ -1329,7 +1628,7 @@ mod tests {
         assert!(pass < 0.01, "{pass} dB");
         assert!(stop < -108.0, "{stop} dB");
         assert!((g0 / OS as f64 - LATENCY).abs() < 0.01, "{g0}");
-        assert!(g20 < 30.0);
+        assert!(g20 < 40.0, "{g20}");
     }
 
     /// Error power of `x` against `r` relative to the power of `r`, dB, both first
@@ -1656,8 +1955,7 @@ mod tests {
 
     #[test]
     fn sample_table_handles_boundary_phases_without_exploding() {
-        let mut wt = WavetableBank::new();
-        let tab = wt.table(0, 0);
+        let tab = WavetableBank::table(0, 0);
         let at_zero = WavetableBank::sample_table(tab, 0.0);
         for ph in [1.0, -1e-17, 1.0 - 1e-16, -1.0, 2.0] {
             let v = WavetableBank::sample_table(tab, ph);
@@ -1668,5 +1966,79 @@ mod tests {
             );
         }
         assert_eq!(WavetableBank::sample_table(tab, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn decimator_2stage_matches_direct_convolution_and_bypasses_zero_outputs() {
+        let comp = decimator_composite_taps();
+        let mut dec = Decimator::new();
+        let mut hist = vec![[0.0; 4]; comp.len()];
+        for n in 0..200 {
+            for sub in 0..OS {
+                let idx = (n * OS + sub) as f64;
+                let x = [
+                    (0.11 * idx).sin(),
+                    (0.23 * idx).cos(),
+                    if n < 40 { (0.07 * idx).sin() } else { 0.0 },
+                    if n < 40 { (0.17 * idx).cos() } else { 0.0 },
+                ];
+                dec.push(x);
+                hist.rotate_right(1);
+                hist[0] = x;
+            }
+            let got = dec.output_with(n < 40);
+            let mut want = [0.0; 4];
+            for (c, s) in comp.iter().zip(&hist) {
+                for k in 0..4 {
+                    want[k] += c * s[k];
+                }
+            }
+            for k in 0..4 {
+                assert!(
+                    (got[k] - want[k]).abs() < 1e-12,
+                    "n={n} stream={k}: got={} want={}",
+                    got[k],
+                    want[k]
+                );
+            }
+            if n >= 120 {
+                assert_eq!(dec.out_active, 0, "streams 2/3 should be bypassed at n={n}");
+                assert_eq!(got[2], 0.0);
+                assert_eq!(got[3], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn picard_self_pm_preserves_high_octave_brightness_and_pitch() {
+        let m = mem([0, 0]);
+        let tap = TzTap::new();
+        tap.set_self_depth(2, 16384); // 0.5 self-PM on Osc 3
+        let mut o = MathOsc::new(Some(Arc::clone(&tap)));
+        o.ctl = Controls {
+            pitch: [pitch(96.0), pitch(60.0)], // ~2093 Hz (C7)
+            level: [32767.0, 0.0],
+            ..Controls::default()
+        };
+        let out = render(&mut o, &m, 4096);
+        let x: Vec<f64> = out.iter().map(|r| r[0]).collect();
+        let p = power_spectrum(&x);
+        // Fundamental ~2093 Hz -> bin ~179; 2nd harmonic ~4186 Hz -> bin ~357; 3rd ~6279 Hz -> bin ~536
+        let peak_near = |f: f64| -> f64 {
+            #[allow(clippy::cast_possible_truncation)]
+            let b = (f * 4096.0 / 48_000.0).round() as usize;
+            p[b.saturating_sub(3)..=(b + 3).min(p.len() - 1)]
+                .iter()
+                .copied()
+                .fold(0.0, f64::max)
+        };
+        let p1 = peak_near(2093.0);
+        let p2 = peak_near(4186.0);
+        let p3 = peak_near(6279.0);
+        assert!(p1 > 0.0, "fundamental missing");
+        // Without the old 6 kHz LP dulling, 2nd & 3rd harmonics of a 2.1 kHz sine under
+        // 0.5 Picard self-PM must remain strong (Bessel J2/J3 at beta=0.25*2pi ≈ 1.57).
+        assert!(p2 > 0.05 * p1, "2nd harmonic dulled: p2={p2} vs p1={p1}");
+        assert!(p3 > 0.01 * p1, "3rd harmonic dulled: p3={p3} vs p1={p1}");
     }
 }

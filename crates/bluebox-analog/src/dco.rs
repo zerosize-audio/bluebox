@@ -1005,11 +1005,11 @@ impl WaveConverter {
         };
         let q_end = self.q_ct + alpha * dt + beta * dt * (slope0 * dt).mul_add(er2, v0);
         let (qg, cg) = self.collector_charge(v_end);
-        let inv_cg = 1.0 / cg;
-        let v1 = if fast {
-            v_end - (qg - q_end) * inv_cg
+        let (v1, inv_cg) = if fast {
+            let inv_cg = self.inv_c_ct * (-cg).mul_add(self.inv_c_ct, 2.0);
+            (v_end - (qg - q_end) * inv_cg, inv_cg)
         } else {
-            v_end - (qg - q_end) / cg
+            (v_end - (qg - q_end) / cg, 1.0 / cg)
         };
         self.v = v1;
         self.q_ct = q_end;
@@ -1232,11 +1232,11 @@ impl WaveConverter {
         }
         let q_end = q_at(b);
         let (qg, cg) = self.collector_charge(v_end);
-        let inv_cg = 1.0 / cg;
-        let v1 = if fast {
-            v_end - (qg - q_end) * inv_cg
+        let (v1, inv_cg) = if fast {
+            let inv_cg = self.inv_c_ct * (-cg).mul_add(self.inv_c_ct, 2.0);
+            (v_end - (qg - q_end) * inv_cg, inv_cg)
         } else {
-            v_end - (qg - q_end) / cg
+            (v_end - (qg - q_end) / cg, 1.0 / cg)
         };
         if slope0.abs() < 1e-3 || (v_end - v0).abs() < 1e-9 {
             // Effectively constant over the interval.

@@ -10,6 +10,7 @@ pub mod engine;
 pub mod os_files;
 pub mod params;
 pub mod poly;
+pub mod resampler;
 pub mod scale;
 pub mod settings;
 pub mod table;
@@ -24,7 +25,8 @@ use nih_plug::prelude::*;
 
 use engine::{CODEC_RATE, Engine, LATENCY, MidiEvent, Shared, Status};
 use params::BlueboxParams;
-use settings::SeqMode;
+use resampler::HostResampler;
+use settings::{OversamplingMode, SeqMode};
 
 /// Safety cap for blocking waits in offline mode (including 16× board boot) so a
 /// stopped/failed worker can never hang the host.
@@ -38,9 +40,11 @@ pub struct Bluebox {
     host_rate: f64,
     /// Codec samples per host sample.
     step: f64,
-    /// Read position between `hist[1]` and `hist[2]`.
-    phase: f64,
-    hist: [[f32; 2]; 4],
+    /// High-quality stereo host output resampler (48 kHz passthrough, 96/192 kHz half-band,
+    /// 44.1/88.2/arbitrary polyphase Kaiser-sinc).
+    resampler: HostResampler,
+    /// Last total PDC latency reported to the host in host samples.
+    last_reported_latency: u32,
     /// Host transport state at the end of the last block (for MIDI clock & seq sync).
     was_playing: bool,
     next_tick: f64,
@@ -71,8 +75,8 @@ impl Default for Bluebox {
             engine: None,
             host_rate: CODEC_RATE,
             step: 1.0,
-            phase: 0.0,
-            hist: [[0.0; 2]; 4],
+            resampler: HostResampler::new(CODEC_RATE),
+            last_reported_latency: 0,
             was_playing: false,
             next_tick: 0.0,
             free_tick_phase: 0.0,
@@ -611,67 +615,91 @@ impl Bluebox {
         }
     }
 
+    /// Exact end-to-end latency in host samples for DAW Plugin Delay Compensation (PDC):
+    /// scheduling buffer (`LATENCY`) + voice pipeline (`VOICE_DELAY = 48`) + VCA limiter
+    /// (`LIMIT_DELAY = 14 / os_factor`) + active output resampler group delay.
+    #[must_use]
+    fn total_latency_host_samples(&self, os: OversamplingMode) -> u32 {
+        #[allow(clippy::cast_precision_loss)]
+        let codec_delay = LATENCY as f64
+            + bluebox_board::pipeline::VOICE_DELAY as f64
+            + bluebox_analog::vca::LIMIT_DELAY as f64 / os.factor() as f64
+            + self.resampler.delay_48k();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (codec_delay / self.step).round() as u32
+        }
+    }
+
+    /// Reports updated end-to-end latency to the host whenever the active oversampling changes.
+    fn sync_dynamic_latency(&mut self, context: &mut impl ProcessContext<Self>) {
+        let active_os = self
+            .shared
+            .active_oversampling()
+            .unwrap_or_else(|| self.shared.desired_oversampling(self.offline));
+        let latency = self.total_latency_host_samples(active_os);
+        if latency != self.last_reported_latency {
+            self.last_reported_latency = latency;
+            context.set_latency_samples(latency);
+        }
+    }
+
     /// The next codec sample, or silence when the engine is late (in realtime mode).
     /// In offline mode, waits (allocation-free) for the engine thread to produce the
     /// next sample so faster-than-realtime DAW renders never drop audio.
+    #[cfg(test)]
     fn pull(&mut self) -> [f32; 2] {
-        let Some(e) = self.engine.as_mut() else {
-            return [0.0; 2];
-        };
-        if let Ok(s) = e.audio.pop() {
-            let consumed = self.shared.consumed.fetch_add(1, Ordering::Release) + 1;
-            if self.offline && consumed.is_multiple_of(128) {
-                e.wake();
-            }
-            return s;
-        }
-        if !self.offline {
-            if self.shared.status() != Status::Booting {
-                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
-            }
-            return [0.0; 2];
-        }
-        self.pull_offline()
-    }
-
-    /// Blocking (allocation-free) sample pull used during offline rendering.
-    fn pull_offline(&mut self) -> [f32; 2] {
-        let Some(e) = self.engine.as_mut() else {
-            return [0.0; 2];
-        };
-        let mut spins = 0u32;
-        let start = Instant::now();
-        loop {
-            e.wake();
-            if let Ok(s) = e.audio.pop() {
-                self.shared.consumed.fetch_add(1, Ordering::Release);
-                return s;
-            }
-            if e.audio.is_abandoned()
-                || matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
-            {
-                return [0.0; 2];
-            }
-            if start.elapsed() >= OFFLINE_WAIT_LIMIT {
-                self.shared.dropouts.fetch_add(1, Ordering::Relaxed);
-                return [0.0; 2];
-            }
-            if spins < 8 {
-                spins += 1;
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(Duration::from_micros(50));
-            }
-        }
+        pull_sample(self.engine.as_mut(), &self.shared, self.offline)
     }
 }
 
-/// Cubic Hermite interpolation at `t` in `[0, 1)` between `y[1]` and `y[2]`.
-fn hermite(y: [f32; 4], t: f32) -> f32 {
-    let c1 = 0.5 * (y[2] - y[0]);
-    let c2 = y[0] - 2.5 * y[1] + 2.0 * y[2] - 0.5 * y[3];
-    let c3 = 0.5 * (y[3] - y[0]) + 1.5 * (y[1] - y[2]);
-    ((c3 * t + c2) * t + c1) * t + y[1]
+/// Pulls the next 48 kHz stereo codec sample from `engine`, blocking allocation-free in
+/// offline mode so faster-than-realtime DAW renders never drop audio.
+fn pull_sample(engine: Option<&mut Engine>, shared: &Shared, offline: bool) -> [f32; 2] {
+    let Some(e) = engine else {
+        return [0.0; 2];
+    };
+    if let Ok(s) = e.audio.pop() {
+        let consumed = shared.consumed.fetch_add(1, Ordering::Release) + 1;
+        if offline && consumed.is_multiple_of(128) {
+            e.wake();
+        }
+        return s;
+    }
+    if !offline {
+        if shared.status() != Status::Booting {
+            shared.dropouts.fetch_add(1, Ordering::Relaxed);
+        }
+        return [0.0; 2];
+    }
+    pull_offline(e, shared)
+}
+
+/// Blocking (allocation-free) sample pull used during offline rendering.
+fn pull_offline(e: &mut Engine, shared: &Shared) -> [f32; 2] {
+    let mut spins = 0u32;
+    let start = Instant::now();
+    loop {
+        e.wake();
+        if let Ok(s) = e.audio.pop() {
+            shared.consumed.fetch_add(1, Ordering::Release);
+            return s;
+        }
+        if e.audio.is_abandoned() || matches!(shared.status(), Status::NoFirmware | Status::Failed)
+        {
+            return [0.0; 2];
+        }
+        if start.elapsed() >= OFFLINE_WAIT_LIMIT {
+            shared.dropouts.fetch_add(1, Ordering::Relaxed);
+            return [0.0; 2];
+        }
+        if spins < 8 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
 }
 
 impl Plugin for Bluebox {
@@ -690,7 +718,7 @@ impl Plugin for Bluebox {
     }];
 
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
-    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
     type SysExMessage = ();
     type BackgroundTask = ();
@@ -711,14 +739,14 @@ impl Plugin for Bluebox {
     ) -> bool {
         self.host_rate = f64::from(buffer_config.sample_rate);
         self.step = CODEC_RATE / self.host_rate;
+        self.resampler = HostResampler::new(self.host_rate);
         self.last_midi_stamp = 0;
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        context.set_latency_samples(((LATENCY as f64 + 2.0) / self.step).round() as u32);
         let settings = self.params.settings();
+        let offline = buffer_config.process_mode == ProcessMode::Offline;
+        let initial_os = settings.effective_oversampling(offline);
+        let latency = self.total_latency_host_samples(initial_os);
+        self.last_reported_latency = latency;
+        context.set_latency_samples(latency);
         self.shared
             .host_sync
             .store(settings.host_sync, Ordering::Relaxed);
@@ -728,8 +756,8 @@ impl Plugin for Bluebox {
         self.shared.set_polyphony(self.params.polyphony());
         self.shared.set_voice_spread(self.params.voice_spread());
         self.shared.set_filter_type(self.params.filter_type());
+        self.shared.automation_stamp.store(0, Ordering::Release);
         self.last_seq_mode = settings.seq_mode;
-        let offline = buffer_config.process_mode == ProcessMode::Offline;
         self.offline = offline;
         self.shared.offline.store(offline, Ordering::Release);
         if self.engine.is_none() {
@@ -751,8 +779,8 @@ impl Plugin for Bluebox {
     }
 
     fn reset(&mut self) {
-        self.phase = 0.0;
-        self.hist = [[0.0; 2]; 4];
+        self.resampler.reset();
+        self.shared.automation_stamp.store(0, Ordering::Release);
         self.clear_held_notes();
         self.was_playing = false;
         self.free_tick_phase = 0.0;
@@ -777,6 +805,7 @@ impl Plugin for Bluebox {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        engine::mark_audio_thread();
         let frames = buffer.samples();
         self.set_offline(context.process_mode() == ProcessMode::Offline);
         if self.needs_offline_wait() {
@@ -784,7 +813,12 @@ impl Plugin for Bluebox {
             // block 0's MIDI so Worker::boot's stale-MIDI flush cannot discard it.
             self.wait_for_ready();
         }
-        let mut woke = false;
+        self.sync_dynamic_latency(context);
+        let mut woke = !self.shared.controls.is_empty();
+        let start_consumed = self.shared.consumed.load(Ordering::Relaxed);
+        self.shared
+            .automation_stamp
+            .store(start_consumed + LATENCY, Ordering::Release);
         let host_sync = self.shared.host_sync.load(Ordering::Relaxed);
         let seq_mode = self.shared.seq_mode();
         let t = context.transport();
@@ -834,31 +868,25 @@ impl Plugin for Bluebox {
             e.wake();
         }
         let mut sum_sq = 0.0_f32;
+        let engine_opt = &mut self.engine;
+        let shared = &self.shared;
+        let offline = self.offline;
+        let resampler = &mut self.resampler;
         for mut frame in buffer.iter_samples() {
-            self.phase += self.step;
-            while self.phase >= 1.0 {
-                self.phase -= 1.0;
-                let s = self.pull();
-                self.hist.rotate_left(1);
-                self.hist[3] = s;
+            let sample = resampler.next_frame(|| {
                 woke = true;
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let t = self.phase as f32;
+                pull_sample(engine_opt.as_mut(), shared, offline)
+            });
             for (ch, out) in frame.iter_mut().enumerate().take(2) {
-                let sample = hermite(
-                    [
-                        self.hist[0][ch],
-                        self.hist[1][ch],
-                        self.hist[2][ch],
-                        self.hist[3][ch],
-                    ],
-                    t,
-                );
-                *out = sample;
-                sum_sq += sample * sample;
+                let s = sample[ch];
+                *out = s;
+                sum_sq += s * s;
             }
         }
+        let end_consumed = self.shared.consumed.load(Ordering::Relaxed);
+        self.shared
+            .automation_stamp
+            .store(end_consumed + LATENCY, Ordering::Release);
         if frames > 0 {
             #[allow(
                 clippy::cast_precision_loss,
@@ -910,28 +938,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hermite_passes_through_samples() {
-        let y = [0.1, 0.4, -0.3, 0.8];
-        assert!((hermite(y, 0.0) - 0.4).abs() < 1e-6);
-        assert!((hermite(y, 1.0) + 0.3).abs() < 1e-6);
-    }
+    fn exact_pdc_latency_tracks_oversampling_and_resampler_delay() {
+        let mut b = Bluebox::default();
+        // 48 kHz: resampler delay = 0.0; LATENCY (1536) + VOICE_DELAY (48) + 14 / os
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 1591);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X4), 1588);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X8), 1586);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X16), 1585);
 
-    #[test]
-    fn hermite_reproduces_lines_and_constants() {
-        for t in [0.0, 0.25, 0.5, 0.75, 0.99] {
-            assert!((hermite([0.3; 4], t) - 0.3).abs() < 1e-6);
-            // y = 2x − 1 sampled at x = −1, 0, 1, 2.
-            let line = hermite([-3.0, -1.0, 1.0, 3.0], t);
-            assert!((line - (2.0 * t - 1.0)).abs() < 1e-5, "{t} {line}");
-        }
-    }
+        // 96 kHz: 2× host samples, resampler delay = 23.5 codec samples
+        b.host_rate = 96_000.0;
+        b.step = CODEC_RATE / b.host_rate;
+        b.resampler = HostResampler::new(96_000.0);
+        // (1536 + 48 + 7 + 23.5) * 2 = 3229
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 3229);
 
-    #[test]
-    fn hermite_midpoint_is_unchanged() {
-        let y = [0.1, 0.4, -0.3, 0.8];
-        // c1 = −0.2, c2 = 0.1 − 1.0 − 0.6 − 0.4 = −1.9, c3 = 0.35 + 1.05 = 1.4.
-        let want = ((1.4 * 0.5 - 1.9) * 0.5 - 0.2) * 0.5 + 0.4;
-        assert!((hermite(y, 0.5) - want).abs() < 1e-6);
+        // 44.1 kHz: resampler delay = 32.0 codec samples
+        b.host_rate = 44_100.0;
+        b.step = CODEC_RATE / b.host_rate;
+        b.resampler = HostResampler::new(44_100.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let want_44k1 = ((1536.0_f64 + 48.0 + 7.0 + 32.0) * 44_100.0 / 48_000.0).round() as u32;
+        assert_eq!(
+            b.total_latency_host_samples(OversamplingMode::X2),
+            want_44k1
+        );
     }
 
     #[test]
@@ -972,7 +1003,7 @@ mod tests {
         assert_eq!(l.main_output_channels, NonZeroU32::new(2));
         assert!(l.aux_input_ports.is_empty() && l.aux_output_ports.is_empty());
         assert_eq!(Bluebox::MIDI_INPUT, MidiConfig::MidiCCs);
-        const { assert!(!Bluebox::SAMPLE_ACCURATE_AUTOMATION) };
+        const { assert!(Bluebox::SAMPLE_ACCURATE_AUTOMATION) };
     }
 
     #[test]
@@ -1427,15 +1458,20 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_the_interpolator() {
-        let mut b = Bluebox {
-            phase: 0.7,
-            hist: [[1.0; 2]; 4],
-            ..Bluebox::default()
-        };
+    fn reset_clears_the_resampler_and_automation_stamp() {
+        let mut b = Bluebox::default();
+        b.host_rate = 96_000.0;
+        b.step = CODEC_RATE / b.host_rate;
+        b.resampler = HostResampler::new(96_000.0);
+        b.shared.automation_stamp.store(9999, Ordering::Release);
+        // Feed a non-zero impulse into the 96 kHz half-band delay line.
+        let _ = b.resampler.next_frame(|| [1.0, -1.0]);
         b.reset();
-        assert!(b.phase.abs() < f64::EPSILON);
-        assert_eq!(b.hist, [[0.0; 2]; 4]);
+        assert_eq!(b.shared.automation_stamp.load(Ordering::Acquire), 0);
+        // After reset, feeding zeros must produce exact zeros.
+        for _ in 0..64 {
+            assert_eq!(b.resampler.next_frame(|| [0.0, 0.0]), [0.0, 0.0]);
+        }
     }
 
     #[test]

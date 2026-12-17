@@ -264,7 +264,12 @@ impl HalfBandStage {
         odd
     }
 
-    /// Interpolate by 2×: one input sample `x` -> two output samples `[even, odd]`.
+    /// Interpolate by 2×: one input sample `x` -> two output samples `[odd, even]`.
+    ///
+    /// Because `buf` is newest-first (`b[d] = x[n - d]`), the symmetric odd branch around
+    /// `(k - 1) + 0.5` lies at time `n - k + 0.5`, half an input sample earlier than the
+    /// center sample `b[k - 1] = x[n - k + 1]`. Emitting `[odd, even]` produces the exact
+    /// causal `(4K - 1)`-tap linear-phase half-band impulse response without a leading zero.
     #[inline]
     fn interp2(&mut self, x: f64) -> [f64; 2] {
         let k = self.taps.len();
@@ -279,6 +284,22 @@ impl HalfBandStage {
         let t = self.taps;
         let b = &self.buf[pos..pos + n];
         let acc = match k {
+            7 => t[0].mul_add(
+                b[6] + b[7],
+                t[1].mul_add(
+                    b[5] + b[8],
+                    t[2].mul_add(
+                        b[4] + b[9],
+                        t[3].mul_add(
+                            b[3] + b[10],
+                            t[4].mul_add(
+                                b[2] + b[11],
+                                t[5].mul_add(b[1] + b[12], t[6] * (b[0] + b[13])),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
             4 => t[0].mul_add(
                 b[3] + b[4],
                 t[1].mul_add(b[2] + b[5], t[2].mul_add(b[1] + b[6], t[3] * (b[0] + b[7]))),
@@ -293,7 +314,65 @@ impl HalfBandStage {
                 acc
             }
         };
-        [even, 2.0 * acc]
+        [2.0 * acc, even]
+    }
+}
+
+/// Public symmetric linear-phase 2× half-band upsampler (default: 27-tap, `K = 7`, >125 dB
+/// stopband for passband `0..0.115` of the 2× output rate, 7 FMAs per input sample).
+#[derive(Debug, Clone)]
+pub struct HalfBand2x(HalfBandStage);
+
+impl HalfBand2x {
+    /// High-attenuation half-band 2× upsampler (27 taps, `K = 7`, 126 dB stopband for
+    /// `0..0.115·(2·fs)`, exceeding 115 dB image rejection).
+    #[must_use]
+    pub fn new() -> Self {
+        Self(HalfBandStage::new(hb_taps_120db()))
+    }
+
+    /// Lightweight stage-2 half-band 2× upsampler (15 taps, `K = 4`, >72 dB stopband for
+    /// `0..0.115·(2·fs)`).
+    #[must_use]
+    pub fn stage2_fast() -> Self {
+        Self(HalfBandStage::new(hb_taps_stage2()))
+    }
+
+    /// Stage-3 half-band 2× upsampler (11 taps, `K = 3`, >90 dB stopband for `0..0.06·(2·fs)`).
+    #[must_use]
+    pub fn stage3() -> Self {
+        Self(HalfBandStage::new(hb_taps_stage3()))
+    }
+
+    /// Stage-4 half-band 2× upsampler (7 taps, `K = 2`, >84 dB stopband for `0..0.03·(2·fs)`).
+    #[must_use]
+    pub fn stage4() -> Self {
+        Self(HalfBandStage::new(hb_taps_stage4()))
+    }
+
+    /// Pushes one input sample at `fs` and returns two upsampled output samples at `2·fs`.
+    #[inline]
+    #[must_use]
+    pub fn push(&mut self, x: f64) -> [f64; 2] {
+        self.0.interp2(x)
+    }
+
+    /// Clears the filter delay line.
+    pub fn reset(&mut self) {
+        self.0.buf.fill(0.0);
+        self.0.pos = 0;
+    }
+
+    /// Group delay in input samples (`(2K - 1) / 2`, i.e. `6.5` for [`Self::new`]).
+    #[must_use]
+    pub fn group_delay(&self) -> f64 {
+        (2 * self.0.taps.len() - 1) as f64 / 2.0
+    }
+}
+
+impl Default for HalfBand2x {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -379,9 +458,15 @@ impl HalfBandDecim {
     }
 }
 
+fn hb_taps_120db() -> &'static [f64] {
+    static T: OnceLock<Vec<f64>> = OnceLock::new();
+    // 27-tap half-band (K=7, 126 dB stopband for passband 0..0.115).
+    T.get_or_init(|| HalfBandStage::design(7, 0.115))
+}
+
 fn hb_taps_stage2() -> &'static [f64] {
     static T: OnceLock<Vec<f64>> = OnceLock::new();
-    // 15-tap half-band (K=4, > 115 dB stopband for passband 0..0.1134).
+    // 15-tap half-band (K=4, >72 dB stopband for passband 0..0.115).
     T.get_or_init(|| HalfBandStage::design(4, 0.115))
 }
 
@@ -397,7 +482,7 @@ fn hb_taps_stage4() -> &'static [f64] {
     T.get_or_init(|| HalfBandStage::design(2, 0.03))
 }
 
-/// Fast 2×-stage cascade interpolator for `fast_dsp` mode (X4, X8, X16).
+/// Fast symmetric 2×-stage cascade interpolator for `fast_dsp` mode (X2, X4, X8, X16).
 #[derive(Debug, Clone)]
 struct FastInterpCascade {
     /// Stage 1: 1× -> 2× using the standard X2 DAC filter (doubled ring buffer).
@@ -405,15 +490,12 @@ struct FastInterpCascade {
     s1_odd: Vec<f64>,
     s1_buf: Vec<f64>,
     s1_pos: usize,
-    /// Subsequent 2× half-band stages: 1 stage for X4, 2 for X8, 3 for X16.
+    /// Subsequent 2× half-band stages: 0 for X2, 1 for X4, 2 for X8, 3 for X16.
     hb: Vec<HalfBandStage>,
 }
 
 impl FastInterpCascade {
-    fn new(os: Oversampling) -> Option<Self> {
-        if os == Oversampling::X2 {
-            return None;
-        }
+    fn new(os: Oversampling) -> Self {
         let h2 = FilterKind::Dac.coefficients(Oversampling::X2);
         let k = h2.len().div_ceil(2);
         let s1_even: Vec<f64> = (0..k)
@@ -423,20 +505,22 @@ impl FastInterpCascade {
             .map(|j| h2.get(2 * j + 1).map_or(0.0, |c| c * 2.0))
             .collect();
         let mut hb = Vec::new();
-        hb.push(HalfBandStage::new(hb_taps_stage2()));
+        if os != Oversampling::X2 {
+            hb.push(HalfBandStage::new(hb_taps_stage2()));
+        }
         if matches!(os, Oversampling::X8 | Oversampling::X16) {
             hb.push(HalfBandStage::new(hb_taps_stage3()));
         }
         if os == Oversampling::X16 {
             hb.push(HalfBandStage::new(hb_taps_stage4()));
         }
-        Some(Self {
+        Self {
             s1_even,
             s1_odd,
             s1_buf: vec![0.0; 2 * k],
             s1_pos: 0,
             hb,
-        })
+        }
     }
 
     #[inline]
@@ -451,11 +535,16 @@ impl FastInterpCascade {
         self.s1_buf[pos] = x;
         self.s1_buf[pos + k] = x;
         let w = &self.s1_buf[pos..pos + k];
-        // Both even (41 taps) and odd (40 non-zero + trailing 0) phases of the symmetric
-        // 81-tap X2 prototype are symmetric, halving stage-1 multiplies.
+        // Both even (41 taps, odd-length center-symmetric) and odd (40 non-zero even-symmetric
+        // + trailing 0) phases of the symmetric 81-tap X2 prototype are symmetric, halving
+        // stage-1 multiplies via NEON `dot_sym`.
         let y0 = dot_sym(&self.s1_even, w);
         let y1 = dot_sym(&self.s1_odd[..k - 1], &w[..k - 1]);
         match self.hb.as_mut_slice() {
+            [] => {
+                out[0] = y0;
+                out[1] = y1;
+            }
             [s2] => {
                 let a = s2.interp2(y0);
                 let b = s2.interp2(y1);
@@ -562,7 +651,7 @@ pub struct Interpolator {
     /// Doubled ring buffer (`2 * k`) so the newest-first window is contiguous without memmove.
     hist: Vec<f64>,
     pos: usize,
-    /// Optional 2× half-band cascade used by [`Self::push_fast`] for `X4`/`X8`/`X16`.
+    /// Optional symmetric 2× half-band cascade used by [`Self::push_fast`] (`X2`/`X4`/`X8`/`X16`).
     fast_cascade: Option<FastInterpCascade>,
 }
 
@@ -698,7 +787,7 @@ impl Interpolator {
     #[must_use]
     pub fn new(os: Oversampling) -> Self {
         let mut s = Self::from_taps(FilterKind::Dac.coefficients(os), os.factor());
-        s.fast_cascade = FastInterpCascade::new(os);
+        s.fast_cascade = Some(FastInterpCascade::new(os));
         s
     }
 
@@ -821,5 +910,116 @@ impl Decimator {
         self.phase = 0;
         let w = &self.buf[self.pos..self.pos + n];
         Some(dot_sym(self.h, w))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    fn tone_amp(x: &[f64], f_norm: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, &v) in x.iter().enumerate() {
+            let ph = 2.0 * PI * f_norm * n as f64;
+            re += v * ph.cos();
+            im -= v * ph.sin();
+        }
+        2.0 * re.hypot(im) / x.len() as f64
+    }
+
+    #[test]
+    fn interpolator_x2_push_fast_matches_push() {
+        let mut a = Interpolator::new(Oversampling::X2);
+        let mut b = Interpolator::new(Oversampling::X2);
+        let mut out_a = [0.0; 2];
+        let mut out_b = [0.0; 2];
+        let mut max_err = 0.0f64;
+        for n in 0..512 {
+            let x = if n == 0 {
+                1.0
+            } else {
+                0.6 * (2.0 * PI * 0.13 * f64::from(n)).sin()
+                    + 0.35 * (2.0 * PI * 0.41 * f64::from(n)).cos()
+            };
+            a.push(x, &mut out_a);
+            b.push_fast(x, &mut out_b);
+            for k in 0..2 {
+                max_err = max_err.max((out_a[k] - out_b[k]).abs());
+            }
+        }
+        assert!(max_err < 1e-12, "X2 push_fast error {max_err:e}");
+    }
+
+    #[test]
+    fn halfband2x_impulse_symmetry_and_stopband() {
+        let mut hb = HalfBand2x::new();
+        assert!((hb.group_delay() - 6.5).abs() < f64::EPSILON);
+        let mut imp = Vec::new();
+        for n in 0..14 {
+            imp.extend_from_slice(&hb.push(if n == 0 { 1.0 } else { 0.0 }));
+        }
+        // 27-tap linear-phase half-band impulse response: symmetric around index 13.
+        assert!((imp[13] - 1.0).abs() < 1e-15);
+        for i in 0..13 {
+            assert!(
+                (imp[i] - imp[26 - i]).abs() < 1e-15,
+                "asymmetric tap {i}: {} vs {}",
+                imp[i],
+                imp[26 - i]
+            );
+        }
+        for i in (1..27).step_by(2) {
+            if i != 13 {
+                assert_eq!(imp[i].to_bits(), 0, "even-offset tap {i} should be zero");
+            }
+        }
+        // Passband tone at 0.10 of 2*fs (= 0.20 of fs_in); image at 0.40 of 2*fs.
+        hb.reset();
+        let mut y = Vec::new();
+        for n in 0..2100 {
+            let x = (2.0 * PI * 0.20 * f64::from(n)).sin();
+            let o = hb.push(x);
+            if n >= 100 {
+                y.extend_from_slice(&o);
+            }
+        }
+        let fund = tone_amp(&y, 0.10);
+        let img = tone_amp(&y, 0.40);
+        let rej_db = 20.0 * (img / fund).log10();
+        assert!((fund - 1.0).abs() < 1e-5, "passband gain {fund}");
+        assert!(rej_db < -115.0, "half-band image rejection {rej_db:.1} dB");
+    }
+
+    #[test]
+    fn fast_interp_cascade_x8_rejects_images() {
+        let mut interp = Interpolator::new(Oversampling::X8);
+        let mut buf = [0.0; 8];
+        let mut y = Vec::new();
+        let fs = 48_000.0;
+        let f0 = 18_000.0;
+        for n in 0..2500 {
+            let x = 0.5 * (2.0 * PI * f0 * f64::from(n) / fs).sin();
+            interp.push_fast(x, &mut buf);
+            if n >= 100 {
+                y.extend_from_slice(&buf);
+            }
+        }
+        let rate = fs * 8.0;
+        let fund = tone_amp(&y, f0 / rate);
+        assert!(
+            (20.0 * (fund / 0.5).log10()).abs() < 0.02,
+            "X8 fast passband gain {}",
+            20.0 * (fund / 0.5).log10()
+        );
+        for k in 1..=4 {
+            for img in [f64::from(k) * fs - f0, f64::from(k) * fs + f0] {
+                if img < rate / 2.0 {
+                    let rej = 20.0 * (tone_amp(&y, img / rate) / fund).log10();
+                    assert!(rej < -70.0, "X8 fast image at {img} Hz: {rej:.1} dB");
+                }
+            }
+        }
     }
 }

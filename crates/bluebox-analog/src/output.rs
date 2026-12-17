@@ -86,10 +86,14 @@ impl OpAmp {
     }
 
     /// Soft rail limit and its slope.
+    #[inline]
     fn sat_d(&self, v: f64) -> (f64, f64) {
         const W: f64 = 0.02;
         let (lo, hi) = self.rails;
         let (a, b) = ((v - hi) / W, (lo - v) / W);
+        if a < -45.0 && b < -45.0 && v.abs() > 1e-4 {
+            return (v, 1.0);
+        }
         (
             v - W * softplus(a) + W * softplus(b),
             1.0 - logistic(a) - logistic(b),
@@ -261,6 +265,27 @@ impl OutputStage {
         let b = m_inv_m.mul(&l);
         let d = Discretised::new(&a, &b, h);
         let phi_t = std::array::from_fn(|j| std::array::from_fn(|i| d.phi[(i, j)]));
+        // The return path is strictly block-lower-triangular: (N1, O1) → (N2, O2) → (P, NN).
+        #[allow(clippy::float_cmp)]
+        {
+            debug_assert_eq!(phi_t[2][0], 0.0);
+            debug_assert_eq!(phi_t[2][1], 0.0);
+            debug_assert_eq!(phi_t[3][0], 0.0);
+            debug_assert_eq!(phi_t[3][1], 0.0);
+            debug_assert_eq!(phi_t[4][0], 0.0);
+            debug_assert_eq!(phi_t[4][1], 0.0);
+            debug_assert_eq!(phi_t[4][2], 0.0);
+            debug_assert_eq!(phi_t[4][3], 0.0);
+            debug_assert_eq!(phi_t[5][0], 0.0);
+            debug_assert_eq!(phi_t[5][1], 0.0);
+            debug_assert_eq!(phi_t[5][2], 0.0);
+            debug_assert_eq!(phi_t[5][3], 0.0);
+            debug_assert_eq!(m_inv[O1][N1], 0.0);
+            debug_assert_eq!(m_inv[O1][O1], 1.0);
+            debug_assert_eq!(m_inv[N2][O2], 0.0);
+            debug_assert_eq!(m_inv[O2][N2], 0.0);
+            debug_assert_eq!(m_inv[O2][O2], 1.0);
+        }
         let g0_t = std::array::from_fn(|j| std::array::from_fn(|i| d.gamma0[(i, j)]));
         let g1_chip = std::array::from_fn(|i| d.gamma1[(i, I_CHIP)]);
         // TLC2272: 9 nV/√Hz white, 50 nV/√Hz at 10 Hz ⇒ 1/f corner ≈ 300 Hz.
@@ -499,23 +524,19 @@ impl OutputStage {
                     vld1q_f64(g1.as_ptr().add(4)),
                     vdu,
                 );
+                // Block-lower-triangular sparsity: (N1, O1) → (N2, O2) → (P, NN), so
+                // pt[2..4][0..2] == 0 and pt[4..6][0..4] == 0 (skips 6 zero NEON FMAs).
                 n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[0].as_ptr()), x01);
                 n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[0].as_ptr().add(2)), x01);
                 n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[0].as_ptr().add(4)), x01);
                 n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[1].as_ptr()), x01);
                 n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[1].as_ptr().add(2)), x01);
                 n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[1].as_ptr().add(4)), x01);
-                n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[2].as_ptr()), x23);
                 n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[2].as_ptr().add(2)), x23);
                 n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[2].as_ptr().add(4)), x23);
-                n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[3].as_ptr()), x23);
                 n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[3].as_ptr().add(2)), x23);
                 n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[3].as_ptr().add(4)), x23);
-                n01 = vfmaq_laneq_f64::<0>(n01, vld1q_f64(pt[4].as_ptr()), x45);
-                n23 = vfmaq_laneq_f64::<0>(n23, vld1q_f64(pt[4].as_ptr().add(2)), x45);
                 n45 = vfmaq_laneq_f64::<0>(n45, vld1q_f64(pt[4].as_ptr().add(4)), x45);
-                n01 = vfmaq_laneq_f64::<1>(n01, vld1q_f64(pt[5].as_ptr()), x45);
-                n23 = vfmaq_laneq_f64::<1>(n23, vld1q_f64(pt[5].as_ptr().add(2)), x45);
                 n45 = vfmaq_laneq_f64::<1>(n45, vld1q_f64(pt[5].as_ptr().add(4)), x45);
                 nx = [0.0; N];
                 vst1q_f64(nx.as_mut_ptr(), n01);
@@ -532,8 +553,12 @@ impl OutputStage {
             for i in 0..N {
                 nx[i] = c_g1[i].mul_add(du, c_g0[i].mul_add(u0, nx[i]));
             }
-            for (col, &xj) in self.phi_t.iter().zip(&x) {
-                for i in 0..N {
+            for j in 0..N {
+                let xj = x[j];
+                let col = &self.phi_t[j];
+                // Block-lower-triangular sparsity: col[0..start] are identically 0.
+                let start = j & !1;
+                for i in start..N {
                     nx[i] = col[i].mul_add(xj, nx[i]);
                 }
             }
@@ -629,155 +654,247 @@ impl OutputStage {
             && chk(&self.p.u_inv, u[V_BIAS] + u[E2] - x[N2], x[O2])
     }
 
-    /// `ẋ` of the nonlinear network and its Jacobian.
-    fn deriv(&self, x: &[f64; N], u: &[f64; M], i_chip: f64) -> ([f64; N], [[f64; N]; N]) {
-        let (a1, a2) = (&self.p.u_iv, &self.p.u_inv);
-        let (y1, dy1) = a1.sat_d(x[O1]);
-        let (y2, dy2) = a2.sat_d(x[O2]);
-        // Node currents (right-hand side of Mₘ ẋ = f) with the op-amp rows replaced by
-        // the slew-limited stage, and ∂f/∂x.
-        let mut f = [0.0; N];
-        let mut jf = [[0.0; N]; N];
-        let (r1, r2, r3) = self.p.r_inv;
+    /// Derivative, 2×2 Jacobian, and saturated output `y1` of the I/V block `(N1, O1)`.
+    #[inline]
+    fn deriv_block0(
+        &self,
+        n1: f64,
+        o1: f64,
+        u: &[f64; M],
+        i_chip: f64,
+    ) -> ([f64; 2], [[f64; 2]; 2], f64) {
+        let a1 = &self.p.u_iv;
+        let (y1, dy1) = a1.sat_d(o1);
         let rf = self.p.rf;
-        f[N1] = (y1 - x[N1]) / rf + i_chip + u[I_RF];
-        jf[N1][N1] = -1.0 / rf;
-        jf[N1][O1] = dy1 / rf;
-        f[N2] = (y1 - x[N2]) / r1 + (y2 - x[N2]) / r2 - x[N2] / r3 + u[I_R2];
-        jf[N2][O1] = dy1 / r1;
-        jf[N2][O2] = dy2 / r2;
-        jf[N2][N2] = -(1.0 / r1 + 1.0 / r2 + 1.0 / r3);
-        f[P] = (y2 - x[P]) / self.p.r_adc.0;
-        jf[P][P] = -1.0 / self.p.r_adc.0;
-        jf[P][O2] = dy2 / self.p.r_adc.0;
-        f[NN] = (y1 - x[NN]) / self.p.r_adc.1;
-        jf[NN][NN] = -1.0 / self.p.r_adc.1;
-        jf[NN][O1] = dy1 / self.p.r_adc.1;
-        // Slew-limited integrator with anti-windup: the compensation node stops
-        // (smoothly) 0.3 V beyond a rail when driven further out.
-        let stage = |a: &OpAmp, vd: f64, y: f64| {
-            const SOFT: f64 = 0.02;
-            let t = (a.omega_t * vd / a.slew).tanh();
-            let wp = a.omega_t / a.a0;
-            let s = a.slew.mul_add(t, -(wp * y));
-            let (z, sign) = if s > 0.0 {
-                ((y - a.rails.1 - 0.3) / SOFT, 1.0)
-            } else {
-                ((a.rails.0 - 0.3 - y) / SOFT, -1.0)
-            };
-            let gate = logistic(z);
-            let dgate = sign * gate * (1.0 - gate) / SOFT;
-            let open = 1.0 - gate;
-            (
-                s * open,
-                a.omega_t * t.mul_add(-t, 1.0) * open,
-                -wp * open - s * dgate,
-            )
-        };
-        let (s1, g1, w1) = stage(a1, u[V_BIAS] + u[E1] - x[N1], x[O1]);
-        f[O1] = s1;
-        jf[O1][N1] = -g1;
-        jf[O1][O1] = w1;
-        let (s2, g2, w2) = stage(a2, u[V_BIAS] + u[E2] - x[N2], x[O2]);
-        f[O2] = s2;
-        jf[O2][N2] = -g2;
-        jf[O2][O2] = w2;
-        let mut d = [0.0; N];
-        let mut jd = [[0.0; N]; N];
-        for i in 0..N {
-            for k in 0..N {
-                let m = self.m_inv[i][k];
-                if m != 0.0 {
-                    d[i] += m * f[k];
-                    for j in 0..N {
-                        jd[i][j] += m * jf[k][j];
-                    }
-                }
-            }
-        }
-        (d, jd)
+        let f_n1 = (y1 - n1) / rf + i_chip + u[I_RF];
+        let jf_n1_n1 = -1.0 / rf;
+        let jf_n1_o1 = dy1 / rf;
+        let (s1, g1, w1) = opamp_stage(a1, u[V_BIAS] + u[E1] - n1, o1);
+        let m00 = self.m_inv[N1][N1];
+        let m01 = self.m_inv[N1][O1];
+        (
+            [m00.mul_add(f_n1, m01 * s1), s1],
+            [
+                [m00.mul_add(jf_n1_n1, -(m01 * g1)), m00.mul_add(jf_n1_o1, m01 * w1)],
+                [-g1, w1],
+            ],
+            y1,
+        )
     }
 
-    /// Sub-stepped θ-method with Newton on the analytic Jacobian (see
-    /// [`OutputStage::set_theta`]).
+    /// Derivative, 2×2 Jacobian, and saturated output `y2` of the inverter block `(N2, O2)`
+    /// given the converged I/V output `y1`.
+    #[inline]
+    fn deriv_block1(
+        &self,
+        n2: f64,
+        o2: f64,
+        y1: f64,
+        u: &[f64; M],
+    ) -> ([f64; 2], [[f64; 2]; 2], f64) {
+        let a2 = &self.p.u_inv;
+        let (y2, dy2) = a2.sat_d(o2);
+        let (r1, r2, r3) = self.p.r_inv;
+        let f_n2 = (y1 - n2) / r1 + (y2 - n2) / r2 - n2 / r3 + u[I_R2];
+        let jf_n2_n2 = -(1.0 / r1 + 1.0 / r2 + 1.0 / r3);
+        let jf_n2_o2 = dy2 / r2;
+        let (s2, g2, w2) = opamp_stage(a2, u[V_BIAS] + u[E2] - n2, o2);
+        let m22 = self.m_inv[N2][N2];
+        (
+            [m22 * f_n2, s2],
+            [[m22 * jf_n2_n2, m22 * jf_n2_o2], [-g2, w2]],
+            y2,
+        )
+    }
+
+    /// Derivative of the linear ADC RC block `(P, NN)` given `(y1, y2)`.
+    #[inline]
+    fn deriv_block2(&self, p: f64, nn: f64, y1: f64, y2: f64) -> [f64; 2] {
+        let f_p = (y2 - p) / self.p.r_adc.0;
+        let f_nn = (y1 - nn) / self.p.r_adc.1;
+        [
+            self.m_inv[P][P].mul_add(f_p, self.m_inv[P][NN] * f_nn),
+            self.m_inv[NN][P].mul_add(f_p, self.m_inv[NN][NN] * f_nn),
+        ]
+    }
+
+    /// Sub-stepped θ-method exploiting the strict block-lower-triangular cascade
+    /// `(N1, O1) → (N2, O2) → (P, NN)`: two decoupled 2×2 Cramer Newton solves followed by
+    /// a closed-form 2×2 linear solve on the ADC RC stage (see [`OutputStage::set_theta`]).
+    #[allow(clippy::too_many_lines)]
     fn step_nonlinear(&self, u: &[f64; M], du: f64) -> [f64; N] {
         const SUB: usize = 4;
         let th = self.theta;
         let hs = self.h / SUB as f64;
-        // Residual of the θ-method equation, in volts.
-        let residual = |x: &[f64; N], x0: &[f64; N], f0: &[f64; N], ic: f64| {
-            let (f, jd) = self.deriv(x, u, ic);
-            let r: [f64; N] = std::array::from_fn(|i| {
-                hs.mul_add(th.mul_add(f[i], (1.0 - th) * f0[i]), x0[i]) - x[i]
-            });
-            (r, jd)
-        };
-        let norm = |r: &[f64; N]| r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let a = th * hs;
+        let b_th = hs * (1.0 - th);
+        let g0 = 1.0 / self.p.r_adc.0;
+        let g1 = 1.0 / self.p.r_adc.1;
+        let (m44, m45) = (self.m_inv[P][P], self.m_inv[P][NN]);
+        let (m54, m55) = (self.m_inv[NN][P], self.m_inv[NN][NN]);
+        let j2_00 = (a * m44).mul_add(g0, 1.0);
+        let j2_01 = a * m45 * g1;
+        let j2_10 = a * m54 * g0;
+        let j2_11 = (a * m55).mul_add(g1, 1.0);
+        let inv_det2 = 1.0 / j2_00.mul_add(j2_11, -(j2_01 * j2_10));
+
         let mut x = self.x;
         for s in 1..=SUB {
             let ic0 = ((s - 1) as f64 / SUB as f64).mul_add(du, self.u_chip);
             let ic = (s as f64 / SUB as f64).mul_add(du, self.u_chip);
             let x0 = x;
-            let f0 = if th < 1.0 {
-                self.deriv(&x0, u, ic0).0
+            let (f0_b0, f0_b1, f0_b2) = if th < 1.0 {
+                let (d0, _, y1_0) = self.deriv_block0(x0[N1], x0[O1], u, ic0);
+                let (d1, _, y2_0) = self.deriv_block1(x0[N2], x0[O2], y1_0, u);
+                let d2 = self.deriv_block2(x0[P], x0[NN], y1_0, y2_0);
+                (d0, d1, d2)
             } else {
-                [0.0; N]
+                ([0.0; 2], [0.0; 2], [0.0; 2])
             };
-            let (mut r, mut jd) = residual(&x, &x0, &f0, ic);
+
+            // (a) 2×2 Cramer Newton on (N1, O1).
+            let base0 = [
+                b_th.mul_add(f0_b0[0], x0[N1]),
+                b_th.mul_add(f0_b0[1], x0[O1]),
+            ];
+            let mut b0 = [x0[N1], x0[O1]];
+            let (d0_init, mut jd0, mut y1) = self.deriv_block0(b0[0], b0[1], u, ic);
+            let mut r = [
+                a.mul_add(d0_init[0], base0[0]) - b0[0],
+                a.mul_add(d0_init[1], base0[1]) - b0[1],
+            ];
             for _ in 0..30 {
-                let j: [[f64; N]; N] = std::array::from_fn(|i| {
-                    std::array::from_fn(|c| f64::from(u8::from(i == c)) - th * hs * jd[i][c])
-                });
-                let Some(dx) = solve6(j, r) else { break };
-                // Backtracking line search: the saturating devices otherwise make
-                // Newton cycle between the two sides of a knee.
-                let r0 = norm(&r);
-                let mut lambda: f64 = 1.0;
-                let (xn, rn, jn) = loop {
-                    let xn: [f64; N] = std::array::from_fn(|i| lambda.mul_add(dx[i], x[i]));
-                    let (rn, jn) = residual(&xn, &x0, &f0, ic);
-                    if norm(&rn) < r0 || lambda < 1e-3 {
-                        break (xn, rn, jn);
+                let r_norm = r[0].abs().max(r[1].abs());
+                if r_norm < 1e-12 {
+                    break;
+                }
+                let Some(dx) = solve2(
+                    1.0 - a * jd0[0][0],
+                    -a * jd0[0][1],
+                    -a * jd0[1][0],
+                    1.0 - a * jd0[1][1],
+                    r[0],
+                    r[1],
+                ) else {
+                    break;
+                };
+                let mut lambda = 1.0_f64;
+                let (bn, rn, jn, yn) = loop {
+                    let bn = [lambda.mul_add(dx[0], b0[0]), lambda.mul_add(dx[1], b0[1])];
+                    let (dn, jn, yn) = self.deriv_block0(bn[0], bn[1], u, ic);
+                    let rn = [
+                        a.mul_add(dn[0], base0[0]) - bn[0],
+                        a.mul_add(dn[1], base0[1]) - bn[1],
+                    ];
+                    if rn[0].abs().max(rn[1].abs()) < r_norm || lambda < 1e-3 {
+                        break (bn, rn, jn, yn);
                     }
                     lambda *= 0.5;
                 };
-                let step = lambda * norm(&dx);
-                (x, r, jd) = (xn, rn, jn);
-                if step < 1e-9 || norm(&r) < 1e-12 {
+                let step = lambda * dx[0].abs().max(dx[1].abs());
+                (b0, r, jd0, y1) = (bn, rn, jn, yn);
+                if step < 1e-9 || r[0].abs().max(r[1].abs()) < 1e-12 {
                     break;
                 }
             }
+            x[N1] = b0[0];
+            x[O1] = b0[1];
+
+            // (b) 2×2 Cramer Newton on (N2, O2) given converged y1.
+            let base1 = [
+                b_th.mul_add(f0_b1[0], x0[N2]),
+                b_th.mul_add(f0_b1[1], x0[O2]),
+            ];
+            let mut b1 = [x0[N2], x0[O2]];
+            let (d1_init, mut jd1, mut y2) = self.deriv_block1(b1[0], b1[1], y1, u);
+            let mut r1 = [
+                a.mul_add(d1_init[0], base1[0]) - b1[0],
+                a.mul_add(d1_init[1], base1[1]) - b1[1],
+            ];
+            for _ in 0..30 {
+                let r_norm = r1[0].abs().max(r1[1].abs());
+                if r_norm < 1e-12 {
+                    break;
+                }
+                let Some(dx) = solve2(
+                    1.0 - a * jd1[0][0],
+                    -a * jd1[0][1],
+                    -a * jd1[1][0],
+                    1.0 - a * jd1[1][1],
+                    r1[0],
+                    r1[1],
+                ) else {
+                    break;
+                };
+                let mut lambda = 1.0_f64;
+                let (bn, rn, jn, yn) = loop {
+                    let bn = [lambda.mul_add(dx[0], b1[0]), lambda.mul_add(dx[1], b1[1])];
+                    let (dn, jn, yn) = self.deriv_block1(bn[0], bn[1], y1, u);
+                    let rn = [
+                        a.mul_add(dn[0], base1[0]) - bn[0],
+                        a.mul_add(dn[1], base1[1]) - bn[1],
+                    ];
+                    if rn[0].abs().max(rn[1].abs()) < r_norm || lambda < 1e-3 {
+                        break (bn, rn, jn, yn);
+                    }
+                    lambda *= 0.5;
+                };
+                let step = lambda * dx[0].abs().max(dx[1].abs());
+                (b1, r1, jd1, y2) = (bn, rn, jn, yn);
+                if step < 1e-9 || r1[0].abs().max(r1[1].abs()) < 1e-12 {
+                    break;
+                }
+            }
+            x[N2] = b1[0];
+            x[O2] = b1[1];
+
+            // (c) Closed-form linear 2×2 solve on (P, NN) given converged (y1, y2).
+            let rhs_p =
+                b_th.mul_add(f0_b2[0], x0[P]) + a * (m44 * g0).mul_add(y2, m45 * g1 * y1);
+            let rhs_nn =
+                b_th.mul_add(f0_b2[1], x0[NN]) + a * (m54 * g0).mul_add(y2, m55 * g1 * y1);
+            x[P] = j2_11.mul_add(rhs_p, -(j2_01 * rhs_nn)) * inv_det2;
+            x[NN] = j2_00.mul_add(rhs_nn, -(j2_10 * rhs_p)) * inv_det2;
         }
         x
     }
 }
 
-/// Dense solve with partial pivoting on a fixed 6 × 6 system.
-fn solve6(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
-    for c in 0..N {
-        let p = (c..N).max_by(|&i, &k| a[i][c].abs().total_cmp(&a[k][c].abs()))?;
-        if a[p][c].abs() < 1e-300 {
-            return None;
-        }
-        a.swap(c, p);
-        b.swap(c, p);
-        for r in c + 1..N {
-            let m = a[r][c] / a[c][c];
-            if m != 0.0 {
-                let pivot = a[c];
-                for (x, p) in a[r][c..].iter_mut().zip(&pivot[c..]) {
-                    *x -= m * p;
-                }
-                b[r] -= m * b[c];
-            }
-        }
+/// Slew-limited op-amp compensation integrator with anti-windup (stops smoothly 0.3 V
+/// beyond either rail when driven further out).
+#[inline]
+fn opamp_stage(a: &OpAmp, vd: f64, y: f64) -> (f64, f64, f64) {
+    const SOFT: f64 = 0.02;
+    let t = (a.omega_t * vd / a.slew).tanh();
+    let wp = a.omega_t / a.a0;
+    let s = a.slew.mul_add(t, -(wp * y));
+    let (z, sign) = if s > 0.0 {
+        ((y - a.rails.1 - 0.3) / SOFT, 1.0)
+    } else {
+        ((a.rails.0 - 0.3 - y) / SOFT, -1.0)
+    };
+    let gate = logistic(z);
+    let dgate = sign * gate * (1.0 - gate) / SOFT;
+    let open = 1.0 - gate;
+    (
+        s * open,
+        a.omega_t * t.mul_add(-t, 1.0) * open,
+        -wp * open - s * dgate,
+    )
+}
+
+/// Closed-form 2×2 linear solve by Cramer's rule.
+#[inline]
+fn solve2(j00: f64, j01: f64, j10: f64, j11: f64, r0: f64, r1: f64) -> Option<[f64; 2]> {
+    let det = j00.mul_add(j11, -(j01 * j10));
+    if det.abs() < 1e-300 {
+        return None;
     }
-    let mut x = [0.0; N];
-    for r in (0..N).rev() {
-        let s: f64 = (r + 1..N).map(|k| a[r][k] * x[k]).sum();
-        x[r] = (b[r] - s) / a[r][r];
-    }
-    Some(x)
+    let inv = 1.0 / det;
+    Some([
+        j11.mul_add(r0, -(j01 * r1)) * inv,
+        j00.mul_add(r1, -(j10 * r0)) * inv,
+    ])
 }
 
 #[cfg(test)]

@@ -98,11 +98,16 @@ pub struct CvPins {
     vcc: f64,
     vee: f64,
     t_k: f64,
+    beta_t: f64,
+    inv_vt: f64,
+    vcc_safe: f64,
+    vee_safe: f64,
 }
 
 /// Effective Early voltage modulating the buffers' base current with the pin voltage, V.
 // ASSUMPTION: the input buffers' base current changes by ~3 % per volt (V_A ≈ 30 V).
 const BUFFER_VA: f64 = 30.0;
+const INV_BUFFER_VA: f64 = 1.0 / BUFFER_VA;
 /// Saturation current of the ESD clamp diodes, A.
 const CLAMP_IS: f64 = 1e-15;
 
@@ -139,17 +144,32 @@ impl CvPins {
             bias: 0.0,
             per_volt: d.lognormal(0.07e-9, 0.5).min(0.4e-9),
         };
-        Self {
+        let mut p = Self {
             pins,
             vcc,
             vee,
             t_k: crate::physics::T_REF_CURTIS,
-        }
+            beta_t: 1.0,
+            inv_vt: 1.0,
+            vcc_safe: 0.0,
+            vee_safe: 0.0,
+        };
+        p.set_temperature(crate::physics::T_REF_CURTIS);
+        p
     }
 
     /// Sets the chip temperature (kelvin).
     pub fn set_temperature(&mut self, t_k: f64) {
         self.t_k = t_k;
+        // PNP base currents fall as β rises with temperature (≈ +0.5 %/K).
+        self.beta_t = 1.0 - 0.005 * (t_k - crate::physics::T_REF_CURTIS);
+        let vt = thermal_voltage(t_k);
+        self.inv_vt = 1.0 / vt;
+        // Outside a 40·Vt margin from either rail, both clamp diodes are reverse-biased
+        // below e^-40 (< half an ULP of 1), so `-CLAMP_IS + CLAMP_IS == 0`.
+        let margin = 40.0 * vt;
+        self.vcc_safe = self.vcc - margin;
+        self.vee_safe = self.vee + margin;
     }
 
     /// Model of `pin`.
@@ -159,15 +179,16 @@ impl CvPins {
     }
 
     /// Current flowing into `pin` at pin voltage `v`, A (negative: out of the pin).
+    #[inline]
     #[must_use]
     pub fn current(&self, pin: CvPin, v: f64) -> f64 {
         let m = self.pins[pin.index()];
-        // PNP base currents fall as β rises with temperature (≈ +0.5 %/K).
-        let beta_t = 1.0 - 0.005 * (self.t_k - crate::physics::T_REF_CURTIS);
-        let buffer = m.bias * (1.0 - v / BUFFER_VA) * beta_t + m.per_volt * v;
-        let vt = thermal_voltage(self.t_k);
-        let up = CLAMP_IS * exp_minus_one(((v - self.vcc) / vt).min(80.0));
-        let down = -CLAMP_IS * exp_minus_one(((self.vee - v) / vt).min(80.0));
+        let buffer = m.bias * (-v).mul_add(INV_BUFFER_VA, 1.0) * self.beta_t + m.per_volt * v;
+        if v > self.vee_safe && v < self.vcc_safe {
+            return buffer;
+        }
+        let up = CLAMP_IS * exp_minus_one(((v - self.vcc) * self.inv_vt).min(80.0));
+        let down = -CLAMP_IS * exp_minus_one(((self.vee - v) * self.inv_vt).min(80.0));
         buffer + up + down
     }
 }

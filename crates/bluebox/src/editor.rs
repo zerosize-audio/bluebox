@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bluebox_analog::filter::FilterType;
 use nih_plug::prelude::{Editor, ParamSetter};
@@ -91,6 +91,11 @@ fn button_rect(rect: Rect) -> Rect {
 /// The scanlines' colour, premultiplied in display terms (`white` premultiplies in linear
 /// light, several times brighter at low alpha).
 const SCANLINE: Color32 = Color32::from_rgba_premultiplied(7, 7, 7, 7);
+/// Idle ambient 3D background repaint cadence (~30 FPS) when no user input or camera
+/// transition is active.
+const AMBIENT_BG_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+/// Grace window after pointer/scroll/key input during which repaints remain at full rate.
+const INTERACTION_HIGH_FPS_WINDOW: Duration = Duration::from_millis(250);
 /// The header row's height; the faceplate starts below it.
 const HEADER: f32 = 60.0;
 
@@ -200,6 +205,33 @@ pub(crate) struct Factory {
     name: Option<String>,
 }
 
+/// Cache key for the 297-point filter frequency response curve on the FILTER screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FilterCurveKey {
+    ft: FilterType,
+    four: bool,
+    cut: i32,
+    reso: i32,
+    rect_bits: [u32; 4],
+}
+
+impl FilterCurveKey {
+    fn new(ft: FilterType, four: bool, cut: i32, reso: i32, rect: Rect) -> Self {
+        Self {
+            ft,
+            four,
+            cut,
+            reso,
+            rect_bits: [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+        }
+    }
+}
+
 struct Gui {
     params: Arc<BlueboxParams>,
     shared: Arc<Shared>,
@@ -234,17 +266,34 @@ struct Gui {
     drag: Option<(usize, f32)>,
     rng: Rng,
     bg3d: Bg3d,
+    /// Cached 1×3 tiled scanline overlay texture (recreated when the GL/egui context resets).
+    scanline_tex: Option<egui::TextureHandle>,
+    /// Memoized filter frequency response curve points keyed by filter parameters & plot rect.
+    filter_curve_cache: Option<(FilterCurveKey, Vec<Pos2>)>,
+    /// Timestamp of the last active user interaction for full-FPS responsiveness.
+    last_interaction: Option<Instant>,
+    /// Previous frame's pointer hover position to detect cursor motion.
+    last_pointer_pos: Option<Pos2>,
 }
 
 /// Builds the editor.
 impl Gui {
     fn new(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Self {
-        let settings = params.settings();
-        let fw_text = settings
-            .firmware_dir
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let bg3d = Bg3d::new(settings.bg_animation);
+        let (fw_text, bg_animation) = {
+            let guard = params
+                .settings
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                guard
+                    .firmware_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                guard.bg_animation,
+            )
+        };
+        let bg3d = Bg3d::new(bg_animation);
         let reference = params.program();
         Gui {
             params,
@@ -274,6 +323,10 @@ impl Gui {
             drag: None,
             rng: Rng::new(),
             bg3d,
+            scanline_tex: None,
+            filter_curve_cache: None,
+            last_interaction: None,
+            last_pointer_pos: None,
         }
     }
 }
@@ -286,6 +339,7 @@ pub fn create(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Option<Box<dyn
         gui,
         |ctx, gui| {
             gui.bg3d.reset_gl_context();
+            gui.scanline_tex = None;
             setup(ctx);
         },
         |ctx, setter, gui| gui.frame(ctx, setter),
@@ -961,13 +1015,37 @@ fn format_param(n: usize, v: i32) -> String {
 }
 
 impl Gui {
+    /// Reads global settings under the shared read lock without cloning `Settings`
+    /// (and its `program_names` map).
+    fn read_settings<R>(&self, f: impl FnOnce(&Settings) -> R) -> R {
+        let guard = self
+            .params
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(&guard)
+    }
+
     fn update_bg3d(&mut self, ctx: &egui::Context) {
-        let settings = self.params.settings();
-        self.bg3d.set_enabled(settings.bg_animation);
+        let (bg_animation, tzfm_on, host_sync) =
+            self.read_settings(|s| (s.bg_animation, s.tzfm, s.host_sync));
+        self.bg3d.set_enabled(bg_animation);
         if !self.bg3d.is_visible() {
             return;
         }
         self.bg3d.set_view(self.page.bg_view());
+
+        let backing_scale = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or_else(|| {
+                let zoom = ctx.zoom_factor();
+                if zoom > 0.0 {
+                    ctx.pixels_per_point() / zoom
+                } else {
+                    1.0
+                }
+            });
+        self.bg3d.set_backing_scale(backing_scale);
 
         let cutoff = self.params.values[16].value() as f32 / 164.0;
         let resonance = self.params.values[22].value() as f32 / 100.0;
@@ -976,7 +1054,7 @@ impl Gui {
             .value()
             .max(self.params.values[77].value()) as f32
             / 100.0;
-        let tzfm = if settings.tzfm {
+        let tzfm = if tzfm_on {
             0.32_f32.max(fm_depth)
         } else {
             fm_depth * 0.5
@@ -984,7 +1062,7 @@ impl Gui {
         let rms = self.shared.level_milli.load(Ordering::Relaxed) as f32 / 1000.0;
         let energy = (0.25 + 0.25 * volume + 0.50 * rms).clamp(0.0, 1.0);
         let host_bpm = self.shared.host_bpm_milli.load(Ordering::Relaxed);
-        let bpm = if settings.host_sync && host_bpm > 0 {
+        let bpm = if host_sync && host_bpm > 0 {
             host_bpm as f32 / 1000.0
         } else {
             self.params.values[66].value() as f32
@@ -1011,13 +1089,48 @@ impl Gui {
         self.bg3d.step_realtime();
     }
 
-    fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
-        self.update_bg3d(ctx);
-        if self.bg3d.needs_repaint() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+    /// Returns `true` when the user is actively interacting (dragging, clicking, scrolling,
+    /// typing, or moving the cursor within the recent high-FPS grace window).
+    fn detect_active_interaction(&mut self, ctx: &egui::Context, page_changed: bool) -> bool {
+        let (pointer_pos, has_input) = ctx.input(|i| {
+            let pointer_active = i.pointer.any_down()
+                || i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.pointer.delta().length_sq() > 0.0;
+            let scroll_active = i.raw_scroll_delta.length_sq() > 0.0
+                || i.smooth_scroll_delta.length_sq() > 0.0;
+            let key_or_event_active = !i.keys_down.is_empty()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::PointerMoved(_)
+                            | egui::Event::Touch { .. }
+                    )
+                });
+            (
+                i.pointer.hover_pos(),
+                pointer_active || scroll_active || key_or_event_active,
+            )
+        });
+        let pointer_moved = pointer_pos != self.last_pointer_pos;
+        self.last_pointer_pos = pointer_pos;
+        let dragging = self.drag.is_some() || ctx.dragged_id().is_some();
+        let now = Instant::now();
+        if has_input || pointer_moved || dragging || page_changed {
+            self.last_interaction = Some(now);
+            return true;
         }
+        self.last_interaction
+            .is_some_and(|t| now.saturating_duration_since(t) < INTERACTION_HIGH_FPS_WINDOW)
+    }
+
+    fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
+        let prev_page = self.page;
+        self.update_bg3d(ctx);
         let state = self.params.editor_state.clone();
         // Zoom the design grid to the window the host gave (see `scale`).
         scale::apply_zoom(ctx, &state);
@@ -1030,7 +1143,7 @@ impl Gui {
                     setter,
                     params: &params,
                 };
-                background(&cx, &self.bg3d);
+                background(&cx, &self.bg3d, &mut self.scanline_tex);
                 self.header(&mut cx);
                 self.poll_pick(&cx);
                 let needs_os = self.shared.status() == Status::NoFirmware;
@@ -1049,6 +1162,20 @@ impl Gui {
                 self.tabs(&mut cx);
                 scale::grip(cx.ui, &state);
             });
+        let page_changed = self.page != prev_page;
+        if page_changed {
+            self.bg3d.set_view(self.page.bg_view());
+        }
+        let active = self.detect_active_interaction(ctx, page_changed);
+        if self.bg3d.needs_repaint() {
+            if active || self.bg3d.is_transitioning() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(AMBIENT_BG_REPAINT_INTERVAL);
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     // ------------------------------------------------------------------ chrome
@@ -1132,9 +1259,10 @@ impl Gui {
             self.shared.send(Control::StartStop);
         }
         let rect = Rect::from_min_size(pos2(1076.0, top), vec2(80.0, BUTTON_H));
-        let mut settings = self.params.settings();
-        if cx.capsule(rect, "TZFM", settings.tzfm, "hdr-tzfm") {
-            settings.tzfm = !settings.tzfm;
+        let tzfm = self.read_settings(|s| s.tzfm);
+        if cx.capsule(rect, "TZFM", tzfm, "hdr-tzfm") {
+            let mut settings = self.params.settings();
+            settings.tzfm = !tzfm;
             self.apply_settings(settings);
         }
         let rect = Rect::from_min_size(pos2(1168.0, top), vec2(72.0, BUTTON_H));
@@ -1623,10 +1751,7 @@ impl Gui {
 
     /// The name shown for a factory program: the user's own, else the file's.
     fn program_name(&self, f: &Factory) -> Option<String> {
-        self.params
-            .settings()
-            .program_name(&f.params)
-            .map(str::to_owned)
+        self.read_settings(|s| s.program_name(&f.params).map(str::to_owned))
             .or_else(|| f.name.clone())
     }
 
@@ -1634,8 +1759,8 @@ impl Gui {
         if self.factory.is_some() {
             return;
         }
-        let settings = self.params.settings();
-        let list = engine::firmware_dir(&settings)
+        let dir = self.read_settings(engine::firmware_dir);
+        let list = dir
             .map(|d| d.join(bluebox_board::files::PROGRAMS_SYX))
             .and_then(|p| std::fs::read(p).ok())
             .map(|bytes| parse_programs(&bytes))
@@ -2168,7 +2293,7 @@ impl Gui {
                     None => self.renaming = Some(name.clone().unwrap_or_default()),
                 }
             }
-            let own = self.params.settings().program_name(params).is_some();
+            let own = self.read_settings(|s| s.program_name(params).is_some());
             if editing {
                 if cx.button(b(2.0, 1.0), "CANCEL", false, "p-rename-cancel") {
                     self.renaming = None;
@@ -2236,16 +2361,15 @@ impl Gui {
         ) {
             cx.set(65, 1 - cx.value(65));
         }
-        let mut settings = self.params.settings();
-        let mut math_osc = settings.math_osc;
+        let math_osc = self.read_settings(|s| s.math_osc);
         if cx.capsule(
             Rect::from_min_size(pos2(1092.0, 83.0), vec2(140.0, 30.0)),
             "MATH OSC",
             math_osc,
             "mathosc",
         ) {
-            math_osc = !math_osc;
-            settings.math_osc = math_osc;
+            let mut settings = self.params.settings();
+            settings.math_osc = !math_osc;
             self.apply_settings(settings);
         }
         let shape = cx.value(base + 2);
@@ -2422,17 +2546,32 @@ impl Gui {
                     .circle_filled(pos2(gx, rect.min.y + gy), 1.2, white(0.28));
             }
         }
-        let fc = 20.0 * 1000f32.powf(cut as f32 / 164.0);
-        let pts: Vec<Pos2> = (0..=296)
-            .map(|i| {
+        let curve_key = FilterCurveKey::new(ft, four, cut, reso, rect);
+        if self
+            .filter_curve_cache
+            .as_ref()
+            .is_none_or(|(k, _)| *k != curve_key)
+        {
+            let mut pts = self
+                .filter_curve_cache
+                .take()
+                .map_or_else(|| Vec::with_capacity(297), |(_, v)| v);
+            pts.clear();
+            let fc = 20.0 * 1000f32.powf(cut as f32 / 164.0);
+            pts.extend((0..=296).map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / 296.0);
                 let db = filter_response_db(ft, four, f, fc, reso as f32);
                 pos2(
                     rect.min.x + i as f32 * 4.0,
                     (rect.min.y + 48.0 - db * 1.6).clamp(rect.min.y + 4.0, rect.max.y - 4.0),
                 )
-            })
-            .collect();
+            }));
+            self.filter_curve_cache = Some((curve_key, pts));
+        }
+        let pts = self
+            .filter_curve_cache
+            .as_ref()
+            .map_or_else(Vec::new, |(_, pts)| pts.clone());
         let cx_x = rect.min.x + rect.width() * cut as f32 / 164.0;
         cx.painter().add(Shape::dashed_line(
             &[pos2(cx_x, rect.min.y), pos2(cx_x, rect.max.y)],
@@ -2534,8 +2673,7 @@ impl Gui {
             &[(31, "VOLUME"), (30, "PAN"), (88, "CURVE")],
         );
         cx.caption(pos2(790.0, 380.0), "VCA GATE · GLOBAL", INK2);
-        let mut settings = self.params.settings();
-        let cur = settings.gate as usize;
+        let cur = self.read_settings(|s| s.gate as usize);
         if let Some(i) = cx.selector(
             pos2(790.0, 420.0),
             &["OFF", "ZERO-CROSS", "X-GATE"],
@@ -2543,6 +2681,7 @@ impl Gui {
             13.0,
             "gate",
         ) {
+            let mut settings = self.params.settings();
             settings.gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
             self.apply_settings(settings);
         }
@@ -2698,14 +2837,15 @@ impl Gui {
         cx.caption(pos2(330.0, 90.0), "DEST", INK2);
         cx.picker(pos2(400.0, 98.0), 56 + self.track, 15.0);
         cx.caption(pos2(740.0, 90.0), "SEQ", INK2);
-        let mut settings = self.params.settings();
+        let seq_mode = self.read_settings(|s| s.seq_mode as usize);
         if let Some(i) = cx.selector(
             pos2(792.0, 98.0),
             &["NOTE", "OFF", "ON"],
-            settings.seq_mode as usize,
+            seq_mode,
             13.0,
             "seq-run-mode",
         ) {
+            let mut settings = self.params.settings();
             settings.seq_mode = [SeqMode::Note, SeqMode::Disabled, SeqMode::Enabled][i];
             self.apply_settings(settings);
         }
@@ -3014,7 +3154,30 @@ impl Gui {
     }
 
     fn setup_page(&mut self, cx: &mut Cx) {
-        let mut settings = self.params.settings();
+        let (
+            mut gate,
+            mut tzfm,
+            mut ideal_tz_core,
+            mut math_osc,
+            mut hq_dsp_fx,
+            mut oversampling,
+            mut offline_oversampling,
+            mut host_sync,
+            mut bg_animation,
+        ) = self.read_settings(|s| {
+            (
+                s.gate,
+                s.tzfm,
+                s.ideal_tz_core,
+                s.math_osc,
+                s.hq_dsp_fx,
+                s.oversampling,
+                s.offline_oversampling,
+                s.host_sync,
+                s.bg_animation,
+            )
+        });
+        let mut settings_dirty = false;
         cx.caption(pos2(48.0, 90.0), "OS FILES", INK);
         cx.text(
             pos2(48.0, 120.0),
@@ -3046,6 +3209,7 @@ impl Gui {
             "fw-apply",
         ) {
             let t = self.fw_text.trim();
+            let mut settings = self.params.settings();
             settings.firmware_dir = if t.is_empty() {
                 None
             } else {
@@ -3054,8 +3218,7 @@ impl Gui {
             self.factory = None;
             let restarted = self.apply_settings(settings.clone());
             if !restarted {
-                self.shared
-                    .send(Control::Restart(Box::new(settings.clone())));
+                self.shared.send(Control::Restart(Box::new(settings)));
             }
         }
         if cx.button(
@@ -3065,8 +3228,8 @@ impl Gui {
             "fw-reload",
         ) {
             self.factory = None;
-            self.shared
-                .send(Control::Restart(Box::new(settings.clone())));
+            let settings = self.params.settings();
+            self.shared.send(Control::Restart(Box::new(settings)));
         }
         if cx.button(
             Rect::from_min_size(pos2(1020.0, 224.0), vec2(212.0, 32.0)),
@@ -3076,7 +3239,7 @@ impl Gui {
         ) {
             self.choose_os();
         }
-        let found = engine::firmware_dir(&settings);
+        let found = self.read_settings(engine::firmware_dir);
         let line = match (&found, self.shared.status()) {
             (Some(d), Status::Running) => format!("RUNNING FROM {}", shown(d)),
             (Some(d), Status::Booting) => format!("BOOTING FROM {}", shown(d)),
@@ -3095,47 +3258,62 @@ impl Gui {
         );
 
         cx.hline(280.0);
-        cx.caption(pos2(48.0, 300.0), "EXTENSIONS", INK);
-        let row = |i: f32| 328.0 + i * 36.0;
+        cx.caption(pos2(48.0, 298.0), "EXTENSIONS", INK);
+        let row = |i: f32| 326.0 + i * 33.0;
         cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
             &["OFF", "ZERO-CROSS", "X-GATE"],
-            settings.gate as usize,
+            gate as usize,
             13.0,
             "s-gate",
         ) {
-            settings.gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
+            gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
+            settings_dirty = true;
         }
         cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(1.0)),
             &["OFF", "ON"],
-            usize::from(settings.tzfm),
+            usize::from(tzfm),
             13.0,
             "s-tz",
         ) {
-            settings.tzfm = i == 1;
+            tzfm = i == 1;
+            settings_dirty = true;
         }
         cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(2.0)),
             &["CIRCUIT", "IDEAL"],
-            usize::from(settings.ideal_tz_core),
+            usize::from(ideal_tz_core),
             13.0,
             "s-core",
         ) {
-            settings.ideal_tz_core = i == 1;
+            ideal_tz_core = i == 1;
+            settings_dirty = true;
         }
         cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(3.0)),
             &["STOCK", "MATH"],
-            usize::from(settings.math_osc),
+            usize::from(math_osc),
             13.0,
             "s-math",
         ) {
-            settings.math_osc = i == 1;
+            math_osc = i == 1;
+            settings_dirty = true;
+        }
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(4.0)),
+            &["STOCK", "HQ"],
+            usize::from(hq_dsp_fx),
+            13.0,
+            "s-dsp-fx",
+        ) {
+            hq_dsp_fx = i == 1;
+            settings_dirty = true;
         }
         let os_modes = [
             OversamplingMode::X2,
@@ -3143,41 +3321,44 @@ impl Gui {
             OversamplingMode::X8,
             OversamplingMode::X16,
         ];
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "REALTIME OS", INK2);
-        if let Some(i) = cx.selector(
-            pos2(300.0, row(4.0)),
-            &["2×", "4×", "8×", "16×"],
-            settings.oversampling as usize,
-            13.0,
-            "s-os",
-        ) {
-            settings.oversampling = os_modes[i];
-        }
-        cx.caption(pos2(48.0, row(5.0) - 8.0), "OFFLINE OS", INK2);
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(5.0)),
             &["2×", "4×", "8×", "16×"],
-            settings.offline_oversampling as usize,
+            oversampling as usize,
+            13.0,
+            "s-os",
+        ) {
+            oversampling = os_modes[i];
+            settings_dirty = true;
+        }
+        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS", INK2);
+        if let Some(i) = cx.selector(
+            pos2(300.0, row(6.0)),
+            &["2×", "4×", "8×", "16×"],
+            offline_oversampling as usize,
             13.0,
             "s-os-off",
         ) {
-            settings.offline_oversampling = os_modes[i];
+            offline_oversampling = os_modes[i];
+            settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(6.0) - 8.0), "HOST CLOCK", INK2);
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "HOST CLOCK", INK2);
         if let Some(i) = cx.selector(
-            pos2(300.0, row(6.0)),
+            pos2(300.0, row(7.0)),
             &["OFF", "SYNC"],
-            usize::from(settings.host_sync),
+            usize::from(host_sync),
             13.0,
             "s-sync",
         ) {
-            settings.host_sync = i == 1;
+            host_sync = i == 1;
+            settings_dirty = true;
         }
         let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
         let poly = self.params.polyphony();
-        cx.caption(pos2(48.0, row(7.0) - 8.0), "POLYPHONY", INK2);
+        cx.caption(pos2(48.0, row(8.0) - 8.0), "POLYPHONY", INK2);
         if let Some(i) = cx.selector(
-            pos2(300.0, row(7.0)),
+            pos2(300.0, row(8.0)),
             &["OFF", "4×", "8×"],
             poly as usize,
             13.0,
@@ -3186,7 +3367,7 @@ impl Gui {
             self.params.set_polyphony(poly_modes[i]);
         }
         let poly_now = self.params.polyphony();
-        let mut next_row = 8.0;
+        let mut next_row = 9.0;
         if poly_now != PolyphonyMode::Off {
             let y = row(next_row);
             cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD", INK2);
@@ -3244,29 +3425,42 @@ impl Gui {
         if let Some(i) = cx.selector(
             pos2(300.0, row(next_row)),
             &["OFF", "ON"],
-            usize::from(settings.bg_animation),
+            usize::from(bg_animation),
             13.0,
             "s-bg3d-anim",
         ) {
-            settings.bg_animation = i == 1;
+            bg_animation = i == 1;
+            settings_dirty = true;
         }
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, the core, osc 3/4 and realtime oversampling\nrestart the emulator (a second or two of silence).\nPolyphony and voice spread are saved per project;\nchanging polyphony restarts this instance. VCA gate,\nhost clock, voice spread and 3D animation switch at once.",
+            "Thru-zero FM, the core, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.",
             14.0,
             INK2,
             false,
             0.0,
         );
-        let rt_os = settings.oversampling.factor();
-        let off_os = settings.offline_oversampling.factor();
+        let rt_os = oversampling.factor();
+        let off_os = offline_oversampling.factor();
         let poly_label = match self.params.polyphony() {
             PolyphonyMode::Off => "MONO",
             PolyphonyMode::X4 => "4× POLY",
             PolyphonyMode::X8 => "8× POLY",
         };
-        self.apply_settings(settings);
+        if settings_dirty {
+            let mut settings = self.params.settings();
+            settings.gate = gate;
+            settings.tzfm = tzfm;
+            settings.ideal_tz_core = ideal_tz_core;
+            settings.math_osc = math_osc;
+            settings.hq_dsp_fx = hq_dsp_fx;
+            settings.oversampling = oversampling;
+            settings.offline_oversampling = offline_oversampling;
+            settings.host_sync = host_sync;
+            settings.bg_animation = bg_animation;
+            self.apply_settings(settings);
+        }
 
         cx.hline(690.0);
         cx.caption(pos2(48.0, 710.0), "ENGINE", INK);
@@ -3541,7 +3735,7 @@ fn filter_response_db(ty: FilterType, four_pole: bool, f: f32, fc: f32, reso: f3
 }
 
 /// The 3D blueprint hardware background, scanlines and faceplate edge behind every screen.
-fn background(cx: &Cx, bg3d: &Bg3d) {
+fn background(cx: &Cx, bg3d: &Bg3d, scanline_tex: &mut Option<egui::TextureHandle>) {
     let p = cx.painter();
     let full = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
     p.rect_filled(full, 0.0, BG);
@@ -3551,16 +3745,26 @@ fn background(cx: &Cx, bg3d: &Bg3d) {
         p.add(Shape::Callback(bg3d.release_callback(full)));
     }
     // Scanlines on the display's pixel grid: one pixel thick, every third pixel, at any
-    // zoom. Spaced in design points instead, they fall on fractional pixels and the
-    // antialiasing bunches them into visible groups.
+    // zoom, drawn as a single tiled 1×3 texture quad instead of hundreds of line segments.
+    let tex = scanline_tex.get_or_insert_with(|| {
+        let image = egui::ColorImage {
+            size: [1, 3],
+            pixels: vec![SCANLINE, Color32::TRANSPARENT, Color32::TRANSPARENT],
+        };
+        cx.ui.ctx().load_texture(
+            "bluebox-scanlines",
+            image,
+            egui::TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            },
+        )
+    });
     let ppp = cx.ui.ctx().pixels_per_point();
-    let px = 1.0 / ppp;
-    let mut row = 0.0_f32;
-    while row * px < H {
-        let y = (row + 0.5) * px;
-        p.line_segment([pos2(0.0, y), pos2(W, y)], st(px, SCANLINE));
-        row += 3.0;
-    }
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, H * ppp / 3.0));
+    p.image(tex.id(), full, uv, Color32::WHITE);
     // The faceplate starts under the header row, so its edge crosses no control.
     let plate = Rect::from_min_max(pos2(10.0, HEADER), pos2(W - 10.0, H - 10.0));
     p.rect_stroke(
@@ -4633,7 +4837,7 @@ mod tests {
         ("MOD", 9_664_103_519_370_375_716),
         ("SEQ", 13_514_458_178_341_538_981),
         ("FX", 1_208_913_721_590_940_383),
-        ("SETUP", 17_789_638_085_727_361_697),
+        ("SETUP", 1_821_283_962_855_100_796),
     ];
 
     #[test]
@@ -4947,6 +5151,46 @@ mod tests {
     }
 
     #[test]
+    fn dsp_fx_defaults_to_hq_and_restarts_on_toggle() {
+        let mut h = Harness::new();
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        h.gui.page = Page::Setup;
+        assert!(h.params.settings().hq_dsp_fx);
+
+        let texts = h.settle();
+        let fx_y = find(&texts, "DSP FX").rect.center().y;
+        let stock = texts
+            .iter()
+            .find(|d| d.text == "STOCK" && (d.rect.center().y - fx_y).abs() < 14.0)
+            .expect("DSP FX STOCK")
+            .rect
+            .center();
+        h.click(stock);
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert!(!s.hq_dsp_fx),
+            other => panic!("{other:?}"),
+        }
+        assert!(!h.params.settings().hq_dsp_fx);
+        assert!(!Settings::load().hq_dsp_fx);
+
+        let hq = texts
+            .iter()
+            .find(|d| d.text == "HQ" && (d.rect.center().y - fx_y).abs() < 14.0)
+            .expect("DSP FX HQ")
+            .rect
+            .center();
+        h.click(hq);
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert!(s.hq_dsp_fx),
+            other => panic!("{other:?}"),
+        }
+        assert!(h.params.settings().hq_dsp_fx);
+        assert!(Settings::load().hq_dsp_fx);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
     fn the_seq_mode_switches_without_a_restart() {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
@@ -5110,5 +5354,129 @@ mod tests {
         h.host.sets.lock().unwrap().clear();
         h.click_text("UNDO");
         assert_eq!(h.filter_type_sets(), [FilterType::Ladder]);
+    }
+
+    #[test]
+    fn scanlines_use_single_cached_texture_quad() {
+        fn count_shapes(
+            shape: &Shape,
+            tex_id: egui::TextureId,
+            quads: &mut usize,
+            segs: &mut usize,
+        ) {
+            match shape {
+                Shape::Rect(r) if r.fill_texture_id() == tex_id => *quads += 1,
+                Shape::Mesh(m) if m.texture_id == tex_id => *quads += 1,
+                Shape::LineSegment { .. } => *segs += 1,
+                Shape::Vec(v) => v
+                    .iter()
+                    .for_each(|s| count_shapes(s, tex_id, quads, segs)),
+                _ => {}
+            }
+        }
+
+        let mut h = Harness::new();
+        h.settle();
+        let tex_id = h
+            .gui
+            .scanline_tex
+            .as_ref()
+            .expect("scanline texture allocated")
+            .id();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
+            time: Some(1.0),
+            ..egui::RawInput::default()
+        };
+        let ctx = h.ctx.clone();
+        let setter = ParamSetter::new(&h.host);
+        let out = ctx.run(input, |c| h.gui.frame(c, &setter));
+        // The scanline texture should stay cached across frames (no re-upload on frame N+1).
+        assert_eq!(h.gui.scanline_tex.as_ref().unwrap().id(), tex_id);
+        let mut scanline_quads = 0usize;
+        let mut line_segments = 0usize;
+        for s in &out.shapes {
+            count_shapes(&s.shape, tex_id, &mut scanline_quads, &mut line_segments);
+        }
+        assert_eq!(scanline_quads, 1, "scanlines drawn as 1 tiled quad");
+        assert!(
+            line_segments < 50,
+            "no per-row CPU scanline segments (found {line_segments})"
+        );
+    }
+
+    #[test]
+    fn idle_bg3d_throttles_to_30fps_and_interaction_runs_full_rate() {
+        let mut h = Harness::new();
+        // Converge initial bg3d parameter smoothing so it is idle.
+        h.settle();
+        for _ in 0..300 {
+            h.gui.bg3d.step(0.016);
+        }
+        assert!(!h.gui.bg3d.is_transitioning());
+        h.gui.last_interaction = None;
+
+        let run_frame = |h: &mut Harness, events: Vec<egui::Event>| -> Duration {
+            h.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
+                time: Some(h.time),
+                predicted_dt: 0.0,
+                events,
+                ..egui::RawInput::default()
+            };
+            let ctx = h.ctx.clone();
+            let setter = ParamSetter::new(&h.host);
+            let out = ctx.run(input, |c| h.gui.frame(c, &setter));
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+
+        // Let any queued immediate repaint from `settle()` drain before checking steady-state idle.
+        let _ = run_frame(&mut h, vec![]);
+        let _ = run_frame(&mut h, vec![]);
+        let idle_delay = run_frame(&mut h, vec![]);
+        assert_eq!(idle_delay, AMBIENT_BG_REPAINT_INTERVAL);
+
+        // Active pointer movement requests immediate full-rate repaint.
+        let active_delay = run_frame(&mut h, vec![egui::Event::PointerMoved(pos2(200.0, 200.0))]);
+        assert_eq!(active_delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn filter_curve_is_memoized_until_params_change() {
+        let mut h = Harness::new();
+        h.show(Page::Filter);
+        let (key1, ptr1, len1) = {
+            let (k, v) = h
+                .gui
+                .filter_curve_cache
+                .as_ref()
+                .expect("filter curve cached");
+            (*k, v.as_ptr(), v.len())
+        };
+        assert_eq!(len1, 297);
+
+        // Next frame with unchanged filter parameters reuses the exact cached buffer.
+        h.frame(vec![]);
+        let (key2, ptr2) = {
+            let (k, v) = h.gui.filter_curve_cache.as_ref().unwrap();
+            (*k, v.as_ptr())
+        };
+        assert_eq!(key1, key2);
+        assert_eq!(ptr1, ptr2);
+
+        // Changing cutoff invalidates and updates the cache key.
+        let mut prog = h.params.program();
+        let next_cut = if prog[16] > 20 {
+            prog[16] - 20
+        } else {
+            prog[16] + 20
+        };
+        prog[16] = next_cut;
+        h.gui.params = Arc::new(BlueboxParams::with_program(&h.shared, &prog));
+        h.frame(vec![]);
+        let key3 = h.gui.filter_curve_cache.as_ref().unwrap().0;
+        assert_ne!(key1, key3);
+        assert_eq!(key3.cut, i32::from(next_cut));
     }
 }

@@ -129,27 +129,67 @@ impl Rng {
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::{
-                vcvtq_f64_s64, vdupq_n_f64, vdupq_n_s64, vget_low_u32, vmovl_high_u32, vmovl_u32,
-                vmulq_f64, vpaddlq_u8, vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64,
-                vsetq_lane_u64, vst1q_f64, vsubq_s64,
+                vaddq_u64, vcvtq_f64_s64, vdupq_n_f64, vdupq_n_s64, veorq_u64, vget_low_u32,
+                vgetq_lane_u64, vld1q_u64, vmovl_high_u32, vmovl_u32, vmulq_f64, vpaddlq_u8,
+                vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64, vshlq_n_u64,
+                vsriq_n_u64, vst1q_f64, vsubq_s64,
             };
+            let has_chunks = dst.len() >= 4;
             let mut chunks = dst.chunks_exact_mut(4);
-            // SAFETY: NEON is mandatory on aarch64; `chunks_exact_mut(4)` yields 4-element slices.
-            unsafe {
-                let scale = vdupq_n_f64(INV_STD);
-                let bias = vdupq_n_s64(510);
-                for q in &mut chunks {
-                    let x0 = self.next_u64();
-                    let x1 = self.next_u64();
-                    let v64 = vsetq_lane_u64(x1, vsetq_lane_u64(x0, std::mem::zeroed(), 0), 1);
-                    let sum16 = vpaddlq_u8(vreinterpretq_u8_u64(v64));
-                    let sum32 = vpaddlq_u16(sum16);
-                    let lo64 = vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(sum32)));
-                    let hi64 = vreinterpretq_s64_u64(vmovl_high_u32(sum32));
-                    let f0 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(lo64, bias)), scale);
-                    let f1 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(hi64, bias)), scale);
-                    vst1q_f64(q.as_mut_ptr(), f0);
-                    vst1q_f64(q.as_mut_ptr().add(2), f1);
+            if has_chunks {
+                // Derive an independent lane-1 xoshiro256++ state from `self.s` while lane 0
+                // advances `self.s` directly in lock-step.
+                let mut seed1 = self.s[0]
+                    ^ self.s[1].rotate_left(17)
+                    ^ self.s[2].rotate_left(31)
+                    ^ self.s[3].rotate_left(47);
+                let l1 = [
+                    splitmix(&mut seed1),
+                    splitmix(&mut seed1),
+                    splitmix(&mut seed1),
+                    splitmix(&mut seed1),
+                ];
+                let a0 = [self.s[0], l1[0]];
+                let a1 = [self.s[1], l1[1]];
+                let a2 = [self.s[2], l1[2]];
+                let a3 = [self.s[3], l1[3]];
+                // SAFETY: NEON is mandatory on aarch64; `chunks_exact_mut(4)` yields 4-element
+                // slices and `a0..a3` each contain two `u64` lanes.
+                unsafe {
+                    let mut s0 = vld1q_u64(a0.as_ptr());
+                    let mut s1 = vld1q_u64(a1.as_ptr());
+                    let mut s2 = vld1q_u64(a2.as_ptr());
+                    let mut s3 = vld1q_u64(a3.as_ptr());
+                    let scale = vdupq_n_f64(INV_STD);
+                    let bias = vdupq_n_s64(510);
+                    for q in &mut chunks {
+                        let sum = vaddq_u64(s0, s3);
+                        let rot = vsriq_n_u64::<41>(vshlq_n_u64::<23>(sum), sum);
+                        let v64 = vaddq_u64(rot, s0);
+
+                        let t = vshlq_n_u64::<17>(s1);
+                        s2 = veorq_u64(s2, s0);
+                        s3 = veorq_u64(s3, s1);
+                        s1 = veorq_u64(s1, s2);
+                        s0 = veorq_u64(s0, s3);
+                        s2 = veorq_u64(s2, t);
+                        s3 = vsriq_n_u64::<19>(vshlq_n_u64::<45>(s3), s3);
+
+                        let sum16 = vpaddlq_u8(vreinterpretq_u8_u64(v64));
+                        let sum32 = vpaddlq_u16(sum16);
+                        let lo64 = vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(sum32)));
+                        let hi64 = vreinterpretq_s64_u64(vmovl_high_u32(sum32));
+                        let f0 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(lo64, bias)), scale);
+                        let f1 = vmulq_f64(vcvtq_f64_s64(vsubq_s64(hi64, bias)), scale);
+                        vst1q_f64(q.as_mut_ptr(), f0);
+                        vst1q_f64(q.as_mut_ptr().add(2), f1);
+                    }
+                    self.s = [
+                        vgetq_lane_u64::<0>(s0),
+                        vgetq_lane_u64::<0>(s1),
+                        vgetq_lane_u64::<0>(s2),
+                        vgetq_lane_u64::<0>(s3),
+                    ];
                 }
             }
             for v in chunks.into_remainder() {
@@ -369,5 +409,18 @@ mod tests {
         let var: f64 = (0..n).map(|_| g.sample().powi(2)).sum::<f64>() / f64::from(n);
         let want = psd * fs / 2.0;
         assert!((var / want - 1.0).abs() < 0.02, "{var} vs {want}");
+    }
+
+    #[test]
+    fn fill_gaussian_fast_has_unit_variance_and_zero_mean() {
+        let mut r = Rng::new(42);
+        let n = 200_003_u32;
+        let mut buf = vec![0.0; n as usize];
+        r.fill_gaussian_fast(&mut buf);
+        let nf = f64::from(n);
+        let mean: f64 = buf.iter().sum::<f64>() / nf;
+        let var: f64 = buf.iter().map(|&z| z * z).sum::<f64>() / nf;
+        assert!(mean.abs() < 0.01, "mean={mean}");
+        assert!((var - 1.0).abs() < 0.015, "var={var}");
     }
 }

@@ -18,6 +18,7 @@ pub use frames::FrameMode;
 pub const MCLK_HZ: u64 = 12_288_000;
 
 /// The codec with its clock, nets and analog connections.
+#[allow(clippy::struct_excessive_bools)]
 pub struct CodecSide {
     /// The codec model.
     pub codec: Ad1836,
@@ -66,6 +67,12 @@ pub struct CodecSide {
     scratch: Vec<[f64; 6]>,
     /// Fast engine: run whole frames (see [`frames`]) once the codec is running.
     fast: bool,
+    /// Run the frame-mode pipeline inline on the caller thread (0 worker threads).
+    inline_pipeline: bool,
+    /// Bypass DAC1 L/R oversampling interpolation and emit 1 `AudioFrame` per 48 kHz frame.
+    dac1_passthrough: bool,
+    /// Whether `self.source` is still the default [`Silence`] (never replaced via [`Self::set_source`]).
+    source_is_silence: bool,
     /// Frame-level operation, while active.
     frame_mode: Option<FrameMode>,
     /// Frame-level epochs started (each entry into frame mode is a new frame grid).
@@ -150,6 +157,9 @@ impl CodecSide {
             prev_fs: false,
             scratch: Vec::new(),
             fast: false,
+            inline_pipeline: false,
+            dac1_passthrough: false,
+            source_is_silence: true,
             frame_mode: None,
             epochs: 0,
             tz_tap: None,
@@ -185,6 +195,46 @@ impl CodecSide {
         self.fast = fast;
     }
 
+    /// Runs the frame-mode pipeline inline on the caller thread (0 worker threads) when `true`.
+    pub const fn set_inline_pipeline(&mut self, inline: bool) {
+        self.inline_pipeline = inline;
+    }
+
+    /// Whether the frame-mode pipeline runs inline on the caller thread.
+    #[must_use]
+    pub const fn inline_pipeline(&self) -> bool {
+        self.inline_pipeline
+    }
+
+    /// Bypasses DAC1 L/R oversampling interpolation and emits one 48 kHz
+    /// [`AudioFrame`] per codec frame (`main` = 48 kHz DAC1 differential volts,
+    /// `to_filter = [0.0; 2]`), while DAC2 continues feeding oversampled samples to
+    /// the voice board. When the external analog source is the default [`Silence`],
+    /// this also disables the unused ADC2 channels (`adc_mask = 0x03`).
+    pub fn set_dac1_passthrough(&mut self, on: bool) {
+        if self.dac1_passthrough != on {
+            self.leave_frames();
+            self.dac1_passthrough = on;
+        }
+        self.codec.set_dac1_passthrough(on);
+        self.update_adc_mask();
+    }
+
+    /// Whether 48 kHz DAC1 passthrough is enabled.
+    #[must_use]
+    pub const fn dac1_passthrough(&self) -> bool {
+        self.dac1_passthrough
+    }
+
+    const fn update_adc_mask(&mut self) {
+        let mask = if self.dac1_passthrough && self.source_is_silence {
+            0x03
+        } else {
+            0x0F
+        };
+        self.codec.set_adc_mask(mask);
+    }
+
     /// A stand-in used while the board is moved between chip instances.
     #[must_use]
     pub fn placeholder() -> Self {
@@ -199,6 +249,8 @@ impl CodecSide {
 
     /// Replaces the analog source.
     pub fn set_source(&mut self, source: Box<dyn AnalogSource + Send>) {
+        self.source_is_silence = false;
+        self.update_adc_mask();
         match &mut self.frame_mode {
             Some(fm) => fm.pipeline.set_source(source),
             None => self.source = source,
@@ -238,19 +290,37 @@ impl CodecSide {
         self.audio_limit = n;
     }
 
+    /// Takes the audio frames produced so far into `dst` (replacing its contents)
+    /// so callers can reuse their audio buffer without per-drain heap allocation.
+    pub fn take_audio_into(&mut self, dst: &mut Vec<AudioFrame>) {
+        self.collect_output();
+        dst.clear();
+        std::mem::swap(&mut self.audio, dst);
+    }
+
     /// Takes the audio frames produced so far.
     pub fn take_audio(&mut self) -> Vec<AudioFrame> {
-        self.collect_output();
         let cap = self.audio.capacity().min(8192);
-        std::mem::replace(&mut self.audio, Vec::with_capacity(cap))
+        let mut out = Vec::with_capacity(cap);
+        self.take_audio_into(&mut out);
+        out
+    }
+
+    /// Takes whatever audio frames have already arrived from the workers into `dst`
+    /// (replacing its contents) without flushing partial batches or waiting.
+    pub fn poll_audio_into(&mut self, dst: &mut Vec<AudioFrame>) {
+        self.poll_frame_output();
+        dst.clear();
+        std::mem::swap(&mut self.audio, dst);
     }
 
     /// Takes whatever audio frames have already arrived from the workers without
     /// flushing partial batches or waiting.
     pub fn poll_audio(&mut self) -> Vec<AudioFrame> {
-        self.poll_frame_output();
         let cap = self.audio.capacity().min(8192);
-        std::mem::replace(&mut self.audio, Vec::with_capacity(cap))
+        let mut out = Vec::with_capacity(cap);
+        self.poll_audio_into(&mut out);
+        out
     }
 
     /// Must be called after driving any control or reset net.
@@ -459,7 +529,14 @@ impl CodecSide {
                 v.push_dac2([f[2], f[3]]);
             }
         }
-        self.queue_audio(t, &scratch);
+        if self.dac1_passthrough {
+            if !scratch.is_empty() {
+                let m = self.codec.last_dac1_48k();
+                self.queue_audio(t, &[[m[0], m[1], 0.0, 0.0, 0.0, 0.0]]);
+            }
+        } else {
+            self.queue_audio(t, &scratch);
+        }
         self.scratch = scratch;
     }
 }
@@ -494,5 +571,109 @@ mod tests {
         }
         assert!(c.frames > 2, "the codec runs frames");
         assert!(max_after <= l, "backlog {max_after} > one frame ({l})");
+    }
+
+    #[test]
+    fn take_audio_into_reuses_buffer_and_matches_take_audio() {
+        let make = || {
+            let mut c = CodecSide::new(
+                ad1836::Config::default(),
+                Time::ZERO,
+                0.0,
+                Time::ZERO,
+                Time::ZERO,
+            );
+            c.reset_n.drive(Time::from_ms(1.0), true);
+            c.refresh();
+            c
+        };
+        let mut a = make();
+        let mut b = make();
+        let mut buf = Vec::with_capacity(512);
+        for step in 1..=6u32 {
+            let t = Time::from_ms(1.0 + f64::from(step) * 0.5);
+            a.advance_to(t);
+            b.advance_to(t);
+            let expected = a.take_audio();
+            b.take_audio_into(&mut buf);
+            assert_eq!(buf, expected, "step {step}");
+        }
+        assert!(buf.capacity() >= 512 || !buf.is_empty());
+        b.set_inline_pipeline(true);
+        assert!(b.inline_pipeline());
+    }
+
+    #[test]
+    fn dac1_passthrough_produces_one_audio_frame_per_48k_frame() {
+        use ad1836::{Reg, Registers};
+        let mut regs = Registers::new();
+        // Board's PackedAux master mode so `CodecSide` enters frame mode.
+        regs.set(Reg::AdcCtrl2, 0x380);
+        regs.set(Reg::AdcCtrl3, 0x00A);
+        regs.set(Reg::AdcCtrl1, 0x100);
+
+        let run = |inline: bool, passthrough: bool| {
+            let mut c = CodecSide::new(
+                ad1836::Config::default(),
+                Time::ZERO,
+                0.0,
+                Time::ZERO,
+                Time::ZERO,
+            );
+            c.codec.set_dac_mask(0x0F);
+            c.set_fast(true);
+            c.set_inline_pipeline(inline);
+            c.set_dac1_passthrough(passthrough);
+            assert_eq!(c.dac1_passthrough(), passthrough);
+            c.reset_n.drive(Time::ZERO, true);
+            c.refresh();
+            // Advance past init_mclks (4500 MCLKs ≈ 366 us) then configure PackedAux.
+            c.advance_to(Time::from_us(500.0));
+            c.codec.set_registers(&regs);
+            // Step into frame mode and discard any pre-frame-mode audio.
+            c.advance_to(Time::from_us(600.0));
+            assert!(c.in_frames(), "must enter frame mode");
+            let mut buf = Vec::new();
+            c.take_audio_into(&mut buf);
+            let f0 = c.frames;
+            // Drive 40 frames of non-zero DAC1 audio (slots 0..2 = ch 0..2).
+            let mut t = Time::from_us(600.0);
+            for k in 0..40i32 {
+                let sample = i16::try_from((k - 20) * 1000).unwrap().cast_unsigned();
+                c.tx_channel(0, sample);
+                c.tx_channel(1, 0);
+                c.tx_channel(8, sample.wrapping_neg());
+                c.tx_channel(9, 0);
+                t += Time::from_secs(1.0 / 48_000.0);
+                c.advance_to(t);
+            }
+            c.take_audio_into(&mut buf);
+            let df = c.frames - f0;
+            (df, buf)
+        };
+
+        let l = ad1836::Config::default().oversampling.factor() as u64;
+        let (df_full, full) = run(false, false);
+        let (df_thr, thr) = run(false, true);
+        let (df_inl, inl) = run(true, true);
+
+        assert!(df_full >= 35, "expected ~40 frames, got {df_full}");
+        assert_eq!(df_thr, df_full);
+        assert_eq!(df_inl, df_full);
+        assert_eq!(full.len() as u64, df_full * l, "normal mode emits L frames");
+        assert_eq!(
+            thr.len() as u64,
+            df_thr,
+            "passthrough threaded emits 1 AudioFrame per 48 kHz frame"
+        );
+        assert_eq!(inl, thr, "passthrough inline matches threaded bit-for-bit");
+        assert!(
+            thr.iter().all(|f| f.to_filter == [0.0, 0.0]),
+            "passthrough sets to_filter to [0.0; 2]"
+        );
+        assert!(
+            thr.iter().any(|f| f.main[0].abs() > 0.05),
+            "passthrough carries actual DAC1 48 kHz voltage"
+        );
     }
 }

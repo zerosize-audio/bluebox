@@ -20,6 +20,33 @@ pub const DESIGN_SIZE: (u32, u32) = (1280, 960);
 /// The editor's opening size in logical pixels (fits a laptop screen).
 pub const EDITOR_SIZE: (u32, u32) = (800, 600);
 
+fn dispatch_param_change(sh: &Shared, n: u8, v: i32) {
+    let val = u8::try_from(v).unwrap_or(0);
+    let stamp = sh.automation_stamp.load(Ordering::Acquire);
+    if stamp != 0 {
+        sh.send_quiet(Control::ParamAt(n, val, stamp));
+        if !crate::engine::is_audio_thread() {
+            sh.wake();
+        }
+    } else {
+        sh.send(Control::Param(n, val));
+    }
+}
+
+fn dispatch_filter_type_change(sh: &Shared, v: i32) {
+    let ty = FilterType::from_u8(u8::try_from(v).unwrap_or(0));
+    sh.set_filter_type(ty);
+    let stamp = sh.automation_stamp.load(Ordering::Acquire);
+    if stamp != 0 {
+        sh.send_quiet(Control::FilterTypeAt(ty, stamp));
+        if !crate::engine::is_audio_thread() {
+            sh.wake();
+        }
+    } else {
+        sh.send(Control::FilterType(ty));
+    }
+}
+
 /// All parameters and persisted state.
 pub struct BlueboxParams {
     /// Editor window state.
@@ -80,9 +107,7 @@ impl BlueboxParams {
                 },
             )
             .with_value_to_string(Arc::new(move |v| table::format(fmt, v)))
-            .with_callback(Arc::new(move |v| {
-                sh.send(Control::Param(n, u8::try_from(v).unwrap_or(0)));
-            }));
+            .with_callback(Arc::new(move |v| dispatch_param_change(&sh, n, v)));
             values.push(p);
             ids.push(if n < 128 {
                 format!("p{n:03}")
@@ -105,11 +130,7 @@ impl BlueboxParams {
             let ty = FilterType::from_u8(u8::try_from(v).unwrap_or(0));
             ty.name().to_owned()
         }))
-        .with_callback(Arc::new(move |v| {
-            let ty = FilterType::from_u8(u8::try_from(v).unwrap_or(0));
-            sh.set_filter_type(ty);
-            sh.send(Control::FilterType(ty));
-        }));
+        .with_callback(Arc::new(move |v| dispatch_filter_type_change(&sh, v)));
         Self {
             editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
             values,
@@ -455,5 +476,34 @@ mod tests {
         assert_eq!(p.editor_state.size(), (1024, 768));
         assert_eq!(p.polyphony(), PolyphonyMode::Off);
         assert_eq!(p.voice_spread(), 0);
+    }
+
+    #[test]
+    fn parameter_callbacks_stamp_when_automation_stamp_is_active() {
+        let shared = engine::shared();
+
+        // Default (automation_stamp == 0): immediate unstamped controls.
+        dispatch_param_change(&shared, 16, 42);
+        dispatch_filter_type_change(&shared, FilterType::CemBandPass as i32);
+        assert!(matches!(shared.controls.pop(), Some(Control::Param(16, 42))));
+        assert!(matches!(
+            shared.controls.pop(),
+            Some(Control::FilterType(FilterType::CemBandPass))
+        ));
+        assert_eq!(shared.filter_type(), FilterType::CemBandPass);
+
+        // Active automation_stamp != 0: stamped ParamAt / FilterTypeAt controls.
+        shared.automation_stamp.store(4200, Ordering::Release);
+        dispatch_param_change(&shared, 16, 88);
+        dispatch_filter_type_change(&shared, FilterType::CemHighPass as i32);
+        assert!(matches!(
+            shared.controls.pop(),
+            Some(Control::ParamAt(16, 88, 4200))
+        ));
+        assert!(matches!(
+            shared.controls.pop(),
+            Some(Control::FilterTypeAt(FilterType::CemHighPass, 4200))
+        ));
+        assert_eq!(shared.filter_type(), FilterType::CemHighPass);
     }
 }

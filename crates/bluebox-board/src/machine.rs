@@ -148,7 +148,12 @@ impl Machine {
         );
         let mut codec = codec;
         codec.codec.set_fast_dsp(p.dsp.lean_jit);
+        if p.engine == crate::params::Engine::Fast {
+            codec.codec.set_dac_mask(0x0F);
+        }
         codec.set_fast(p.engine == crate::params::Engine::Fast);
+        codec.set_inline_pipeline(p.inline_pipeline);
+        codec.set_dac1_passthrough(p.dac1_passthrough);
         let tz = p.extensions.tzfm.then(TzTap::new);
         if let Some(tap) = &tz {
             // HCLK = CLKIN × 8 (the firmware's PLL setting: 160 MHz core, HCLK half).
@@ -492,10 +497,23 @@ impl Machine {
         self.dsp_mut().side_mut().codec.take_audio()
     }
 
+    /// Takes the codec's output samples since the last call into `dst` (replacing its
+    /// contents), reusing its allocation.
+    pub fn take_audio_into(&mut self, dst: &mut Vec<AudioFrame>) {
+        self.dsp_mut().side_mut().codec.take_audio_into(dst);
+    }
+
     /// Takes the codec's output samples that have already completed without flushing
     /// partial DAC batches or waiting for the DAC worker.
     pub fn poll_audio(&mut self) -> Vec<AudioFrame> {
         self.dsp_mut().side_mut().codec.poll_audio()
+    }
+
+    /// Takes the codec's output samples that have already completed into `dst`
+    /// (replacing its contents) without flushing partial DAC batches or waiting for the
+    /// DAC worker, reusing its allocation.
+    pub fn poll_audio_into(&mut self, dst: &mut Vec<AudioFrame>) {
+        self.dsp_mut().side_mut().codec.poll_audio_into(dst);
     }
 
     /// Oscillator-reset pulse edges (DSP timer pins).

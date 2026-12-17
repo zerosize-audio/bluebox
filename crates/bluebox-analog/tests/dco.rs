@@ -229,7 +229,10 @@ fn pulse_width_follows_comparator_level() {
         let (lo, hi) = seg
             .iter()
             .fold((f64::MAX, f64::MIN), |a, &x| (a.0.min(x), a.1.max(x)));
-        let measured = seg.iter().map(|&x| (x - lo) / (hi - lo)).sum::<f64>() / seg.len() as f64;
+        // Measure the steady pulse plateau (using the midpoint threshold so symmetric
+        // Gibbs overshoot from `CubicSf3` at the step edge does not bias `lo`/`hi`).
+        let mid = 0.5 * (lo + hi);
+        let measured = seg.iter().filter(|&&x| x > mid).count() as f64 / seg.len() as f64;
         eprintln!("PW CV {v_pw} V: duty {measured:.4} (ideal {duty})");
         // The ramp starts from V_CE(sat) and loses the reset interval: ≈ −1 % absolute.
         assert!((measured - duty).abs() < 0.02, "{measured} vs {duty}");
