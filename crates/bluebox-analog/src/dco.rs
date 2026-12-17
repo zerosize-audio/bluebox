@@ -249,21 +249,29 @@ pub enum ConverterEvent {
 /// Per-sample moments of the converter outputs, relative to the sample start.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Moments {
-    /// ∫ s dt, ∫ (t − t₀) s dt and ∫ (t − t₀)² s dt of the normalised sloped waveform.
-    pub slope: [f64; 3],
+    /// ∫ s dt, ∫ (t − t₀) s dt, ∫ (t − t₀)² s dt and ∫ (t − t₀)³ s dt of the normalised
+    /// sloped waveform.
+    pub slope: [f64; 4],
     /// Same for the pulse (0/1).
-    pub pulse: [f64; 3],
+    pub pulse: [f64; 4],
 }
 
 impl Moments {
     fn add_const(&mut self, level_s: f64, level_p: f64, a: f64, b: f64) {
-        let (dt, dm, dq) = (b - a, 0.5 * (b * b - a * a), cube_span(a, b));
+        let (dt, dm, dq, d4) = (
+            b - a,
+            0.5 * (b * b - a * a),
+            cube_span(a, b),
+            quartic_span(a, b),
+        );
         self.slope[0] += level_s * dt;
         self.slope[1] += level_s * dm;
         self.slope[2] += level_s * dq;
+        self.slope[3] += level_s * d4;
         self.pulse[0] += level_p * dt;
         self.pulse[1] += level_p * dm;
         self.pulse[2] += level_p * dq;
+        self.pulse[3] += level_p * d4;
     }
 
     /// Adds a pulse that is high on `[a, b]`.
@@ -271,6 +279,7 @@ impl Moments {
         self.pulse[0] += b - a;
         self.pulse[1] += 0.5 * (b * b - a * a);
         self.pulse[2] += cube_span(a, b);
+        self.pulse[3] += quartic_span(a, b);
     }
 }
 
@@ -278,6 +287,12 @@ impl Moments {
 #[inline]
 pub(crate) fn cube_span(a: f64, b: f64) -> f64 {
     (b - a) * b.mul_add(b, a.mul_add(a, a * b)) / 3.0
+}
+
+/// `(b⁴ − a⁴)/4 = ∫ₐᵇ t³ dt`.
+#[inline]
+pub(crate) fn quartic_span(a: f64, b: f64) -> f64 {
+    0.25 * (b - a) * (b + a) * b.mul_add(b, a * a)
 }
 
 /// How the converter integrates a reset.
@@ -1060,14 +1075,18 @@ impl WaveConverter {
                         // The plan's moments are about the rising edge; shift them to
                         // the sample start (t = τ + t_rise).
                         let (ta, tb) = (a - t_rise, end - t_rise);
-                        let (s0, s1, s2) = plan.slope(&self.shaper, ta, tb);
+                        let (s0, s1, s2, s3) = plan.slope(&self.shaper, ta, tb);
                         m.slope[0] += s0;
                         m.slope[1] += t_rise.mul_add(s0, s1);
                         m.slope[2] += t_rise.mul_add(t_rise.mul_add(s0, 2.0 * s1), s2);
-                        let (p0, p1, p2) = plan.pulse(v_pw, ta, tb);
+                        m.slope[3] += t_rise
+                            .mul_add(t_rise.mul_add(t_rise.mul_add(s0, 3.0 * s1), 3.0 * s2), s3);
+                        let (p0, p1, p2, p3) = plan.pulse(v_pw, ta, tb);
                         m.pulse[0] += p0;
                         m.pulse[1] += t_rise.mul_add(p0, p1);
                         m.pulse[2] += t_rise.mul_add(t_rise.mul_add(p0, 2.0 * p1), p2);
+                        m.pulse[3] += t_rise
+                            .mul_add(t_rise.mul_add(t_rise.mul_add(p0, 3.0 * p1), 3.0 * p2), p3);
                     }
                     if r.t_fall.is_some() && end >= th {
                         let vh = plan.v_handoff(th - T_HOLD - t_rise);
@@ -1260,16 +1279,21 @@ impl WaveConverter {
                         let s2 = 0.5 * s1 * k;
                         let dt2 = dt * dt;
                         let dt3 = dt2 * dt;
+                        let dt4 = dt3 * dt;
                         let i0 = dt * s0.mul_add(1.0, dt * (0.5 * s1 + (1.0 / 3.0) * s2 * dt));
                         let i1 = dt2 * s0.mul_add(0.5, dt * ((1.0 / 3.0) * s1 + 0.25 * s2 * dt));
                         let i2 = dt3 * s0.mul_add(1.0 / 3.0, dt * (0.25 * s1 + 0.2 * s2 * dt));
+                        let i3 = dt4 * s0.mul_add(0.25, dt * (0.2 * s1 + (1.0 / 6.0) * s2 * dt));
                         m.slope[0] += i0;
                         if a == 0.0 {
                             m.slope[1] += i1;
                             m.slope[2] += i2;
+                            m.slope[3] += i3;
                         } else {
                             m.slope[1] += a.mul_add(i0, i1);
                             m.slope[2] += a.mul_add(a.mul_add(i0, 2.0 * i1), i2);
+                            m.slope[3] +=
+                                a.mul_add(a.mul_add(a.mul_add(i0, 3.0 * i1), 3.0 * i2), i3);
                         }
                     }
                     if v_pw > lo && v_pw < hi {
@@ -1345,8 +1369,9 @@ impl WaveConverter {
         let mut sb = 0.0;
         let mut sm = 0.0;
         let mut sq = 0.0;
+        let mut sc = 0.0;
         // The middle node sits exactly on `c` (r·0 + c), whose voltage the pulse also
-        // needs. Three nodes integrate s·t² exactly where s is linear or quadratic in t.
+        // needs. Three nodes integrate s·t³ exactly where s is linear or quadratic in t.
         let v_mid = v_at(c);
         for (x, w) in [(-X, 5.0 / 9.0), (0.0, 8.0 / 9.0), (X, 5.0 / 9.0)] {
             let t = r.mul_add(x, c);
@@ -1356,13 +1381,18 @@ impl WaveConverter {
             } else {
                 self.shaper.eval(vt)
             };
-            sb += w * s;
-            sm += w * s * t;
-            sq += w * s * t * t;
+            let ws = w * s;
+            let wst = ws * t;
+            let wst2 = wst * t;
+            sb += ws;
+            sm += wst;
+            sq += wst2;
+            sc += wst2 * t;
         }
         m.slope[0] += r * sb;
         m.slope[1] += r * sm;
         m.slope[2] += r * sq;
+        m.slope[3] += r * sc;
         if v_mid < v_pw {
             m.add_pulse(a, b);
         }
@@ -1488,6 +1518,7 @@ fn trap_moments(sh: &Shaper, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &
     m.slope[0] += 0.5 * dt * (s0 + s1);
     m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
     m.slope[2] += 0.5 * dt * (s0 * t0 * t0 + s1 * t1 * t1);
+    m.slope[3] += 0.5 * dt * (s0 * t0 * t0 * t0 + s1 * t1 * t1 * t1);
     let (p0, p1) = (v0 < v_pw, v1 < v_pw);
     if p0 == p1 {
         if p0 {
@@ -1528,17 +1559,21 @@ fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
     for &b in cuts.iter().chain(std::iter::once(&t1)) {
         if b > a {
             let (c, r) = (0.5 * (a + b), 0.5 * (b - a));
-            let (mut sb, mut sm, mut sq) = (0.0, 0.0, 0.0);
+            let (mut sb, mut sm, mut sq, mut sc) = (0.0, 0.0, 0.0, 0.0);
             for (x, w) in GAUSS5 {
                 let t = r.mul_add(x, c);
-                let y = sh.eval(s.v_at(t));
-                sb += w * y;
-                sm += w * y * t;
-                sq += w * y * t * t;
+                let y = w * sh.eval(s.v_at(t));
+                let yt = y * t;
+                let yt2 = yt * t;
+                sb += y;
+                sm += yt;
+                sq += yt2;
+                sc += yt2 * t;
             }
             m.slope[0] += r * sb;
             m.slope[1] += r * sm;
             m.slope[2] += r * sq;
+            m.slope[3] += r * sc;
         }
         a = b;
     }
