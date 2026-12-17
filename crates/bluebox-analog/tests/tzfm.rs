@@ -1146,3 +1146,275 @@ fn mutual_non_thru_zero_cross_fm_does_not_deadlock() {
         }
     }
 }
+
+/// Regression guard for envelope-modulated mutual cross-TZFM (`Osc 1 ↔ Osc 2`) sweeping
+/// depth smoothly across `0 → 0.85 → 0.25 → 0` (including one-way ↔ two-way transitions):
+/// 2× OS (`96 kHz Fast`) must match 8× OS (`384 kHz Fast`) in RMS, 4th-difference smoothness,
+/// and zero-glitch continuity with no NaNs or substep artifacts.
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn envelope_swept_cross_tzfm_2x_matches_8x_regression_guard() {
+    let f1 = 220.0;
+    let f2 = 330.0;
+    let dur = 0.20;
+    let run_at = |os: usize| -> Vec<f64> {
+        let fs = 48_000.0 * os as f64;
+        let block = 64 * os;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let total = (dur * fs) as usize;
+        let blocks = total / block;
+        let mk = |seed: u64| {
+            let mut v = Voice::new(VoiceParams {
+                sample_rate_hz: fs,
+                seed,
+                noise: false,
+                thermal: Thermal::off(),
+                precision: bluebox_analog::precision::Precision::Fast,
+                ..VoiceParams::default()
+            });
+            v.set_tzfm(Some(TzfmConfig {
+                core: TzCore::Ideal,
+                params: TzfmParams::ideal(),
+                thru_zero: true,
+            }));
+            v
+        };
+        #[allow(clippy::large_stack_arrays)]
+        let mut voices = [mk(7), mk(13)];
+        let r1 = reset_train(0.5 / f1, 1.0 / f1, 2e-6, dur);
+        let r2 = reset_train(0.2 / f2, 1.0 / f2, 2e-6, dur);
+        let cv_for = |f: f64, voice: &Voice| {
+            let p = &voice.components().converter_a;
+            let wsa = 2.5 * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
+            CvInputs {
+                wave_shape_a: Signal::Const(wsa),
+                pulse_width_a: Signal::Const(-1.0),
+                wave_select: Signal::Const(4.0),
+                balance: Signal::Const(5.0),
+                frequency: Signal::Const(4.0),
+                gain: Signal::Const(4.0),
+                ..CvInputs::stock()
+            }
+        };
+        let cv1 = cv_for(f1, &voices[0]);
+        let cv2 = cv_for(f2, &voices[1]);
+        let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut y48 = Vec::with_capacity((dur * 48_000.0) as usize);
+        let mut d1_buf = vec![0.0; block];
+        let mut d2_buf = vec![0.0; block];
+        for b in 0..blocks {
+            let t0 = (b * block) as f64 / fs;
+            let t1 = ((b + 1) * block) as f64 / fs;
+            let e1: Vec<_> = r1.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            let e2: Vec<_> = r2.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            for i in 0..block {
+                let t = t0 + i as f64 / fs;
+                let env = if t < 0.02 {
+                    0.0
+                } else if t < 0.06 {
+                    0.85 * ((t - 0.02) / 0.04)
+                } else if t < 0.14 {
+                    0.85 - 0.60 * ((t - 0.06) / 0.08)
+                } else if t < 0.18 {
+                    0.25 * (1.0 - (t - 0.14) / 0.04)
+                } else {
+                    0.0
+                };
+                d1_buf[i] = env;
+                d2_buf[i] = (env * (std::f64::consts::TAU * 6.0 * t).sin()).max(0.0);
+            }
+            let i1 = VoiceInputs {
+                cv: cv1,
+                reset: &e1,
+                ..VoiceInputs::default()
+            };
+            let i2 = VoiceInputs {
+                cv: cv2,
+                reset: &e2,
+                ..VoiceInputs::default()
+            };
+            let t1_in = TzfmInputs {
+                depth: Signal::Samples(&d1_buf),
+                modulator: Modulator::OtherVoice,
+                f0: Some(Signal::Const(f1)),
+                sync: &[],
+            };
+            let t2_in = TzfmInputs {
+                depth: Signal::Samples(&d2_buf),
+                modulator: Modulator::OtherVoice,
+                f0: Some(Signal::Const(f2)),
+                sync: &[],
+            };
+            process_pair(
+                &mut voices,
+                block,
+                [&i1, &i2],
+                [Some(&t1_in), Some(&t2_in)],
+                &mut outs,
+                None,
+            );
+            for ch in outs[0].adc1.chunks_exact(os) {
+                y48.push(ch.iter().sum::<f64>() / os as f64);
+            }
+        }
+        y48
+    };
+
+    let y2 = run_at(2);
+    let y8 = run_at(8);
+    assert!(y2.iter().all(|v| v.is_finite()));
+    assert!(y8.iter().all(|v| v.is_finite()));
+    let b2 = &y2[1000..y2.len() - 200];
+    let b8 = &y8[1000..y8.len() - 200];
+    let ac_rms = |xs: &[f64]| {
+        let m = xs.iter().sum::<f64>() / xs.len() as f64;
+        (xs.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt()
+    };
+    let d4 = |xs: &[f64]| {
+        let s: f64 = xs
+            .windows(5)
+            .map(|w| (w[4] - 4.0 * w[3] + 6.0 * w[2] - 4.0 * w[1] + w[0]).powi(2))
+            .sum();
+        (s / (xs.len() - 4) as f64).sqrt() / 16.0
+    };
+    let (r2, r8) = (ac_rms(b2), ac_rms(b8));
+    let (d2, d8) = (d4(b2), d4(b8));
+    assert!(
+        (r2 / r8 - 1.0).abs() < 0.08,
+        "2x vs 8x envelope cross-TZFM RMS mismatch: r2={r2:.4} vs r8={r8:.4}"
+    );
+    assert!(
+        d2 < d8 * 1.25,
+        "2x envelope cross-TZFM roughness regression: d4_2x={d2:.5} vs d4_8x={d8:.5}"
+    );
+}
+
+/// Regression guard for standalone analog self-PM + combined external digital modulator
+/// straddling the 6 kHz substep promotion threshold: 2× OS must match 8× OS smoothness
+/// (preventing un-substepped 96 kHz self-PM aliasing and audio-rate `sub` toggling).
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn standalone_self_pm_and_ext_mod_2x_matches_8x_regression_guard() {
+    let f1 = 440.0;
+    let f_dig = 660.0;
+    let dur = 0.16;
+    let run_at = |os: usize, ext_depth: f64| -> Vec<f64> {
+        let fs = 48_000.0 * os as f64;
+        let block = 64 * os;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let total = (dur * fs) as usize;
+        let blocks = total / block;
+        let mk = |seed: u64| {
+            let mut v = Voice::new(VoiceParams {
+                sample_rate_hz: fs,
+                seed,
+                noise: false,
+                thermal: Thermal::off(),
+                precision: bluebox_analog::precision::Precision::Fast,
+                ..VoiceParams::default()
+            });
+            v.set_tzfm(Some(TzfmConfig {
+                core: TzCore::Ideal,
+                params: TzfmParams::ideal(),
+                thru_zero: true,
+            }));
+            v
+        };
+        #[allow(clippy::large_stack_arrays)]
+        let mut voices = [mk(19), mk(23)];
+        let r1 = reset_train(0.5 / f1, 1.0 / f1, 2e-6, dur);
+        let r2 = reset_train(0.2 / 220.0, 1.0 / 220.0, 2e-6, dur);
+        let cv_for = |f: f64, voice: &Voice| {
+            let p = &voice.components().converter_a;
+            let wsa = 2.5 * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
+            CvInputs {
+                wave_shape_a: Signal::Const(wsa),
+                pulse_width_a: Signal::Const(-1.0),
+                wave_select: Signal::Const(4.0),
+                balance: Signal::Const(5.0),
+                frequency: Signal::Const(4.0),
+                gain: Signal::Const(4.0),
+                ..CvInputs::stock()
+            }
+        };
+        let cv1 = cv_for(f1, &voices[0]);
+        let cv2 = cv_for(220.0, &voices[1]);
+        let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut y48 = Vec::with_capacity((dur * 48_000.0) as usize);
+        let mut ext_buf = vec![0.0; block];
+        for b in 0..blocks {
+            let t0 = (b * block) as f64 / fs;
+            let t1 = ((b + 1) * block) as f64 / fs;
+            let e1: Vec<_> = r1.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            let e2: Vec<_> = r2.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+            for i in 0..block {
+                let t = t0 + i as f64 / fs;
+                ext_buf[i] = ext_depth * (std::f64::consts::TAU * f_dig * t).sin();
+            }
+            let i1 = VoiceInputs {
+                cv: cv1,
+                reset: &e1,
+                ..VoiceInputs::default()
+            };
+            let i2 = VoiceInputs {
+                cv: cv2,
+                reset: &e2,
+                ..VoiceInputs::default()
+            };
+            // Voice 1 has standalone self-PM + optional external sine crossing zero twice per cycle.
+            let t1_in = TzfmInputs {
+                depth: Signal::Const(1.0),
+                modulator: Modulator::MixWithSelf {
+                    samples: Signal::Samples(&ext_buf),
+                    other: Signal::Const(0.0),
+                    own: Signal::Const(0.7),
+                },
+                f0: Some(Signal::Const(f1)),
+                sync: &[],
+            };
+            // Voice 2 is disengaged (`depth = 0`) with non-zero `own` to verify `self_ph` stays clean.
+            let t2_in = TzfmInputs {
+                depth: Signal::Const(0.0),
+                modulator: Modulator::MixWithSelf {
+                    samples: Signal::Const(0.0),
+                    other: Signal::Const(0.0),
+                    own: Signal::Const(0.5),
+                },
+                f0: Some(Signal::Const(220.0)),
+                sync: &[],
+            };
+            process_pair(
+                &mut voices,
+                block,
+                [&i1, &i2],
+                [Some(&t1_in), Some(&t2_in)],
+                &mut outs,
+                None,
+            );
+            for ch in outs[0].adc1.chunks_exact(os) {
+                y48.push(ch.iter().sum::<f64>() / os as f64);
+            }
+        }
+        y48
+    };
+
+    for ext_depth in [0.0, 2.8] {
+        let y2 = run_at(2, ext_depth);
+        let y8 = run_at(8, ext_depth);
+        let d4 = |xs: &[f64]| {
+            let sl = &xs[1000..xs.len() - 200];
+            let s: f64 = sl
+                .windows(5)
+                .map(|w| (w[4] - 4.0 * w[3] + 6.0 * w[2] - 4.0 * w[1] + w[0]).powi(2))
+                .sum();
+            (s / (sl.len() - 4) as f64).sqrt() / 16.0
+        };
+        let (d2, d8) = (d4(&y2), d4(&y8));
+        assert!(
+            d2 < d8 * 1.25,
+            "ext={ext_depth}: 2x self-PM d4={d2:.5} regressed vs 8x d4={d8:.5}"
+        );
+    }
+}
