@@ -848,8 +848,11 @@ impl MathOsc {
             let s0 = t.self_depth(2);
             let s1 = t.self_depth(3);
             if s0 != 0 || s1 != 0 || !self.tz_self[0].idle() || !self.tz_self[1].idle() {
-                self.tz_self[0].set(f64::from(s0) / 32768.0, 4 * OS);
-                self.tz_self[1].set(f64::from(s1) / 32768.0, 4 * OS);
+                // Self-PM shifts phase directly (`eval_ph = phase + beta * w`), so a
+                // 0.5 ms (24-sample) depth ramp matching analog `DepthRamp` avoids
+                // 6 kHz phase-derivative clicks on square-LFO modulation edges.
+                self.tz_self[0].set(f64::from(s0) / 32768.0, 24 * OS);
+                self.tz_self[1].set(f64::from(s1) / 32768.0, 24 * OS);
             }
             // analog_to_dig indices: 0 = 1->3, 1 = 1->4, 2 = 2->3, 3 = 2->4.
             let a2d = [
@@ -909,6 +912,14 @@ impl MathOsc {
                 let s = mem[(tzfm::addr::PARAMS + src) as usize] & 0xFFFF;
                 let d = mem[(tzfm::addr::PARAMS + dst) as usize] & 0xFFFF;
                 (s == 23 || s == 24) && d != 0
+            }) || tzfm::DEST_PARAMS.iter().any(|&p| {
+                let d = (mem[tzfm::addr::PARAMS as usize + p] & 0xFFFF) as u16;
+                matches!(d, 69..=72)
+            }) || tzfm::SEQ_DEST_PARAMS.iter().any(|&p| {
+                let d = (mem[tzfm::addr::PARAMS as usize + p] & 0xFFFF) as u16;
+                let class = bluebox_mod_core::classify_dispatch_dest(d, true);
+                (bluebox_mod_core::DISPATCH_FM_BASE..bluebox_mod_core::DISPATCH_FM_BASE + 4)
+                    .contains(&class)
             });
             if c.level[0] == 0.0 && c.level[1] == 0.0 && !dig_mod_active {
                 if self.dec_warm == 0 {
@@ -995,18 +1006,24 @@ impl MathOsc {
                 }
                 let ph = self.phase[k] + inc;
                 self.phase[k] = ph - ph.floor();
+                let mod_inc = base[k].abs().max(inc.abs());
                 let (eval_ph, eff_inc) = if tz_self[k] == 0.0 {
                     (self.phase[k], inc)
                 } else {
                     // Zero-delay 2-stage Picard averaging at 192 kHz (single-valued,
-                    // chaos-free, no 6 kHz LP dulling across octaves).
+                    // chaos-free, no 6 kHz LP dulling across octaves). Band-limiting
+                    // `eval_mod` by `max(|base|, |inc|, 0.008)` prevents MIP-0 harmonic
+                    // spikes when external TZFM reverses `inc` through zero and keeps
+                    // sharp saw/square/VS edges smooth enough for Picard contraction
+                    // without dulling sine/triangle self-PM.
                     let beta = bluebox_analog::tzfm::SELF_PM_CYCLES * tz_self[k];
+                    let fb_inc = mod_inc.max(0.008);
                     let eval_mod = |p: f64| -> f64 {
                         let pw = p - p.floor();
                         let raw = if self.fast {
-                            WavetableBank::eval(waves[k], pw, inc.abs() * 4.0)
+                            WavetableBank::eval(waves[k], pw, fb_inc * 4.0)
                         } else {
-                            sp[k].eval_with(pw, inc, &NARROW)
+                            sp[k].eval_with(pw, fb_inc, &NARROW)
                         };
                         raw * I16_HEADROOM
                     };
@@ -1021,7 +1038,9 @@ impl MathOsc {
                     } else if dp < -0.5 {
                         dp += 1.0;
                     }
-                    (ep, dp)
+                    // Keep `eff_inc` strictly below the DC-collapse stopband while
+                    // tracking real instantaneous FM speed.
+                    (ep, mod_inc.max(dp.abs()).min(0.24))
                 };
                 self.prev_eval_ph[k] = eval_ph;
                 let (wide, narrow) = if self.fast {
@@ -1029,10 +1048,14 @@ impl MathOsc {
                     if modulating[k] && modulated[k] {
                         (
                             WavetableBank::eval(waves[k], eval_ph, ai),
-                            WavetableBank::eval(waves[k], eval_ph, ai * 4.0),
+                            WavetableBank::eval(waves[k], eval_ph, (ai * 4.0).min(0.35)),
                         )
                     } else {
-                        let eff = if modulated[k] { ai } else { ai * 4.0 };
+                        let eff = if modulated[k] {
+                            ai
+                        } else {
+                            (ai * 4.0).min(0.35)
+                        };
                         let x = WavetableBank::eval(waves[k], eval_ph, eff);
                         (x, x)
                     }
@@ -2040,5 +2063,69 @@ mod tests {
         // 0.5 Picard self-PM must remain strong (Bessel J2/J3 at beta=0.25*2pi ≈ 1.57).
         assert!(p2 > 0.05 * p1, "2nd harmonic dulled: p2={p2} vs p1={p1}");
         assert!(p3 > 0.01 * p1, "3rd harmonic dulled: p3={p3} vs p1={p1}");
+    }
+
+    #[test]
+    fn picard_self_pm_non_sine_and_tzfm_zero_crossing_never_collapses_or_spikes() {
+        // Sawtooth wavetable (index 0 in Prophet-VS/standard bank; test rich wave 2 & 3)
+        // under full self-PM + external cross-TZFM reversing `inc` through 0.
+        for wave in [1u8, 2, 3, 20] {
+            let m = mem([wave, 0]);
+            let tap = TzTap::new();
+            tap.set_self_depth(2, 32767); // full 1.0 self-PM on Osc 3
+            tap.set_depth(2, 24000); // strong 4->3 cross-TZFM forcing zero crossings
+            let mut o = MathOsc::new(Some(Arc::clone(&tap)));
+            o.fast = true;
+            o.ctl = Controls {
+                pitch: [pitch(48.0), pitch(55.0)],
+                level: [32767.0, 32767.0],
+                ..Controls::default()
+            };
+            let out = render(&mut o, &m, 4096);
+            let x: Vec<f64> = out.iter().map(|r| r[0]).collect();
+            assert!(x.iter().all(|v| v.is_finite()));
+            let rms = (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt();
+            assert!(
+                rms > 0.15,
+                "wave={wave}: self-PM + cross-TZFM collapsed output (rms={rms:.4})"
+            );
+            // Check 4th difference stays bounded (no violent MIP-0 or DC-collapse spikes).
+            let d4 = (x
+                .windows(5)
+                .map(|w| (w[4] - 4.0 * w[3] + 6.0 * w[2] - 4.0 * w[1] + w[0]).powi(2))
+                .sum::<f64>()
+                / (x.len() - 4) as f64)
+                .sqrt()
+                / 16.0;
+            assert!(
+                d4 < 0.08,
+                "wave={wave}: excessive high-frequency aliasing/glitches (d4={d4:.5})"
+            );
+        }
+    }
+
+    #[test]
+    fn lfo_dest69_keeps_mathosc_4x_warm_when_osc34_level_is_zero() {
+        let mut m = mem([1, 1]);
+        // LFO1 destination (param 43) = Dest 69 (FM 3->1), while Osc 3 & 4 levels are 0.
+        m[tzfm::addr::PARAMS as usize + 43] = 69;
+        let tap = TzTap::new();
+        let mut o = MathOsc::new(Some(Arc::clone(&tap)));
+        o.fast = true;
+        o.ctl = Controls {
+            pitch: [pitch(60.0), pitch(60.0)],
+            level: [0.0, 0.0],
+            ..Controls::default()
+        };
+        // First activate 4× mode via a brief non-zero depth, then dwell at depth 0 for 200 frames
+        // (> dec_warm = 53 frames) as an LFO/Env would during zero crossings.
+        tap.set_depth(0, 16000);
+        let _ = render(&mut o, &m, 16);
+        tap.set_depth(0, 0);
+        let _ = render(&mut o, &m, 200);
+        assert!(
+            o.last_sub_v.is_some(),
+            "MathOsc dropped out of 4× mode while LFO1 targeted Dest 69, freezing TzUpsampler hist_4x"
+        );
     }
 }

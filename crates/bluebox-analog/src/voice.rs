@@ -656,9 +656,11 @@ pub fn stage_pair_split(
     ];
     let idle_tz = TzfmInputs::default();
     let self_pm = tz.map(|t| t.is_some_and(|t| modulator_uses_self(&t.modulator)));
-    let one_way_sub =
-        (cross[0] || cross[1] || self_pm[0] || self_pm[1]) && vl.fs < COUPLED_BASE_HZ;
-    if ((cross[0] && cross[1]) || one_way_sub) && vl.tz.is_some() && vr.tz.is_some() {
+    let one_way_sub = (cross[0] || cross[1]) && vl.fs < COUPLED_BASE_HZ;
+    if ((cross[0] && cross[1]) || one_way_sub || self_pm[0] || self_pm[1])
+        && vl.tz.is_some()
+        && vr.tz.is_some()
+    {
         let tz0 = tz[0].unwrap_or(&idle_tz);
         let tz1 = tz[1].unwrap_or(&idle_tz);
         process_pair_coupled(
@@ -1017,6 +1019,20 @@ fn process_pair_coupled(
         }),
     ];
 
+    // Block-level peak envelope of external (`samples`) modulators so substep promotion
+    // never toggles mid-waveform at audio rate as a digital modulator crosses zero.
+    let samp_peak = [0, 1].map(|k| match tz[k].modulator {
+        Modulator::OtherVoice => 0.0,
+        Modulator::Samples(s)
+        | Modulator::Mix { samples: s, .. }
+        | Modulator::MixWithSelf { samples: s, .. } => match s {
+            Signal::Const(v) => v.abs(),
+            Signal::Samples(xs) => xs[..n.min(xs.len())]
+                .iter()
+                .fold(0.0_f64, |acc, &x| acc.max(x.abs())),
+        },
+    });
+
     for i in 0..n {
         let cur_w = [sample_mod_weights(tz[0], i), sample_mod_weights(tz[1], i)];
         let skip_dco = [
@@ -1047,18 +1063,12 @@ fn process_pair_coupled(
             && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0);
         let has_self =
             prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0 || prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0;
+        let self_active = (v_active[0] && (prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0))
+            || (v_active[1] && (prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0));
         let one_way_active = !coupling_active
             && vl.fs < COUPLED_BASE_HZ
-            && ((v_active[0]
-                && (prev_w[0].2 != 0.0
-                    || cur_w[0].2 != 0.0
-                    || prev_w[0].3 != 0.0
-                    || cur_w[0].3 != 0.0))
-                || (v_active[1]
-                    && (prev_w[1].2 != 0.0
-                        || cur_w[1].2 != 0.0
-                        || prev_w[1].3 != 0.0
-                        || cur_w[1].3 != 0.0)));
+            && ((v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0))
+                || (v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0)));
         let need_mod_from = [
             v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0),
             v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0),
@@ -1069,10 +1079,11 @@ fn process_pair_coupled(
             (vr.measured_period > 0.0 && vr.measured_period.is_finite())
                 .then_some(1.0 / vr.measured_period),
         ];
-        let (sub, dt, self_alpha) = if coupling_active || one_way_active {
+        let (sub, dt, self_alpha) = if coupling_active || one_way_active || self_active {
             let est_peak = |active: bool,
                             tz_opt: Option<&Tzfm>,
                             fallback_f0: Option<f64>,
+                            ext_peak: f64,
                             w0: (f64, f64, f64, f64, Option<f64>),
                             w1: (f64, f64, f64, f64, Option<f64>)|
              -> f64 {
@@ -1087,9 +1098,9 @@ fn process_pair_coupled(
                         })
                         .or(fallback_f0)
                         .unwrap_or(COUPLED_HIGH_FREQ_HZ);
-                let d_max = (w0.0 * (w0.2.abs() + w0.1.abs()))
+                let d_max = (w0.0 * (w0.2.abs() + ext_peak))
                     .abs()
-                    .max((w1.0 * (w1.2.abs() + w1.1.abs())).abs());
+                    .max((w1.0 * (w1.2.abs() + ext_peak)).abs());
                 let self_boost = 4.0 * w0.3.abs().max(w1.3.abs());
                 f0 * (1.0 + 4.0 * d_max + self_boost)
             };
@@ -1097,6 +1108,7 @@ fn process_pair_coupled(
                 v_active[0] || need_mod_from[0],
                 vl.tz.as_deref(),
                 f0_fallback[0],
+                samp_peak[0],
                 prev_w[0],
                 cur_w[0],
             )
@@ -1104,6 +1116,7 @@ fn process_pair_coupled(
                 v_active[1] || need_mod_from[1],
                 vr.tz.as_deref(),
                 f0_fallback[1],
+                samp_peak[1],
                 prev_w[1],
                 cur_w[1],
             ));
@@ -1204,18 +1217,30 @@ fn process_pair_coupled(
             ];
             if has_self {
                 for k in 0..2 {
-                    if wm[k].3 != 0.0 {
-                        let sh = if k == 0 { &vl.shaper_a } else { &vr.shaper_a };
-                        let next_ph = self_pm_offset(
-                            v_now[k],
-                            v_pk[k],
-                            SELF_PM_CYCLES * wm[k].3,
-                            sh,
-                            prep[k].ea,
-                            prep[k].v_pw,
-                            v_peak[k],
-                            v_zero[k],
-                        );
+                    if !v_active[k] {
+                        self_ph[k] = 0.0;
+                    } else if wm[k].3 != 0.0 {
+                        let beta = SELF_PM_CYCLES * wm[k].3;
+                        let pulse_mode =
+                            prep[k].ea < 0.5 && prep[k].v_pw > 0.01 && prep[k].v_pw < v_zero[k];
+                        let next_ph = if pulse_mode {
+                            // Pulse self-PM: hard comparator edges violate |d(self_pm)/du| < 1
+                            // on the zero-lag RK2 feedback loop and trigger period-4 subharmonic
+                            // bifurcation at full depth; use the substepped 6 kHz LP feedback.
+                            beta * self_fb[k]
+                        } else {
+                            let sh = if k == 0 { &vl.shaper_a } else { &vr.shaper_a };
+                            self_pm_offset(
+                                v_now[k],
+                                v_pk[k],
+                                beta,
+                                sh,
+                                prep[k].ea,
+                                prep[k].v_pw,
+                                v_peak[k],
+                                v_zero[k],
+                            )
+                        };
                         self_rate[k] = (next_ph - self_ph[k]) * inv_dt;
                         self_ph[k] = next_ph;
                     } else if self_ph[k] != 0.0 {
@@ -2039,6 +2064,9 @@ impl Voice {
             let v_pw = inputs.cv.pulse_width_a.at(i) + pa.pw_offset;
             let v_peak = pa.v_peak;
             let v_zero = pa.v_zero;
+            if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
+                return beta * self_fb;
+            }
             let drive = TzDrive {
                 i0: self.conv_a.charge_current(),
                 i_os: pa.i_offset,

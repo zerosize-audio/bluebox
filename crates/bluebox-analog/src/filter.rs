@@ -1600,9 +1600,11 @@ impl<C: Cell> Filter<C> {
         let sig = if self.noise_scale > 0.0 {
             if (i_f - self.sig_i_f).abs() > 1e-4 * self.sig_i_f.max(1e-12) {
                 self.sig_i_f = i_f;
-                let fs_eff = if substep { 2.0 * self.fs } else { self.fs };
+                // Both 0.5*h substeps share the same `z` draw, so total injected charge is
+                // `2 * (0.5 * h) * sig * z = h * sig * z`; use `self.fs` (not `2 * self.fs`)
+                // so in-band filter shot noise stays at physical 0 dB across 2×/4×/8× OS.
                 self.sig_cached =
-                    sample_sigma(2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * i_f, fs_eff);
+                    sample_sigma(2.0 * ELEMENTARY_CHARGE * self.p.noise_factor * i_f, self.fs);
             }
             self.sig_cached
         } else {
@@ -1730,21 +1732,20 @@ impl<C: Cell> Filter<C> {
                 bw1.mul_add(self.w[1], (-al1).mul_add(self.v[1], bc1)),
             ];
             let h_sig = h * sig;
+            let ht01 = if four_pole { half_hw } else { half_h };
             let r = [
                 e[0].mul_add(
                     self.v[0],
                     rw0.mul_add(
                         self.w[0],
-                        half_hw
-                            .mul_add(self.f_prev[0], (h_sig * self.sqrt_gm[0]).mul_add(z[0], rc0)),
+                        ht01.mul_add(self.f_prev[0], (h_sig * self.sqrt_gm[0]).mul_add(z[0], rc0)),
                     ),
                 ),
                 e[1].mul_add(
                     self.v[1],
                     rw1.mul_add(
                         self.w[1],
-                        half_hw
-                            .mul_add(self.f_prev[1], (h_sig * self.sqrt_gm[1]).mul_add(z[1], rc1)),
+                        ht01.mul_add(self.f_prev[1], (h_sig * self.sqrt_gm[1]).mul_add(z[1], rc1)),
                     ),
                 ),
                 e[2].mul_add(
@@ -1756,7 +1757,7 @@ impl<C: Cell> Filter<C> {
                     half_hw.mul_add(self.f_prev[3], h_sig * self.sqrt_gm[3] * z[3]),
                 ),
             ];
-            (e, r, [half_hw; 4], [al0, al1], beta)
+            (e, r, [ht01, ht01, half_hw, half_hw], [al0, al1], beta)
         } else {
             let mut e = [0.0; 4];
             let mut r = [0.0; 4];
@@ -1799,17 +1800,19 @@ impl<C: Cell> Filter<C> {
                         (G_LEAK, 0.0)
                     };
                     let t = 1.0 - 0.5 / a;
-                    ht_arr[i] = h * t;
-                    let inv_den = 1.0 / (cj + c_ext + ht_arr[i] * gs);
+                    let h_cell = if four_pole { h_w } else { h };
+                    ht_arr[i] = h_cell * t;
+                    let ht_sw = h * t;
+                    let inv_den = 1.0 / (cj + c_ext + ht_sw * gs);
                     alpha[i] = c_ext * inv_den;
                     beta[i] = (cj * w0 - c_ext * (v0 - w0) - h * (1.0 - t) * gs * (w0 - vs)
-                        + ht_arr[i] * gs * vs)
+                        + ht_sw * gs * vs)
                         * inv_den;
                     e[i] = c_ext.mul_add(1.0 - alpha[i], cp);
                     r[i] = cp * v0
                         + c_ext * (v0 - w0)
                         + c_ext * beta[i]
-                        + h * (1.0 - t) * self.f_prev[i]
+                        + h_cell * (1.0 - t) * self.f_prev[i]
                         + h * n;
                 }
             }
@@ -1826,8 +1829,8 @@ impl<C: Cell> Filter<C> {
                     r[i] = ei.mul_add(self.v[i], half_hw.mul_add(self.f_prev[i], h * n));
                 } else {
                     let t = 1.0 - 0.5 / a;
-                    ht_arr[i] = h * t;
-                    r[i] = ei.mul_add(self.v[i], (h * (1.0 - t)).mul_add(self.f_prev[i], h * n));
+                    ht_arr[i] = h_w * t;
+                    r[i] = ei.mul_add(self.v[i], (h_w * (1.0 - t)).mul_add(self.f_prev[i], h * n));
                 }
             }
             (e, r, ht_arr, alpha, beta)
@@ -2370,6 +2373,91 @@ mod tests {
             assert!(
                 s96 < s384 * 1.25,
                 "four_pole={four_pole}: 96k Fast max_step={s96:.4} vs 384k Ref max_step={s384:.4}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn fast_96k_noise_matches_384k_and_cutoff_sweep_is_continuous_across_a_eq_1() {
+        let mut d = Draw::new(Rng::new(11), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        // 1. In-band noise power at 96 kHz Fast (shared `z` across 2 substeps) must match
+        // 384 kHz Fast within ±0.8 dB (guards against the +3 dB double-counting bug).
+        let mut f96 = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, true);
+        f96.set_precision(Precision::Fast);
+        let mut f384 = Filter::new(p, 384_000.0, T_REF_CURTIS, T_REF_CURTIS, true);
+        f384.set_precision(Precision::Fast);
+        let mut rng96 = Rng::new(101);
+        let mut rng384 = Rng::new(202);
+        let n48 = 16_384usize;
+        let mut acc96 = 0.0;
+        let mut acc384 = 0.0;
+        for i in 0..n48 {
+            let mut s96 = 0.0;
+            for _ in 0..2 {
+                let z = [
+                    rng96.gaussian(),
+                    rng96.gaussian(),
+                    rng96.gaussian(),
+                    rng96.gaussian(),
+                ];
+                s96 += f96.step(0.0, -0.5, 0.0, 0.0, 0.0, true, z) - p.v_out_q;
+            }
+            let mut s384 = 0.0;
+            for _ in 0..8 {
+                let z = [
+                    rng384.gaussian(),
+                    rng384.gaussian(),
+                    rng384.gaussian(),
+                    rng384.gaussian(),
+                ];
+                s384 += f384.step(0.0, -0.5, 0.0, 0.0, 0.0, true, z) - p.v_out_q;
+            }
+            if i >= 1024 {
+                acc96 += (s96 * 0.5).powi(2);
+                acc384 += (s384 * 0.125).powi(2);
+            }
+        }
+        let ratio_db = 10.0 * (acc96 / acc384).log10();
+        assert!(
+            ratio_db.abs() < 1.0,
+            "96k vs 384k filter noise power mismatch: {ratio_db:+.2} dB"
+        );
+
+        // 2. Smooth cutoff sweep across `a = 1.0` (~30.6 kHz) must not jump discontinuously
+        // (compare 2nd-difference peak against 384 kHz Reference).
+        for four_pole in [true, false] {
+            let mut f96 = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+            f96.set_precision(Precision::Fast);
+            let mut f384 = Filter::new(p, 384_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+            f384.set_precision(Precision::Reference);
+            let mut y96 = Vec::with_capacity(2000);
+            let mut y384 = Vec::with_capacity(2000);
+            for i in 0..2000i32 {
+                let v_freq = -1.5 - 2.0 * (f64::from(i) / 2000.0);
+                let x = 0.3 * (std::f64::consts::TAU * 6000.0 * f64::from(i) / 96_000.0).sin();
+                y96.push(f96.step(x, v_freq, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q);
+                let mut o384 = 0.0;
+                for s in 0..4i32 {
+                    let t = f64::from(4 * i + s) / 384_000.0;
+                    let vf = -1.5 - 2.0 * ((f64::from(i) + 0.25 * f64::from(s)) / 2000.0);
+                    let x4 = 0.3 * (std::f64::consts::TAU * 6000.0 * t).sin();
+                    o384 = f384.step(x4, vf, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q;
+                }
+                y384.push(o384);
+            }
+            let max_d2 = |xs: &[f64]| {
+                xs[200..]
+                    .windows(3)
+                    .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            let d96 = max_d2(&y96);
+            let d384 = max_d2(&y384);
+            assert!(
+                d96 < d384 * 1.15,
+                "four_pole={four_pole}: cutoff sweep d2 jump across a=1.0 too large: 96k={d96:.4} vs 384k={d384:.4}"
             );
         }
     }

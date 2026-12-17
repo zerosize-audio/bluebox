@@ -2508,7 +2508,7 @@ impl VoiceLink {
         // Osc 1: dest 69 (osc 3) and 73 (osc 2); osc 2: dest 70 (osc 4) and 74 (osc 1).
         match &mut self.right {
             RightSlot::Inline(r) => {
-                let cross = if tz_all_idle {
+                let pair = if tz_all_idle {
                     let l_idle = left.set_tz_idle();
                     r.take_inputs(left, &self.dac2_right);
                     let r_idle = r.set_tz_idle();
@@ -2528,14 +2528,14 @@ impl VoiceLink {
                             r.set_tz(&self.tz_chunk, 1, 1, 5);
                         }
                     }
-                    r.tz.cross || left.tz.cross
+                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
                 } else {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
                     r.take_inputs(left, &self.dac2_right);
                     r.set_tz(&self.tz_chunk, 1, 1, 5);
-                    r.tz.cross || left.tz.cross
+                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
                 };
-                if cross {
+                if pair {
                     run_pair(left, r);
                     self.tz_pair_chunks += 1;
                 } else {
@@ -2544,7 +2544,7 @@ impl VoiceLink {
                 }
             }
             RightSlot::Threaded(helper) => {
-                let cross = if tz_all_idle {
+                let pair = if tz_all_idle {
                     let l_idle = left.set_tz_idle();
                     let mut r = helper.shared.half();
                     r.take_inputs(left, &self.dac2_right);
@@ -2565,15 +2565,15 @@ impl VoiceLink {
                             r.set_tz(&self.tz_chunk, 1, 1, 5);
                         }
                     }
-                    r.tz.cross || left.tz.cross
+                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
                 } else {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
                     let mut r = helper.shared.half();
                     r.take_inputs(left, &self.dac2_right);
                     r.set_tz(&self.tz_chunk, 1, 1, 5);
-                    r.tz.cross || left.tz.cross
+                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
                 };
-                if cross {
+                if pair {
                     let parallel = n >= PARALLEL_MIN;
                     if parallel {
                         helper.post_job(JOB_PREPARE);

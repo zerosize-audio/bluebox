@@ -1139,10 +1139,34 @@ impl VoicePool {
         mask
     }
 
-    /// Synchronizes all dirty state accumulated while voice `voice` was sleeping and rebases
-    /// its board timeline to `sched`.
-    fn flush_dirty_to_slot(&mut self, voice: usize, slot: &mut VoiceSlot, sched: u64, sync: &WakeSync<'_>) {
-        slot.rebase(sched);
+    /// Returns the buffered `out_buf` frame count of the first currently-awake voice (`0`
+    /// when all voices are asleep) so a newly woken voice pads identically and stays
+    /// sample-aligned in [`Self::drain_mixed`].
+    fn awake_out_buf_len(&self) -> usize {
+        if !self.sleeping[0] {
+            return self.primary.out_buf.len();
+        }
+        for (i, h) in self.helpers.iter().enumerate() {
+            let v = i + 1;
+            if !self.sleeping[v] && !h.shared.dead.load(Ordering::Acquire) {
+                return lock_slot(&h.shared.slot).out_buf.len();
+            }
+        }
+        0
+    }
+
+    /// Synchronizes all dirty state accumulated while voice `voice` was sleeping, advances
+    /// the sleeping board past any queued SysEx/CC bytes so an immediately following Note-On
+    /// is never delayed behind 31,250-baud MIDI serialization, and rebases its timeline to
+    /// `sched` with `pad_frames` leading silence for sample-aligned polyphonic mixing.
+    fn flush_dirty_to_slot(
+        &mut self,
+        voice: usize,
+        slot: &mut VoiceSlot,
+        sched: u64,
+        pad_frames: usize,
+        sync: &WakeSync<'_>,
+    ) {
         if self.dirty_gate[voice] {
             slot.board.set_vca_gate(gate(sync.gate_mode));
             self.dirty_gate[voice] = false;
@@ -1151,25 +1175,31 @@ impl VoicePool {
             slot.board.set_filter_type(sync.filter_type);
             self.dirty_filter[voice] = false;
         }
+        let mut last_midi_end: Option<Time> = None;
+        let mut note_end = |t: Time| {
+            last_midi_end = Some(last_midi_end.map_or(t, |cur| cur.max(t)));
+        };
         if self.dirty_host_sync[voice] {
             let v = if sync.host_sync { 2 } else { 0 };
             let _ = slot.apply_control(&Control::Main(MAIN_MIDI_CLOCK, v), sync.seq_mode);
             self.dirty_host_sync[voice] = false;
+            note_end(slot.board.now() + Time::from_ms(3.5));
         }
         let changed = self.dirty_params[voice].iter().filter(|&&d| d).count();
         if self.dirty_load[voice] || changed > BURST {
             slot.pending_controls
                 .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
-            slot.board.midi_send(&program_message(sync.program));
+            note_end(slot.board.midi_send(&program_message(sync.program)));
         } else if changed > 0 {
             for n in 0..192u8 {
                 if self.dirty_params[voice][usize::from(n)] {
                     let v = sync.program[usize::from(n)];
-                    if n < 128 {
-                        slot.board.midi_send(&param_message(n, v));
+                    let end = if n < 128 {
+                        slot.board.midi_send(&param_message(n, v))
                     } else {
-                        slot.board.midi_send(&step_message(n - 128, v));
-                    }
+                        slot.board.midi_send(&step_message(n - 128, v))
+                    };
+                    note_end(end);
                 }
             }
         }
@@ -1184,21 +1214,30 @@ impl VoicePool {
                 bits &= bits - 1;
                 let cc = word * 64 + bit;
                 if let Some(msg) = self.last_cc[cc] {
-                    slot.board.midi_send(&msg);
+                    note_end(slot.board.midi_send(&msg));
                 }
             }
         }
         if self.dirty_pitch_bend[voice] {
             self.dirty_pitch_bend[voice] = false;
             if let Some(msg) = self.last_pitch_bend {
-                slot.board.midi_send(&msg);
+                note_end(slot.board.midi_send(&msg));
             }
         }
         if self.dirty_pressure[voice] {
             self.dirty_pressure[voice] = false;
             if let Some(msg) = self.last_pressure {
-                slot.board.midi_send(&msg);
+                note_end(slot.board.midi_send(&msg));
             }
+        }
+        if let Some(end) = last_midi_end {
+            slot.board.run_until(end + Time::from_ms(5.0));
+            slot.board.take_audio_into(&mut slot.audio_scratch);
+            slot.audio_scratch.clear();
+        }
+        slot.rebase(sched);
+        if pad_frames > 0 {
+            slot.out_buf.resize(pad_frames, [0.0; 2]);
         }
     }
 
@@ -1206,8 +1245,8 @@ impl VoicePool {
         if voice >= self.len() || !self.sleeping[voice] {
             return;
         }
+        let pad_frames = self.awake_out_buf_len();
         if voice == 0 {
-            // Temporarily split borrow by moving flush fields via index through helper.
             let dirty_gate = std::mem::take(&mut self.dirty_gate[0]);
             let dirty_filter = std::mem::take(&mut self.dirty_filter[0]);
             let dirty_host_sync = std::mem::take(&mut self.dirty_host_sync[0]);
@@ -1218,31 +1257,36 @@ impl VoicePool {
             let dirty_aftertouch = std::mem::take(&mut self.dirty_pressure[0]);
 
             let slot = &mut self.primary;
-            slot.rebase(sched);
             if dirty_gate {
                 slot.board.set_vca_gate(gate(sync.gate_mode));
             }
             if dirty_filter {
                 slot.board.set_filter_type(sync.filter_type);
             }
+            let mut last_midi_end: Option<Time> = None;
+            let mut note_end = |t: Time| {
+                last_midi_end = Some(last_midi_end.map_or(t, |cur| cur.max(t)));
+            };
             if dirty_host_sync {
                 let v = if sync.host_sync { 2 } else { 0 };
                 let _ = slot.apply_control(&Control::Main(MAIN_MIDI_CLOCK, v), sync.seq_mode);
+                note_end(slot.board.now() + Time::from_ms(3.5));
             }
             let changed = dirty_params.iter().filter(|&&d| d).count();
             if dirty_load || changed > BURST {
                 slot.pending_controls
                     .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
-                slot.board.midi_send(&program_message(sync.program));
+                note_end(slot.board.midi_send(&program_message(sync.program)));
             } else if changed > 0 {
                 for n in 0..192u8 {
                     if dirty_params[usize::from(n)] {
                         let v = sync.program[usize::from(n)];
-                        if n < 128 {
-                            slot.board.midi_send(&param_message(n, v));
+                        let end = if n < 128 {
+                            slot.board.midi_send(&param_message(n, v))
                         } else {
-                            slot.board.midi_send(&step_message(n - 128, v));
-                        }
+                            slot.board.midi_send(&step_message(n - 128, v))
+                        };
+                        note_end(end);
                     }
                 }
             }
@@ -1252,15 +1296,24 @@ impl VoicePool {
                     bits &= bits - 1;
                     let cc = word * 64 + bit;
                     if let Some(msg) = self.last_cc[cc] {
-                        slot.board.midi_send(&msg);
+                        note_end(slot.board.midi_send(&msg));
                     }
                 }
             }
             if dirty_bend && let Some(msg) = self.last_pitch_bend {
-                slot.board.midi_send(&msg);
+                note_end(slot.board.midi_send(&msg));
             }
             if dirty_aftertouch && let Some(msg) = self.last_pressure {
-                slot.board.midi_send(&msg);
+                note_end(slot.board.midi_send(&msg));
+            }
+            if let Some(end) = last_midi_end {
+                slot.board.run_until(end + Time::from_ms(5.0));
+                slot.board.take_audio_into(&mut slot.audio_scratch);
+                slot.audio_scratch.clear();
+            }
+            slot.rebase(sched);
+            if pad_frames > 0 {
+                slot.out_buf.resize(pad_frames, [0.0; 2]);
             }
         } else if let Some(h) = self.helpers.get(voice - 1) {
             if h.shared.dead.load(Ordering::Acquire) {
@@ -1268,7 +1321,7 @@ impl VoicePool {
             }
             let sh = Arc::clone(&h.shared);
             let mut slot = lock_slot(&sh.slot);
-            self.flush_dirty_to_slot(voice, &mut slot, sched, sync);
+            self.flush_dirty_to_slot(voice, &mut slot, sched, pad_frames, sync);
         }
         self.sleeping[voice] = false;
     }
@@ -1732,11 +1785,13 @@ impl Worker {
                         }
                     }
                     Control::ParamAt(n, v, stamp) => {
-                        if let Some(slot) = program.get_mut(usize::from(n)) {
-                            *slot = v;
-                            if stamp <= self.sched {
-                                dirty[usize::from(n)] = true;
-                            } else if !pending_restart {
+                        if usize::from(n) < program.len() {
+                            if stamp <= self.sched || pending_restart {
+                                program[usize::from(n)] = v;
+                                if stamp <= self.sched {
+                                    dirty[usize::from(n)] = true;
+                                }
+                            } else {
                                 insert_sorted_control(
                                     &mut self.scheduled_controls,
                                     ScheduledControl {
@@ -1762,19 +1817,19 @@ impl Worker {
                         }
                     }
                     Control::FilterTypeAt(ty, stamp) => {
-                        self.filter_type = ty;
-                        if !pending_restart {
-                            if stamp <= self.sched {
-                                self.apply(&Control::FilterType(ty), &program, &settings);
-                            } else {
-                                insert_sorted_control(
-                                    &mut self.scheduled_controls,
-                                    ScheduledControl {
-                                        stamp,
-                                        kind: ScheduledControlKind::FilterType(ty),
-                                    },
-                                );
-                            }
+                        if pending_restart {
+                            self.filter_type = ty;
+                        } else if stamp <= self.sched {
+                            self.filter_type = ty;
+                            self.apply(&Control::FilterType(ty), &program, &settings);
+                        } else {
+                            insert_sorted_control(
+                                &mut self.scheduled_controls,
+                                ScheduledControl {
+                                    stamp,
+                                    kind: ScheduledControlKind::FilterType(ty),
+                                },
+                            );
                         }
                     }
                     Control::Main(n, v) => {
@@ -1808,6 +1863,20 @@ impl Worker {
                 || (self.pool.is_some()
                     && (self.active_os != Some(want_os) || self.active_poly != Some(want_poly)))
             {
+                // Fold any still-pending future automation into `program` / `filter_type`
+                // before rebooting so the restarted engine reflects the latest state.
+                while let Some(sc) = self.scheduled_controls.pop_front() {
+                    match sc.kind {
+                        ScheduledControlKind::Param(n, v) => {
+                            if let Some(slot) = program.get_mut(usize::from(n)) {
+                                *slot = v;
+                            }
+                        }
+                        ScheduledControlKind::FilterType(ty) => {
+                            self.filter_type = ty;
+                        }
+                    }
+                }
                 settings.oversampling = self.shared.desired_oversampling(false);
                 settings.offline_oversampling = self.shared.desired_oversampling(true);
                 self.boot(&settings, &program, want_os, want_poly);
@@ -1844,7 +1913,7 @@ impl Worker {
                 continue;
             }
             let t_step = Instant::now();
-            if self.step(&program, &settings) {
+            if self.step(&mut program, &settings) {
                 window.2 += t_step.elapsed();
             } else {
                 self.wait(Duration::from_millis(1));
@@ -2144,7 +2213,7 @@ impl Worker {
     }
 
     /// Runs one chunk if the host leaves room; false if there was nothing to do.
-    fn step(&mut self, program: &[u8; 192], settings: &Settings) -> bool {
+    fn step(&mut self, program: &mut [u8; 192], settings: &Settings) -> bool {
         let limit = self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if self.sched >= limit {
             if self.shared.offline.load(Ordering::Acquire)
@@ -2160,23 +2229,40 @@ impl Worker {
             }
             return false;
         }
-        let sync = self.wake_sync(program, settings);
         let cur_sched = self.sched;
+        let chunk_end = (cur_sched + CHUNK).min(limit);
+
+        // Drain sample-accurate stamped parameter/filter automation due within this chunk,
+        // updating live `program` / `filter_type` at the moment each event enters the chunk
+        // so future automation never leaks prematurely into waking voices or program loads.
+        let mut due_controls = Vec::new();
+        while let Some(mut sc) = self.scheduled_controls.front().copied() {
+            if sc.stamp >= chunk_end {
+                break;
+            }
+            self.scheduled_controls.pop_front();
+            match sc.kind {
+                ScheduledControlKind::Param(n, v) => {
+                    if let Some(slot) = program.get_mut(usize::from(n)) {
+                        *slot = v;
+                    }
+                }
+                ScheduledControlKind::FilterType(ty) => {
+                    self.filter_type = ty;
+                }
+            }
+            sc.stamp = sc.stamp.max(cur_sched);
+            due_controls.push(sc);
+        }
+
+        let sync = self.wake_sync(program, settings);
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
         if pool.len() > 1 {
             self.router.sync_dead(pool.dead_mask());
         }
-        let chunk_end = (cur_sched + CHUNK).min(limit);
-
-        // Drain sample-accurate stamped parameter/filter automation due within this chunk.
-        while let Some(mut sc) = self.scheduled_controls.front().copied() {
-            if sc.stamp >= chunk_end {
-                break;
-            }
-            self.scheduled_controls.pop_front();
-            sc.stamp = sc.stamp.max(cur_sched);
+        for sc in due_controls {
             pool.enqueue_control(sc);
         }
 
@@ -2932,10 +3018,18 @@ mod tests {
         assert!(!pool.is_sleeping(0) && pool.is_sleeping(1));
         assert!(!pool.dirty_params[0][16] && !pool.dirty_filter[0]);
         assert!(pool.dirty_params[1][16]);
-        assert_eq!((pool.primary.base, pool.primary.sched, pool.primary.t0), (10_000, 10_000, t0_before));
+        assert_eq!((pool.primary.base, pool.primary.sched), (10_000, 10_000));
+        // Dirty SysEx was flushed and digested before rebasing so the Note-On lands with
+        // zero 31,250-baud MIDI serialization delay.
+        let t0_after_wake = pool.primary.t0;
+        assert!(
+            t0_after_wake > t0_before,
+            "dirty param SysEx should advance sleeping board before rebase"
+        );
+        assert_eq!(pool.primary.board.now(), t0_after_wake);
 
         pool.step_all(10_128, false);
-        let elapsed_secs = (pool.primary.board.now() - t0_before).as_secs();
+        let elapsed_secs = (pool.primary.board.now() - t0_after_wake).as_secs();
         let want_secs = 128.0 / CODEC_RATE;
         assert!(
             (elapsed_secs - want_secs).abs() < 1e-5,

@@ -753,7 +753,8 @@ impl AltFilterState {
 
         // Simultaneous full-system Newton on all 4 stages + feedback `u = tanh(x_drive - k*y3)`:
         // linearizing `tanh(y_i)` at `y_i` gives a 4-stage cyclic affine system solved in O(4).
-        for _ in 0..6 {
+        let mut converged = false;
+        for iter in 0..8 {
             let t = fast_tanh_4(y);
             let dt0 = t[0].mul_add(-t[0], 1.0);
             let dt1 = t[1].mul_add(-t[1], 1.0);
@@ -787,20 +788,40 @@ impl AltFilterState {
             let p3 = b3.mul_add(b2.mul_add(b1.mul_add(a0, a1), a2), a3);
             let q3 = b0 * b1 * b2 * b3;
             let ny3 = q3.mul_add(u0, p3) / q3.mul_add(kappa, 1.0);
-            let u_new = kappa.mul_add(-ny3, u0);
+            let u_new = kappa.mul_add(-ny3, u0).clamp(-1.0, 1.0);
             let ny0 = b0.mul_add(u_new, a0);
             let ny1 = b1.mul_add(ny0, a1);
             let ny2 = b2.mul_add(ny1, a2);
+            let ny3_clamped = b3.mul_add(ny2, a3);
 
             let err = (ny0 - y[0])
                 .abs()
                 .max((ny1 - y[1]).abs())
                 .max((ny2 - y[2]).abs())
-                .max((ny3 - y[3]).abs());
-            y = [ny0, ny1, ny2, ny3];
+                .max((ny3_clamped - y[3]).abs());
+            if iter >= 5 {
+                // Under-relax if still oscillating under extreme drive + resonance.
+                y = [
+                    0.5 * (y[0] + ny0),
+                    0.5 * (y[1] + ny1),
+                    0.5 * (y[2] + ny2),
+                    0.5 * (y[3] + ny3_clamped),
+                ];
+            } else {
+                y = [ny0, ny1, ny2, ny3_clamped];
+            }
             if err < 1e-7 {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            let u_fb = fast_tanh(k_lad.mul_add(-y[3], x_drive));
+            let t = fast_tanh_4(y);
+            y[0] = (s[0] + g * (u_fb - t[0])).clamp(-4.0, 4.0);
+            y[1] = (s[1] + g * (fast_tanh(y[0]) - t[1])).clamp(-4.0, 4.0);
+            y[2] = (s[2] + g * (fast_tanh(y[1]) - t[2])).clamp(-4.0, 4.0);
+            y[3] = (s[3] + g * (fast_tanh(y[2]) - t[3])).clamp(-4.0, 4.0);
         }
 
         // Final state update using exact trapezoidal TPT rule `s_new = 2*y - s_old`.
@@ -859,9 +880,10 @@ impl AltFilterState {
         let rhs = g.mul_add(x - self.svf_ic2, self.svf_ic1);
 
         // Solve strictly monotone cubic `a*v1 + b*v1^3 = rhs`, warm-started from `svf_v1`
-        // (with fast bit-level `cbrt` fallback on cold start or sign flip, zero `libm::cbrt`).
+        // (with fast bit-level `cbrt` fallback on cold start, sign flip, or large TZFM transient).
         let mut v1 = self.svf_v1;
-        if v1 * rhs <= 0.0 {
+        let warm_res = ((b * v1 * v1).mul_add(v1, a * v1) - rhs).abs();
+        if v1 * rhs <= 0.0 || warm_res > rhs.abs() {
             let lin = rhs / a;
             v1 = if b * lin * lin > a {
                 fast_cbrt_guess(rhs / b)
@@ -870,7 +892,7 @@ impl AltFilterState {
             };
         }
         let three_b = 3.0 * b;
-        for _ in 0..5 {
+        for _ in 0..8 {
             let v1_2 = v1 * v1;
             let f = (b * v1_2).mul_add(v1, a * v1) - rhs;
             let df = three_b.mul_add(v1_2, a);
@@ -1394,5 +1416,40 @@ mod tests {
             max_cubic_res < 1e-9,
             "step_sem warm-start cubic root error too large: {max_cubic_res:.3e}"
         );
+    }
+
+    #[test]
+    fn ladder_and_sem_stay_bounded_and_converged_under_extreme_tzfm_drive() {
+        for fs in [96_000.0, 384_000.0] {
+            let mut lad = AltFilterState::new(fs);
+            let mut sem = AltFilterState::new(fs);
+            let mut max_sem_err = 0.0_f64;
+            for n in 0..4000u32 {
+                let t = f64::from(n) / fs;
+                // Harsh square/impulse TZFM burst with same-sign spikes.
+                let x = if n % 17 < 2 { 12.0 } else { 0.001 } * (TAU * 3700.0 * t).sin().signum();
+                let fc = 18_000.0;
+                let yl = lad.step_ladder(0.0, x, fc, 1.05, true, fs < 150_000.0);
+                assert!(
+                    yl.is_finite() && yl.abs() < 10.0,
+                    "ladder diverged at fs={fs} n={n}: {yl}"
+                );
+                let g = sem.cached_tan_g(fc, false);
+                let k_svf = -0.35;
+                let a = g.mul_add(k_svf + g, 1.0);
+                let b = g * 0.16;
+                let rhs = g.mul_add(x - sem.svf_ic2, sem.svf_ic1);
+                let ys = sem.step_sem_one(x, g, k_svf, a, b, false, false);
+                assert!(ys.is_finite() && ys.abs() < 50.0, "sem diverged: {ys}");
+                let v1 = sem.svf_v1;
+                let res = ((b * v1 * v1).mul_add(v1, a * v1) - rhs).abs();
+                let err = res / (3.0 * b).mul_add(v1 * v1, a);
+                max_sem_err = max_sem_err.max(err);
+            }
+            assert!(
+                max_sem_err < 1e-8,
+                "SEM failed to converge on same-sign TZFM transient at fs={fs}: {max_sem_err:.3e}"
+            );
+        }
     }
 }

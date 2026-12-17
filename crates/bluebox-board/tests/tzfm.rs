@@ -499,3 +499,121 @@ fn hard_sync_with_tzfm_on_osc1() {
         }
     }
 }
+
+/// End-to-end firmware + board regression guard for envelope- and LFO-modulated analog
+/// cross-TZFM (`Env 3 -> Mod 1 Amt`, `LFO 1 -> Mod 2 Amt`, `Osc 2 -> Osc 1`, `Osc 1 -> Osc 2`):
+/// verifies both 2× OS (`96 kHz Fast`) and 8× OS (`384 kHz Fast`) dynamically sweep
+/// cross-FM depths, produce finite click-free audio, and agree tightly in RMS and 4th-diff
+/// high-frequency smoothness.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
+    let Some(prog) = first_program() else {
+        return;
+    };
+    let mut p = program_params(&prog);
+    p[0] = 24;
+    p[1] = 50;
+    p[2] = 0; // Osc 1 Saw
+    p[3] = 100;
+    p[4] = 31; // Osc 2 +7 st
+    p[5] = 50;
+    p[6] = 1; // Osc 2 Tri
+    p[7] = 100;
+    p[11] = 0; // Osc 3 off
+    p[15] = 0; // Osc 4 off
+    p[16] = 150; // Filter open
+    p[17] = 0;
+    p[25] = 100;
+    p[26] = 0;
+    p[28] = 100;
+    p[29] = 30;
+    p[40] = 70; // LFO 1
+    p[41] = 0;
+    p[42] = 180;
+    p[43] = 76; // LFO 1 -> Mod 2 Amt
+    p[48] = 198; // Env 3 +99
+    p[49] = 75; // Env 3 -> Mod 1 Amt
+    p[50] = 10;
+    p[51] = 55;
+    p[52] = 70;
+    p[85] = 26; // Mod 1: Osc 2 -> Osc 1
+    p[86] = 165;
+    p[87] = 1;
+    p[90] = 25; // Mod 2: Osc 1 -> Osc 2
+    p[91] = 160;
+    p[92] = 2;
+    let dump = dump_with(&prog, &p);
+
+    let run_os = |os: ad1836::Oversampling| -> (Vec<f64>, i32, i32) {
+        let mut params = BoardParams {
+            engine: bluebox_board::Engine::Fast,
+            extensions: Extensions {
+                tzfm: true,
+                math_osc: true,
+            },
+            log_limit: 0,
+            ..BoardParams::default()
+        };
+        params.codec.oversampling = os;
+        params.dsp.lean_jit = true;
+        params.dsp.pc_sample_cycles = 0;
+        let mut b = Machine::from_private(params)
+            .expect("firmware")
+            .expect("present");
+        if let Some(tap) = &b.codec().tz_tap {
+            tap.set_thru_zero(true);
+        }
+        if let Some(m) = &b.codec().math_osc {
+            m.lock().expect("math osc").fast = true;
+        }
+        let mut link = VoiceLinkParams::default();
+        link.analog.precision = bluebox_analog::precision::Precision::Fast;
+        link.analog.noise = false;
+        link.tz_core = bluebox_analog::tzfm::TzCore::Ideal;
+        link.tz_thru_zero = true;
+        link.parallel = false;
+        b.connect_voices(link);
+
+        let (_, _, audio) = play(&mut b, &dump, 0.30, 0.35);
+        let tap = b.codec().tz_tap.as_ref().expect("tz tap");
+        let (c0, c1) = (tap.depth(4), tap.depth(5));
+        let factor = os.factor();
+        let mut y48 = Vec::with_capacity(audio.len() / factor);
+        for ch in audio.chunks_exact(factor) {
+            y48.push(ch.iter().map(|f| f.main[0]).sum::<f64>() / factor as f64);
+        }
+        (y48, c0, c1)
+    };
+
+    let (y2, c0_2, c1_2) = run_os(ad1836::Oversampling::X2);
+    let (y8, c0_8, c1_8) = run_os(ad1836::Oversampling::X8);
+    assert!(c0_2 != 0 && c1_2 != 0, "2x cross depths stayed zero: ({c0_2},{c1_2})");
+    assert!(c0_8 != 0 && c1_8 != 0, "8x cross depths stayed zero: ({c0_8},{c1_8})");
+    assert!(y2.iter().all(|v| v.is_finite()));
+    assert!(y8.iter().all(|v| v.is_finite()));
+
+    let stats = |xs: &[f64]| {
+        let m = xs.iter().sum::<f64>() / xs.len() as f64;
+        let rms = (xs.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt();
+        let d4 = (xs
+            .windows(5)
+            .map(|w| (w[4] - 4.0 * w[3] + 6.0 * w[2] - 4.0 * w[1] + w[0]).powi(2))
+            .sum::<f64>()
+            / (xs.len() - 4) as f64)
+            .sqrt()
+            / 16.0;
+        (rms, d4)
+    };
+    let (r2, d2) = stats(&y2);
+    let (r8, d8) = stats(&y8);
+    assert!(
+        (r2 / r8 - 1.0).abs() < 0.08,
+        "2x vs 8x board envelope cross-TZFM RMS mismatch: r2={r2:.4} vs r8={r8:.4}"
+    );
+    assert!(
+        d2 < d8 * 1.15,
+        "2x vs 8x board envelope cross-TZFM d4 regression: d2={d2:.5} vs d8={d8:.5}"
+    );
+}
