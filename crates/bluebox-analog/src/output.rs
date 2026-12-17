@@ -553,9 +553,7 @@ impl OutputStage {
             for i in 0..N {
                 nx[i] = c_g1[i].mul_add(du, c_g0[i].mul_add(u0, nx[i]));
             }
-            for j in 0..N {
-                let xj = x[j];
-                let col = &self.phi_t[j];
+            for (j, (&xj, col)) in x.iter().zip(&self.phi_t).enumerate() {
                 // Block-lower-triangular sparsity: col[0..start] are identically 0.
                 let start = j & !1;
                 for i in start..N {

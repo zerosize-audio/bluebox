@@ -11,3 +11,10 @@ fixes for offline rendering (e.g. Reaper VST3/CLAP exports):
   `ProcessContext::process_mode()` (implemented for VST3 and CLAP) so plugins observe
   realtime/buffered/offline mode switches immediately even when a host changes mode
   without re-activating the plugin.
+
+It also drops the redundant `pub(crate) use unsafe_clap_call;` in
+`src/wrapper/clap/util.rs` (the macro is already in scope through `#[macro_use]`), which
+newer compilers report as an unused import; CI builds with warnings as errors.
+
+`src/event_loop/macos.rs` allows `unexpected_cfgs`: objc 0.2's `msg_send!` expands to
+`cfg(feature = "cargo-clippy")`, which current compilers warn about on macOS.

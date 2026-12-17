@@ -20,6 +20,7 @@
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
     clippy::many_single_char_names,
     clippy::similar_names,
     clippy::needless_range_loop
