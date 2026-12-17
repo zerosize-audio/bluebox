@@ -133,7 +133,7 @@
 //! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
 //! see the tests).
 
-use crate::dco::{GAUSS5, Moments, Shaper, cube_span};
+use crate::dco::{GAUSS5, Moments, Shaper, cube_span, quartic_span};
 use crate::physics::exprel;
 use crate::rng::Rng;
 use crate::signal::Signal;
@@ -853,10 +853,11 @@ impl Tzfm {
                 *phi -= phi.floor();
                 let v = *phi * v_pk;
                 let s = shaper.eval(v);
-                let (dt, dm, dq) = (h, 0.5 * h * h, h * h * h / 3.0);
-                m.slope = [s * dt, s * dm, s * dq];
+                let h2 = h * h;
+                let (dt, dm, dq, d4) = (h, 0.5 * h2, h2 * h / 3.0, 0.25 * h2 * h2);
+                m.slope = [s * dt, s * dm, s * dq, s * d4];
                 if v < drive.v_pw {
-                    m.pulse = [dt, dm, dq];
+                    m.pulse = [dt, dm, dq, d4];
                 }
                 self.v_eq = v;
             }
@@ -1184,14 +1185,21 @@ impl Walker {
     fn flat(&self, a: f64, b: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
         let v = self.scale * self.x;
         let s = sh.eval(v);
-        let (dt, dm, dq) = (b - a, 0.5 * (b * b - a * a), cube_span(a, b));
+        let (dt, dm, dq, d4) = (
+            b - a,
+            0.5 * (b * b - a * a),
+            cube_span(a, b),
+            quartic_span(a, b),
+        );
         m.slope[0] += s * dt;
         m.slope[1] += s * dm;
         m.slope[2] += s * dq;
+        m.slope[3] += s * d4;
         if v < v_pw {
             m.pulse[0] += dt;
             m.pulse[1] += dm;
             m.pulse[2] += dq;
+            m.pulse[3] += d4;
         }
     }
 }
@@ -1228,29 +1236,37 @@ fn integrate_span(
         let d1 = 0.5 * (yb - ya);
         let d2 = 0.5f64.mul_add(ya + yb, -ym);
         let two_w = 2.0 * w;
+        let w2 = w * w;
         let i0 = two_w * (d2 * (1.0 / 3.0) + ym);
-        let i_u = (2.0 / 3.0) * w * w * d1;
-        let i_u2 = two_w * w * w * (ym * (1.0 / 3.0) + d2 * 0.2);
+        let i_u = (2.0 / 3.0) * w2 * d1;
+        let i_u2 = two_w * w2 * (ym * (1.0 / 3.0) + d2 * 0.2);
+        let i_u3 = 0.6 * w2 * i_u;
         m.slope[0] += i0;
         m.slope[1] += c.mul_add(i0, i_u);
         m.slope[2] += (c * c).mul_add(i0, (2.0 * c).mul_add(i_u, i_u2));
+        m.slope[3] += c.mul_add(c.mul_add(c.mul_add(i0, 3.0 * i_u), 3.0 * i_u2), i_u3);
     } else {
-        let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
         for (x, wt) in GAUSS5 {
             let t = w.mul_add(x, c);
             let y = wt * sh.eval(scale * r.x(t));
+            let yt = y * t;
+            let yt2 = yt * t;
             s0 += y;
-            s1 += y * t;
-            s2 += y * t * t;
+            s1 += yt;
+            s2 += yt2;
+            s3 += yt2 * t;
         }
         m.slope[0] += w * s0;
         m.slope[1] += w * s1;
         m.slope[2] += w * s2;
+        m.slope[3] += w * s3;
     }
     if vm < v_pw {
         m.pulse[0] += b - a;
         m.pulse[1] += 0.5 * (b * b - a * a);
         m.pulse[2] += cube_span(a, b);
+        m.pulse[3] += quartic_span(a, b);
     }
 }
 

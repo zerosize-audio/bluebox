@@ -94,6 +94,23 @@ impl Thermal {
     }
 }
 
+/// Continuous-time anti-aliasing kernel projecting per-sample waveform moments
+/// `(∫ w dt, ∫ t·w dt, ∫ t²·w dt, ∫ t³·w dt)` onto the oversampled voice stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AntiAliasKernel {
+    /// 2nd-order (quadratic) B-spline (`sinc³`, 3-tap, non-negative, −18 dB/oct).
+    QuadraticBSpline,
+    /// 3rd-order (cubic) B-spline (`sinc⁴`, 4-tap, strictly non-negative, −24 dB/oct).
+    CubicBSpline,
+    /// 6-tap symmetric `C¹` piecewise-cubic Strang–Fix order-3 kernel with exact dyadic
+    /// `/512` coefficients (`v₁ = −25/512`, `v₂ = 84/512`, `d₁ = −51/512`, `d₂ = 358/512`).
+    /// Exact partition of unity, linear reproduction, and quadratic moment constancy
+    /// (3rd-order zeros at every `k·f_s`), flat passband (`−0.56 dB` at 20 kHz / 2× OS),
+    /// and ~20–28 dB lower aliasing than `QuadraticBSpline` across 2×–8× OS.
+    #[default]
+    CubicSf3,
+}
+
 /// Construction parameters of a voice.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VoiceParams {
@@ -118,6 +135,8 @@ pub struct VoiceParams {
     /// VCA gate: stock (default), the zero-cross gate, or the gate with oscillator phase
     /// reset (see [`crate::vca_gate`]).
     pub vca_gate: VcaGate,
+    /// Continuous-time converter anti-aliasing kernel.
+    pub kernel: AntiAliasKernel,
 }
 
 impl Default for VoiceParams {
@@ -132,6 +151,7 @@ impl Default for VoiceParams {
             precision: Precision::Reference,
             headroom: Headroom::Analog,
             vca_gate: VcaGate::Off,
+            kernel: AntiAliasKernel::default(),
         }
     }
 }
@@ -222,7 +242,11 @@ impl MixBandLimit {
             0.5 / (std::f64::consts::PI / 8.0).cos(),
             0.5 / (3.0 * std::f64::consts::PI / 8.0).cos(),
         ];
-        let k = (std::f64::consts::PI * (fc / fs).min(0.49)).tan();
+        // At 4×/8×/16× OS (`fs >= 192 kHz`), `fc = 60 kHz <= 0.3125 * fs` is unchanged.
+        // At 2× OS (`fs = 96 kHz`), `60 kHz` exceeds Nyquist; clamping to `0.3125 * fs`
+        // (30 kHz) keeps the 20 kHz passband within −0.17 dB while suppressing 30–48 kHz
+        // ultrasonic harmonics before the nonlinear VCF `tanh` cells.
+        let k = (std::f64::consts::PI * (fc / fs).min(0.3125)).tan();
         let c = q.map(|q| {
             let n = 1.0 / (1.0 + k / q + k * k);
             let b0 = k * k * n;
@@ -383,10 +407,10 @@ pub struct Voice {
     out: OutputStage,
     pins: CvPins,
     four_pole: bool,
-    /// Quadratic B-spline kernel: the parts of the next output and of the one after
-    /// it already contributed by past samples (see [`Voice::process`]).
-    kernel_next: f64,
-    kernel_after: f64,
+    /// Continuous-time anti-aliasing kernel overlap-add state (up to 6-tap kernel:
+    /// `kernel_buf[0]` holds the already-accumulated contribution to the current sample,
+    /// `kernel_buf[1..5]` to the next four samples).
+    kernel_buf: [f64; 5],
     rng_dco: Rng,
     rng_vcf: Rng,
     sigma_pin15: f64,
@@ -421,6 +445,9 @@ pub struct Voice {
     phase_sync: Vec<f64>,
     // Cached wave-select / balance sigmoid outputs and precomputed constants for fast mode.
     inv_h: f64,
+    inv_h2: f64,
+    inv_h3: f64,
+    inv_h4: f64,
     norm_h3: f64,
     wsel_key: u64,
     wsel_v: f64,
@@ -749,7 +776,7 @@ fn moments_mod_out(m: &Moments, inv_dt: f64, ea: f64, v_pw: f64, v_zero: f64) ->
 }
 
 /// Accumulates sub-step moments on `[0, dt]` shifted by `t_s` into full-sample `[0, h]`
-/// moments (`∫ w`, `∫ t·w`, `∫ t²·w`), preserving exact quadratic B-spline anti-aliasing.
+/// moments (`∫ w`, `∫ t·w`, `∫ t²·w`, `∫ t³·w`), preserving exact cubic anti-aliasing.
 #[inline]
 fn accumulate_shifted_moments(tot: &mut Moments, sub: &Moments, t_s: f64) {
     let t2 = t_s * t_s;
@@ -757,9 +784,23 @@ fn accumulate_shifted_moments(tot: &mut Moments, sub: &Moments, t_s: f64) {
     tot.slope[0] += sub.slope[0];
     tot.slope[1] += t_s.mul_add(sub.slope[0], sub.slope[1]);
     tot.slope[2] += two_t.mul_add(sub.slope[1], t2.mul_add(sub.slope[0], sub.slope[2]));
+    tot.slope[3] += t_s.mul_add(
+        t_s.mul_add(
+            t_s.mul_add(sub.slope[0], 3.0 * sub.slope[1]),
+            3.0 * sub.slope[2],
+        ),
+        sub.slope[3],
+    );
     tot.pulse[0] += sub.pulse[0];
     tot.pulse[1] += t_s.mul_add(sub.pulse[0], sub.pulse[1]);
     tot.pulse[2] += two_t.mul_add(sub.pulse[1], t2.mul_add(sub.pulse[0], sub.pulse[2]));
+    tot.pulse[3] += t_s.mul_add(
+        t_s.mul_add(
+            t_s.mul_add(sub.pulse[0], 3.0 * sub.pulse[1]),
+            3.0 * sub.pulse[2],
+        ),
+        sub.pulse[3],
+    );
 }
 
 /// Solves a mutually cross-modulated pair of analog thru-zero oscillators jointly at
@@ -1100,10 +1141,11 @@ fn process_pair_coupled(
                 } else {
                     let s_avg = prep[k].ma_dco.slope[0] * v.inv_h;
                     let p_avg = prep[k].ma_dco.pulse[0] * v.inv_h;
-                    let (d0, d1, d2) = (dt, 0.5 * dt * dt, dt * dt * dt / 3.0);
+                    let dt2 = dt * dt;
+                    let (d0, d1, d2, d3) = (dt, 0.5 * dt2, dt2 * dt / 3.0, 0.25 * dt2 * dt2);
                     let fallback = Moments {
-                        slope: [s_avg * d0, s_avg * d1, s_avg * d2],
-                        pulse: [p_avg * d0, p_avg * d1, p_avg * d2],
+                        slope: [s_avg * d0, s_avg * d1, s_avg * d2, s_avg * d3],
+                        pulse: [p_avg * d0, p_avg * d1, p_avg * d2, p_avg * d3],
                     };
                     accumulate_shifted_moments(&mut ma_tot[k], &fallback, t_s);
                     if has_self {
@@ -1234,8 +1276,7 @@ impl Voice {
             t_ambient,
             t_chip,
             four_pole: false,
-            kernel_next: 0.0,
-            kernel_after: 0.0,
+            kernel_buf: [0.0; 5],
             rng_dco: Rng::stream(params.seed, "noise.dco"),
             rng_vcf: Rng::stream(params.seed, "noise.vcf"),
             sigma_pin15: 0.0,
@@ -1260,6 +1301,9 @@ impl Voice {
             phase_edges: Vec::new(),
             phase_sync: Vec::new(),
             inv_h: fs,
+            inv_h2: fs * fs,
+            inv_h3: fs * fs * fs,
+            inv_h4: fs * fs * fs * fs,
             norm_h3: 0.5 * fs * fs * fs,
             wsel_key: u64::MAX,
             wsel_v: f64::NAN,
@@ -1825,25 +1869,9 @@ impl Voice {
         let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
         let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
         let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-        // Quadratic B-spline kernel over this sample and the two before it, centred
-        // on the middle of the previous sample. With u = (t − t₀)/h in this sample,
-        // its weight here is (1 − u)²/2, in the next output's (1 + 2u − 2u²)/2 and
-        // in the one after u²/2 (all over h), so each output sums three samples'
-        // moments. Against the triangular kernel (centred on this sample's start)
-        // the output is h/2 later: 1.3 µs at 384 kHz.
-        let hb1 = h * b1;
-        let hhb0 = h * h * b0;
-        let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
-        let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
+        let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
         let fast = self.params.precision == Precision::Fast;
-        let norm = if fast {
-            self.norm_h3
-        } else {
-            0.5 / (h * h * h)
-        };
-        let mix = (self.kernel_next + here) * norm;
-        self.kernel_next = self.kernel_after + next;
-        self.kernel_after = b2;
+        let mix = self.step_kernel(b0, b1, b2, b3, fast);
         let i_n15 = if cur.pin15_noise {
             self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
         } else {
@@ -2093,19 +2121,9 @@ impl Voice {
         let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
         let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
         let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-        let hb1 = h * b1;
-        let hhb0 = h * h * b0;
-        let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
-        let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
+        let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
         let fast = self.params.precision == Precision::Fast;
-        let norm = if fast {
-            self.norm_h3
-        } else {
-            0.5 / (h * h * h)
-        };
-        let mix = (self.kernel_next + here) * norm;
-        self.kernel_next = self.kernel_after + next;
-        self.kernel_after = b2;
+        let mix = self.step_kernel(b0, b1, b2, b3, fast);
         let i_n15 = if cur.pin15_noise {
             self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
         } else {
@@ -2151,6 +2169,72 @@ impl Voice {
             vcf: 0.0,
         });
         mod_out
+    }
+
+    /// Projects per-sample continuous-time moments `(b0, b1, b2, b3)` through the
+    /// configured anti-aliasing kernel and advances its overlap-add delay line.
+    #[inline]
+    fn step_kernel(&mut self, b0: f64, b1: f64, b2: f64, b3: f64, fast: bool) -> f64 {
+        match self.params.kernel {
+            AntiAliasKernel::QuadraticBSpline => {
+                let h = self.h;
+                let hb1 = h * b1;
+                let hhb0 = h * h * b0;
+                let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
+                let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
+                let norm = if fast {
+                    self.norm_h3
+                } else {
+                    0.5 / (h * h * h)
+                };
+                let mix = (self.kernel_buf[0] + here) * norm;
+                self.kernel_buf[0] = self.kernel_buf[1] + next;
+                self.kernel_buf[1] = b2;
+                mix
+            }
+            AntiAliasKernel::CubicBSpline => {
+                let q0 = b0 * self.inv_h;
+                let q1 = b1 * self.inv_h2;
+                let q2 = b2 * self.inv_h3;
+                let q3 = b3 * self.inv_h4;
+                let t1 = 3.0 * q1;
+                let t2 = 3.0 * q2;
+                let t3 = 3.0 * q3;
+                let c0 = (q0 - t1) + (t2 - q3);
+                let c1 = 4.0f64.mul_add(q0, (-2.0f64).mul_add(t2, t3));
+                let c2 = (q0 + t1) + (t2 - t3);
+                let mix = (self.kernel_buf[0] + c0) * (1.0 / 6.0);
+                self.kernel_buf[0] = self.kernel_buf[1] + c1;
+                self.kernel_buf[1] = self.kernel_buf[2] + c2;
+                self.kernel_buf[2] = q3;
+                mix
+            }
+            AntiAliasKernel::CubicSf3 => {
+                let q0 = b0 * self.inv_h;
+                let q1 = b1 * self.inv_h2;
+                let q2 = b2 * self.inv_h3;
+                let q3 = b3 * self.inv_h4;
+                let a0 = -25.0 * q0;
+                let a1 = 84.0 * q0;
+                let p1 = 51.0 * q1;
+                let p2 = 358.0 * q1;
+                let r1 = 89.0 * q3;
+                let r2 = 262.0 * q3;
+                let c0 = (-27.0f64).mul_add(q2, a0 + p1) + q3;
+                let c1 = 338.0f64.mul_add(q2, a1 - p2) - r1;
+                let c2 = 394.0f64.mul_add(q0, (-572.0f64).mul_add(q2, r2));
+                let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
+                let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
+                let c5 = (-24.0f64).mul_add(q2, -q3);
+                let mix = (self.kernel_buf[0] + c0) * (1.0 / 512.0);
+                self.kernel_buf[0] = self.kernel_buf[1] + c1;
+                self.kernel_buf[1] = self.kernel_buf[2] + c2;
+                self.kernel_buf[2] = self.kernel_buf[3] + c3;
+                self.kernel_buf[3] = self.kernel_buf[4] + c4;
+                self.kernel_buf[4] = c5;
+                mix
+            }
+        }
     }
 
     /// Completes a block staged by [`stage_pair_split`]: runs the filter, VCA and return

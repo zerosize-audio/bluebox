@@ -252,10 +252,17 @@ fn stock_headroom_run_is_bit_exact() {
 /// 800 Ω to 8 k (`filter::R_MIX_SOURCE`: the DAC2 path is 14.6 dB hotter and the node's
 /// thermal noise higher) and the last filter cell got its compliance limit (the loop now
 /// sees the ×70 node clip).
-const GOLDEN_STOCK: u64 = 0xb4cc_725d_7f4f_038a;
+/// Re-recorded (both stagings) after the converter kernel went from the 3-tap quadratic
+/// B-spline (`sinc³`) to the 6-tap symmetric `C¹` piecewise-cubic Strang–Fix order-3
+/// kernel (`AntiAliasKernel::CubicSf3`, exact `/512` dyadic coefficients, from per-sample
+/// moments up to `∫t³·w` with matching `∫τ³·v` reset tables) and `MixBandLimit` clamped
+/// its corner to `0.3125·fs` at 2× OS. Aliasing drops by 20–28 dB across 2×–8× OS
+/// (2× OS 7.9 kHz saw −62.7 → −88.4 dBc; 2× OS hard TZFM −61.5 → −86.2 dBc; 8× OS 997 Hz
+/// saw −121 → −148 dBc) with flatter 20 kHz passband (−1.89 → −0.56 dB at 2× OS).
+const GOLDEN_STOCK: u64 = 0xa036_ca84_aeed_9d94;
 /// Recorded with the same numerics as [`GOLDEN_STOCK`].
-const GOLDEN_STOCK_QUIET: u64 = 0x9059_1e74_47b5_8f7a;
+const GOLDEN_STOCK_QUIET: u64 = 0xad29_b0f4_6d96_d91d;
 /// The default staging ([`Headroom::Analog`]); otherwise as [`GOLDEN_STOCK`].
-const GOLDEN: u64 = 0xb0b3_9f89_9e7f_9291;
+const GOLDEN: u64 = 0xa5d2_c2ef_3288_f7f2;
 /// Recorded with the same numerics as [`GOLDEN`].
-const GOLDEN_QUIET: u64 = 0xd601_45f6_cabc_c39d;
+const GOLDEN_QUIET: u64 = 0x5ae3_0094_a8ee_122b;

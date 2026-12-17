@@ -252,6 +252,216 @@ theorem cubic_hermite_horner_exact (a0 a1 a2 a3 t : Int) :
   rw [h2, h3]
   omega
 
+/-! ## 8. Cubic B-Spline, 6-Tap Strang–Fix Order-3 Cubic Kernel, and 4th-Moment Shift
+
+Upgrades `voice.rs` (`AntiAliasKernel::CubicBSpline` and `AntiAliasKernel::CubicSf3`)
+and `tzfm.rs` (`integrate_span`) from 3-moment (`∫t²·w`) to 4-moment (`∫t³·w`)
+anti-aliasing.
+
+For `CubicSf3`, the 6 piecewise-cubic segments on `[m, m+1]` (`m = 0..5`) with exact
+dyadic `/512` coefficients are:
+  `K0(u) = (0   + 0·u   - 24·u²  - 1·u³)   / 512`
+  `K1(u) = (-25 - 51·u  + 71·u²  + 89·u³)  / 512`
+  `K2(u) = (84  + 358·u + 214·u² - 262·u³) / 512`
+  `K3(u) = (394 + 0·u   - 572·u² + 262·u³) / 512`
+  `K4(u) = (84  - 358·u + 338·u² - 89·u³)  / 512`
+  `K5(u) = (-25 + 51·u  - 27·u²  + 1·u³)   / 512`
+
+We prove:
+1. Exact `C⁰` and `C¹` continuity at every integer knot (and zero value/slope at `0` and `6`).
+2. Exact Partition of Unity (`∑ K_m(u) = 1`), Strang–Fix order 1 (`H(k) = 0`).
+3. Exact Linear Reproduction (`∑ (m + u - 3)·K_m(u) = 0`), Strang–Fix order 2 (`H'(k) = 0`).
+4. Exact Quadratic Moment Constancy (`∑ (m + u - 3)²·K_m(u) = -1/16`), Strang–Fix order 3 (`H''(k) = 0`).
+5. Exact DC conservation of both `CubicBSpline` (`6·q0`) and `CubicSf3` (`512·q0`) in `step_kernel`.
+6. Exact degree-3 sub-step moment shift `(t_s + τ)³·w` and closed-form `integrate_span` degree-3 moment.
+-/
+
+def sf3Seg (c0 c1 c2 c3 u : Int) : Int :=
+  c0 + c1 * u + c2 * (u * u) + c3 * (u * u * u)
+
+def sf3SegDeriv (c1 c2 c3 u : Int) : Int :=
+  c1 + 2 * c2 * u + 3 * c3 * (u * u)
+
+theorem cubic_bspline_kernel_dc_conservation (q0 q1 q2 q3 : Int) :
+    let t1 := 3 * q1
+    let t2 := 3 * q2
+    let t3 := 3 * q3
+    let c0 := (q0 - t1) + (t2 - q3)
+    let c1 := 4 * q0 - 2 * t2 + t3
+    let c2 := (q0 + t1) + (t2 - t3)
+    let c3 := q3
+    c0 + c1 + c2 + c3 = 6 * q0 := by
+  dsimp only
+  omega
+
+theorem sf3_cubic_kernel_dc_conservation (q0 q1 q2 q3 : Int) :
+    let a0 := -25 * q0
+    let a1 := 84 * q0
+    let p1 := 51 * q1
+    let p2 := 358 * q1
+    let r1 := 89 * q3
+    let r2 := 262 * q3
+    let c0 := -27 * q2 + (a0 + p1) + q3
+    let c1 := 338 * q2 + (a1 - p2) - r1
+    let c2 := 394 * q0 + (-572 * q2 + r2)
+    let c3 := 214 * q2 + (a1 + p2) - r2
+    let c4 := 71 * q2 + (a0 - p1) + r1
+    let c5 := -24 * q2 - q3
+    c0 + c1 + c2 + c3 + c4 + c5 = 512 * q0 := by
+  dsimp only
+  omega
+
+theorem sf3_cubic_partition_of_unity (u : Int) :
+    sf3Seg 0 0 (-24) (-1) u +
+    sf3Seg (-25) (-51) 71 89 u +
+    sf3Seg 84 358 214 (-262) u +
+    sf3Seg 394 0 (-572) 262 u +
+    sf3Seg 84 (-358) 338 (-89) u +
+    sf3Seg (-25) 51 (-27) 1 u = 512 := by
+  unfold sf3Seg
+  omega
+
+theorem sf3_cubic_linear_reproduction (u : Int) :
+    (-3 + u) * sf3Seg 0 0 (-24) (-1) u +
+    (-2 + u) * sf3Seg (-25) (-51) 71 89 u +
+    (-1 + u) * sf3Seg 84 358 214 (-262) u +
+    (0 + u) * sf3Seg 394 0 (-572) 262 u +
+    (1 + u) * sf3Seg 84 (-358) 338 (-89) u +
+    (2 + u) * sf3Seg (-25) 51 (-27) 1 u = 0 := by
+  unfold sf3Seg
+  have h1 : ∀ a b c d k : Int,
+      (k + u) * (a + b * u + c * (u * u) + d * (u * u * u)) =
+      k * a + (k * b + a) * u + (k * c + b) * (u * u) +
+      (k * d + c) * (u * u * u) + d * (u * u * u * u) := by
+    intro a b c d k
+    have hm1 : u * (b * u) = b * (u * u) := by
+      rw [Int.mul_comm u (b * u), Int.mul_assoc]
+    have hm2 : u * (c * (u * u)) = c * (u * u * u) := by
+      rw [Int.mul_comm u (c * (u * u)), Int.mul_assoc, Int.mul_assoc]
+    have hm3 : u * (d * (u * u * u)) = d * (u * u * u * u) := by
+      rw [Int.mul_comm u (d * (u * u * u)), Int.mul_assoc, Int.mul_assoc, Int.mul_assoc]
+    rw [Int.add_mul, Int.mul_add, Int.mul_add, Int.mul_add,
+        Int.mul_add, Int.mul_add, Int.mul_add,
+        Int.add_mul, Int.add_mul, Int.add_mul,
+        Int.mul_assoc k b u, Int.mul_assoc k c (u * u), Int.mul_assoc k d (u * u * u),
+        Int.mul_comm u a, hm1, hm2, hm3]
+    omega
+  rw [h1, h1, h1, h1, h1, h1]
+  omega
+
+theorem sf3_cubic_quad_moment_const (u : Int) :
+    (-3 + u) * (-3 + u) * sf3Seg 0 0 (-24) (-1) u +
+    (-2 + u) * (-2 + u) * sf3Seg (-25) (-51) 71 89 u +
+    (-1 + u) * (-1 + u) * sf3Seg 84 358 214 (-262) u +
+    (0 + u) * (0 + u) * sf3Seg 394 0 (-572) 262 u +
+    (1 + u) * (1 + u) * sf3Seg 84 (-358) 338 (-89) u +
+    (2 + u) * (2 + u) * sf3Seg (-25) 51 (-27) 1 u = -32 := by
+  unfold sf3Seg
+  have h2 : ∀ a b c d k : Int,
+      (k + u) * (k + u) * (a + b * u + c * (u * u) + d * (u * u * u)) =
+      (k * k) * a +
+      (k * k * b + 2 * k * a) * u +
+      (k * k * c + 2 * k * b + a) * (u * u) +
+      (k * k * d + 2 * k * c + b) * (u * u * u) +
+      (2 * k * d + c) * (u * u * u * u) +
+      d * (u * u * u * u * u) := by
+    intro a b c d k
+    have hsq : (k + u) * (k + u) = k * k + 2 * k * u + u * u := by
+      rw [Int.add_mul, Int.mul_add, Int.mul_add, Int.mul_comm u k]
+      have : 2 * k * u = k * u + k * u := by
+        rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul, Int.one_mul, Int.add_mul]
+      rw [this]; omega
+    rw [hsq]
+    have r1 : 2 * k * u * a = 2 * k * a * u := by
+      rw [Int.mul_assoc (2 * k) u a, Int.mul_comm u a, ← Int.mul_assoc (2 * k) a u]
+    have r2 : 2 * k * u * (b * u) = 2 * k * b * (u * u) := by
+      rw [Int.mul_assoc (2 * k) u (b * u), Int.mul_comm u (b * u),
+          Int.mul_assoc b u u, ← Int.mul_assoc (2 * k) b (u * u)]
+    have r3 : 2 * k * u * (c * (u * u)) = 2 * k * c * (u * u * u) := by
+      rw [Int.mul_assoc (2 * k) u (c * (u * u)), Int.mul_comm u (c * (u * u)),
+          Int.mul_assoc c (u * u) u, ← Int.mul_assoc (2 * k) c (u * u * u)]
+    have r4 : 2 * k * u * (d * (u * u * u)) = 2 * k * d * (u * u * u * u) := by
+      rw [Int.mul_assoc (2 * k) u (d * (u * u * u)), Int.mul_comm u (d * (u * u * u)),
+          Int.mul_assoc d (u * u * u) u, ← Int.mul_assoc (2 * k) d (u * u * u * u)]
+    have q1 : u * u * a = a * (u * u) := Int.mul_comm (u * u) a
+    have q2 : u * u * (b * u) = b * (u * u * u) := by
+      rw [Int.mul_comm (u * u) (b * u), Int.mul_assoc b u (u * u), Int.mul_comm u (u * u)]
+    have q3 : u * u * (c * (u * u)) = c * (u * u * u * u) := by
+      rw [Int.mul_comm (u * u) (c * (u * u)), Int.mul_assoc c (u * u) (u * u), Int.mul_assoc (u * u) u u]
+    have q4 : u * u * (d * (u * u * u)) = d * (u * u * u * u * u) := by
+      rw [Int.mul_comm (u * u) (d * (u * u * u)), Int.mul_assoc d (u * u * u) (u * u),
+          Int.mul_assoc (u * u * u) u u]
+    rw [Int.add_mul, Int.add_mul,
+        Int.mul_add, Int.mul_add, Int.mul_add,
+        Int.mul_add, Int.mul_add, Int.mul_add,
+        Int.mul_add, Int.mul_add, Int.mul_add,
+        Int.add_mul, Int.add_mul, Int.add_mul, Int.add_mul, Int.add_mul, Int.add_mul,
+        Int.mul_assoc (k * k) b u, Int.mul_assoc (k * k) c (u * u),
+        Int.mul_assoc (k * k) d (u * u * u),
+        r1, r2, r3, r4, q1, q2, q3, q4]
+    omega
+  rw [h2, h2, h2, h2, h2, h2]
+  omega
+
+theorem sf3_cubic_c0_c1_continuity :
+    -- C0 continuity (including zero endpoints)
+    sf3Seg 0 0 (-24) (-1) 0 = 0 ∧
+    sf3Seg 0 0 (-24) (-1) 1 = sf3Seg (-25) (-51) 71 89 0 ∧
+    sf3Seg (-25) (-51) 71 89 1 = sf3Seg 84 358 214 (-262) 0 ∧
+    sf3Seg 84 358 214 (-262) 1 = sf3Seg 394 0 (-572) 262 0 ∧
+    sf3Seg 394 0 (-572) 262 1 = sf3Seg 84 (-358) 338 (-89) 0 ∧
+    sf3Seg 84 (-358) 338 (-89) 1 = sf3Seg (-25) 51 (-27) 1 0 ∧
+    sf3Seg (-25) 51 (-27) 1 1 = 0 ∧
+    -- C1 continuity (including zero endpoint slopes)
+    sf3SegDeriv 0 (-24) (-1) 0 = 0 ∧
+    sf3SegDeriv 0 (-24) (-1) 1 = sf3SegDeriv (-51) 71 89 0 ∧
+    sf3SegDeriv (-51) 71 89 1 = sf3SegDeriv 358 214 (-262) 0 ∧
+    sf3SegDeriv 358 214 (-262) 1 = sf3SegDeriv 0 (-572) 262 0 ∧
+    sf3SegDeriv 0 (-572) 262 1 = sf3SegDeriv (-358) 338 (-89) 0 ∧
+    sf3SegDeriv (-358) 338 (-89) 1 = sf3SegDeriv 51 (-27) 1 0 ∧
+    sf3SegDeriv 51 (-27) 1 1 = 0 := by
+  decide
+
+theorem shifted_moment_deg3 (t_s tau w : Int) :
+    (t_s + tau) * (t_s + tau) * (t_s + tau) * w =
+      (t_s * t_s * t_s) * w +
+      3 * (t_s * t_s) * (tau * w) +
+      3 * t_s * ((tau * tau) * w) +
+      (tau * tau * tau) * w := by
+  have expand : (t_s + tau) * (t_s + tau) * (t_s + tau) =
+      t_s * t_s * t_s + 3 * (t_s * t_s) * tau + 3 * t_s * (tau * tau) + tau * tau * tau := by
+    have hsq : (t_s + tau) * (t_s + tau) = t_s * t_s + 2 * t_s * tau + tau * tau := by
+      rw [Int.add_mul, Int.mul_add, Int.mul_add, Int.mul_comm tau t_s]
+      have : 2 * t_s * tau = t_s * tau + t_s * tau := by
+        rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul, Int.one_mul, Int.add_mul]
+      rw [this]; omega
+    rw [hsq, Int.mul_add, Int.add_mul, Int.add_mul, Int.add_mul, Int.add_mul]
+    have e1 : 2 * t_s * tau * t_s = 2 * (t_s * t_s) * tau := by
+      rw [Int.mul_assoc (2 * t_s) tau t_s, Int.mul_comm tau t_s,
+          ← Int.mul_assoc (2 * t_s) t_s tau, Int.mul_assoc 2 t_s t_s]
+    have e2 : tau * tau * t_s = t_s * (tau * tau) := Int.mul_comm (tau * tau) t_s
+    have e3 : 2 * t_s * tau * tau = 2 * t_s * (tau * tau) := Int.mul_assoc (2 * t_s) tau tau
+    have s1 : 3 * (t_s * t_s) * tau = 2 * (t_s * t_s) * tau + t_s * t_s * tau := by
+      rw [show (3 : Int) = 2 + 1 from rfl, Int.add_mul, Int.one_mul, Int.add_mul]
+    have s2 : 3 * t_s * (tau * tau) = 2 * t_s * (tau * tau) + t_s * (tau * tau) := by
+      rw [show (3 : Int) = 2 + 1 from rfl, Int.add_mul, Int.one_mul, Int.add_mul]
+    rw [e1, e2, e3, s1, s2]
+    omega
+  rw [expand, Int.add_mul, Int.add_mul, Int.add_mul,
+      Int.mul_assoc (3 * (t_s * t_s)) tau w,
+      Int.mul_assoc (3 * t_s) (tau * tau) w]
+
+theorem integrate_span_moment3_exact (c0 c1 c2 r : Int) :
+    let va := c0
+    let vm := c0 + c1 * r + c2 * r * r
+    let vb := c0 + 2 * c1 * r + 4 * c2 * r * r
+    let a1 := 4 * vm - 3 * va - vb
+    let a2 := 2 * (va + vb - 2 * vm)
+    -- 60 * ∫₀¹ u³·v(u) du = 15*va + 12*a1 + 10*a2 = -va + 8*vm + 8*vb
+    15 * va + 12 * a1 + 10 * a2 = -va + 8 * vm + 8 * vb := by
+  dsimp only
+  omega
+
 -- Audit: confirm zero custom axioms / zero `sorry` on every theorem.
 #print axioms bspline_partition_of_unity
 #print axioms bspline_kernel_dc_conservation
@@ -267,5 +477,13 @@ theorem cubic_hermite_horner_exact (a0 a1 a2 a3 t : Int) :
 #print axioms unipolar_scale_linear_branch_pos
 #print axioms unipolar_scale_c1_value_join
 #print axioms cubic_hermite_horner_exact
+#print axioms cubic_bspline_kernel_dc_conservation
+#print axioms sf3_cubic_kernel_dc_conservation
+#print axioms sf3_cubic_partition_of_unity
+#print axioms sf3_cubic_linear_reproduction
+#print axioms sf3_cubic_quad_moment_const
+#print axioms sf3_cubic_c0_c1_continuity
+#print axioms shifted_moment_deg3
+#print axioms integrate_span_moment3_exact
 
 end BlueboxAnalogMath

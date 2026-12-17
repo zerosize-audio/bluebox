@@ -379,8 +379,8 @@ fn bessel_sidebands_follow_the_depth_law() {
 
 #[test]
 fn negative_frequency_is_the_time_reverse() {
-    // f = +2 f₀ and −2 f₀ from a sync at sample 1000: mix₋[n] = mix₊[2s + kP + 1 − n]
-    // (the kernel is centred on the middle of the previous sample; P = 192 samples).
+    // f = +2 f₀ and −2 f₀ from a sync at sample 1000: mix₋[n] = mix₊[2s + kP + 4 − n]
+    // (the 6-tap CubicSf3 kernel spans [n−5, n+1] and is centred at n − 2; P = 192 samples).
     // The Early effect bends the ramp but keeps the period (and the symmetry). The
     // comparator offsets keep the symmetry too, but move the period off 192 samples
     // and the restart point of a sync off the orbit, so this index test leaves them out.
@@ -406,7 +406,7 @@ fn negative_frequency_is_the_time_reverse() {
             let down = run(-0.75);
             let mut worst: f64 = 0.0;
             for n in s + 10..s + 410 {
-                let m = 2 * s + 3 * 192 + 1 - n;
+                let m = 2 * s + 3 * 192 + 4 - n;
                 worst = worst.max((down[n] - up[m]).abs());
             }
             println!("{core:?} {shape:?}: worst {worst:.2e}");
