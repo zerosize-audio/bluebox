@@ -176,6 +176,7 @@ impl Machine {
         dsp.chip.io.board.codec.math_osc.clone_from(&math);
         {
             let tz = tz.clone();
+            let hq_fx = dsp.hq_fx.clone();
             let analog_mod = std::sync::Arc::clone(&analog_mod);
             // The native kernels skip the routines they replace with `HookAction::Jump`,
             // which only the fast engine honours: never install them on the exact engine.
@@ -190,7 +191,7 @@ impl Machine {
                     crate::mathosc::install(core, m);
                 }
                 if kernels {
-                    crate::dsp_kernels::install(core, math.as_ref());
+                    crate::dsp_kernels::install(core, math.as_ref(), tz.as_ref(), hq_fx.as_ref());
                 }
             };
             setup(&mut dsp.chip.core);

@@ -453,6 +453,8 @@ pub struct DspRunner {
     pub boots: Vec<BootRecord>,
     /// The fast engine's state while the program runs in it.
     fast_dsp: Option<Box<fast::FastDsp>>,
+    /// Shared optional HQ 48 kHz DSP FX processor state (`BoardParams::hq_dsp_fx`).
+    pub(crate) hq_fx: Option<std::sync::Arc<std::sync::Mutex<crate::dsp_kernels::HqFxState>>>,
     /// Applied to every new core (the chip is rebuilt at each reset release), e.g. to
     /// register PC hooks.
     pub core_setup: Option<CoreSetup>,
@@ -506,6 +508,9 @@ impl DspRunner {
             first_irq: [None; 16],
             boots: Vec::new(),
             fast_dsp: None,
+            hq_fx: params.hq_dsp_fx.then(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(crate::dsp_kernels::HqFxState::new()))
+            }),
             core_setup: None,
         }
     }
@@ -651,6 +656,9 @@ impl DspRunner {
         self.chip = Chip::new(board, Self::config(self.clkin, straps));
         self.chip.core.set_jit(self.params.dsp.jit);
         self.chip.core.set_jit_lean(self.params.dsp.lean_jit);
+        if let Some(hq) = &self.hq_fx {
+            *hq.lock().expect("hq fx") = crate::dsp_kernels::HqFxState::new();
+        }
         if let Some(f) = &self.core_setup {
             f(&mut self.chip.core);
         }
