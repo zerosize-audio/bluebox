@@ -11,6 +11,10 @@
 //! The OS files are imported into the data folder first, as the plugin's own prompt does, so
 //! run it with `HOME` set to an empty scratch folder: the screenshots then show that folder
 //! (as `~`) and nothing of the real one, and the real data folder is left alone.
+//!
+//! On Linux the frames are drawn by egui's own OpenGL painter on an offscreen EGL surface
+//! (Mesa's software renderer is enough), so the 3D background is in them as the plugin shows
+//! it. Elsewhere egui's shapes are rasterised in software and the 3D background is left out.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -35,6 +39,227 @@ use nih_plug_egui::egui::{self, ClippedPrimitive, ImageData, TextureId, epaint::
 
 /// Pixels per point of the display the screenshots stand for.
 const NATIVE_PPP: f32 = 2.0;
+
+/// How long each page is drawn before its screenshot is taken.
+const SETTLE: Duration = Duration::from_millis(2500);
+
+/// Draws egui's output into an image, with OpenGL where there is a GL path.
+struct Painter {
+    #[cfg(not(target_os = "linux"))]
+    w: usize,
+    #[cfg(not(target_os = "linux"))]
+    h: usize,
+    #[cfg(target_os = "linux")]
+    gl: gl::Offscreen,
+    #[cfg(not(target_os = "linux"))]
+    textures: Textures,
+}
+
+impl Painter {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            #[cfg(not(target_os = "linux"))]
+            w,
+            #[cfg(not(target_os = "linux"))]
+            h,
+            #[cfg(target_os = "linux")]
+            gl: gl::Offscreen::new(w, h),
+            #[cfg(not(target_os = "linux"))]
+            textures: Textures::default(),
+        }
+    }
+
+    /// Paints one frame; returns the image when `keep` is set.
+    #[cfg(target_os = "linux")]
+    fn paint(
+        &mut self,
+        prims: &[ClippedPrimitive],
+        delta: &egui::TexturesDelta,
+        ppp: f32,
+        keep: bool,
+    ) -> Option<Vec<[f32; 4]>> {
+        // Only the kept frame is painted: software GL would otherwise take the CPU from
+        // the engine, and the speed reading with it. The scene advances when egui runs.
+        if keep {
+            self.gl.paint(prims, delta, ppp);
+            Some(self.gl.read())
+        } else {
+            self.gl.update_textures(delta);
+            None
+        }
+    }
+
+    /// Paints one frame; returns the image when `keep` is set.
+    #[cfg(not(target_os = "linux"))]
+    fn paint(
+        &mut self,
+        prims: &[ClippedPrimitive],
+        delta: &egui::TexturesDelta,
+        ppp: f32,
+        keep: bool,
+    ) -> Option<Vec<[f32; 4]>> {
+        self.textures.update(delta);
+        keep.then(|| rasterise(prims, &self.textures, ppp, self.w, self.h))
+    }
+}
+
+/// An offscreen OpenGL 3.2 core context (EGL, surfaceless Mesa) with egui's GL painter.
+#[cfg(target_os = "linux")]
+mod gl {
+    use std::sync::Arc;
+
+    use khronos_egl as egl;
+    use nih_plug_egui::egui::{self, ClippedPrimitive};
+    use nih_plug_egui::egui_glow::{self, glow, glow::HasContext as _};
+
+    /// `EGL_PLATFORM_SURFACELESS_MESA`: a display with no window system.
+    const PLATFORM_SURFACELESS: egl::Enum = 0x31DD;
+
+    pub struct Offscreen {
+        w: usize,
+        h: usize,
+        painter: egui_glow::Painter,
+        _egl: (
+            egl::Instance<egl::Static>,
+            egl::Display,
+            egl::Surface,
+            egl::Context,
+        ),
+    }
+
+    impl Offscreen {
+        pub fn new(w: usize, h: usize) -> Self {
+            let api = egl::Instance::new(egl::Static);
+            // SAFETY: the surfaceless platform takes no native display.
+            let display = unsafe {
+                api.get_platform_display(
+                    PLATFORM_SURFACELESS,
+                    egl::DEFAULT_DISPLAY,
+                    &[egl::ATTRIB_NONE],
+                )
+            }
+            .expect("an EGL display (Mesa's surfaceless platform)");
+            api.initialize(display).expect("EGL initialised");
+            // As the plugin window asks for it (nih_plug_egui's `GlConfig`).
+            let config = api
+                .choose_first_config(
+                    display,
+                    &[
+                        egl::SURFACE_TYPE,
+                        egl::PBUFFER_BIT,
+                        egl::RENDERABLE_TYPE,
+                        egl::OPENGL_BIT,
+                        egl::RED_SIZE,
+                        8,
+                        egl::GREEN_SIZE,
+                        8,
+                        egl::BLUE_SIZE,
+                        8,
+                        egl::ALPHA_SIZE,
+                        8,
+                        egl::DEPTH_SIZE,
+                        24,
+                        egl::STENCIL_SIZE,
+                        8,
+                        egl::NONE,
+                    ],
+                )
+                .expect("EGL configs")
+                .expect("an EGL config for an RGBA8 pbuffer");
+            let surface = api
+                .create_pbuffer_surface(
+                    display,
+                    config,
+                    &[
+                        egl::WIDTH,
+                        w as egl::Int,
+                        egl::HEIGHT,
+                        h as egl::Int,
+                        egl::NONE,
+                    ],
+                )
+                .expect("an EGL pbuffer");
+            api.bind_api(egl::OPENGL_API).expect("desktop OpenGL");
+            let context = api
+                .create_context(
+                    display,
+                    config,
+                    None,
+                    &[
+                        egl::CONTEXT_MAJOR_VERSION,
+                        3,
+                        egl::CONTEXT_MINOR_VERSION,
+                        2,
+                        egl::CONTEXT_OPENGL_PROFILE_MASK,
+                        egl::CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                        egl::NONE,
+                    ],
+                )
+                .expect("an OpenGL 3.2 core context");
+            api.make_current(display, Some(surface), Some(surface), Some(context))
+                .expect("the context made current");
+            // SAFETY: the context is current on this thread for the life of the painter.
+            let gl = unsafe {
+                glow::Context::from_loader_function(|s| {
+                    api.get_proc_address(s)
+                        .map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)
+                })
+            };
+            let painter =
+                egui_glow::Painter::new(Arc::new(gl), "", None, false).expect("egui's GL painter");
+            Self {
+                w,
+                h,
+                painter,
+                _egl: (api, display, surface, context),
+            }
+        }
+
+        /// Paints a frame as the plugin window's renderer does (egui-baseview).
+        pub fn paint(&mut self, prims: &[ClippedPrimitive], delta: &egui::TexturesDelta, ppp: f32) {
+            let size = [self.w as u32, self.h as u32];
+            self.painter.clear(size, [0.0, 0.0, 0.0, 1.0]);
+            self.painter
+                .paint_and_update_textures(size, ppp, prims, delta);
+        }
+
+        /// Applies a frame's texture changes without painting it.
+        pub fn update_textures(&mut self, delta: &egui::TexturesDelta) {
+            for (id, image) in &delta.set {
+                self.painter.set_texture(*id, image);
+            }
+            for &id in &delta.free {
+                self.painter.free_texture(id);
+            }
+        }
+
+        /// The frame drawn last, top row first.
+        pub fn read(&self) -> Vec<[f32; 4]> {
+            let gl = self.painter.gl();
+            let mut px = vec![0u8; self.w * self.h * 4];
+            // SAFETY: `px` holds exactly one RGBA8 frame of the pbuffer's size.
+            unsafe {
+                gl.finish();
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                gl.read_pixels(
+                    0,
+                    0,
+                    self.w as i32,
+                    self.h as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut px)),
+                );
+            }
+            px.chunks_exact(self.w * 4)
+                .rev()
+                .flat_map(|row| row.chunks_exact(4))
+                .map(|p| [0, 1, 2, 3].map(|c| f32::from(p[c]) / 255.0))
+                .collect()
+        }
+    }
+}
 
 fn main() {
     let out = PathBuf::from(
@@ -77,7 +302,9 @@ fn main() {
     std::thread::sleep(Duration::from_millis(2500));
 
     let mut snap = Snapshot::new(params, shared);
-    let mut textures = Textures::default();
+    let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as usize;
+    let h = (EDITOR_SIZE.1 as f32 * NATIVE_PPP) as usize;
+    let mut painter = Painter::new(w, h);
     // Every page, then the sequencer page again with its destination list open.
     let pages = Snapshot::pages();
     let seq = pages.iter().position(|p| *p == "SEQ").expect("a SEQ page");
@@ -90,13 +317,19 @@ fn main() {
         if name == "seq-destinations" {
             snap.open_picker(56);
         }
-        let output = snap.render(i, EDITOR_SIZE, NATIVE_PPP);
-        textures.update(&output.textures_delta);
-        let ppp = output.pixels_per_point;
-        let prims = snap.ctx.tessellate(output.shapes, ppp);
-        let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as usize;
-        let h = (EDITOR_SIZE.1 as f32 * NATIVE_PPP) as usize;
-        let image = rasterise(&prims, &textures, ppp, w, h);
+        // Draw frames in real time for a while, as the open window would, so the 3D
+        // background's camera has settled on the page's view before the one that is kept.
+        let t0 = Instant::now();
+        let image = loop {
+            let output = snap.render(i, EDITOR_SIZE, NATIVE_PPP);
+            let ppp = output.pixels_per_point;
+            let prims = snap.ctx.tessellate(output.shapes, ppp);
+            let last = t0.elapsed() >= SETTLE;
+            if let Some(image) = painter.paint(&prims, &output.textures_delta, ppp, last) {
+                break image;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        };
         let path = out.join(format!("{name}.png"));
         write_png(&path, w, h, &image);
         eprintln!("{}", path.display());
@@ -106,9 +339,11 @@ fn main() {
 }
 
 /// egui's textures as premultiplied linear-ish RGBA floats (0–1, gamma space as egui sends).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Default)]
 struct Textures(HashMap<TextureId, (usize, usize, Vec<[f32; 4]>)>);
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Textures {
     fn update(&mut self, delta: &egui::TexturesDelta) {
         for (id, d) in &delta.set {
@@ -157,11 +392,13 @@ impl Textures {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn rgba(p: [u8; 4]) -> [f32; 4] {
     p.map(|c| f32::from(c) / 255.0)
 }
 
 /// Draws egui's triangles with premultiplied "over" blending, as egui's GL painter does.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn rasterise(
     prims: &[ClippedPrimitive],
     tex: &Textures,
@@ -228,6 +465,7 @@ fn rasterise(
     img
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
