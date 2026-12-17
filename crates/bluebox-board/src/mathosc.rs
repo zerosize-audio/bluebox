@@ -725,6 +725,10 @@ pub struct MathOsc {
     phase: [f64; 2],
     /// Each oscillator's modulator value (20 kHz) of the last sub-step.
     modv: [f64; 2],
+    /// Transparent ~10 Hz AC-coupling DC trackers for digital cross-TZFM (`3↔4`) and
+    /// analog→digital cross-TZFM (`1/2→3/4`), preventing DC fixed-point lock-up in mutual loops.
+    cross_dc: [f64; 2],
+    analog_dc: [f64; 2],
     /// Previous sub-step evaluated phase (for instantaneous `eff_inc` under self-PM).
     prev_eval_ph: [f64; 2],
     next_mod: [f64; 2],
@@ -772,6 +776,13 @@ pub struct MathOsc {
     pub xgate: Option<Arc<crate::xgate::XGateTap>>,
 }
 
+/// 3.4 Hz 1-pole AC-coupling coefficient at 192 kHz (`1 - exp(-2π·3.4/192000)`),
+/// matching the analog `1 µF + 47 kΩ` TZFM input coupling: prevents mutual DC
+/// fixed-point lock-up while keeping closed-loop poles strictly sub-audio.
+const CROSS_DC_ALPHA_192K: f64 = 1.112_587_619_238_925_7e-4;
+/// Matching 3.4 Hz 1-pole AC-coupling coefficient at 48 kHz (1× fast path).
+const CROSS_DC_ALPHA_48K: f64 = 4.449_607_949_591_218e-4;
+
 impl MathOsc {
     /// Oscillators at phase 0; `tap` gives the thru-zero FM depths (71/72).
     #[must_use]
@@ -780,6 +791,8 @@ impl MathOsc {
             ctl: Controls::default(),
             phase: [0.0; 2],
             modv: [0.0; 2],
+            cross_dc: [0.0; 2],
+            analog_dc: [0.0; 2],
             prev_eval_ph: [0.0; 2],
             next_mod: [0.0; 2],
             dec: Decimator::new(),
@@ -899,6 +912,8 @@ impl MathOsc {
                     self.phase[k] = ph - ph.floor();
                     v[k] = WavetableBank::eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
                     self.modv[k] = v[k];
+                    self.cross_dc[k] += CROSS_DC_ALPHA_48K * (v[k] - self.cross_dc[k]);
+                    self.analog_dc[k] += CROSS_DC_ALPHA_48K * (analog_now[k] - self.analog_dc[k]);
                     self.prev_eval_ph[k] = self.phase[k];
                     self.prev_rm_x[k] = c.level[k];
                     out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
@@ -980,6 +995,13 @@ impl MathOsc {
                 a_diff[0].mul_add(frac, a_prev[0]),
                 a_diff[1].mul_add(frac, a_prev[1]),
             ];
+            for (dc, &a) in self.analog_dc.iter_mut().zip(&a_osc) {
+                *dc += CROSS_DC_ALPHA_192K * (a - *dc);
+            }
+            let a_ac = [
+                (a_osc[0] - self.analog_dc[0]).clamp(-1.0, 1.0),
+                (a_osc[1] - self.analog_dc[1]).clamp(-1.0, 1.0),
+            ];
             let mut v = [0.0; 2];
             let mut out = [0.0; 2];
             let tz = [self.tz[0].advance(), self.tz[1].advance()];
@@ -990,13 +1012,18 @@ impl MathOsc {
             ];
             for k in order {
                 let mo = self.modv[other(k)];
+                let mo_ac = if mutual {
+                    (mo - self.cross_dc[other(k)]).clamp(-1.0, 1.0)
+                } else {
+                    mo
+                };
                 let mut inc = if c.fm[k] == 0.0 {
                     base[k]
                 } else {
                     Self::increment(mem, c.fm[k].mul_add(mo, c.pitch[k]))
                 };
                 if tz[k] != 0.0 || tz_a[k][0] != 0.0 || tz_a[k][1] != 0.0 {
-                    let drive = tz[k] * mo + tz_a[k][0] * a_osc[0] + tz_a[k][1] * a_osc[1];
+                    let drive = tz[k] * mo_ac + tz_a[k][0] * a_ac[0] + tz_a[k][1] * a_ac[1];
                     let scale = 1.0 + 4.0 * drive;
                     inc *= if thru_zero {
                         scale
@@ -1080,10 +1107,14 @@ impl MathOsc {
                     self.next_mod[k] = nm;
                 } else {
                     self.modv[k] = nm;
+                    self.cross_dc[k] += CROSS_DC_ALPHA_192K * (nm - self.cross_dc[k]);
                 }
             }
             if mutual {
                 self.modv = self.next_mod;
+                for (dc, &mv) in self.cross_dc.iter_mut().zip(&self.modv) {
+                    *dc += CROSS_DC_ALPHA_192K * (mv - *dc);
+                }
             }
             self.dec.push([v[0], v[1], out[0], out[1]]);
         }
@@ -2127,5 +2158,37 @@ mod tests {
             o.last_sub_v.is_some(),
             "MathOsc dropped out of 4× mode while LFO1 targeted Dest 69, freezing TzUpsampler hist_4x"
         );
+    }
+
+    #[test]
+    fn mutual_digital_cross_tzfm_never_locks_up() {
+        for (w1, w2) in [(0u8, 0u8), (1, 1), (2, 2), (2, 1), (3, 2)] {
+            let m = mem([w1, w2]);
+            for &(p1, p2) in &[(48.0, 48.0), (48.0, 48.2), (48.0, 55.0)] {
+                for &d2 in &[11_263i32, 17_151, 25_087, 32_767] {
+                    let tap = TzTap::new();
+                    tap.set_depth(2, d2); // 4 -> 3
+                    tap.set_depth(3, 17_151); // 3 -> 4 (+67)
+                    let mut o = MathOsc::new(Some(Arc::clone(&tap)));
+                    o.ctl = Controls {
+                        pitch: [pitch(p1), pitch(p2)],
+                        level: [32767.0, 32767.0],
+                        ..Controls::default()
+                    };
+                    let out = render(&mut o, &m, 9600);
+                    let tail = &out[4800..];
+                    for ch in 0..2 {
+                        let mean = tail.iter().map(|r| r[ch]).sum::<f64>() / tail.len() as f64;
+                        let rms = (tail.iter().map(|r| (r[ch] - mean).powi(2)).sum::<f64>()
+                            / tail.len() as f64)
+                            .sqrt();
+                        assert!(
+                            rms > 0.15,
+                            "w=({w1},{w2}) p=({p1},{p2}) d2={d2} ch={ch}: digital cross-TZFM locked up (rms={rms:.4})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

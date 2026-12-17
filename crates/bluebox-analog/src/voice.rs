@@ -439,6 +439,10 @@ pub struct Voice {
     tz: Option<Box<Tzfm>>,
     /// Converter A's normalised slope over the last sample (cross-voice modulator).
     last_mod: f64,
+    /// One-pole (~10 Hz) AC-coupling DC tracker on `last_mod` for cross-voice TZFM
+    /// (`Osc 1 ↔ Osc 2`), preventing static DC fixed-point lock-up when both depths > 0.25.
+    cross_mod_dc: f64,
+    cross_dc_alpha: f64,
     /// One-pole (~6 kHz) low-passed `last_mod` for stable, sample-rate-invariant self-PM.
     last_self_fb: f64,
     self_fb_alpha: f64,
@@ -674,14 +678,24 @@ pub fn stage_pair_split(
     } else {
         vl.coupled_prev_w = None;
         vr.coupled_prev_w = None;
+        let mutual = cross[0]
+            && cross[1]
+            && vl.tz.as_deref().is_some_and(|t| t.config().thru_zero)
+            && vr.tz.as_deref().is_some_and(|t| t.config().thru_zero);
         let mut last = [vl.last_mod, vr.last_mod];
+        let mut cross_dc = [vl.cross_mod_dc, vr.cross_mod_dc];
+        let cross_dc_alpha = [vl.cross_dc_alpha, vr.cross_dc_alpha];
         let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
         let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
         let fb_alpha = [vl.self_fb_alpha, vr.self_fb_alpha];
         let inv_h = [vl.inv_h, vr.inv_h];
         for i in 0..n {
             for &k in &order {
-                let other = last[1 - k];
+                let other = if mutual {
+                    (last[1 - k] - cross_dc[1 - k]).clamp(-1.0, 1.0)
+                } else {
+                    last[1 - k]
+                };
                 let v = if k == 0 { &mut *vl } else { &mut *vr };
                 let osc_a_out = if k == 0 { &mut ol.osc_a } else { &mut or.osc_a };
                 let tzk = tz[k].map(|t| {
@@ -711,11 +725,14 @@ pub fn stage_pair_split(
                 }
                 let out_m = v.converter_sample(i, inputs[k], &mut cur[k], tzk, osc_a_out);
                 last[k] = out_m;
+                cross_dc[k] += cross_dc_alpha[k] * (out_m - cross_dc[k]);
                 self_fb[k] += fb_alpha[k] * (out_m - self_fb[k]);
             }
         }
         vl.last_mod = last[0];
         vr.last_mod = last[1];
+        vl.cross_mod_dc = cross_dc[0];
+        vr.cross_mod_dc = cross_dc[1];
         vl.last_self_fb = self_fb[0];
         vr.last_self_fb = self_fb[1];
         vl.last_self_phase = self_ph[0];
@@ -761,10 +778,15 @@ const COUPLED_BASE_HZ: f64 = 384_000.0;
 /// up from [`COUPLED_BASE_HZ`] to [`COUPLED_TARGET_HZ`].
 const COUPLED_HIGH_FREQ_HZ: f64 = 6_000.0;
 /// Memoryless continuous flyback/comparator transition width (fraction of one cycle) for
-/// instantaneous coupled FM evaluation. Models the finite analog reset/comparator ramp
+/// instantaneous coupled FM evaluation. Models the finite analog reset/comparator slew
 /// without adding extra filter states or phase lag, keeping the coupled pair strictly 2D
-/// on the 2-torus (no 4D delay-filter chaos and no Filippov discontinuity stall/chatter).
-const FLYBACK_EPS: f64 = 0.03;
+/// on the fast timescale (no delay-filter chaos and no Filippov cliff chatter).
+const FLYBACK_EPS: f64 = 0.10;
+/// One-pole AC-coupling high-pass cutoff (Hz) on the mutual cross-voice TZFM path
+/// (matching hardware `1 µF + 47 kΩ ≈ 3.4 Hz` linear TZFM AC-coupled inputs): makes
+/// static DC equilibrium fixed-point lock-up impossible when both cross-FM depths exceed
+/// 0.25 while keeping closed-loop poles strictly sub-audio (no 17–35 Hz motorboating).
+const CROSS_AC_HZ: f64 = 3.4;
 
 /// Exact piecewise-linear mean and peak-deviation reciprocal `(mean, inv_peak_dev)` of
 /// the CEM3396 waveshaper over `[0, v_pk]`. Reduces identically to `(0.5, 2.0)` (i.e.
@@ -811,9 +833,8 @@ fn instant_mod_out(
     let u = v_eq / v_pk;
     let u = u - u.floor();
     if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
-        let duty = (v_pw / v_zero).clamp(0.01, 0.99);
         if v_pw >= v_pk {
-            return (1.0 - duty) / duty.max(1.0 - duty);
+            return 0.0;
         }
         let u_pw = (v_pw / v_pk).clamp(0.01, 0.99);
         let e = FLYBACK_EPS.min(0.45 * u_pw).min(0.45 * (1.0 - u_pw));
@@ -826,7 +847,7 @@ fn instant_mod_out(
         } else {
             0.0
         };
-        (p - duty) / duty.max(1.0 - duty)
+        (p - u_pw) / u_pw.max(1.0 - u_pw)
     } else {
         let s = if u < 1.0 - FLYBACK_EPS {
             shaper.eval_fast(u * v_pk)
@@ -961,12 +982,18 @@ fn process_pair_coupled(
     let self_alpha_max = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_max).exp();
     let self_alpha_mid = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_mid).exp();
     let self_alpha_1 = vl.self_fb_alpha;
+    let cross_dc_alpha_max = 1.0 - (-std::f64::consts::TAU * CROSS_AC_HZ * dt_max).exp();
+    let cross_dc_alpha_mid = 1.0 - (-std::f64::consts::TAU * CROSS_AC_HZ * dt_mid).exp();
+    let cross_dc_alpha_1 = vl.cross_dc_alpha;
 
     let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
     let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
     let mut last = [vl.last_mod, vr.last_mod];
+    let mut cross_dc = [vl.cross_mod_dc, vr.cross_mod_dc];
     let v_peak = [vl.conv_a.params().v_peak, vr.conv_a.params().v_peak];
     let v_zero = [vl.conv_a.params().v_zero, vr.conv_a.params().v_zero];
+    let tz_coupling = vl.tz.as_deref().is_some_and(|t| t.config().thru_zero)
+        && vr.tz.as_deref().is_some_and(|t| t.config().thru_zero);
 
     let sample_mod_weights = |t: &TzfmInputs<'_>, i: usize| -> (f64, f64, f64, f64, Option<f64>) {
         let depth = t.depth.at(i);
@@ -1079,7 +1106,7 @@ fn process_pair_coupled(
             (vr.measured_period > 0.0 && vr.measured_period.is_finite())
                 .then_some(1.0 / vr.measured_period),
         ];
-        let (sub, dt, self_alpha) = if coupling_active || one_way_active || self_active {
+        let (sub, dt, self_alpha, cross_dc_alpha) = if coupling_active || one_way_active || self_active {
             let est_peak = |active: bool,
                             tz_opt: Option<&Tzfm>,
                             fallback_f0: Option<f64>,
@@ -1121,12 +1148,12 @@ fn process_pair_coupled(
                 cur_w[1],
             ));
             if peak_hz > COUPLED_HIGH_FREQ_HZ {
-                (sub_max, dt_max, self_alpha_max)
+                (sub_max, dt_max, self_alpha_max, cross_dc_alpha_max)
             } else {
-                (sub_mid, dt_mid, self_alpha_mid)
+                (sub_mid, dt_mid, self_alpha_mid, cross_dc_alpha_mid)
             }
         } else {
-            (1, h, self_alpha_1)
+            (1, h, self_alpha_1, cross_dc_alpha_1)
         };
         let inv_dt = 1.0 / dt;
         #[allow(clippy::cast_precision_loss)]
@@ -1251,27 +1278,34 @@ fn process_pair_coupled(
             } else {
                 self_ph = [0.0; 2];
             }
+            let ac_couple = coupling_active && tz_coupling;
             let m_now = if coupling_active {
-                [
-                    instant_mod_out(
-                        v_now[0],
-                        v_pk[0],
-                        &vl.shaper_a,
-                        prep[0].ea,
-                        prep[0].v_pw,
-                        v_peak[0],
-                        v_zero[0],
-                    ),
-                    instant_mod_out(
-                        v_now[1],
-                        v_pk[1],
-                        &vr.shaper_a,
-                        prep[1].ea,
-                        prep[1].v_pw,
-                        v_peak[1],
-                        v_zero[1],
-                    ),
-                ]
+                let raw0 = instant_mod_out(
+                    v_now[0],
+                    v_pk[0],
+                    &vl.shaper_a,
+                    prep[0].ea,
+                    prep[0].v_pw,
+                    v_peak[0],
+                    v_zero[0],
+                );
+                let raw1 = instant_mod_out(
+                    v_now[1],
+                    v_pk[1],
+                    &vr.shaper_a,
+                    prep[1].ea,
+                    prep[1].v_pw,
+                    v_peak[1],
+                    v_zero[1],
+                );
+                if ac_couple {
+                    [
+                        (raw0 - cross_dc[0]).clamp(-1.0, 1.0),
+                        (raw1 - cross_dc[1]).clamp(-1.0, 1.0),
+                    ]
+                } else {
+                    [raw0, raw1]
+                }
             } else {
                 [0.0; 2]
             };
@@ -1293,7 +1327,7 @@ fn process_pair_coupled(
                     } else {
                         unmodulated_v_eq(&prep[0], v_pk[0], h, t_mid)
                     };
-                    instant_mod_out(
+                    let raw = instant_mod_out(
                         vm,
                         v_pk[0],
                         &vl.shaper_a,
@@ -1301,8 +1335,15 @@ fn process_pair_coupled(
                         prep[0].v_pw,
                         v_peak[0],
                         v_zero[0],
-                    )
+                    );
+                    cross_dc[0] += cross_dc_alpha * (raw - cross_dc[0]);
+                    if ac_couple {
+                        (raw - cross_dc[0]).clamp(-1.0, 1.0)
+                    } else {
+                        raw
+                    }
                 } else {
+                    cross_dc[0] *= 1.0 - cross_dc_alpha;
                     0.0
                 },
                 if need_mod_from[1] {
@@ -1318,7 +1359,7 @@ fn process_pair_coupled(
                     } else {
                         unmodulated_v_eq(&prep[1], v_pk[1], h, t_mid)
                     };
-                    instant_mod_out(
+                    let raw = instant_mod_out(
                         vm,
                         v_pk[1],
                         &vr.shaper_a,
@@ -1326,8 +1367,15 @@ fn process_pair_coupled(
                         prep[1].v_pw,
                         v_peak[1],
                         v_zero[1],
-                    )
+                    );
+                    cross_dc[1] += cross_dc_alpha * (raw - cross_dc[1]);
+                    if ac_couple {
+                        (raw - cross_dc[1]).clamp(-1.0, 1.0)
+                    } else {
+                        raw
+                    }
                 } else {
+                    cross_dc[1] *= 1.0 - cross_dc_alpha;
                     0.0
                 },
             ];
@@ -1456,6 +1504,8 @@ fn process_pair_coupled(
 
     vl.last_mod = last[0];
     vr.last_mod = last[1];
+    vl.cross_mod_dc = cross_dc[0];
+    vr.cross_mod_dc = cross_dc[1];
     vl.last_self_fb = self_fb[0];
     vr.last_self_fb = self_fb[1];
     vl.last_self_phase = self_ph[0];
@@ -1547,6 +1597,8 @@ impl Voice {
             stage_probes: Vec::new(),
             tz: None,
             last_mod: 0.0,
+            cross_mod_dc: 0.0,
+            cross_dc_alpha: 1.0 - (-std::f64::consts::TAU * CROSS_AC_HZ * h).exp(),
             last_self_fb: 0.0,
             self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).exp(),
             last_self_phase: 0.0,
@@ -1806,6 +1858,7 @@ impl Voice {
         for i in 0..n {
             let out_m = self.converter_sample(i, inputs, &mut cur, None, &mut out.osc_a);
             self.last_mod = out_m;
+            self.cross_mod_dc += self.cross_dc_alpha * (out_m - self.cross_mod_dc);
             self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
         }
         self.finish_block(n, inputs, &cur, out, probes);
@@ -1861,6 +1914,7 @@ impl Voice {
                         &mut out.osc_a,
                     );
                     self.last_mod = out_m;
+                    self.cross_mod_dc += self.cross_dc_alpha * (out_m - self.cross_mod_dc);
                     self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
                 }
             }
@@ -1879,6 +1933,7 @@ impl Voice {
                         &mut out.osc_a,
                     );
                     self.last_mod = out_m;
+                    self.cross_mod_dc += self.cross_dc_alpha * (out_m - self.cross_mod_dc);
                     self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
                 }
             }
@@ -1894,6 +1949,7 @@ impl Voice {
     pub fn set_tzfm(&mut self, cfg: Option<TzfmConfig>) {
         self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
         self.coupled_prev_w = None;
+        self.cross_mod_dc = 0.0;
     }
 
     /// Toggles thru-zero frequency reversal on the active TZFM add-on without resetting
