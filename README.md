@@ -20,6 +20,10 @@ level.
 
 ## Listen
 
+[![Bluebox demo video](https://img.youtube.com/vi/JG_7KaxJWmo/hqdefault.jpg)](https://www.youtube.com/watch?v=JG_7KaxJWmo)
+
+**[Watch the demo video](https://www.youtube.com/watch?v=JG_7KaxJWmo)**: Bluebox playing a few patches.
+
 Three renders exported directly from the Bluebox plugin:
 
 | Demo | File |
@@ -40,7 +44,8 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 | ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Setup](docs/screenshots/setup.png) **SETUP**: OS files, extensions, engine statistics |
 
 [`examples/screenshots.rs`](crates/bluebox/examples/screenshots.rs) renders these from the
-real editor code while the engine runs.
+real editor code while the engine runs. On Linux it draws them with egui's OpenGL painter on
+an offscreen EGL surface, so the 3D background is included.
 
 ## Getting the OS files
 
@@ -141,7 +146,8 @@ BLUEBOX_OS_DIR=/path/to/os/files cargo test --release
 ```
 
 The demos and screenshots are generated the same way. The screenshot run imports the OS
-files into the data folder, so give it a throwaway `HOME`:
+files into the data folder, so give it a throwaway `HOME`. On Linux it needs EGL and Mesa
+(`libegl-dev`, `libgl1-mesa-dri`); without a GPU, Mesa's software renderer is used:
 
 ```sh
 BLUEBOX_OS_DIR=/path/to/os/files cargo run --release -p bluebox --example demos -- out/
