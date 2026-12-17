@@ -124,10 +124,6 @@ impl PolyphonyMode {
     }
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 /// Settings that are not program parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -144,8 +140,7 @@ pub struct Settings {
     /// Band-limited math oscillators for osc 3/4.
     pub math_osc: bool,
     /// High-quality 48 kHz DSP FX (fractional Tuned Feedback, cubic `f32` delay, anti-aliased
-    /// Output Distortion & Grunge) in place of stock 16-bit integer DSP FX.
-    #[serde(default = "default_true")]
+    /// Output Distortion & Grunge) in place of stock 16-bit integer DSP FX (`false` = Stock by default).
     pub hq_dsp_fx: bool,
     /// Follow the host's transport (MIDI clock into the emulator).
     pub host_sync: bool,
@@ -170,7 +165,7 @@ impl Default for Settings {
             tzfm: true,
             ideal_tz_core: false,
             math_osc: true,
-            hq_dsp_fx: true,
+            hq_dsp_fx: false,
             host_sync: true,
             seq_mode: SeqMode::Note,
             oversampling: OversamplingMode::X2,
@@ -391,7 +386,7 @@ pub(crate) mod tests {
         assert!(s.tzfm);
         assert!(!s.ideal_tz_core);
         assert!(s.math_osc);
-        assert!(s.hq_dsp_fx);
+        assert!(!s.hq_dsp_fx);
         assert!(s.host_sync);
         assert_eq!(s.seq_mode, SeqMode::Note);
         assert_eq!(s.oversampling, OversamplingMode::X2);
@@ -427,7 +422,7 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
-                hq_dsp_fx: false,
+                hq_dsp_fx: true,
                 ..base.clone()
             },
             Settings {
@@ -497,7 +492,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":true,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
         );
         // Files from before program names and seq_mode still load.
         let old: Settings = serde_json::from_str(

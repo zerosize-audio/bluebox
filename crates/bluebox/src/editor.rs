@@ -5151,29 +5151,15 @@ mod tests {
     }
 
     #[test]
-    fn dsp_fx_defaults_to_hq_and_restarts_on_toggle() {
+    fn dsp_fx_defaults_to_stock_and_restarts_on_toggle() {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
         let _ = std::fs::remove_dir_all(&data);
         h.gui.page = Page::Setup;
-        assert!(h.params.settings().hq_dsp_fx);
+        assert!(!h.params.settings().hq_dsp_fx);
 
         let texts = h.settle();
         let fx_y = find(&texts, "DSP FX").rect.center().y;
-        let stock = texts
-            .iter()
-            .find(|d| d.text == "STOCK" && (d.rect.center().y - fx_y).abs() < 14.0)
-            .expect("DSP FX STOCK")
-            .rect
-            .center();
-        h.click(stock);
-        match &h.controls()[..] {
-            [Control::Restart(s)] => assert!(!s.hq_dsp_fx),
-            other => panic!("{other:?}"),
-        }
-        assert!(!h.params.settings().hq_dsp_fx);
-        assert!(!Settings::load().hq_dsp_fx);
-
         let hq = texts
             .iter()
             .find(|d| d.text == "HQ" && (d.rect.center().y - fx_y).abs() < 14.0)
@@ -5187,6 +5173,20 @@ mod tests {
         }
         assert!(h.params.settings().hq_dsp_fx);
         assert!(Settings::load().hq_dsp_fx);
+
+        let stock = texts
+            .iter()
+            .find(|d| d.text == "STOCK" && (d.rect.center().y - fx_y).abs() < 14.0)
+            .expect("DSP FX STOCK")
+            .rect
+            .center();
+        h.click(stock);
+        match &h.controls()[..] {
+            [Control::Restart(s)] => assert!(!s.hq_dsp_fx),
+            other => panic!("{other:?}"),
+        }
+        assert!(!h.params.settings().hq_dsp_fx);
+        assert!(!Settings::load().hq_dsp_fx);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
