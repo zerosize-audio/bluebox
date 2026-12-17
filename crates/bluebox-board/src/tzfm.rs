@@ -292,6 +292,10 @@ pub fn patch_pic_limits(flash: &mut [u8]) -> usize {
 pub struct TzFrame {
     /// Latest osc 3 and osc 4 samples (DM 0xF7D0, 0xF7D2).
     pub osc: [i16; 2],
+    /// Direct 192 kHz (4× 48 kHz) `MathOsc` sub-step samples for osc 3 and osc 4
+    /// (nominally ±1) when `MathOsc` is active, bypassing the 48 kHz decimator + DAC
+    /// upsampler round-trip.
+    pub osc_4x: Option<[[f64; 4]; 2]>,
     /// Published depth sums of destinations 69–74 (±32767 = depth ±1).
     pub depth: [i16; DESTS],
     /// Cross-side digital→analog TZFM depths (`[0]` = osc 4 → osc 1, `[1]` = osc 3 → osc 2),
@@ -339,6 +343,10 @@ pub struct TzTap {
     mod_amt_acc: [AtomicI32; 4],
     mod_amt_pub: [AtomicI32; 4],
     osc: [AtomicI32; 2],
+    /// Direct 192 kHz (4× 48 kHz) `MathOsc` sub-steps in Q24 (`±1.0 = ±(1 << 24)`).
+    osc_4x: [[AtomicI32; 4]; 2],
+    /// Whether `osc_4x` holds fresh 192 kHz sub-steps from `MathOsc` for this frame.
+    osc_4x_valid: AtomicBool,
     /// Whether `MathOsc` (Osc 3/4 extension) is active on this board.
     math_osc: AtomicBool,
     /// Whether TMR0 (osc 1) / TMR1 (osc 2) must stay running even at Osc Level = 0
@@ -372,6 +380,8 @@ impl Default for TzTap {
             mod_amt_acc: std::array::from_fn(|_| AtomicI32::new(0)),
             mod_amt_pub: std::array::from_fn(|_| AtomicI32::new(0)),
             osc: std::array::from_fn(|_| AtomicI32::new(0)),
+            osc_4x: std::array::from_fn(|_| std::array::from_fn(|_| AtomicI32::new(0))),
+            osc_4x_valid: AtomicBool::new(false),
             math_osc: AtomicBool::new(false),
             osc_keep_alive: [AtomicBool::new(false), AtomicBool::new(false)],
             prd_written: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -397,9 +407,18 @@ impl TzTap {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn record(&self) -> TzFrame {
+        const INV_Q24: f64 = 1.0 / (1u32 << 24) as f64;
         let hclk = self.hclk_hz();
+        let osc_4x = self.osc_4x_valid.load(Ordering::Acquire).then(|| {
+            std::array::from_fn(|k| {
+                std::array::from_fn(|s| {
+                    f64::from(self.osc_4x[k][s].load(Ordering::Relaxed)) * INV_Q24
+                })
+            })
+        });
         TzFrame {
             osc: [0, 1].map(|k| self.osc[k].load(Ordering::Relaxed) as i16),
+            osc_4x,
             depth: std::array::from_fn(|k| self.published[k].load(Ordering::Relaxed) as i16),
             cross_dig: [0, 1].map(|k| self.cross_dig[k].load(Ordering::Relaxed) as i16),
             self_fm: [0, 1].map(|k| self.self_fm[k].load(Ordering::Relaxed) as i16),
@@ -483,6 +502,24 @@ impl TzTap {
     /// Sets the latest osc 3 (`k` = 0) or osc 4 sample.
     pub fn set_osc(&self, k: usize, v: i16) {
         self.osc[k].store(i32::from(v), Ordering::Relaxed);
+    }
+
+    /// Publishes the 4 direct 192 kHz sub-step samples (nominally ±1) for `MathOsc` `k`
+    /// (`0 = osc 3`, `1 = osc 4`).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn set_osc_4x(&self, k: usize, sub: [f64; 4]) {
+        const Q24: f64 = (1u32 << 24) as f64;
+        for (slot, v) in self.osc_4x[k].iter().zip(sub) {
+            let q = (v * Q24)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            slot.store(q, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks whether `osc_4x` holds valid 192 kHz sub-steps for the current frame.
+    pub fn set_osc_4x_valid(&self, valid: bool) {
+        self.osc_4x_valid.store(valid, Ordering::Release);
     }
 
     /// Sets the published depth sum of destination `69 + k` (as the swap hook would;
@@ -966,44 +1003,81 @@ impl Interp {
     }
 }
 
-/// A depth's first-order hold: each new 12 kHz value is reached by a linear ramp over
-/// the following control period (one period late); a constant value stays exactly
-/// constant, 0 exactly 0.
+/// A depth's `C¹` monotone cubic-Hermite smoother across 12 kHz control periods:
+///
+/// * Step from rest (`prev_sec == 0`): exact smoothstep `start + Δ·t²(3 − 2t)` (`C¹`
+///   zero-slope ends, exact midpoint `0.5`, zero overshoot, exact `target` at end).
+/// * Steady ramp (`prev_sec == sec`): exact straight line `start + Δ·t` (zero 12 kHz
+///   ripple on linear LFO/envelope ramps).
+/// * Curved envelope/LFO: PCHIP harmonic-mean tangent continuity across 12 kHz boundaries
+///   (strictly monotone, zero overshoot, eliminates 12 kHz zipper sidebands).
+/// * Constant `0` stays bit-exact `0.0` with `idle() == true`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DepthRamp {
-    /// Present value, step, steps left and target.
     value: f64,
-    step: f64,
-    left: usize,
+    start: f64,
     target: f64,
+    /// Hermite cubic coefficients on normalized `t ∈ [0, 1]`: `start + t*(c1 + t*(c2 + t*c3))`.
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    /// Previous period's secant (`Δ` over one period), used for monotone `C¹` tangent continuity.
+    prev_sec: f64,
+    pos: usize,
+    span: usize,
+    inv_span: f64,
 }
 
 impl DepthRamp {
-    /// A new target: ramp to it over `span` steps from the present value (nothing
-    /// changes if it is the present target).
+    /// A new target: smoothly transition to it over `span` steps from the present value
+    /// (nothing changes if it is the present target).
     #[allow(clippy::float_cmp)]
     pub fn set(&mut self, target: f64, span: usize) {
         if target != self.target {
-            #[allow(clippy::cast_precision_loss)]
-            let step = (target - self.value) / span as f64;
-            *self = Self {
-                value: self.value,
-                step,
-                left: span,
-                target,
+            let start = self.value;
+            let sec = target - start;
+            let (m0, m1) = if self.prev_sec * sec > 0.0 {
+                let hm = (2.0 * self.prev_sec * sec) / (self.prev_sec + sec);
+                // Clamp tangent within 2.5× secant to guarantee strict monotonicity (zero overshoot).
+                let lim = 2.5 * sec.abs();
+                (hm.clamp(-lim, lim), sec)
+            } else {
+                (0.0, 0.0)
             };
+            let c1 = m0;
+            let c2 = 3.0 * sec - 2.0 * m0 - m1;
+            let c3 = m0 + m1 - 2.0 * sec;
+            #[allow(clippy::cast_precision_loss)]
+            let inv_span = 1.0 / span.max(1) as f64;
+            *self = Self {
+                value: start,
+                start,
+                target,
+                c1,
+                c2,
+                c3,
+                prev_sec: sec,
+                pos: 0,
+                span,
+                inv_span,
+            };
+        } else if self.pos >= self.span {
+            // Arrived and holding steady: reset slope memory so the next jump starts cleanly.
+            self.prev_sec = 0.0;
         }
     }
 
     /// The value of the next step.
     pub fn advance(&mut self) -> f64 {
-        if self.left > 0 {
-            self.left -= 1;
-            self.value = if self.left == 0 {
-                self.target
+        if self.pos < self.span {
+            self.pos += 1;
+            if self.pos >= self.span {
+                self.value = self.target;
             } else {
-                self.value + self.step
-            };
+                #[allow(clippy::cast_precision_loss)]
+                let t = self.pos as f64 * self.inv_span;
+                self.value = t.mul_add(t.mul_add(t.mul_add(self.c3, self.c2), self.c1), self.start);
+            }
         }
         self.value
     }
@@ -1017,7 +1091,7 @@ impl DepthRamp {
     /// At 0 and staying there.
     #[must_use]
     pub fn idle(&self) -> bool {
-        self.value == 0.0 && self.left == 0 && self.target == 0.0
+        self.value == 0.0 && self.pos >= self.span && self.target == 0.0
     }
 }
 
@@ -1026,10 +1100,27 @@ impl DepthRamp {
 pub struct TzUpsampler {
     l: usize,
     interp: [Interp; 2],
+    /// Last 3 192 kHz samples from the prior frame per digital osc (for half-band 2×
+    /// decimation and Catmull–Rom 8×/16× interpolation of direct `osc_4x` feeds).
+    hist_4x: [[f64; 3]; 2],
+    /// Transparent ~5 Hz 1-pole DC blocker state on the 192 kHz `osc_4x` digital modulator
+    /// feed so asymmetric Osc 3/4 wavetables never bend analog carrier pitch during TZFM
+    /// depth sweeps.
+    dc_4x: [f64; 2],
     ramp: [DepthRamp; DESTS],
     ramp_cross: [DepthRamp; 2],
     ramp_self: [DepthRamp; 2],
     buf: Vec<[f64; 2]>,
+}
+
+/// Evaluates Catmull–Rom cubic interpolation between `p1` (`t=0`) and `p2` (`t=1`) using
+/// neighbours `p0` and `p3`.
+#[inline]
+fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = 0.5 * (p2 - p0);
+    t.mul_add(t.mul_add(t.mul_add(a, b), c), p1)
 }
 
 impl TzUpsampler {
@@ -1045,6 +1136,8 @@ impl TzUpsampler {
         Self {
             l: os.factor(),
             interp: [Interp::new(os), Interp::new(os)],
+            hist_4x: [[0.0; 3]; 2],
+            dc_4x: [0.0; 2],
             ramp: [DepthRamp::default(); DESTS],
             ramp_cross: [DepthRamp::default(); 2],
             ramp_self: [DepthRamp::default(); 2],
@@ -1071,12 +1164,25 @@ impl TzUpsampler {
     /// Fast path when every depth is and stays 0: updates the modulator interpolator
     /// histories and returns `true` without materializing `TzSample` structs.
     pub fn try_idle_frame(&mut self, rec: &TzFrame) -> bool {
+        // 5 Hz 1-pole DC blocker coefficient at 192 kHz (`1 - exp(-2π·5/192000)`).
+        const DC_ALPHA_192K: f64 = 1.636_112_274_195_104e-4;
         if !self.idle_with(rec) {
             return false;
         }
         for k in 0..2 {
             let x = f64::from(rec.osc[k]) / 32768.0;
             self.interp[k].push_history(x);
+            if let Some(sub) = rec.osc_4x {
+                let mut s = sub[k];
+                let mut dc = self.dc_4x[k];
+                for v in &mut s {
+                    let y = *v - dc;
+                    dc += DC_ALPHA_192K * y;
+                    *v = y;
+                }
+                self.dc_4x[k] = dc;
+                self.hist_4x[k] = [s[1], s[2], s[3]];
+            }
         }
         true
     }
@@ -1084,23 +1190,73 @@ impl TzUpsampler {
     /// The analog samples of one frame, into `out` (cleared first). While every depth
     /// is and stays 0 the modulators are only remembered (their samples are 0).
     pub fn frame(&mut self, rec: &TzFrame, out: &mut Vec<TzSample>) {
-        let l = self.l;
+        // 5 Hz 1-pole DC blocker coefficient at 192 kHz (`1 - exp(-2π·5/192000)`).
+        const DC_ALPHA_192K: f64 = 1.636_112_274_195_104e-4;
+        let factor = self.l;
         let idle = self.idle_with(rec);
         let mut tmp = [0.0f64; 16];
         for k in 0..2 {
             let x = f64::from(rec.osc[k]) / 32768.0;
-            if idle {
+            if let Some(sub) = rec.osc_4x {
+                // Keep 48 kHz DAC interpolator warm in case the user toggles Osc 3/4 back to stock.
+                self.interp[k].push_history(x);
+                let hist = self.hist_4x[k];
+                let mut seg = sub[k];
+                let mut dc = self.dc_4x[k];
+                for val in &mut seg {
+                    let hp = *val - dc;
+                    dc += DC_ALPHA_192K * hp;
+                    *val = hp;
+                }
+                self.dc_4x[k] = dc;
+                if idle {
+                    tmp = [0.0; 16];
+                } else {
+                    // 7-sample contiguous window `[h0, h1, h2, s0, s1, s2, s3]` at 192 kHz.
+                    let win = [hist[0], hist[1], hist[2], seg[0], seg[1], seg[2], seg[3]];
+                    match factor {
+                        2 => {
+                            // 2:1 half-band decimation 192 kHz → 96 kHz (unity DC, zero 96 kHz Nyquist).
+                            tmp[0] = 0.25 * win[2] + 0.5 * win[3] + 0.25 * win[4];
+                            tmp[1] = 0.25 * win[4] + 0.5 * win[5] + 0.25 * win[6];
+                        }
+                        4 => {
+                            // Exact 1:1 192 kHz direct tap (zero resampling, zero latency).
+                            tmp[..4].copy_from_slice(&seg);
+                        }
+                        8 => {
+                            // 1:2 Catmull–Rom cubic interpolation 192 kHz → 384 kHz.
+                            for j in 0..4 {
+                                let (p0, p1, p2, p3) = (win[j], win[j + 1], win[j + 2], win[j + 3]);
+                                tmp[2 * j] = p1;
+                                tmp[2 * j + 1] = catmull_rom(p0, p1, p2, p3, 0.5);
+                            }
+                        }
+                        _ => {
+                            // 1:4 Catmull–Rom cubic interpolation 192 kHz → 768 kHz.
+                            for j in 0..4 {
+                                let (p0, p1, p2, p3) = (win[j], win[j + 1], win[j + 2], win[j + 3]);
+                                tmp[4 * j] = p1;
+                                tmp[4 * j + 1] = catmull_rom(p0, p1, p2, p3, 0.25);
+                                tmp[4 * j + 2] = catmull_rom(p0, p1, p2, p3, 0.5);
+                                tmp[4 * j + 3] = catmull_rom(p0, p1, p2, p3, 0.75);
+                            }
+                        }
+                    }
+                }
+                self.hist_4x[k] = [seg[1], seg[2], seg[3]];
+            } else if idle {
                 self.interp[k].push_history(x);
                 tmp = [0.0; 16];
             } else {
-                self.interp[k].push(x, &mut tmp[..l]);
+                self.interp[k].push(x, &mut tmp[..factor]);
             }
-            for (b, &v) in self.buf.iter_mut().zip(&tmp[..l]) {
+            for (b, &v) in self.buf.iter_mut().zip(&tmp[..factor]) {
                 b[k] = v;
             }
         }
         // A 12 kHz period is four frames.
-        let span = 4 * l;
+        let span = 4 * factor;
         for (r, &d) in self.ramp.iter_mut().zip(&rec.depth) {
             r.set(f64::from(d) / 32768.0, span);
         }
@@ -1206,6 +1362,7 @@ mod tests {
         let mut out = Vec::new();
         let rec = TzFrame {
             osc: [16384, -32768],
+            osc_4x: None,
             depth: [0; DESTS],
             cross_dig: [0; 2],
             self_fm: [0; 2],
@@ -1234,6 +1391,77 @@ mod tests {
         assert_eq!(all[31].d[0], 32767.0 / 32768.0);
         assert_eq!(all[39].d[4], -0.5);
         assert_eq!(all[39].d[1], 0.0);
+    }
+
+    #[test]
+    fn depth_ramp_is_monotone_c1_and_linear_on_steady_ramp() {
+        let mut r = DepthRamp::default();
+        // Step from rest: strictly monotone smoothstep with zero overshoot.
+        r.set(1.0, 16);
+        let mut prev = 0.0;
+        for _ in 0..16 {
+            let v = r.advance();
+            assert!(v >= prev && v <= 1.0, "non-monotone step: {prev} -> {v}");
+            prev = v;
+        }
+        assert!((prev - 1.0).abs() < 1e-15);
+
+        // Steady constant-slope ramp across periods: exact straight line (zero 12 kHz ripple).
+        let mut lin = DepthRamp::default();
+        lin.set(0.25, 8);
+        for _ in 0..8 {
+            lin.advance();
+        }
+        lin.set(0.50, 8);
+        for step in 1..=8 {
+            let v = lin.advance();
+            let want = 0.25 + 0.25 * (f64::from(step) / 8.0);
+            assert!((v - want).abs() < 1e-12, "step {step}: {v} vs {want}");
+        }
+    }
+
+    #[test]
+    fn upsampler_direct_4x_tap_blocks_dc_and_preserves_ac() {
+        let mut u = TzUpsampler::new(4);
+        let mut out = Vec::new();
+        // Feed a pure DC offset (+0.4) plus a 1 kHz sine on osc_4x at 192 kHz for 1 s.
+        let mut dc_sum = 0.0;
+        let mut ac_sq = 0.0;
+        let mut count = 0usize;
+        for frame in 0..48_000 {
+            let mut s0 = [0.0; 4];
+            for (k, slot) in s0.iter_mut().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let n = (frame * 4 + k) as f64;
+                *slot = 0.4 + 0.5 * (std::f64::consts::TAU * 1_000.0 * n / 192_000.0).sin();
+            }
+            let rec = TzFrame {
+                osc: [0, 0],
+                osc_4x: Some([s0, [0.0; 4]]),
+                depth: [16384, 0, 0, 0, 0, 0],
+                cross_dig: [0; 2],
+                self_fm: [0; 2],
+                f0: [220.0, 220.0],
+                sync: false,
+            };
+            u.frame(&rec, &mut out);
+            if frame >= 40_000 {
+                for s in &out {
+                    dc_sum += s.m[0];
+                    ac_sq += s.m[0] * s.m[0];
+                    count += 1;
+                }
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let mean = dc_sum / count as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let rms = (ac_sq / count as f64).sqrt();
+        assert!(mean.abs() < 1e-3, "DC not blocked on osc_4x: mean={mean}");
+        assert!(
+            (rms - 0.5 / std::f64::consts::SQRT_2).abs() < 5e-3,
+            "1 kHz AC attenuated on osc_4x: rms={rms}"
+        );
     }
 
     #[test]

@@ -23201,16 +23201,16 @@
     "sysrootPinsSha256": "3e5cd9a542519dd2e6c52db19540f8906fda84536889c5d5dd00b87e135716d0",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3003,
-      "exportExpected": 681,
-      "exportProof": 1213,
-      "initPrimitives": 219,
+      "conRon": 3019,
+      "exportExpected": 606,
+      "exportProof": 1137,
+      "initPrimitives": 221,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 400,
+      "rustCompare": 404,
       "sysrootPins": 497,
-      "targetConsts": 2,
-      "total": 8215
+      "targetConsts": 1,
+      "total": 8287
     },
     "toolchain": "Lean (version 4.35.0, aarch64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23502,9 +23502,9 @@
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 708,
-    "proof_and_audit": 73842,
-    "total": 74630
+    "capture": 713,
+    "proof_and_audit": 77779,
+    "total": 78625
   },
   "toolchain_identity": {
     "sha256_locked": [
