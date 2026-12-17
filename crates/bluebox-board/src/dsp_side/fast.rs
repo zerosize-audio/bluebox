@@ -1127,7 +1127,8 @@ fn catch_up_sport(
     core: Option<&mut adsp219x::core::Core>,
     t: Time,
 ) {
-    catch_up_sport_with(f, periph, board, core, None, None, t);
+    let tz = board.codec.tz_tap.clone();
+    catch_up_sport_with(f, periph, board, core, None, tz.as_deref(), t);
 }
 
 #[allow(clippy::many_single_char_names, clippy::too_many_lines)] // f(ast state), g(rid), i(ndex), t(ime), …

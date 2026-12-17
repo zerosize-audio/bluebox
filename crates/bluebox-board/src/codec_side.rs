@@ -78,6 +78,10 @@ pub struct CodecSide {
     pub analog_mod: Option<std::sync::Arc<crate::analog_mod::AnalogModTap>>,
     /// 4.5 kHz Butterworth anti-aliasing filter before the 12 kHz DSP mod matrix.
     pub(crate) analog_mod_filter: crate::analog_mod::AnalogModFilter,
+    /// Per-frame accumulator for `[osc 1, osc 2]` in edge-by-edge mode so `analog_mod_filter`
+    /// always steps at 48 kHz (once per `l` oversampled samples), matching frame mode.
+    pub(crate) osc_a_sum: [f64; 2],
+    pub(crate) osc_a_count: usize,
     /// The math oscillators' state ([`crate::mathosc`]), if on.
     pub math_osc: Option<std::sync::Arc<std::sync::Mutex<crate::mathosc::MathOsc>>>,
     /// x-gate VCA onsets ([`crate::xgate`]), if on, and the count passed on so far.
@@ -151,6 +155,8 @@ impl CodecSide {
             tz_tap: None,
             analog_mod: None,
             analog_mod_filter: crate::analog_mod::AnalogModFilter::new(),
+            osc_a_sum: [0.0; 2],
+            osc_a_count: 0,
             math_osc: None,
             xgate: None,
             xgate_seen: 0,
@@ -221,6 +227,9 @@ impl CodecSide {
         });
         #[allow(clippy::cast_precision_loss)]
         let fs = self.half.hz() / eps as f64;
+        self.analog_mod_filter = crate::analog_mod::AnalogModFilter::new();
+        self.osc_a_sum = [0.0; 2];
+        self.osc_a_count = 0;
         self.voices = Some(Box::new(VoiceLink::new(p, origin, fs, start, cv, hold_cap)));
     }
 
@@ -409,25 +418,25 @@ impl CodecSide {
                     self.codec.adc_in(std::iter::once(ci));
                 }
             }
-            let mut osc_sum = [0.0_f64; 2];
-            let mut osc_n = 0usize;
             for sample in v.take_osc_a() {
-                osc_sum[0] += sample[0];
-                osc_sum[1] += sample[1];
-                osc_n += 1;
-            }
-            if osc_n > 0 {
-                #[allow(clippy::cast_precision_loss)]
-                let inv = 1.0 / osc_n as f64;
-                let s = [
-                    crate::analog_mod::norm_to_i16(osc_sum[0] * inv),
-                    crate::analog_mod::norm_to_i16(osc_sum[1] * inv),
-                ];
-                if let Some(tap) = &self.analog_mod {
-                    tap.set_osc(self.analog_mod_filter.step_i16(s));
-                }
-                if let Some(tap) = &self.tz_tap {
-                    tap.set_analog_osc(s);
+                self.osc_a_sum[0] += sample[0];
+                self.osc_a_sum[1] += sample[1];
+                self.osc_a_count += 1;
+                if self.osc_a_count >= l {
+                    #[allow(clippy::cast_precision_loss)]
+                    let inv = 1.0 / self.osc_a_count as f64;
+                    let s = [
+                        crate::analog_mod::norm_to_i16(self.osc_a_sum[0] * inv),
+                        crate::analog_mod::norm_to_i16(self.osc_a_sum[1] * inv),
+                    ];
+                    self.osc_a_sum = [0.0; 2];
+                    self.osc_a_count = 0;
+                    if let Some(tap) = &self.analog_mod {
+                        tap.set_osc(self.analog_mod_filter.step_i16(s));
+                    }
+                    if let Some(tap) = &self.tz_tap {
+                        tap.set_analog_osc(s);
+                    }
                 }
             }
             for (tc, level) in v.take_comparator() {

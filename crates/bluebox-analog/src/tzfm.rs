@@ -310,12 +310,19 @@ impl Modulator<'_> {
     pub const fn uses_other_voice(&self) -> bool {
         match self {
             Self::OtherVoice
-            | Self::Mix { .. }
+            | Self::Mix {
+                other: Signal::Samples(_),
+                ..
+            }
             | Self::MixWithSelf {
                 other: Signal::Samples(_),
                 ..
             } => true,
-            Self::MixWithSelf {
+            Self::Mix {
+                other: Signal::Const(w),
+                ..
+            }
+            | Self::MixWithSelf {
                 other: Signal::Const(w),
                 ..
             } => *w != 0.0,
@@ -396,6 +403,10 @@ pub struct Tzfm {
     cfg: TzfmConfig,
     engaged: bool,
     pending_off: bool,
+    /// Disengage requested on an earlier sub-step of the current sample; applied at
+    /// `allow_disengage` (end of the sample) so all sub-steps in the sample stay in one
+    /// continuous B-spline trajectory.
+    disengaging: bool,
     state: State,
     /// Rate knot at the end of the previous sample (core units).
     a_prev: f64,
@@ -417,6 +428,7 @@ impl Tzfm {
             cfg,
             engaged: false,
             pending_off: false,
+            disengaging: false,
             state: State::Phase { phi: 0.0 },
             a_prev: 0.0,
             last_rise: f64::NAN,
@@ -430,6 +442,11 @@ impl Tzfm {
     #[must_use]
     pub const fn config(&self) -> &TzfmConfig {
         &self.cfg
+    }
+
+    /// Toggles thru-zero frequency reversal without resetting phase state.
+    pub fn set_thru_zero(&mut self, on: bool) {
+        self.cfg.thru_zero = on;
     }
 
     /// Whether the core drives the shaper (rather than the reference ramp).
@@ -482,12 +499,19 @@ impl Tzfm {
             self_phase_rate,
             f0,
             false,
+            true,
+            true,
         )
     }
 
     /// Like [`Self::step`], but integrates over `h` at the constant midpoint rate `a_end`
     /// (`a₁ = 0`) instead of ramping from `a_prev`. Used by the coupled 2nd-order RK2
     /// oscillator solver so closed feedback loops have zero `a_prev` integration lag.
+    ///
+    /// `allow_engage` should be true only on the first sub-step of a sample (when
+    /// `drive.v_ref` is exact at `t0`), and `allow_disengage` only on the last sub-step
+    /// so a mid-sample hand-back sync integrates the rest of the sample cleanly at `f0`
+    /// instead of mixing TZFM and constant-slab fallback moments.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_constant_rate(
         &mut self,
@@ -501,6 +525,8 @@ impl Tzfm {
         x: f64,
         self_phase_rate: f64,
         f0: Option<f64>,
+        allow_engage: bool,
+        allow_disengage: bool,
     ) -> Option<Moments> {
         self.step_impl(
             t0,
@@ -514,6 +540,8 @@ impl Tzfm {
             self_phase_rate,
             f0,
             true,
+            allow_engage,
+            allow_disengage,
         )
     }
 
@@ -547,7 +575,13 @@ impl Tzfm {
             return drive.v_ref;
         }
         let v = match self.state {
-            State::Circuit { v, .. } => v,
+            State::Circuit { v, d } => {
+                if d < 0.0 {
+                    v + 2.0 * (0.5 * v_pk - self.v_hi_prev)
+                } else {
+                    v
+                }
+            }
             State::Phase { phi } => phi * v_pk,
         };
         v - v_pk * (v / v_pk).floor()
@@ -629,6 +663,8 @@ impl Tzfm {
         self_phase_rate: f64,
         f0: Option<f64>,
         constant_rate: bool,
+        allow_engage: bool,
+        allow_disengage: bool,
     ) -> Option<Moments> {
         for &tau in timer_rises {
             let t = t0 + tau;
@@ -683,7 +719,8 @@ impl Tzfm {
             scale / period
         };
         if !self.engaged {
-            if depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting {
+            if !allow_engage || depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting
+            {
                 return None;
             }
             self.engage(drive.v_ref, v_pk, circuit, a_end);
@@ -691,6 +728,9 @@ impl Tzfm {
             return None;
         }
         self.pending_off = depth == 0.0;
+        if depth != 0.0 {
+            self.disengaging = false;
+        }
         // The hand-back sync: the next rising timer edge once depth is back at 0.
         let off_at = if self.pending_off {
             timer_rises.first().copied()
@@ -773,8 +813,12 @@ impl Tzfm {
         }
         self.a_prev = a_end;
         if off_at.is_some() {
+            self.disengaging = true;
+        }
+        if self.disengaging && allow_disengage {
             self.engaged = false;
             self.pending_off = false;
+            self.disengaging = false;
         }
         Some(m)
     }
@@ -793,6 +837,7 @@ impl Tzfm {
         self.a_prev = a;
         self.engaged = true;
         self.pending_off = false;
+        self.disengaging = false;
     }
 }
 
@@ -943,11 +988,12 @@ impl Walker {
         m: &mut Moments,
     ) {
         let rate = |t: f64| a1.mul_add(t, a0);
-        let s = rate(0.5 * (t + c)).signum();
-        if s == 0.0 || self.mode == Mode::Stopped {
+        let r_mid = rate(0.5 * (t + c));
+        if !r_mid.is_finite() || r_mid == 0.0 || self.mode == Mode::Stopped {
             self.flat(t, c, sh, v_pw, m);
             return;
         }
+        let s = r_mid.signum();
         // Each reflection moves the state into the window; more than a few per piece
         // cannot happen at audio rates (the guard only stops a degenerate window).
         for _ in 0..64 {

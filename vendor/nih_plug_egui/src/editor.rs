@@ -129,11 +129,8 @@ where
                     egui_state.requested_size.store(None);
                 }
 
-                // For now, just always redraw. Most plugin GUIs have meters, and those almost always
-                // need a redraw. Later we can try to be a bit more sophisticated about this. Without
-                // this we would also have a blank GUI when it gets first opened because most DAWs open
-                // their GUI while the window is still unmapped.
-                egui_ctx.request_repaint();
+                // Let the editor's own `update` callback schedule repaints (continuous when
+                // 3D animation is active, throttled otherwise).
                 (update)(egui_ctx, &setter, &mut state.write());
             },
         );

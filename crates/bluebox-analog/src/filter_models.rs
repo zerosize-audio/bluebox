@@ -117,11 +117,11 @@ impl FilterType {
             Self::CemBandPass => "CEM Band-Pass",
             Self::CemNotch => "CEM Notch",
             Self::CemPhaser => "CEM Phaser",
-            Self::Ladder => "Ladder (Moog)",
-            Self::SemLpHp => "SEM SVF LP/HP",
-            Self::SemBpNotch => "SEM SVF BP/Notch",
-            Self::Ms20 => "MS-20 Sallen-Key",
-            Self::Diode303 => "Acid Diode (303)",
+            Self::Ladder => "Transistor Ladder",
+            Self::SemLpHp => "SVF LP/HP",
+            Self::SemBpNotch => "SVF BP/Notch",
+            Self::Ms20 => "Sallen-Key Diode",
+            Self::Diode303 => "Diode Ladder",
             Self::Comb => "Comb Resonator",
             Self::Formant => "Vocal Formant",
         }
@@ -137,10 +137,10 @@ impl FilterType {
             Self::CemNotch => "CEM NOTCH",
             Self::CemPhaser => "CEM PHASER",
             Self::Ladder => "LADDER",
-            Self::SemLpHp => "SEM LP/HP",
-            Self::SemBpNotch => "SEM BP/NT",
-            Self::Ms20 => "MS-20",
-            Self::Diode303 => "DIODE 303",
+            Self::SemLpHp => "SVF LP/HP",
+            Self::SemBpNotch => "SVF BP/NT",
+            Self::Ms20 => "SALLEN-KEY",
+            Self::Diode303 => "DIODE",
             Self::Comb => "COMB",
             Self::Formant => "FORMANT",
         }
@@ -181,12 +181,12 @@ impl FilterType {
             (Self::CemPhaser, true) => "CEM PHASER 4",
             (Self::Ladder, false) => "LADDER 12",
             (Self::Ladder, true) => "LADDER 24",
-            (Self::SemLpHp, false) => "SEM LOW-PASS",
-            (Self::SemLpHp, true) => "SEM HIGH-PASS",
-            (Self::SemBpNotch, false) => "SEM BAND-PASS",
-            (Self::SemBpNotch, true) => "SEM NOTCH",
-            (Self::Ms20, false) => "MS-20 HIGH-PASS",
-            (Self::Ms20, true) => "MS-20 LOW-PASS",
+            (Self::SemLpHp, false) => "SVF LOW-PASS",
+            (Self::SemLpHp, true) => "SVF HIGH-PASS",
+            (Self::SemBpNotch, false) => "SVF BAND-PASS",
+            (Self::SemBpNotch, true) => "SVF NOTCH",
+            (Self::Ms20, false) => "SALLEN-KEY HP",
+            (Self::Ms20, true) => "SALLEN-KEY LP",
             (Self::Diode303, false) => "DIODE LADDER 18",
             (Self::Diode303, true) => "DIODE LADDER 24",
             (Self::Comb, false) => "COMB NEGATIVE",
@@ -212,12 +212,12 @@ impl FilterType {
             (Self::CemPhaser, true) => "CEM3396 POLE-MIX · 4-STAGE PHASER",
             (Self::Ladder, false) => "TRANSISTOR LADDER · 12 DB/OCT",
             (Self::Ladder, true) => "TRANSISTOR LADDER · 24 DB/OCT",
-            (Self::SemLpHp, false) => "OBERHEIM SEM SVF · 12 DB LP",
-            (Self::SemLpHp, true) => "OBERHEIM SEM SVF · 12 DB HP",
-            (Self::SemBpNotch, false) => "OBERHEIM SEM SVF · 12 DB BP",
-            (Self::SemBpNotch, true) => "OBERHEIM SEM SVF · 12 DB NOTCH",
-            (Self::Ms20, false) => "KORG35 SALLEN-KEY · DIODE HP",
-            (Self::Ms20, true) => "KORG35 SALLEN-KEY · DIODE LP",
+            (Self::SemLpHp, false) => "12 DB STATE-VARIABLE · LP",
+            (Self::SemLpHp, true) => "12 DB STATE-VARIABLE · HP",
+            (Self::SemBpNotch, false) => "12 DB STATE-VARIABLE · BP",
+            (Self::SemBpNotch, true) => "12 DB STATE-VARIABLE · NOTCH",
+            (Self::Ms20, false) => "SALLEN-KEY · DIODE HP",
+            (Self::Ms20, true) => "SALLEN-KEY · DIODE LP",
             (Self::Diode303, false) => "COUPLED DIODE LADDER · 18 DB",
             (Self::Diode303, true) => "COUPLED DIODE LADDER · 24 DB",
             (Self::Comb, false) => "WAVEGUIDE COMB · ODD HARMONICS",
@@ -247,7 +247,12 @@ impl FilterType {
             (Self::CemBandPass, false) => 2.0 * (s3 - s4),
             (Self::CemNotch, true) => s0 - 4.0 * s1 + 8.0 * s2 - 8.0 * s3 + 4.0 * s4,
             (Self::CemNotch, false) => s2 - 2.0 * s3 + 2.0 * s4,
-            (Self::CemPhaser, true) => s0 - 4.0 * s1 + 12.0 * s2 - 16.0 * s3 + 8.0 * s4,
+            (Self::CemPhaser, true) => {
+                // Unity all-pass at k = 0; tapers as k -> 4 so self-oscillation stays
+                // matched to LP4 instead of +12 dB into the output rails.
+                let gain = 1.0 / 0.75f64.mul_add(k.max(0.0), 1.0);
+                gain * (s0 - 4.0 * s1 + 12.0 * s2 - 16.0 * s3 + 8.0 * s4)
+            }
             (Self::CemPhaser, false) => s2 - 4.0 * s3 + 4.0 * s4,
             _ => s4,
         }
@@ -308,7 +313,7 @@ impl AltFilterState {
     pub(crate) fn new(fs: f64) -> Self {
         let comb_len = ((fs / 20.0).ceil() as usize)
             .next_power_of_two()
-            .clamp(1024, 32768);
+            .clamp(1024, 65536);
         let dc_alpha = 1.0 - (-TAU * 3.0 / fs).exp();
         let diode_hp_g = (PI * 120.0 / fs).tan();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -344,6 +349,9 @@ impl AltFilterState {
     /// Updates the slow pin-15 DC tracker and returns the current DC estimate.
     #[inline]
     pub(crate) fn track_dc(&mut self, x_in: f64) -> f64 {
+        if !x_in.is_finite() {
+            return self.x_dc;
+        }
         if self.dc_primed {
             self.x_dc += self.dc_alpha * (x_in - self.x_dc);
         } else {
@@ -351,6 +359,17 @@ impl AltFilterState {
             self.dc_primed = true;
         }
         self.x_dc
+    }
+
+    /// Re-seeds the DC tracker (used when leaving `Cem3396`, which bypasses `track_dc`).
+    #[inline]
+    pub(crate) fn seed_dc(&mut self, dc: f64) {
+        if dc.is_finite() {
+            self.x_dc = dc;
+            self.dc_primed = true;
+        } else {
+            self.dc_primed = false;
+        }
     }
 
     /// Clears the target alternate core's state and arms a 2 ms clickless crossfade from
@@ -425,8 +444,18 @@ impl AltFilterState {
         four_pole: bool,
         noise: f64,
     ) -> f64 {
-        let fc = fc.clamp(5.0, 0.45 * self.fs);
-        let r = (k * 0.25).clamp(0.0, 1.35);
+        let fc = if fc.is_finite() {
+            fc.clamp(5.0, 0.45 * self.fs)
+        } else {
+            1_000.0
+        };
+        let r = if k.is_finite() {
+            (k * 0.25).clamp(0.0, 1.35)
+        } else {
+            0.0
+        };
+        let x_ac = if x_ac.is_finite() { x_ac } else { 0.0 };
+        let noise = if noise.is_finite() { noise } else { 0.0 };
         // Normalize cell voltage so one full-scale analog oscillator is ~±1.0 drive,
         // with tiny thermal excitation so self-oscillation always ignites cleanly.
         let x = x_ac * (1.0 / CELL_DRIVE_REF) + 1e-6 * noise;
@@ -445,8 +474,13 @@ impl AltFilterState {
             | FilterType::CemPhaser => x,
         };
         // Safety clamp against any extreme audio-rate FM transients before mapping back
-        // to cell voltage units.
-        y.clamp(-8.0, 8.0) * CELL_DRIVE_REF
+        // to cell voltage units (scrubbing any non-finite value so state cannot poison).
+        let safe_y = if y.is_finite() {
+            y.clamp(-8.0, 8.0)
+        } else {
+            0.0
+        };
+        safe_y * CELL_DRIVE_REF
     }
 
     /// 4-stage `tanh` ZDF Transistor Ladder (Moog-style): classic bass-loss resonance,
@@ -465,6 +499,7 @@ impl AltFilterState {
         // saturated input node `u = tanh(x_drive - k_lad * y4(u))`.
         let mut u = self.ladder_u.clamp(-1.0, 1.0);
         let mut y = [0.0; 4];
+        let mut converged = false;
         for _ in 0..3 {
             let mut prev_t = u;
             let mut dy_du = 1.0;
@@ -495,7 +530,26 @@ impl AltFilterState {
             let step = f_u / df_u;
             u = (u - step).clamp(-1.0, 1.0);
             if step.abs() < 1e-7 {
+                converged = true;
                 break;
+            }
+        }
+        // If Newton exited at the iteration cap after updating `u`, recompute the forward
+        // cascade at the final `u` so stage states and output stay consistent with `u`.
+        if !converged {
+            let mut prev_t = u;
+            for i in 0..4 {
+                let rhs = g.mul_add(prev_t, s[i]);
+                let mut yi = rhs / (1.0 + g);
+                for _ in 0..2 {
+                    let ti = fast_tanh(yi);
+                    let dti = ti.mul_add(-ti, 1.0);
+                    let f = g.mul_add(ti, yi) - rhs;
+                    let df = g.mul_add(dti, 1.0);
+                    yi -= f / df;
+                }
+                y[i] = yi;
+                prev_t = fast_tanh(yi);
             }
         }
         // Final state update using exact trapezoidal TPT rule `s_new = 2*y - s_old`.
@@ -520,9 +574,16 @@ impl AltFilterState {
         let b = g * c_nl;
         let rhs = g.mul_add(x - self.svf_ic2, self.svf_ic1);
 
-        // Solve strictly monotone cubic `a*v1 + b*v1^3 = rhs` (3 Newton steps).
-        let mut v1 = rhs / a;
-        for _ in 0..3 {
+        // Solve strictly monotone cubic `a*v1 + b*v1^3 = rhs` with cubic-aware warm start
+        // and TPT state update `ic1 = 2*v1 - ic1` so residual never feeds positive cubic
+        // energy back into integrator state.
+        let lin = rhs / a;
+        let mut v1 = if b * lin * lin > a {
+            (rhs / b).cbrt()
+        } else {
+            lin
+        };
+        for _ in 0..10 {
             let v1_2 = v1 * v1;
             let f = (b * v1_2).mul_add(v1, a * v1) - rhs;
             let df = (3.0 * b).mul_add(v1_2, a);
@@ -535,8 +596,8 @@ impl AltFilterState {
         let v2 = g.mul_add(v1, self.svf_ic2);
         let damp = c_nl.mul_add(v1 * v1, k_svf) * v1;
         let v_hp = x - damp - v2;
-        self.svf_ic1 = (2.0 * g).mul_add(v_hp, self.svf_ic1);
-        self.svf_ic2 = (2.0 * g).mul_add(v1, self.svf_ic2);
+        self.svf_ic1 = 2.0f64.mul_add(v1, -self.svf_ic1);
+        self.svf_ic2 = 2.0f64.mul_add(v2, -self.svf_ic2);
 
         match (bp_notch, alt_mode) {
             (false, false) => v2,      // SEM LP 12
@@ -675,27 +736,33 @@ impl AltFilterState {
         let y_lp_fb = y4 - y_hp;
         self.diode_hp_s = 2.0f64.mul_add(y_lp_fb, -self.diode_hp_s);
 
-        // Passband makeup compensation for the coupled diode ladder's 1/(1 + k) gain drop
-        // (capped so self-oscillation stays well inside the VCA headroom).
-        let comp = 0.55f64.mul_add(k_diode, 1.0).min(6.0);
+        // Compensate passband attenuation only on the >120 Hz band that actually passes
+        // through the negative-feedback HPF; sub-120 Hz bass (`y_lp_fb`) bypasses the
+        // feedback loop and stays at exact unity without slamming the output rails.
+        let comp = 0.55f64.mul_add(k_diode, 1.0);
         let tap = if four_pole { y4 } else { y3 };
-        tap * comp * (1.0 / 0.85)
+        let tap_hp = tap - y_lp_fb;
+        comp.mul_add(tap_hp, y_lp_fb) * (1.0 / 0.85)
     }
 
     /// Pitch-tracked fractional-delay waveguide Comb Resonator with Hermite interpolation,
     /// HF damping, and soft saturation. `four_pole`: positive (harmonic) vs negative (odd).
     #[inline]
     fn step_comb(&mut self, x: f64, fc: f64, r: f64, positive: bool) -> f64 {
+        // Sample-rate-invariant 1-pole HF damping (~12 kHz) and its DC group delay.
+        let damp_a = 1.0 - (-TAU * 12_000.0 / self.fs).exp();
+        let lp_delay = (1.0 - damp_a) / damp_a;
         let max_d = (self.comb_buf.len() - 4) as f64;
         // Negative comb resonates at f = 1/(2D), so halve delay to match musical pitch `fc`.
+        // Subtract the loop damping filter's group delay so resonance tracks `fc` in tune.
         let target_d = if positive {
-            self.fs / fc
+            self.fs / fc - lp_delay
         } else {
-            0.5 * self.fs / fc
+            0.5 * self.fs / fc - lp_delay
         };
         let d = target_d.clamp(2.0, max_d);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let di = d.floor() as usize;
+        let di = (d.floor() as usize).max(2);
         let frac = d - d.floor();
         let mask = self.comb_mask;
         let w = self.comb_write;
@@ -710,8 +777,6 @@ impl AltFilterState {
         let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
         let delayed = frac.mul_add(frac.mul_add(frac.mul_add(c3, c2), c1), c0);
 
-        // Gentle 1-pole HF damping (~12 kHz) inside the loop keeps strings warm & stable.
-        let damp_a = (TAU * 12_000.0 / self.fs).min(0.95);
         self.comb_lp += damp_a * (delayed - self.comb_lp);
         // Very slow DC blocker inside the feedback loop prevents DC runaway at high fb.
         self.comb_dc += self.dc_alpha * (self.comb_lp - self.comb_dc);

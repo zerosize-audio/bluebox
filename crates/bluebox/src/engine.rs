@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,12 @@ const DC_BLOCK_HZ: f64 = 2.0;
 pub const MAIN_MIDI_CLOCK: u8 = 7;
 /// Main parameter: MIDI channel (0 = all).
 pub const MAIN_MIDI_CHANNEL: u8 = 14;
+/// Internal stamped pseudo-MIDI status byte (undefined in MIDI 1.0) for sample-accurate
+/// internal-clock sequencer restart in `SeqMode::Note`.
+pub const INTERNAL_SEQ_RESTART: u8 = 0xF4;
+/// Internal stamped pseudo-MIDI status byte (undefined in MIDI 1.0) for sample-accurate
+/// internal-clock sequencer stop in `SeqMode::Note`.
+pub const INTERNAL_SEQ_STOP: u8 = 0xF5;
 /// More changed parameters than this in one pass are sent as a whole program.
 const BURST: usize = 12;
 /// Board time to boot before the first program load.
@@ -138,6 +144,9 @@ pub struct Shared {
     /// Incremented each time the board finishes booting (lets the audio thread re-sync
     /// transport state after a boot or restart).
     pub boot_gen: AtomicU32,
+    /// Incremented whenever `Control::Panic` is queued so the audio thread clears its
+    /// held-note counters immediately.
+    pub panic_gen: AtomicU32,
     /// Whether the host is currently rendering offline (faster than real time).
     pub offline: AtomicBool,
     /// Configured realtime oversampling (`OversamplingMode` as `u8`).
@@ -158,7 +167,7 @@ pub struct Shared {
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
     parked: AtomicBool,
-    worker: OnceLock<Thread>,
+    worker: Mutex<Option<Thread>>,
 }
 
 impl Shared {
@@ -174,6 +183,7 @@ impl Shared {
             host_sync: AtomicBool::new(false),
             seq_mode: AtomicU8::new(SeqMode::default() as u8),
             boot_gen: AtomicU32::new(0),
+            panic_gen: AtomicU32::new(0),
             offline: AtomicBool::new(false),
             realtime_oversampling: AtomicU8::new(OversamplingMode::X2 as u8),
             offline_oversampling: AtomicU8::new(OversamplingMode::X16 as u8),
@@ -185,7 +195,7 @@ impl Shared {
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
-            worker: OnceLock::new(),
+            worker: Mutex::new(None),
         }
     }
 
@@ -290,7 +300,8 @@ impl Shared {
     pub fn wake(&self) {
         fence(Ordering::SeqCst);
         if self.parked.load(Ordering::Relaxed)
-            && let Some(t) = self.worker.get()
+            && let Ok(guard) = self.worker.try_lock()
+            && let Some(t) = guard.as_ref()
         {
             t.unpark();
         }
@@ -298,6 +309,9 @@ impl Shared {
 
     /// Queues a control change; drops it if the queue is full.
     pub fn send(&self, c: Control) {
+        if matches!(c, Control::Panic) {
+            self.panic_gen.fetch_add(1, Ordering::Release);
+        }
         let _ = self.controls.push(c);
         self.wake();
     }
@@ -331,9 +345,23 @@ impl Engine {
         let sh = shared.clone();
         let thread = std::thread::Builder::new()
             .name("bluebox-engine".into())
-            .spawn(move || Worker::new(sh, midi_rx, audio_tx).run(settings, program))
+            .spawn(move || {
+                struct PanicGuard(Arc<Shared>);
+                impl Drop for PanicGuard {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.set_status(Status::Failed);
+                        }
+                    }
+                }
+                let _guard = PanicGuard(sh.clone());
+                Worker::new(sh, midi_rx, audio_tx).run(settings, program);
+            })
             .expect("spawn the engine thread");
-        let _ = shared.worker.set(thread.thread().clone());
+        *shared
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread.thread().clone());
         Self {
             shared,
             midi: midi_tx,
@@ -378,6 +406,11 @@ impl Drop for Engine {
             t.thread().unpark();
             let _ = t.join();
         }
+        *self
+            .shared
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -523,9 +556,15 @@ impl VoiceSlot {
     fn enqueue_routed(&mut self, msg: RoutedMidi) {
         if let Some(at) = msg.steal_fade_at {
             self.steal_env.schedule(at);
-            // Cancel any superseded unsent Note On queued from an earlier steal.
-            self.pending_midi
-                .retain(|m| !((m.data[0] & 0xF0) == 0x90 && m.len >= 3 && m.data[2] > 0));
+            // Cancel any superseded unsent Note On queued from an earlier steal, plus any
+            // future Note Off belonging to that superseded note.
+            self.pending_midi.retain(|m| {
+                let status = m.data[0] & 0xF0;
+                let is_note_on = status == 0x90 && m.len >= 3 && m.data[2] > 0;
+                let is_future_note_off = m.stamp > at
+                    && (status == 0x80 || (status == 0x90 && m.len >= 3 && m.data[2] == 0));
+                !is_note_on && !is_future_note_off
+            });
         }
         let item = ScheduledMidi {
             stamp: msg.stamp,
@@ -606,6 +645,7 @@ impl VoiceSlot {
                 } else {
                     None
                 };
+                b.midi_send(&[0xB0, 64, 0]);
                 b.midi_send(&[0xB0, 123, 0]);
                 for n in 0..128u8 {
                     b.midi_send(&[0x80, n, 0]);
@@ -635,7 +675,13 @@ impl VoiceSlot {
                     break;
                 }
                 self.pending_midi.pop_front();
-                self.board.midi_send(&ev.data[..usize::from(ev.len)]);
+                if ev.len == 1 && ev.data[0] == INTERNAL_SEQ_RESTART {
+                    let _ = self.apply_control(&Control::SeqRestart, SeqMode::Note);
+                } else if ev.len == 1 && ev.data[0] == INTERNAL_SEQ_STOP {
+                    let _ = self.apply_control(&Control::SeqSet(false), SeqMode::Note);
+                } else {
+                    self.board.midi_send(&ev.data[..usize::from(ev.len)]);
+                }
             }
             let mut next = target_sched;
             if let Some(ev) = self.pending_midi.front() {
@@ -762,12 +808,17 @@ impl VoiceWorker {
             seen = sh.posted.load(Ordering::Acquire);
             let target_sched = sh.target_sched.load(Ordering::Relaxed);
             let flush = sh.flush.load(Ordering::Relaxed);
-            if !sh.dead.load(Ordering::Relaxed) {
+            if !sh.dead.load(Ordering::Acquire) {
                 let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     lock_slot(&sh.slot).step_to(target_sched, flush);
                 }));
                 if stepped.is_err() {
-                    sh.dead.store(true, Ordering::Relaxed);
+                    let mut slot = lock_slot(&sh.slot);
+                    slot.out_buf.clear();
+                    slot.pending_midi.clear();
+                    slot.rms = 0.0;
+                    drop(slot);
+                    sh.dead.store(true, Ordering::Release);
                 }
             }
             sh.done.store(seen, Ordering::SeqCst);
@@ -849,9 +900,22 @@ impl VoicePool {
         1 + self.helpers.len()
     }
 
+    fn dead_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (i, h) in self.helpers.iter().enumerate() {
+            if i + 1 < 16 && h.shared.dead.load(Ordering::Acquire) {
+                mask |= 1u16 << (i + 1);
+            }
+        }
+        mask
+    }
+
     fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
         let seq = self.primary.apply_control(c, seq_mode);
         for h in &self.helpers {
+            if h.shared.dead.load(Ordering::Acquire) {
+                continue;
+            }
             let mut slot = lock_slot(&h.shared.slot);
             let _ = slot.apply_control(c, seq_mode);
         }
@@ -862,7 +926,9 @@ impl VoicePool {
         for &msg in routed {
             if msg.voice == 0 {
                 self.primary.enqueue_routed(msg);
-            } else if let Some(h) = self.helpers.get(msg.voice - 1) {
+            } else if let Some(h) = self.helpers.get(msg.voice - 1)
+                && !h.shared.dead.load(Ordering::Acquire)
+            {
                 let mut slot = lock_slot(&h.shared.slot);
                 slot.enqueue_routed(msg);
             }
@@ -905,20 +971,25 @@ impl VoicePool {
 
         let mut guards = Vec::with_capacity(self.helpers.len());
         for h in &self.helpers {
-            let g = lock_slot(&h.shared.slot);
-            rms_out.push(g.rms);
-            guards.push(g);
+            if h.shared.dead.load(Ordering::Acquire) {
+                rms_out.push(0.0);
+                guards.push(None);
+            } else {
+                let g = lock_slot(&h.shared.slot);
+                rms_out.push(g.rms);
+                guards.push(Some(g));
+            }
         }
 
         let avail = if flush_pad {
             let mut max_len = self.primary.out_buf.len();
-            for g in &guards {
+            for g in guards.iter().flatten() {
                 max_len = max_len.max(g.out_buf.len());
             }
             max_len
         } else {
             let mut min_len = self.primary.out_buf.len();
-            for g in &guards {
+            for g in guards.iter().flatten() {
                 min_len = min_len.min(g.out_buf.len());
             }
             min_len
@@ -937,7 +1008,9 @@ impl VoicePool {
                 p0
             };
             for (idx, g) in guards.iter_mut().enumerate() {
-                if let Some(s) = g.out_buf.pop_front() {
+                if let Some(g) = g.as_mut()
+                    && let Some(s) = g.out_buf.pop_front()
+                {
                     let s = if spread > 1e-5 {
                         pan_stereo(s, self.pan_positions[idx + 1] * spread)
                     } else {
@@ -965,6 +1038,8 @@ struct Worker {
     rms_scratch: Vec<f32>,
     /// Codec samples of board time scheduled.
     sched: u64,
+    /// Highest MIDI event stamp routed so far (keeps stamps monotonic across underruns).
+    last_ev_stamp: u64,
     active_os: Option<OversamplingMode>,
     active_poly: Option<PolyphonyMode>,
 }
@@ -984,6 +1059,7 @@ impl Worker {
             routed_scratch: Vec::with_capacity(64),
             rms_scratch: Vec::with_capacity(8),
             sched: 0,
+            last_ev_stamp: 0,
             active_os: None,
             active_poly: None,
         }
@@ -1012,29 +1088,19 @@ impl Worker {
             let mut dirty = [false; 192];
             let mut load = false;
             let mut seq_cmd: Option<Option<bool>> = None; // Some(None) = Restart, Some(Some(b)) = Set(b)
+            let mut pending_restart = false;
+            let mut restart_os: Option<(OversamplingMode, OversamplingMode)> = None;
             while let Some(c) = self.shared.controls.pop() {
                 match c {
                     Control::Restart(s) => {
                         settings = *s;
-                        self.shared
-                            .set_oversampling(settings.oversampling, settings.offline_oversampling);
-                        let want_os = self.desired_os();
-                        let want_poly = self.shared.polyphony();
-                        self.boot(&settings, &program, want_os, want_poly);
+                        restart_os = Some((settings.oversampling, settings.offline_oversampling));
+                        pending_restart = true;
                         dirty = [false; 192];
                         load = false;
                         seq_cmd = None;
                     }
-                    Control::Polyphony(mode) => {
-                        self.shared.set_polyphony(mode);
-                        if self.active_poly != Some(mode) {
-                            let want_os = self.desired_os();
-                            self.boot(&settings, &program, want_os, mode);
-                            dirty = [false; 192];
-                            load = false;
-                            seq_cmd = None;
-                        }
-                    }
+                    Control::Polyphony(_) => {}
                     Control::Load(p) => {
                         program = *p;
                         load = true;
@@ -1047,18 +1113,42 @@ impl Worker {
                     }
                     Control::SeqSet(want) => seq_cmd = Some(Some(want)),
                     Control::SeqRestart => seq_cmd = Some(None),
+                    Control::Gate(g) => {
+                        settings.gate = g;
+                        if !pending_restart {
+                            self.apply(&Control::Gate(g));
+                        }
+                    }
+                    Control::Main(n, v) => {
+                        if n == MAIN_MIDI_CLOCK {
+                            settings.host_sync = v == 2;
+                        }
+                        if !pending_restart {
+                            self.apply(&Control::Main(n, v));
+                        }
+                    }
                     Control::Panic => {
                         seq_cmd = None;
                         self.router.reset();
-                        self.apply(&Control::Panic);
+                        if !pending_restart {
+                            self.apply(&Control::Panic);
+                        }
                     }
-                    c => self.apply(&c),
+                    c => {
+                        if !pending_restart {
+                            self.apply(&c);
+                        }
+                    }
                 }
+            }
+            if let Some((rt, off)) = restart_os {
+                self.shared.set_oversampling(rt, off);
             }
             let want_os = self.desired_os();
             let want_poly = self.shared.polyphony();
-            if self.pool.is_some()
-                && (self.active_os != Some(want_os) || self.active_poly != Some(want_poly))
+            if pending_restart
+                || (self.pool.is_some()
+                    && (self.active_os != Some(want_os) || self.active_poly != Some(want_poly)))
             {
                 settings.oversampling = self.shared.desired_oversampling(false);
                 settings.offline_oversampling = self.shared.desired_oversampling(true);
@@ -1302,11 +1392,15 @@ impl Worker {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("voice boot thread"))
+                    .map(|h| h.join().ok().flatten())
                     .collect()
             })
         };
-        if self.stopping() || slots.iter().any(Option::is_none) {
+        if self.stopping() {
+            return;
+        }
+        if slots.iter().any(Option::is_none) {
+            self.shared.set_status(Status::Failed);
             return;
         }
         let mut slots: Vec<VoiceSlot> = slots.into_iter().flatten().collect();
@@ -1320,6 +1414,7 @@ impl Worker {
             let _ = self.audio.push([0.0; 2]);
         }
         self.sched = consumed + self.queued_audio() as u64;
+        self.last_ev_stamp = self.sched;
         for slot in &mut slots {
             slot.base = self.sched;
             slot.sched = self.sched;
@@ -1369,6 +1464,7 @@ impl Worker {
         let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
         pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, flush);
         if pool.len() > 1 {
+            self.router.sync_dead(pool.dead_mask());
             self.router.update_rms(&self.rms_scratch);
         }
     }
@@ -1393,6 +1489,9 @@ impl Worker {
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
+        if pool.len() > 1 {
+            self.router.sync_dead(pool.dead_mask());
+        }
         let chunk_end = (self.sched + CHUNK).min(limit);
         self.routed_scratch.clear();
         while let Ok(mut ev) = self.midi.peek().copied() {
@@ -1400,7 +1499,8 @@ impl Worker {
                 break;
             }
             let _ = self.midi.pop();
-            ev.stamp = ev.stamp.max(self.sched);
+            ev.stamp = ev.stamp.max(self.sched).max(self.last_ev_stamp);
+            self.last_ev_stamp = ev.stamp;
             self.router.route(ev, &mut self.routed_scratch);
         }
         if !self.routed_scratch.is_empty() {
@@ -1413,6 +1513,7 @@ impl Worker {
         let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
         pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, false);
         if pool.len() > 1 {
+            self.router.sync_dead(pool.dead_mask());
             self.router.update_rms(&self.rms_scratch);
         }
         true

@@ -66,6 +66,8 @@ struct VoiceAlloc {
     last_note_on_stamp: u64,
     rms: f32,
     quiet_chunks: u16,
+    /// True if the backing voice worker panicked and was taken offline.
+    dead: bool,
 }
 
 impl Default for VoiceAlloc {
@@ -79,6 +81,7 @@ impl Default for VoiceAlloc {
             last_note_on_stamp: 0,
             rms: 0.0,
             quiet_chunks: 0,
+            dead: false,
         }
     }
 }
@@ -123,10 +126,28 @@ impl PolyRouter {
         self.seq = 0;
     }
 
+    /// Marks voices whose backing worker threads died so future notes avoid them.
+    pub fn sync_dead(&mut self, dead_mask: u16) {
+        for (i, v) in self.voices.iter_mut().enumerate() {
+            let is_dead = i < 16 && (dead_mask & (1u16 << i)) != 0;
+            if is_dead && !v.dead {
+                v.dead = true;
+                v.state = VoiceState::Free;
+                v.note = None;
+                v.rms = 0.0;
+                v.quiet_chunks = 0;
+            }
+        }
+    }
+
     /// Updates each voice's smoothed output RMS so releasing voices that have decayed to
     /// silence become [`VoiceState::Free`] and voice stealing prefers the quietest tail.
     pub fn update_rms(&mut self, rms_per_voice: &[f32]) {
         for (alloc, &rms) in self.voices.iter_mut().zip(rms_per_voice) {
+            if alloc.dead {
+                alloc.rms = 0.0;
+                continue;
+            }
             alloc.rms = rms;
             if alloc.state == VoiceState::Releasing {
                 if rms < SILENCE_RMS {
@@ -217,7 +238,10 @@ impl PolyRouter {
     }
 
     fn broadcast(&self, ev: MidiEvent, out: &mut Vec<RoutedMidi>) {
-        for voice in 0..self.voices.len() {
+        for (voice, v) in self.voices.iter().enumerate() {
+            if v.dead {
+                continue;
+            }
             out.push(RoutedMidi {
                 voice,
                 stamp: ev.stamp,
@@ -231,7 +255,9 @@ impl PolyRouter {
     fn pick_voice(&self, note: u8) -> (usize, bool) {
         // 1. Retrigger same note if currently Held or Sustained.
         if let Some((i, v)) = self.voices.iter().enumerate().find(|(_, v)| {
-            v.note == Some(note) && matches!(v.state, VoiceState::Held | VoiceState::Sustained)
+            !v.dead
+                && v.note == Some(note)
+                && matches!(v.state, VoiceState::Held | VoiceState::Sustained)
         }) {
             return (i, v.rms >= SILENCE_RMS || v.state != VoiceState::Free);
         }
@@ -241,7 +267,7 @@ impl PolyRouter {
             .voices
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.state == VoiceState::Free)
+            .filter(|(_, v)| !v.dead && v.state == VoiceState::Free)
             .min_by_key(|(_, v)| (v.release_seq, v.note_on_seq))
         {
             return (i, false);
@@ -252,7 +278,7 @@ impl PolyRouter {
             .voices
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.state == VoiceState::Releasing)
+            .filter(|(_, v)| !v.dead && v.state == VoiceState::Releasing)
             .min_by(|(_, a), (_, b)| {
                 a.rms
                     .total_cmp(&b.rms)
@@ -267,7 +293,7 @@ impl PolyRouter {
             .voices
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.state == VoiceState::Sustained)
+            .filter(|(_, v)| !v.dead && v.state == VoiceState::Sustained)
             .min_by_key(|(_, v)| v.note_on_seq)
         {
             return (i, true);
@@ -278,14 +304,18 @@ impl PolyRouter {
             .voices
             .iter()
             .enumerate()
+            .filter(|(_, v)| !v.dead)
             .min_by_key(|(_, v)| v.note_on_seq)
             .map_or(0, |(i, _)| i);
         (i, true)
     }
 
     fn route_note_on(&mut self, stamp: u64, ch: u8, note: u8, vel: u8, out: &mut Vec<RoutedMidi>) {
-        let (idx, needs_steal_fade) = self.pick_voice(note);
+        let (idx, mut needs_steal_fade) = self.pick_voice(note);
         let prev = self.voices[idx];
+        if prev.state != VoiceState::Free && stamp <= prev.last_note_on_stamp {
+            needs_steal_fade = true;
+        }
         let seq = self.next_seq();
 
         let (on_stamp, steal_fade_at) = if needs_steal_fade {
@@ -327,6 +357,7 @@ impl PolyRouter {
             last_note_on_stamp: on_stamp,
             rms: prev.rms,
             quiet_chunks: 0,
+            dead: prev.dead,
         };
     }
 

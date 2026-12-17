@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use nih_plug_egui::egui::{self, PaintCallback, Rect};
@@ -1128,9 +1128,9 @@ pub struct Bg3d {
     spin_accum: f32,
     last_instant: Option<Instant>,
     gl_state: Arc<Mutex<Option<GlScene>>>,
-    /// The GL context on which setting up the scene failed (0: none). Setup is not
-    /// retried on it: a retry every frame would recompile and leak each time.
-    gl_failed: Arc<std::sync::atomic::AtomicUsize>,
+    /// The GL context on which setting up the scene failed, if any. Setup is not retried
+    /// on the same live context: a retry every frame would recompile and leak each time.
+    gl_failed: Arc<Mutex<Option<Weak<glow::Context>>>>,
 }
 
 impl Bg3d {
@@ -1171,8 +1171,21 @@ impl Bg3d {
             spin_accum: 0.0,
             last_instant: None,
             gl_state: Arc::new(Mutex::new(None)),
-            gl_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            gl_failed: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Clears cached GL scene and failure markers when a new editor window / GL context
+    /// is built, preventing ABA reuse of a closed context's address.
+    pub fn reset_gl_context(&self) {
+        *self
+            .gl_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .gl_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Sets the target hardware camera preset for the active tab.
@@ -1237,12 +1250,11 @@ impl Bg3d {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 let gl = painter.gl();
-                let ctx_id = Arc::as_ptr(gl) as usize;
                 let mut guard = gl_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(mut scene) = guard.take()
-                    && scene.ctx_id == ctx_id
+                    && scene.matches_ctx(gl)
                 {
                     scene.destroy(gl);
                 }
@@ -1409,21 +1421,36 @@ impl Bg3d {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
-                let ctx_id = Arc::as_ptr(gl) as usize;
+                let matches =
+                    |w: &Weak<glow::Context>| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, gl));
                 let mut guard = gl_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let needs_init = guard.as_ref().is_none_or(|s| s.ctx_id != ctx_id);
-                let failed = gl_failed.load(std::sync::atomic::Ordering::Relaxed) == ctx_id;
-                if needs_init && !failed {
-                    // The previous GL context (if any) was closed when the editor closed;
-                    // replace the handle cleanly on the new context.
-                    *guard = GlScene::new(gl, ctx_id).ok();
-                    if guard.is_none() {
-                        gl_failed.store(ctx_id, std::sync::atomic::Ordering::Relaxed);
+                let needs_init = guard.as_ref().is_none_or(|s| !s.matches_ctx(gl));
+                if needs_init {
+                    // Drop any scene belonging to a previous GL context before checking
+                    // `gl_failed` so a failed init on a new context never renders stale handles.
+                    *guard = None;
+                    let failed = gl_failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(matches);
+                    if !failed {
+                        match GlScene::new(gl) {
+                            Ok(scene) => *guard = Some(scene),
+                            Err(_) => {
+                                *gl_failed
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(Arc::downgrade(gl));
+                            }
+                        }
                     }
                 }
-                if let Some(scene) = guard.as_mut() {
+                if let Some(scene) = guard.as_mut()
+                    && scene.matches_ctx(gl)
+                {
                     scene.render(gl, &info, painter.intermediate_fbo(), &snap);
                 }
             })),
@@ -1595,7 +1622,7 @@ struct MsaaTarget {
 }
 
 struct GlScene {
-    ctx_id: usize,
+    ctx: Weak<glow::Context>,
     solid_prog: glow::Program,
     solid_u: SolidUniforms,
     sil_prog: glow::Program,
@@ -1638,7 +1665,13 @@ unsafe fn compile_program(
     use glow::HasContext as _;
     unsafe {
         let program = gl.create_program()?;
-        let vs = gl.create_shader(glow::VERTEX_SHADER)?;
+        let vs = match gl.create_shader(glow::VERTEX_SHADER) {
+            Ok(s) => s,
+            Err(e) => {
+                gl.delete_program(program);
+                return Err(e);
+            }
+        };
         gl.shader_source(vs, vs_src);
         gl.compile_shader(vs);
         if !gl.get_shader_compile_status(vs) {
@@ -1647,7 +1680,14 @@ unsafe fn compile_program(
             gl.delete_program(program);
             return Err(format!("vertex shader error: {log}"));
         }
-        let fs = gl.create_shader(glow::FRAGMENT_SHADER)?;
+        let fs = match gl.create_shader(glow::FRAGMENT_SHADER) {
+            Ok(s) => s,
+            Err(e) => {
+                gl.delete_shader(vs);
+                gl.delete_program(program);
+                return Err(e);
+            }
+        };
         gl.shader_source(fs, fs_src);
         gl.compile_shader(fs);
         if !gl.get_shader_compile_status(fs) {
@@ -1684,8 +1724,21 @@ unsafe fn upload_indexed(
     use glow::HasContext as _;
     unsafe {
         let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
-        let ebo = gl.create_buffer()?;
+        let vbo = match gl.create_buffer() {
+            Ok(b) => b,
+            Err(e) => {
+                gl.delete_vertex_array(vao);
+                return Err(e);
+            }
+        };
+        let ebo = match gl.create_buffer() {
+            Ok(b) => b,
+            Err(e) => {
+                gl.delete_buffer(vbo);
+                gl.delete_vertex_array(vao);
+                return Err(e);
+            }
+        };
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_as_bytes(verts), glow::STATIC_DRAW);
@@ -1717,7 +1770,13 @@ unsafe fn upload_pos_array(
     use glow::HasContext as _;
     unsafe {
         let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
+        let vbo = match gl.create_buffer() {
+            Ok(b) => b,
+            Err(e) => {
+                gl.delete_vertex_array(vao);
+                return Err(e);
+            }
+        };
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_as_bytes(verts), usage);
@@ -1740,7 +1799,13 @@ unsafe fn upload_sil_array(
     use glow::HasContext as _;
     unsafe {
         let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
+        let vbo = match gl.create_buffer() {
+            Ok(b) => b,
+            Err(e) => {
+                gl.delete_vertex_array(vao);
+                return Err(e);
+            }
+        };
         let stride = size_of::<SilVertex>() as i32;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -1760,6 +1825,10 @@ unsafe fn upload_sil_array(
 }
 
 impl GlScene {
+    fn matches_ctx(&self, gl: &Arc<glow::Context>) -> bool {
+        self.ctx.upgrade().is_some_and(|a| Arc::ptr_eq(&a, gl))
+    }
+
     fn destroy(&mut self, gl: &glow::Context) {
         use glow::HasContext as _;
         unsafe {
@@ -1789,12 +1858,51 @@ impl GlScene {
         }
     }
 
-    fn new(gl: &glow::Context, ctx_id: usize) -> Result<Self, String> {
+    fn new(gl: &Arc<glow::Context>) -> Result<Self, String> {
         use glow::HasContext as _;
+
+        // Guard every created GL object so an error halfway through setup never leaks.
+        struct Cleanup<'a> {
+            gl: &'a glow::Context,
+            progs: Vec<glow::Program>,
+            indexed: Vec<IndexedMesh>,
+            arrays: Vec<VertexArrayBuf>,
+        }
+        impl Cleanup<'_> {
+            fn take_all(mut self) {
+                self.progs.clear();
+                self.indexed.clear();
+                self.arrays.clear();
+            }
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    for m in &self.indexed {
+                        m.destroy(self.gl);
+                    }
+                    for a in &self.arrays {
+                        a.destroy(self.gl);
+                    }
+                    for &p in &self.progs {
+                        self.gl.delete_program(p);
+                    }
+                }
+            }
+        }
+
         let geom = shared_geometry();
 
         unsafe {
+            let mut clean = Cleanup {
+                gl,
+                progs: Vec::new(),
+                indexed: Vec::new(),
+                arrays: Vec::new(),
+            };
+
             let solid_prog = compile_program(gl, SOLID_VS, FOG_FS, &[(0, "aPos")])?;
+            clean.progs.push(solid_prog);
             let solid_u = SolidUniforms {
                 model_view: gl.get_uniform_location(solid_prog, "uModelView"),
                 proj: gl.get_uniform_location(solid_prog, "uProj"),
@@ -1811,6 +1919,7 @@ impl GlScene {
                 FOG_FS,
                 &[(0, "aPos"), (1, "aMid"), (2, "aNormalA"), (3, "aNormalB")],
             )?;
+            clean.progs.push(sil_prog);
             let sil_u = SilUniforms {
                 model: gl.get_uniform_location(sil_prog, "uModel"),
                 view: gl.get_uniform_location(sil_prog, "uView"),
@@ -1824,6 +1933,7 @@ impl GlScene {
             };
 
             let dot_prog = compile_program(gl, DOT_VS, DOT_FS, &[(0, "aPos")])?;
+            clean.progs.push(dot_prog);
             let dot_u = DotUniforms {
                 model_view: gl.get_uniform_location(dot_prog, "uModelView"),
                 proj: gl.get_uniform_location(dot_prog, "uProj"),
@@ -1833,29 +1943,82 @@ impl GlScene {
                 opacity: gl.get_uniform_location(dot_prog, "uOpacity"),
             };
 
-            let occluder = upload_indexed(gl, &geom.occluder_verts, &geom.occluder_indices)?;
-            let lit_orange = upload_indexed(gl, &geom.lit_orange_verts, &geom.lit_orange_indices)?;
-            let lit_amber = upload_indexed(gl, &geom.lit_amber_verts, &geom.lit_amber_indices)?;
+            macro_rules! push_indexed {
+                ($e:expr) => {{
+                    let m = $e?;
+                    clean.indexed.push(IndexedMesh {
+                        vao: m.vao,
+                        vbo: m.vbo,
+                        ebo: m.ebo,
+                        index_count: m.index_count,
+                    });
+                    m
+                }};
+            }
+            macro_rules! push_array {
+                ($e:expr) => {{
+                    let a = $e?;
+                    clean.arrays.push(VertexArrayBuf {
+                        vao: a.vao,
+                        vbo: a.vbo,
+                        vert_count: a.vert_count,
+                    });
+                    a
+                }};
+            }
 
-            let primary_creases = upload_pos_array(gl, &geom.primary_creases, glow::STATIC_DRAW)?;
-            let control_creases = upload_pos_array(gl, &geom.control_creases, glow::STATIC_DRAW)?;
-            let detail_creases = upload_pos_array(gl, &geom.detail_creases, glow::STATIC_DRAW)?;
-            let xray_creases = upload_pos_array(gl, &geom.xray_creases, glow::STATIC_DRAW)?;
+            let occluder = push_indexed!(upload_indexed(
+                gl,
+                &geom.occluder_verts,
+                &geom.occluder_indices
+            ));
+            let lit_orange = push_indexed!(upload_indexed(
+                gl,
+                &geom.lit_orange_verts,
+                &geom.lit_orange_indices
+            ));
+            let lit_amber = push_indexed!(upload_indexed(
+                gl,
+                &geom.lit_amber_verts,
+                &geom.lit_amber_indices
+            ));
 
-            let primary_sils = upload_sil_array(gl, &geom.primary_sils)?;
-            let control_sils = upload_sil_array(gl, &geom.control_sils)?;
-            let detail_sils = upload_sil_array(gl, &geom.detail_sils)?;
+            let primary_creases = push_array!(upload_pos_array(
+                gl,
+                &geom.primary_creases,
+                glow::STATIC_DRAW
+            ));
+            let control_creases = push_array!(upload_pos_array(
+                gl,
+                &geom.control_creases,
+                glow::STATIC_DRAW
+            ));
+            let detail_creases = push_array!(upload_pos_array(
+                gl,
+                &geom.detail_creases,
+                glow::STATIC_DRAW
+            ));
+            let xray_creases =
+                push_array!(upload_pos_array(gl, &geom.xray_creases, glow::STATIC_DRAW));
 
-            let floor_dots = upload_pos_array(gl, &geom.floor_dots, glow::STATIC_DRAW)?;
-            let floor_rules = upload_pos_array(gl, &geom.floor_rules, glow::STATIC_DRAW)?;
-            let dim_lines = upload_pos_array(gl, &geom.dim_lines, glow::STATIC_DRAW)?;
-            let cutoff_slice = upload_pos_array(gl, &geom.cutoff_slice, glow::STATIC_DRAW)?;
+            let primary_sils = push_array!(upload_sil_array(gl, &geom.primary_sils));
+            let control_sils = push_array!(upload_sil_array(gl, &geom.control_sils));
+            let detail_sils = push_array!(upload_sil_array(gl, &geom.detail_sils));
+
+            let floor_dots = push_array!(upload_pos_array(gl, &geom.floor_dots, glow::STATIC_DRAW));
+            let floor_rules =
+                push_array!(upload_pos_array(gl, &geom.floor_rules, glow::STATIC_DRAW));
+            let dim_lines = push_array!(upload_pos_array(gl, &geom.dim_lines, glow::STATIC_DRAW));
+            let cutoff_slice =
+                push_array!(upload_pos_array(gl, &geom.cutoff_slice, glow::STATIC_DRAW));
 
             let init_bracket = build_focus_bracket_vertices(2.0, 0.5, 1.0);
-            let focus_bracket = upload_pos_array(gl, &init_bracket, glow::DYNAMIC_DRAW)?;
+            let focus_bracket =
+                push_array!(upload_pos_array(gl, &init_bracket, glow::DYNAMIC_DRAW));
 
+            clean.take_all();
             Ok(Self {
-                ctx_id,
+                ctx: Arc::downgrade(gl),
                 solid_prog,
                 solid_u,
                 sil_prog,
@@ -1883,7 +2046,13 @@ impl GlScene {
         }
     }
 
-    unsafe fn ensure_msaa(&mut self, gl: &glow::Context, width: i32, height: i32) {
+    unsafe fn ensure_msaa(
+        &mut self,
+        gl: &glow::Context,
+        width: i32,
+        height: i32,
+        target_fbo: Option<glow::Framebuffer>,
+    ) {
         use glow::HasContext as _;
         if self.msaa_failed {
             return;
@@ -1978,6 +2147,7 @@ impl GlScene {
                     height,
                 });
             } else {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                 gl.delete_framebuffer(fbo);
                 gl.delete_renderbuffer(color_rbo);
                 gl.delete_renderbuffer(depth_rbo);
@@ -2017,7 +2187,7 @@ impl GlScene {
         let mv_model = mat4_mul(&view, &model);
 
         unsafe {
-            self.ensure_msaa(gl, w, h);
+            self.ensure_msaa(gl, w, h, target_fbo);
             let use_msaa = self.msaa.is_some();
             if let Some(ref m) = self.msaa {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m.fbo));

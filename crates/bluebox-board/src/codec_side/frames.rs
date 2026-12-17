@@ -142,7 +142,7 @@ impl CodecSide {
                 }
                 let need = l.saturating_sub(self.codec.adc_backlog());
                 let mut taken = 0usize;
-                let last_osc = {
+                {
                     let v = self.voices.as_deref_mut().expect("checked");
                     for (idx, adc1) in v.take_adc1().enumerate() {
                         if taken < need {
@@ -153,33 +153,29 @@ impl CodecSide {
                             taken += 1;
                         }
                     }
-                    let mut osc_sum = [0.0_f64; 2];
-                    let mut osc_n = 0usize;
                     for sample in v.take_osc_a() {
-                        osc_sum[0] += sample[0];
-                        osc_sum[1] += sample[1];
-                        osc_n += 1;
+                        self.osc_a_sum[0] += sample[0];
+                        self.osc_a_sum[1] += sample[1];
+                        self.osc_a_count += 1;
+                        if self.osc_a_count >= l {
+                            #[allow(clippy::cast_precision_loss)]
+                            let inv = 1.0 / self.osc_a_count as f64;
+                            let s = [
+                                crate::analog_mod::norm_to_i16(self.osc_a_sum[0] * inv),
+                                crate::analog_mod::norm_to_i16(self.osc_a_sum[1] * inv),
+                            ];
+                            self.osc_a_sum = [0.0; 2];
+                            self.osc_a_count = 0;
+                            if let Some(tap) = &self.analog_mod {
+                                tap.set_osc(self.analog_mod_filter.step_i16(s));
+                            }
+                            if let Some(tap) = &self.tz_tap {
+                                tap.set_analog_osc(s);
+                            }
+                        }
                     }
-                    let avg = (osc_n > 0).then(|| {
-                        #[allow(clippy::cast_precision_loss)]
-                        let inv = 1.0 / osc_n as f64;
-                        [osc_sum[0] * inv, osc_sum[1] * inv]
-                    });
                     for (tc, level) in v.take_comparator() {
                         self.comp_out.drive(tc, level);
-                    }
-                    avg
-                };
-                if let Some(avg) = last_osc {
-                    let s = [
-                        crate::analog_mod::norm_to_i16(avg[0]),
-                        crate::analog_mod::norm_to_i16(avg[1]),
-                    ];
-                    if let Some(tap) = &self.analog_mod {
-                        tap.set_osc(self.analog_mod_filter.step_i16(s));
-                    }
-                    if let Some(tap) = &self.tz_tap {
-                        tap.set_analog_osc(s);
                     }
                 }
                 s = chunk_end + 1;
@@ -301,6 +297,9 @@ impl CodecSide {
         if self.frame_mode.is_some() {
             self.leave_frames();
         }
+        self.analog_mod_filter = crate::analog_mod::AnalogModFilter::new();
+        self.osc_a_sum = [0.0; 2];
+        self.osc_a_count = 0;
         self.voices.take()
     }
 
@@ -340,6 +339,8 @@ impl CodecSide {
         self.queue_audio(self.next_edge, &pending);
         let source = std::mem::replace(&mut self.source, Box::new(Silence));
         let voices = self.voices.take();
+        self.osc_a_sum = [0.0; 2];
+        self.osc_a_count = 0;
         let pipeline = Pipeline::start(clock, &self.codec, source, self.comparator, voices);
         let prev = self.codec.tdm_words();
         // The running frame (before frame 0) was received edge by edge.

@@ -1851,6 +1851,12 @@ impl VoiceLink {
         self.right.shared.half().voice.set_vca_gate(mode);
     }
 
+    /// Toggles thru-zero frequency reversal on both analog voices without resetting phase.
+    pub fn set_thru_zero(&mut self, on: bool) {
+        self.left.voice.set_tzfm_thru_zero(on);
+        self.right.shared.half().voice.set_tzfm_thru_zero(on);
+    }
+
     /// Gain CV below which both voices' VCAs count as closed, V.
     #[must_use]
     pub fn vca_closed_below(&self) -> f64 {
@@ -2117,8 +2123,33 @@ impl VoiceLink {
     /// oldest queued record (nothing changes without one).
     pub fn next_tz_frame(&mut self) {
         if let Some(rec) = self.tz_records.pop_front() {
+            let f0_changed = rec.f0[0].to_bits() != self.tz_last_f0[0].to_bits()
+                || rec.f0[1].to_bits() != self.tz_last_f0[1].to_bits();
+            let any_engaged = self
+                .left
+                .voice
+                .tzfm()
+                .is_some_and(bluebox_analog::tzfm::Tzfm::engaged)
+                || self
+                    .right
+                    .shared
+                    .half()
+                    .voice
+                    .tzfm()
+                    .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
+            if f0_changed && any_engaged && self.tz_pad > 0 {
+                let prev = TzSample {
+                    f0: self.tz_last_f0,
+                    ..TzSample::default()
+                };
+                self.tz.reserve(self.tz_pad);
+                for _ in 0..self.tz_pad {
+                    self.tz.push_back(prev);
+                }
+                self.tz_pad = 0;
+            }
             self.tz_last_f0 = rec.f0;
-            if self.tz_up.try_idle_frame(&rec) {
+            if !(f0_changed && any_engaged) && self.tz_up.try_idle_frame(&rec) {
                 self.tz_frame_idle = true;
             } else {
                 self.tz_frame_idle = false;

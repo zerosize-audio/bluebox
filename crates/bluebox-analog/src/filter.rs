@@ -845,6 +845,28 @@ impl<C: Cell> Filter<C> {
         if ty == self.mode {
             return;
         }
+        let old = self.mode;
+        if old == FilterType::Cem3396 {
+            // `Cem3396` bypasses `alt.track_dc`, so re-seed the DC tracker from the
+            // active CEM DC operating point instead of reusing a stale estimate.
+            self.alt.seed_dc(self.v[3] * self.inv_k4);
+        }
+        if !old.is_cem_cascade() && ty.is_cem_cascade() {
+            // Re-equilibrate the dormant CEM cascade to the tracked pin-15 DC voltage
+            // so switching back does not inject a stale `f_prev` or predictor impulse.
+            let dc = if self.alt.x_dc.is_finite() {
+                self.alt.x_dc
+            } else {
+                0.0
+            };
+            self.v = [dc, dc, dc, dc * self.p.k4];
+            self.v_prev = self.v;
+            self.w = [0.0; 2];
+            self.f_prev = [0.0; 4];
+            self.u = dc;
+            self.u_prev = dc;
+            self.g_clamp = 0.0;
+        }
         self.mode = ty;
         self.alt.on_switch(ty);
     }

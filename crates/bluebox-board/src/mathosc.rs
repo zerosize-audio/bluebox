@@ -152,12 +152,16 @@ impl WavetableBank {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn sample_table(tab: &[f32; WT_LEN + 4], phase: f64) -> f64 {
+        if !phase.is_finite() {
+            return 0.0;
+        }
         #[allow(clippy::cast_precision_loss)]
         let x = phase * (WT_LEN as f64);
+        let xf = x.floor();
+        #[allow(clippy::cast_possible_truncation)]
+        let f = (x - xf) as f32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let i = (x as usize) & (WT_LEN - 1);
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let f = (x - (i as f64)) as f32;
+        let i = (xf as isize).rem_euclid(WT_LEN.cast_signed()) as usize;
         let y0 = tab[i];
         let y1 = tab[i + 1];
         let y2 = tab[i + 2];
@@ -466,6 +470,10 @@ pub struct MathOsc {
     /// Whether the 4× decimator path is currently active (kept active while audible so
     /// LFO/Env zero-crossings never produce a 2.6-sample decimator group-delay click).
     dec_active: bool,
+    /// Remaining 48 kHz samples of linear crossfade from 1× to 4× after engaging modulation.
+    dec_xfade: usize,
+    /// Parallel 1× unmodulated reference phase used during `dec_xfade`.
+    xfade_phase: [f64; 2],
     /// Lazy mip-mapped wavetable cache used when `fast` is enabled.
     wt: WavetableBank,
     /// x-gate VCA onsets: both oscillators restart at phase 0 where the VCA word opens
@@ -499,6 +507,8 @@ impl MathOsc {
             fast: false,
             dec_warm: 0,
             dec_active: false,
+            dec_xfade: 0,
+            xfade_phase: [0.0; 2],
             wt: WavetableBank::new(),
             xgate: None,
         }
@@ -599,9 +609,19 @@ impl MathOsc {
                 self.samples += 1;
                 return [v[0], v[1], out[0], out[1]];
             }
-            if c.level[0] == 0.0 && c.level[1] == 0.0 {
+            let dig_mod_active = self
+                .tap
+                .as_deref()
+                .is_some_and(TzTap::dig_modulating_analog)
+                || tzfm::SLOTS.iter().any(|&(src, _, dst)| {
+                    let s = mem[(tzfm::addr::PARAMS + src) as usize] & 0xFFFF;
+                    let d = mem[(tzfm::addr::PARAMS + dst) as usize] & 0xFFFF;
+                    (s == 23 || s == 24) && d != 0
+                });
+            if c.level[0] == 0.0 && c.level[1] == 0.0 && !dig_mod_active {
                 if self.dec_warm == 0 {
                     self.dec_active = false;
+                    self.dec_xfade = 0;
                 } else {
                     self.dec_warm -= 1;
                 }
@@ -612,7 +632,7 @@ impl MathOsc {
                 // the very first 1× -> 4× transition has no stale-history step click.
                 for j in 0..TAPS {
                     #[allow(clippy::cast_precision_loss)]
-                    let back = (TAPS - j) as f64;
+                    let back = (TAPS - 1 - j) as f64;
                     let mut v = [0.0; 2];
                     let mut out = [0.0; 2];
                     for k in 0..2 {
@@ -623,6 +643,8 @@ impl MathOsc {
                     }
                     self.dec.push([v[0], v[1], out[0], out[1]]);
                 }
+                self.xfade_phase = self.phase;
+                self.dec_xfade = 16;
                 self.dec_active = true;
             }
             self.dec_warm = TAPS / OS;
@@ -733,7 +755,27 @@ impl MathOsc {
         }
         self.analog_prev = analog_now;
         self.samples += 1;
-        self.dec.output()
+        let dec_out = self.dec.output();
+        if self.dec_xfade > 0 {
+            const DEC_XFADE_LEN: usize = 16;
+            let mut v1x = [0.0; 2];
+            let mut out1x = [0.0; 2];
+            for k in 0..2 {
+                #[allow(clippy::cast_precision_loss)]
+                let inc = base[k] * OS as f64;
+                let ph = self.xfade_phase[k] + inc;
+                self.xfade_phase[k] = ph - ph.floor();
+                v1x[k] = self.wt.eval(waves[k], self.xfade_phase[k], inc.abs()) * I16_HEADROOM;
+                out1x[k] = v1x[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
+            }
+            let ref1x = [v1x[0], v1x[1], out1x[0], out1x[1]];
+            #[allow(clippy::cast_precision_loss)]
+            let alpha = (DEC_XFADE_LEN - self.dec_xfade + 1) as f64 / DEC_XFADE_LEN as f64;
+            self.dec_xfade -= 1;
+            std::array::from_fn(|j| alpha.mul_add(dec_out[j] - ref1x[j], ref1x[j]))
+        } else {
+            dec_out
+        }
     }
 
     fn synthesize(&mut self, core: &mut Core) {
@@ -741,6 +783,7 @@ impl MathOsc {
         if self.xgate.as_ref().is_some_and(|t| t.observe(core.mem())) {
             self.phase = [0.0; 2];
             self.prev_eval_ph = [0.0; 2];
+            self.dec_xfade = 0;
         }
         let r = self.run(core.mem());
         for (k, v) in r[..2].iter().enumerate() {
@@ -1538,5 +1581,21 @@ mod tests {
         println!("TZFM 71 (depth 0.5): alias {alias:.1} dBc, grid {g:.3} Hz");
         assert!(lower > 1e-3 * on, "sidebands present");
         assert!(alias < -85.0, "{alias:.1} dBc");
+    }
+
+    #[test]
+    fn sample_table_handles_boundary_phases_without_exploding() {
+        let mut wt = WavetableBank::new();
+        let tab = wt.table(0, 0);
+        let at_zero = WavetableBank::sample_table(tab, 0.0);
+        for ph in [1.0, -1e-17, 1.0 - 1e-16, -1.0, 2.0] {
+            let v = WavetableBank::sample_table(tab, ph);
+            assert!(v.is_finite(), "non-finite sample at phase {ph}: {v}");
+            assert!(
+                (v - at_zero).abs() < 1e-4,
+                "phase {ph} diverged from phase 0: {v} vs {at_zero}"
+            );
+        }
+        assert_eq!(WavetableBank::sample_table(tab, f64::NAN), 0.0);
     }
 }
