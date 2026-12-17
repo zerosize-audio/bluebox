@@ -14,6 +14,7 @@ ad1836 = { path = "../ad1836" }
 bluebox-os = { path = "../bluebox-os" }
 bluebox-analog = { path = "../bluebox-analog" }
 bluebox-mathosc = { path = "../bluebox-mathosc" }
+bluebox-mod-core = { path = "../bluebox-mod-core" }
 
 [lints]
 workspace = true

@@ -488,7 +488,7 @@ impl TzTap {
     /// Sets the published depth sum of destination `69 + k` (as the swap hook would;
     /// for tools and tests).
     pub fn set_depth(&self, k: usize, v: i32) {
-        self.published[k].store(v.clamp(-32767, 32767), Ordering::Relaxed);
+        self.published[k].store(bluebox_mod_core::clamp_mod_depth(v), Ordering::Relaxed);
     }
 
     /// The published depth sum of destination `69 + k`.
@@ -581,33 +581,28 @@ impl TzTap {
             .pc_stack()
             .last()
             .is_some_and(|ret| addr::SEQ_RETURNS.contains(ret));
-        let is_fm = !is_seq && usize::from(dest.wrapping_sub(FIRST_DEST)) < DESTS;
-        let mod_base = if is_seq {
-            FIRST_SEQ_MOD_AMT_DEST
-        } else {
-            FIRST_MOD_AMT_DEST
-        };
-        let is_mod_amt = usize::from(dest.wrapping_sub(mod_base)) < MOD_AMT_DESTS;
-        if (!is_fm && !is_mod_amt) || !self.firmware_ok(core) {
+        let class = bluebox_mod_core::classify_dispatch_dest(dest, is_seq);
+        if class == bluebox_mod_core::DISPATCH_STOCK || !self.firmware_ok(core) {
             return;
         }
         #[allow(clippy::cast_possible_wrap)]
         let v = i32::from(core.regs().ax0 as i16);
-        if is_fm {
+        if class < bluebox_mod_core::DISPATCH_MOD_SLOT_BASE {
             // Accumulate unclamped into i32 so multi-source bipolar sums are exact and
             // order-independent; final clamping to ±32767 happens once in `swap`.
-            self.acc[usize::from(dest - FIRST_DEST)].fetch_add(v, Ordering::Relaxed);
+            let lane = usize::from(class - bluebox_mod_core::DISPATCH_FM_BASE);
+            self.acc[lane].fetch_add(v, Ordering::Relaxed);
             // Redirect past the stock 76-entry table (where 69..=74 are sequencer-only)
             // to destination 0's RTS so Exact and Fast engines execute identical no-ops.
             core.dag_mut().i[0] = addr::DISPATCH_RTS;
         } else {
-            let idx = usize::from(dest - mod_base);
-            if idx < 4 {
-                self.mod_amt_acc[idx].fetch_add(v, Ordering::Relaxed);
-            } else {
+            if class == bluebox_mod_core::DISPATCH_MOD_ALL {
                 for a in &self.mod_amt_acc {
                     a.fetch_add(v, Ordering::Relaxed);
                 }
+            } else {
+                let idx = usize::from(class - bluebox_mod_core::DISPATCH_MOD_SLOT_BASE);
+                self.mod_amt_acc[idx].fetch_add(v, Ordering::Relaxed);
             }
             // Destinations 75–79 (non-seq) and 76–80 (seq) sit at/past the end of the
             // firmware's 76-entry table: redirect the indirect jump to destination 0's
@@ -633,9 +628,9 @@ impl TzTap {
             return;
         }
         #[allow(clippy::cast_possible_wrap)]
-        let base = i32::from(core.regs().mx0 as i16);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let eff = (base + delta).clamp(-32767, 32767) as i16 as u16;
+        let base = core.regs().mx0 as i16;
+        #[allow(clippy::cast_sign_loss)]
+        let eff = bluebox_mod_core::apply_mod_amount_delta(base, delta) as u16;
         core.regs_mut().mx0 = eff;
     }
 
@@ -648,7 +643,7 @@ impl TzTap {
         self.sync.store(dm(addr::SYNC) != 0, Ordering::Relaxed);
         let mut mod_amt = [0i32; 4];
         for (slot, (acc, out)) in self.mod_amt_acc.iter().zip(&self.mod_amt_pub).enumerate() {
-            let v = acc.swap(0, Ordering::Relaxed).clamp(-32767, 32767);
+            let v = bluebox_mod_core::clamp_mod_depth(acc.swap(0, Ordering::Relaxed));
             out.store(v, Ordering::Relaxed);
             mod_amt[slot] = v;
         }
@@ -662,29 +657,38 @@ impl TzTap {
             let param = |n: u32| dm(addr::PARAMS + n);
             let src_val = param(src);
             let dst_val = param(dst);
-            if dst_val != 0 {
-                if src_val == 25 {
-                    keep_alive[0] = true;
-                } else if src_val == 26 {
-                    keep_alive[1] = true;
-                }
-            }
+            #[allow(clippy::cast_possible_truncation)]
+            let ka = bluebox_mod_core::slot_keep_alive_mask(src_val as u16, dst_val as u16);
+            keep_alive[0] |= ka & 1 != 0;
+            keep_alive[1] |= ka & 2 != 0;
             let tz_idx = dst_val.wrapping_sub(u32::from(FIRST_DEST));
             if src_val == 0 && (tz_idx as usize) < DESTS {
                 let amt_idx = param(amt).min(198);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let base = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
-                let val = (i32::from(base) + mod_amt[slot_idx]).clamp(-32767, 32767);
+                let val = i32::from(bluebox_mod_core::apply_mod_amount_delta(
+                    base,
+                    mod_amt[slot_idx],
+                ));
                 stat[tz_idx as usize] += val;
             } else if self.thru_zero() {
                 #[allow(clippy::cast_possible_truncation)]
-                let lanes = osc_freq_redirect_for(src_val as u16, dst_val as u16, math_osc);
-                if !lanes.is_empty() {
+                let mut mask = bluebox_mod_core::osc_freq_redirect_mask(
+                    src_val as u16,
+                    dst_val as u16,
+                    math_osc,
+                );
+                if mask != 0 {
                     let amt_idx = param(amt).min(198);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let base = (mem[(addr::AMOUNT_CURVE + amt_idx) as usize] >> 8) as u16 as i16;
-                    let val = (i32::from(base) + mod_amt[slot_idx]).clamp(-32767, 32767);
-                    for &lane in lanes {
+                    let val = i32::from(bluebox_mod_core::apply_mod_amount_delta(
+                        base,
+                        mod_amt[slot_idx],
+                    ));
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
                         if lane < DESTS {
                             stat[lane] += val;
                         } else if lane < DESTS + 2 {
@@ -700,18 +704,21 @@ impl TzTap {
         }
         let mut pub_vals = [0i32; DESTS];
         for ((k, (acc, out)), s) in self.acc.iter().zip(&self.published).enumerate().zip(stat) {
-            let v = (acc.swap(0, Ordering::Relaxed) + s).clamp(-32767, 32767);
+            let v = i32::from(bluebox_mod_core::combine_bipolar_acc(
+                acc.swap(0, Ordering::Relaxed),
+                s,
+            ));
             out.store(v, Ordering::Relaxed);
             pub_vals[k] = v;
         }
         for (out, c) in self.cross_dig.iter().zip(cross_dig) {
-            out.store(c.clamp(-32767, 32767), Ordering::Relaxed);
+            out.store(bluebox_mod_core::clamp_mod_depth(c), Ordering::Relaxed);
         }
         for (out, s) in self.self_fm.iter().zip(self_fm) {
-            out.store(s.clamp(-32767, 32767), Ordering::Relaxed);
+            out.store(bluebox_mod_core::clamp_mod_depth(s), Ordering::Relaxed);
         }
         for (out, a) in self.analog_to_dig.iter().zip(analog_to_dig) {
-            out.store(a.clamp(-32767, 32767), Ordering::Relaxed);
+            out.store(bluebox_mod_core::clamp_mod_depth(a), Ordering::Relaxed);
         }
         self.update_keep_alive(
             mem,
@@ -737,15 +744,12 @@ impl TzTap {
         // an LFO/Env sweeping Osc 1/2 Level or FM depth through 0 never stops and
         // restarts TMR0/TMR1 mid-note.
         for &p in &DEST_PARAMS {
-            match mem[addr::PARAMS as usize + p] & 0xFFFF {
-                69 => keep_alive[0] = true,
-                70 => keep_alive[1] = true,
-                73 | 74 => {
-                    keep_alive[0] = true;
-                    keep_alive[1] = true;
-                }
-                _ => {}
-            }
+            #[allow(clippy::cast_possible_truncation)]
+            let ka = bluebox_mod_core::dest_keep_alive_mask(
+                (mem[addr::PARAMS as usize + p] & 0xFFFF) as u16,
+            );
+            keep_alive[0] |= ka & 1 != 0;
+            keep_alive[1] |= ka & 2 != 0;
         }
         if pub_vals[0] != 0
             || pub_vals[4] != 0
