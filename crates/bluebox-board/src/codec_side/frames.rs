@@ -18,7 +18,7 @@ use ad1836::Registers;
 use super::CodecSide;
 use crate::analog::{AudioFrame, Silence};
 use crate::cv::{CvEvent, Side};
-use crate::pipeline::{FrameClock, Pipeline, VoiceEvent};
+use crate::pipeline::{FrameClock, Pipeline, PipelineOptions, VoiceEvent};
 use crate::time::Time;
 
 /// State while the codec runs whole frames.
@@ -284,7 +284,7 @@ impl CodecSide {
     /// [`crate::pipeline::VOICE_LAG`]) has gone through it.
     pub fn voices_mut(&mut self) -> Option<crate::voices::VoicesGuard<'_>> {
         match &mut self.frame_mode {
-            Some(fm) => fm.pipeline.voices().map(crate::voices::VoicesGuard::Shared),
+            Some(fm) => fm.pipeline.voices(),
             None => self
                 .voices
                 .as_deref_mut()
@@ -336,12 +336,29 @@ impl CodecSide {
         };
         // Output still queued from edge-by-edge operation.
         let pending: Vec<[f64; 6]> = self.codec.dac_out().collect();
-        self.queue_audio(self.next_edge, &pending);
+        if self.dac1_passthrough {
+            if !pending.is_empty() {
+                let m = self.codec.last_dac1_48k();
+                self.queue_audio(self.next_edge, &[[m[0], m[1], 0.0, 0.0, 0.0, 0.0]]);
+            }
+        } else {
+            self.queue_audio(self.next_edge, &pending);
+        }
         let source = std::mem::replace(&mut self.source, Box::new(Silence));
         let voices = self.voices.take();
         self.osc_a_sum = [0.0; 2];
         self.osc_a_count = 0;
-        let pipeline = Pipeline::start(clock, &self.codec, source, self.comparator, voices);
+        let pipeline = Pipeline::start_with(
+            clock,
+            &self.codec,
+            source,
+            self.comparator,
+            voices,
+            PipelineOptions {
+                inline: self.inline_pipeline,
+                dac1_passthrough: self.dac1_passthrough,
+            },
+        );
         let prev = self.codec.tdm_words();
         // The running frame (before frame 0) was received edge by edge.
         let mut tx = [None; 16];

@@ -26,6 +26,9 @@ pub const SILENCE_RMS: f32 = 2.5e-4;
 /// Consecutive quiet chunks (~42 ms at 128 samples / 48 kHz) before a releasing voice
 /// transitions automatically to [`VoiceState::Free`].
 const QUIET_CHUNKS_TO_FREE: u16 = 16;
+/// Consecutive quiet chunks (~170 ms at 128 samples / 48 kHz) while [`VoiceState::Free`]
+/// before an idle polyphonic voice may enter sleep mode.
+pub const SLEEP_QUIET_CHUNKS: u16 = 64;
 
 /// Allocation state of a single synth voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,7 @@ struct VoiceAlloc {
     last_note_on_stamp: u64,
     rms: f32,
     quiet_chunks: u16,
+    free_quiet_chunks: u16,
     /// True if the backing voice worker panicked and was taken offline.
     dead: bool,
 }
@@ -81,6 +85,7 @@ impl Default for VoiceAlloc {
             last_note_on_stamp: 0,
             rms: 0.0,
             quiet_chunks: 0,
+            free_quiet_chunks: 0,
             dead: false,
         }
     }
@@ -136,31 +141,63 @@ impl PolyRouter {
                 v.note = None;
                 v.rms = 0.0;
                 v.quiet_chunks = 0;
+                v.free_quiet_chunks = 0;
             }
         }
     }
 
     /// Updates each voice's smoothed output RMS so releasing voices that have decayed to
-    /// silence become [`VoiceState::Free`] and voice stealing prefers the quietest tail.
+    /// silence become [`VoiceState::Free`], sustained-silent [`VoiceState::Free`] voices
+    /// become eligible to sleep, and voice stealing prefers the quietest tail.
     pub fn update_rms(&mut self, rms_per_voice: &[f32]) {
         for (alloc, &rms) in self.voices.iter_mut().zip(rms_per_voice) {
             if alloc.dead {
                 alloc.rms = 0.0;
+                alloc.free_quiet_chunks = 0;
                 continue;
             }
             alloc.rms = rms;
-            if alloc.state == VoiceState::Releasing {
-                if rms < SILENCE_RMS {
-                    alloc.quiet_chunks = alloc.quiet_chunks.saturating_add(1);
-                    if alloc.quiet_chunks >= QUIET_CHUNKS_TO_FREE {
-                        alloc.state = VoiceState::Free;
-                        alloc.note = None;
+            match alloc.state {
+                VoiceState::Releasing => {
+                    alloc.free_quiet_chunks = 0;
+                    if rms < SILENCE_RMS {
+                        alloc.quiet_chunks = alloc.quiet_chunks.saturating_add(1);
+                        if alloc.quiet_chunks >= QUIET_CHUNKS_TO_FREE {
+                            alloc.state = VoiceState::Free;
+                            alloc.note = None;
+                            alloc.quiet_chunks = 0;
+                        }
+                    } else {
                         alloc.quiet_chunks = 0;
                     }
-                } else {
-                    alloc.quiet_chunks = 0;
+                }
+                VoiceState::Free => {
+                    if rms < SILENCE_RMS {
+                        alloc.free_quiet_chunks = alloc.free_quiet_chunks.saturating_add(1);
+                    } else {
+                        alloc.free_quiet_chunks = 0;
+                    }
+                }
+                VoiceState::Held | VoiceState::Sustained => {
+                    alloc.free_quiet_chunks = 0;
                 }
             }
+        }
+    }
+
+    /// Whether `voice` has been [`VoiceState::Free`] and silent for at least
+    /// [`SLEEP_QUIET_CHUNKS`] consecutive chunks and can safely be put to sleep.
+    #[must_use]
+    pub fn is_sleepable(&self, voice: usize) -> bool {
+        self.voices.get(voice).is_some_and(|v| {
+            !v.dead && v.state == VoiceState::Free && v.free_quiet_chunks >= SLEEP_QUIET_CHUNKS
+        })
+    }
+
+    /// Resets `voice`'s idle-silence counter so it stays awake.
+    pub fn wake_voice(&mut self, voice: usize) {
+        if let Some(v) = self.voices.get_mut(voice) {
+            v.free_quiet_chunks = 0;
         }
     }
 
@@ -357,6 +394,7 @@ impl PolyRouter {
             last_note_on_stamp: on_stamp,
             rms: prev.rms,
             quiet_chunks: 0,
+            free_quiet_chunks: 0,
             dead: prev.dead,
         };
     }
@@ -799,5 +837,61 @@ mod tests {
         let [l, r] = pan_stereo([1.0, 0.0], 1.0);
         assert!(l.abs() < 1e-6);
         assert!((r - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sleepable_transitions_and_wakes_on_note_on_or_explicit_wake() {
+        let mut r = PolyRouter::new(4);
+        let mut out = Vec::new();
+        for v in 0..4 {
+            assert!(!r.is_sleepable(v));
+        }
+
+        // 63 quiet chunks while Free -> not yet sleepable.
+        for _ in 0..(SLEEP_QUIET_CHUNKS - 1) {
+            r.update_rms(&[0.0; 4]);
+        }
+        assert!(!r.is_sleepable(0));
+
+        // 64th quiet chunk -> all 4 voices become sleepable.
+        r.update_rms(&[0.0; 4]);
+        for v in 0..4 {
+            assert!(r.is_sleepable(v), "voice {v} should be sleepable");
+        }
+
+        // Explicit wake clears sleepable on voice 2 only.
+        r.wake_voice(2);
+        assert!(!r.is_sleepable(2));
+        assert!(r.is_sleepable(0));
+
+        // Note On wakes allocated voice 0 immediately.
+        r.route(note_on(100, 60, 100), &mut out);
+        assert_eq!(out[0].voice, 0);
+        assert!(!r.is_sleepable(0));
+        assert!(r.is_sleepable(1));
+
+        // Held voice never becomes sleepable even if RMS is zero.
+        for _ in 0..(SLEEP_QUIET_CHUNKS * 2) {
+            r.update_rms(&[0.0; 4]);
+        }
+        assert!(!r.is_sleepable(0));
+
+        // Release voice 0: needs QUIET_CHUNKS_TO_FREE to become Free, then SLEEP_QUIET_CHUNKS.
+        r.route(note_off(200, 60), &mut out);
+        for _ in 0..QUIET_CHUNKS_TO_FREE {
+            r.update_rms(&[0.0; 4]);
+        }
+        assert!(!r.is_sleepable(0));
+        for _ in 0..(SLEEP_QUIET_CHUNKS - 1) {
+            r.update_rms(&[0.0; 4]);
+        }
+        assert!(!r.is_sleepable(0));
+        // A loud RMS spike resets the idle timer.
+        r.update_rms(&[SILENCE_RMS * 2.0, 0.0, 0.0, 0.0]);
+        assert!(!r.is_sleepable(0));
+        for _ in 0..SLEEP_QUIET_CHUNKS {
+            r.update_rms(&[0.0; 4]);
+        }
+        assert!(r.is_sleepable(0));
     }
 }

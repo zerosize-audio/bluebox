@@ -1097,6 +1097,56 @@ struct FrameSnapshot {
     lit_amber_alpha: f32,
     cutoff_slice_alpha: f32,
     focus_bracket_alpha: f32,
+    backing_scale: f32,
+}
+
+/// Desired offscreen FBO geometry and MSAA configuration for a physical viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MsaaSpec {
+    width: i32,
+    height: i32,
+    requested_samples: i32,
+    scaled: bool,
+}
+
+/// Computes offscreen FBO size and sample count for a physical viewport and display backing
+/// scale.
+///
+/// Renders the subtle blueprint background at 1× logical resolution (and 2× MSAA on
+/// ≥2× Retina displays), cutting pixel fill-rate by 4–8× while keeping anti-aliased
+/// wireframes.
+fn msaa_target_spec(w_phys: i32, h_phys: i32, backing_scale: f32) -> MsaaSpec {
+    let scale = if backing_scale.is_finite() {
+        backing_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    if scale > 1.05 {
+        let fbo_w = ((w_phys as f32 / scale).round() as i32).clamp(1, w_phys);
+        let fbo_h = ((h_phys as f32 / scale).round() as i32).clamp(1, h_phys);
+        let requested_samples = if scale >= 2.0 { 2 } else { 4 };
+        let scaled = fbo_w != w_phys || fbo_h != h_phys;
+        MsaaSpec {
+            width: fbo_w,
+            height: fbo_h,
+            requested_samples,
+            scaled,
+        }
+    } else {
+        MsaaSpec {
+            width: w_phys,
+            height: h_phys,
+            requested_samples: 4,
+            scaled: false,
+        }
+    }
+}
+
+/// Whether the dynamic focus-bracket dimensions changed enough to warrant a VBO upload.
+fn focus_size_changed(prev: [f32; 3], next: [f32; 3]) -> bool {
+    (next[0] - prev[0]).abs() > 1e-4
+        || (next[1] - prev[1]).abs() > 1e-4
+        || (next[2] - prev[2]).abs() > 1e-4
 }
 
 /// CPU-side animation state & GL renderer handle for the 3D blueprint background.
@@ -1126,6 +1176,7 @@ pub struct Bg3d {
     pointer_target: [f32; 2],
     time: f32,
     spin_accum: f32,
+    backing_scale: f32,
     last_instant: Option<Instant>,
     gl_state: Arc<Mutex<Option<GlScene>>>,
     /// The GL context on which setting up the scene failed, if any. Setup is not retried
@@ -1169,6 +1220,7 @@ impl Bg3d {
             pointer_target: [0.0; 2],
             time: 0.0,
             spin_accum: 0.0,
+            backing_scale: 1.0,
             last_instant: None,
             gl_state: Arc::new(Mutex::new(None)),
             gl_failed: Arc::new(Mutex::new(None)),
@@ -1221,6 +1273,15 @@ impl Bg3d {
         self.pointer_target = [nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0)];
     }
 
+    /// Sets the display's physical-to-logical backing scale (e.g. `2.0` on Retina).
+    pub fn set_backing_scale(&mut self, scale: f32) {
+        self.backing_scale = if scale.is_finite() {
+            scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+    }
+
     /// Whether the 3D background is currently enabled and should render.
     #[must_use]
     pub fn is_visible(&self) -> bool {
@@ -1231,6 +1292,37 @@ impl Bg3d {
     #[must_use]
     pub fn needs_repaint(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether a camera, focus-box, cutoff, fade, or pointer-parallax transition is still
+    /// visibly moving toward its target (used to run at full frame rate during transitions
+    /// and throttle to 30 FPS once idle).
+    #[must_use]
+    pub fn is_transitioning(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let tv = self.target_view;
+        let cam_moving = (0..3).any(|k| {
+            (self.current_cam_pos[k] - tv.cam_pos[k]).abs() > 0.03
+                || (self.current_look_at[k] - tv.look_at[k]).abs() > 0.03
+        });
+        let target_focus = if tv.focus_box.is_some() { 1.0 } else { 0.0 };
+        let focus_moving = (self.focus_alpha - target_focus).abs() > 0.01
+            || tv.focus_box.is_some_and(|b| {
+                (self.fx - b.x).abs() > 0.02
+                    || (self.fy - b.y).abs() > 0.02
+                    || (self.fz - b.z).abs() > 0.02
+                    || (self.fw - b.w).abs() > 0.02
+                    || (self.fh - b.h).abs() > 0.02
+                    || (self.fd - b.d).abs() > 0.02
+            });
+        let param_moving = (self.cutoff_alpha - tv.cutoff_alpha).abs() > 0.01
+            || (self.params.cutoff - self.target_params.cutoff).abs() > 0.005
+            || (self.intensity.primary_alpha - self.target_intensity.primary_alpha).abs() > 0.005;
+        let pointer_moving = (self.pointer[0] - self.pointer_target[0]).abs() > 0.01
+            || (self.pointer[1] - self.pointer_target[1]).abs() > 0.01;
+        cam_moving || focus_moving || param_moving || pointer_moving
     }
 
     /// Whether previously allocated GL resources are waiting to be released after disabling.
@@ -1408,6 +1500,7 @@ impl Bg3d {
             lit_amber_alpha: self.intensity.orange_alpha * (0.85 + 0.15 * led_pulse),
             cutoff_slice_alpha: self.intensity.orange_alpha * self.cutoff_alpha * 0.85,
             focus_bracket_alpha: self.intensity.orange_alpha * self.focus_alpha * 0.85,
+            backing_scale: self.backing_scale,
         }
     }
 
@@ -1617,8 +1710,31 @@ struct MsaaTarget {
     fbo: glow::Framebuffer,
     color_rbo: glow::Renderbuffer,
     depth_rbo: glow::Renderbuffer,
+    /// Single-sampled resolve target used when upscaling an MSAA buffer to the physical
+    /// viewport (OpenGL 3.2 Core forbids scaling during a multisample resolve blit).
+    resolve_fbo: Option<glow::Framebuffer>,
+    resolve_color_rbo: Option<glow::Renderbuffer>,
     width: i32,
     height: i32,
+    requested_samples: i32,
+    scaled: bool,
+}
+
+impl MsaaTarget {
+    unsafe fn destroy(self, gl: &glow::Context) {
+        use glow::HasContext as _;
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_renderbuffer(self.color_rbo);
+            gl.delete_renderbuffer(self.depth_rbo);
+            if let Some(rfbo) = self.resolve_fbo {
+                gl.delete_framebuffer(rfbo);
+            }
+            if let Some(rcol) = self.resolve_color_rbo {
+                gl.delete_renderbuffer(rcol);
+            }
+        }
+    }
 }
 
 struct GlScene {
@@ -1644,6 +1760,7 @@ struct GlScene {
     dim_lines: VertexArrayBuf,
     cutoff_slice: VertexArrayBuf,
     focus_bracket: VertexArrayBuf,
+    last_focus_size: [f32; 3],
     msaa: Option<MsaaTarget>,
     msaa_failed: bool,
 }
@@ -1833,9 +1950,7 @@ impl GlScene {
         use glow::HasContext as _;
         unsafe {
             if let Some(m) = self.msaa.take() {
-                gl.delete_framebuffer(m.fbo);
-                gl.delete_renderbuffer(m.color_rbo);
-                gl.delete_renderbuffer(m.depth_rbo);
+                m.destroy(gl);
             }
             self.occluder.destroy(gl);
             self.lit_orange.destroy(gl);
@@ -2040,6 +2155,7 @@ impl GlScene {
                 dim_lines,
                 cutoff_slice,
                 focus_bracket,
+                last_focus_size: [2.0, 0.5, 1.0],
                 msaa: None,
                 msaa_failed: false,
             })
@@ -2049,25 +2165,30 @@ impl GlScene {
     unsafe fn ensure_msaa(
         &mut self,
         gl: &glow::Context,
-        width: i32,
-        height: i32,
+        spec: MsaaSpec,
         target_fbo: Option<glow::Framebuffer>,
     ) {
         use glow::HasContext as _;
+        let MsaaSpec {
+            width,
+            height,
+            requested_samples,
+            scaled,
+        } = spec;
         if self.msaa_failed {
             return;
         }
         if let Some(ref m) = self.msaa
             && m.width == width
             && m.height == height
+            && m.requested_samples == requested_samples
+            && m.scaled == scaled
         {
             return;
         }
         unsafe {
             if let Some(old) = self.msaa.take() {
-                gl.delete_framebuffer(old.fbo);
-                gl.delete_renderbuffer(old.color_rbo);
-                gl.delete_renderbuffer(old.depth_rbo);
+                old.destroy(gl);
             }
 
             let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
@@ -2135,24 +2256,87 @@ impl GlScene {
                 gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
             };
 
-            let ok = (max_samples >= 2 && attach(max_samples)) || attach(0);
-            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-
-            if ok {
-                self.msaa = Some(MsaaTarget {
-                    fbo,
-                    color_rbo,
-                    depth_rbo,
-                    width,
-                    height,
-                });
+            let target_samples = max_samples.min(requested_samples);
+            let actual_samples = if target_samples >= 2 && attach(target_samples) {
+                Some(target_samples)
+            } else if max_samples > target_samples && max_samples >= 2 && attach(max_samples) {
+                Some(max_samples)
+            } else if attach(0) {
+                Some(0)
             } else {
+                None
+            };
+
+            let Some(samples) = actual_samples else {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
                 gl.delete_framebuffer(fbo);
                 gl.delete_renderbuffer(color_rbo);
                 gl.delete_renderbuffer(depth_rbo);
                 self.msaa_failed = true;
-            }
+                return;
+            };
+
+            // When rendering at a lower resolution than the physical viewport with MSAA
+            // enabled, allocate a matching single-sampled resolve buffer so the MSAA resolve
+            // stays 1:1 before the linear upscale blit.
+            let (resolve_fbo, resolve_color_rbo) = if scaled && samples >= 2 {
+                let Ok(rfbo) = gl.create_framebuffer() else {
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    gl.delete_framebuffer(fbo);
+                    gl.delete_renderbuffer(color_rbo);
+                    gl.delete_renderbuffer(depth_rbo);
+                    self.msaa_failed = true;
+                    return;
+                };
+                let Ok(rcol) = gl.create_renderbuffer() else {
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    gl.delete_framebuffer(rfbo);
+                    gl.delete_framebuffer(fbo);
+                    gl.delete_renderbuffer(color_rbo);
+                    gl.delete_renderbuffer(depth_rbo);
+                    self.msaa_failed = true;
+                    return;
+                };
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(rfbo));
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rcol));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, width, height);
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(rcol),
+                );
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                    gl.delete_framebuffer(rfbo);
+                    gl.delete_renderbuffer(rcol);
+                    gl.delete_framebuffer(fbo);
+                    gl.delete_renderbuffer(color_rbo);
+                    gl.delete_renderbuffer(depth_rbo);
+                    self.msaa_failed = true;
+                    return;
+                }
+                (Some(rfbo), Some(rcol))
+            } else {
+                (None, None)
+            };
+
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            self.msaa = Some(MsaaTarget {
+                fbo,
+                color_rbo,
+                depth_rbo,
+                resolve_fbo,
+                resolve_color_rbo,
+                width,
+                height,
+                requested_samples,
+                scaled,
+            });
         }
     }
 
@@ -2186,14 +2370,19 @@ impl GlScene {
         let mv_turntable = mat4_mul(&view, &turntable);
         let mv_model = mat4_mul(&view, &model);
 
+        let spec = msaa_target_spec(w, h, snap.backing_scale);
+
         unsafe {
-            self.ensure_msaa(gl, w, h, target_fbo);
+            self.ensure_msaa(gl, spec, target_fbo);
             let use_msaa = self.msaa.is_some();
-            if let Some(ref m) = self.msaa {
+            let render_w = if let Some(ref m) = self.msaa {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m.fbo));
                 gl.disable(glow::SCISSOR_TEST);
-                gl.viewport(0, 0, w, h);
-            }
+                gl.viewport(0, 0, m.width, m.height);
+                m.width
+            } else {
+                w
+            };
 
             gl.color_mask(true, true, true, true);
             gl.depth_mask(true);
@@ -2243,7 +2432,7 @@ impl GlScene {
                 gl.depth_func(glow::LESS);
 
                 // Floor dot-matrix.
-                let dpr = (w as f32 / 800.0).clamp(1.0, 2.0);
+                let dpr = (render_w as f32 / 800.0).clamp(1.0, 2.0);
                 gl.enable(glow::PROGRAM_POINT_SIZE);
                 gl.use_program(Some(self.dot_prog));
                 gl.uniform_matrix_4_f32_slice(self.dot_u.model_view.as_ref(), false, &mv_root);
@@ -2447,13 +2636,16 @@ impl GlScene {
 
             // Pass 7 (renderOrder 6): Dynamic 3D corner-bracket callout box.
             if snap.focus_bracket_alpha > 0.01 {
-                let verts = build_focus_bracket_vertices(
-                    snap.focus_size[0],
-                    snap.focus_size[1],
-                    snap.focus_size[2],
-                );
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.focus_bracket.vbo));
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, slice_as_bytes(&verts));
+                if focus_size_changed(self.last_focus_size, snap.focus_size) {
+                    let verts = build_focus_bracket_vertices(
+                        snap.focus_size[0],
+                        snap.focus_size[1],
+                        snap.focus_size[2],
+                    );
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.focus_bracket.vbo));
+                    gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, slice_as_bytes(&verts));
+                    self.last_focus_size = snap.focus_size;
+                }
 
                 let focus_mv = mat4_mul(
                     &mv_model,
@@ -2473,30 +2665,74 @@ impl GlScene {
                 gl.draw_arrays(glow::LINES, 0, self.focus_bracket.vert_count);
             }
 
-            // Resolve MSAA offscreen FBO directly into egui's active draw framebuffer.
+            // Resolve MSAA offscreen FBO into egui's active draw framebuffer.
             if let Some(ref m) = self.msaa {
                 let clip = info.clip_rect_in_pixels();
-                gl.enable(glow::SCISSOR_TEST);
-                gl.scissor(
-                    clip.left_px,
-                    clip.from_bottom_px,
-                    clip.width_px,
-                    clip.height_px,
-                );
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
-                gl.blit_framebuffer(
-                    0,
-                    0,
-                    w,
-                    h,
-                    vp.left_px,
-                    vp.from_bottom_px,
-                    vp.left_px + w,
-                    vp.from_bottom_px + h,
-                    glow::COLOR_BUFFER_BIT,
-                    glow::NEAREST,
-                );
+                if m.scaled {
+                    let src_fbo = if let Some(rfbo) = m.resolve_fbo {
+                        gl.disable(glow::SCISSOR_TEST);
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(rfbo));
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            m.width,
+                            m.height,
+                            0,
+                            0,
+                            m.width,
+                            m.height,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                        rfbo
+                    } else {
+                        m.fbo
+                    };
+                    gl.enable(glow::SCISSOR_TEST);
+                    gl.scissor(
+                        clip.left_px,
+                        clip.from_bottom_px,
+                        clip.width_px,
+                        clip.height_px,
+                    );
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src_fbo));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
+                    gl.blit_framebuffer(
+                        0,
+                        0,
+                        m.width,
+                        m.height,
+                        vp.left_px,
+                        vp.from_bottom_px,
+                        vp.left_px + w,
+                        vp.from_bottom_px + h,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::LINEAR,
+                    );
+                } else {
+                    gl.enable(glow::SCISSOR_TEST);
+                    gl.scissor(
+                        clip.left_px,
+                        clip.from_bottom_px,
+                        clip.width_px,
+                        clip.height_px,
+                    );
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
+                    gl.blit_framebuffer(
+                        0,
+                        0,
+                        m.width,
+                        m.height,
+                        vp.left_px,
+                        vp.from_bottom_px,
+                        vp.left_px + w,
+                        vp.from_bottom_px + h,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::NEAREST,
+                    );
+                }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             }
 
@@ -2637,5 +2873,71 @@ mod tests {
         let mv = mat4_mul(&v, &MAT4_IDENTITY);
         assert!(p.iter().all(|x| x.is_finite()));
         assert!(mv.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn msaa_target_spec_reduces_fill_rate_on_hidpi() {
+        // 1× display: full resolution, 4× MSAA, direct blit.
+        assert_eq!(
+            msaa_target_spec(800, 600, 1.0),
+            MsaaSpec {
+                width: 800,
+                height: 600,
+                requested_samples: 4,
+                scaled: false,
+            }
+        );
+        // 2× Retina display: 1× logical resolution + 2× MSAA (8× sample fill-rate reduction).
+        assert_eq!(
+            msaa_target_spec(1600, 1200, 2.0),
+            MsaaSpec {
+                width: 800,
+                height: 600,
+                requested_samples: 2,
+                scaled: true,
+            }
+        );
+        // 1.5× HiDPI display: 1× logical resolution + 4× MSAA.
+        assert_eq!(
+            msaa_target_spec(1200, 900, 1.5),
+            MsaaSpec {
+                width: 800,
+                height: 600,
+                requested_samples: 4,
+                scaled: true,
+            }
+        );
+        // Non-finite backing scale falls back safely to 1×.
+        assert_eq!(
+            msaa_target_spec(800, 600, f32::NAN),
+            MsaaSpec {
+                width: 800,
+                height: 600,
+                requested_samples: 4,
+                scaled: false,
+            }
+        );
+    }
+
+    #[test]
+    fn focus_size_changed_skips_unchanged_and_subpixel_deltas() {
+        let base = [2.86, 0.58, 0.78];
+        assert!(!focus_size_changed(base, base));
+        assert!(!focus_size_changed(base, [2.860_05, 0.58, 0.78]));
+        assert!(focus_size_changed(base, [2.861, 0.58, 0.78]));
+        assert!(focus_size_changed(base, [2.86, 0.581, 0.78]));
+        assert!(focus_size_changed(base, [2.86, 0.58, 0.781]));
+    }
+
+    #[test]
+    fn transition_detection_settles_after_convergence() {
+        let mut bg = Bg3d::new(true);
+        assert!(!bg.is_transitioning());
+        bg.set_view(BgView::Filter);
+        assert!(bg.is_transitioning());
+        for _ in 0..300 {
+            bg.step(0.016);
+        }
+        assert!(!bg.is_transitioning());
     }
 }

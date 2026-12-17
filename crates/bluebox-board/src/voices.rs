@@ -425,6 +425,10 @@ impl PinChannel {
     /// event-free run uses the fast hoisted path. When `fast_stride > 1` (`Precision::Fast`),
     /// smooth exponential/RC runs advance at frame rate (`fast_stride` spans per closed-form
     /// step) with exact integral-conserving linear interpolation across each macro-span.
+    ///
+    /// Returns `Some(v)` when the entire chunk is constant at `v` (skipping writes to `out`
+    /// so the caller can pass `Signal::Const(v)`), or `None` when `out` has been populated
+    /// with `spans.len()` per-sample values.
     fn sample_chunk(
         &mut self,
         spans: &[(Time, Time)],
@@ -432,17 +436,32 @@ impl PinChannel {
         c_h: f64,
         fast_stride: usize,
         out: &mut Vec<f64>,
-    ) {
+    ) -> Option<f64> {
         out.clear();
         let n = spans.len();
+        if n == 0 {
+            return Some(self.last);
+        }
+        let ta0 = spans[0].0;
+        while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= ta0) {
+            let e = *e;
+            self.pending.pop_front();
+            self.apply(&e);
+        }
+        let next_ev = self.pending.front().map_or(Time::MAX, |e| e.segment.t0);
+        if spans[n - 1].1 <= next_ev {
+            return self.sample_event_free(spans, voice, c_h, fast_stride, true, out);
+        }
         let mut idx = 0;
         let pin = self.pin;
         while idx < n {
-            let ta = spans[idx].0;
-            while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= ta) {
-                let e = *e;
-                self.pending.pop_front();
-                self.apply(&e);
+            if idx > 0 {
+                let ta = spans[idx].0;
+                while let Some(e) = self.pending.front().filter(|e| e.segment.t0 <= ta) {
+                    let e = *e;
+                    self.pending.pop_front();
+                    self.apply(&e);
+                }
             }
             let next_ev = self.pending.front().map_or(Time::MAX, |e| e.segment.t0);
             // Count consecutive spans strictly before `next_ev` (their end <= next_ev).
@@ -451,7 +470,14 @@ impl PinChannel {
                 run_end += 1;
             }
             if run_end > idx {
-                self.sample_event_free(&spans[idx..run_end], voice, c_h, fast_stride, out);
+                let _ = self.sample_event_free(
+                    &spans[idx..run_end],
+                    voice,
+                    c_h,
+                    fast_stride,
+                    false,
+                    out,
+                );
                 idx = run_end;
             } else {
                 // Single straddling span where an event lands inside `(ta, tb)`.
@@ -461,9 +487,13 @@ impl PinChannel {
                 idx += 1;
             }
         }
+        None
     }
 
     /// Fast hoisted sampling over a non-empty slice of spans containing no CV events.
+    ///
+    /// When `whole_chunk` is `true` and the voltage is constant across the entire slice,
+    /// returns `Some(v)` without writing to `out`.
     #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
     fn sample_event_free(
         &mut self,
@@ -471,8 +501,9 @@ impl PinChannel {
         voice: &Voice,
         c_h: f64,
         fast_stride: usize,
+        whole_chunk: bool,
         out: &mut Vec<f64>,
-    ) {
+    ) -> Option<f64> {
         type RcExpStep = ((f64, f64), [(f64, f64); 2], [(f64, f64); 2]);
         let t0 = spans[0].0;
         let pin = self.pin;
@@ -492,14 +523,17 @@ impl PinChannel {
                 let base_t0 = seg.t0;
                 if b == 0.0 {
                     self.last = a;
-                    out.resize(out.len() + spans.len(), a);
                     if let Some(&(ta, _)) = spans.last()
                         && ta > base_t0
                     {
                         seg.t0 = ta;
                     }
                     self.seg = seg;
-                    return;
+                    if whole_chunk {
+                        return Some(a);
+                    }
+                    out.resize(out.len() + spans.len(), a);
+                    return None;
                 }
                 for &(ta, tb) in spans {
                     let d = (tb - ta).as_secs();
@@ -518,12 +552,12 @@ impl PinChannel {
                     seg.t0 = ta;
                 }
                 self.seg = seg;
-                return;
+                return None;
             }
-            if stride > 1 && spans.len() >= 2 {
+            if stride > 1 {
                 // Event-free direct hold-cap droop (`tau ~ seconds`): step the entire slice
                 // in one closed-form fast-exp macro-span with exact integral-conserving ramp.
-                let step_stride = spans.len();
+                let m = spans.len();
                 let mut a = seg.a;
                 let b = seg.b;
                 let mut c0 = seg.terms[0].0;
@@ -531,77 +565,77 @@ impl PinChannel {
                 let mut c1 = seg.terms[1].0;
                 let tau1 = seg.terms[1].1;
                 let mut cur_t = seg.t0;
-                let mut i = 0;
-                while i < spans.len() {
-                    let end = (i + step_stride).min(spans.len());
-                    let m = end - i;
-                    let ta = spans[i].0;
-                    let tb = spans[end - 1].1;
-                    let d = (tb - ta).as_secs();
-                    if d > 0.0 {
-                        if ta > cur_t {
-                            let step = (ta - cur_t).as_secs();
-                            a = b.mul_add(step, a);
-                            if t_active[0] {
-                                c0 *= fast_exp(-step / tau0);
-                            }
-                            if t_active[1] {
-                                c1 *= fast_exp(-step / tau1);
-                            }
-                            cur_t = ta;
-                        }
-                        let v0 = a + c0 + c1;
-                        let mut area = d * (0.5 * b).mul_add(d, a);
-                        let mut v1 = b.mul_add(d, a);
+                let ta = spans[0].0;
+                let tb = spans[m - 1].1;
+                let d = (tb - ta).as_secs();
+                let mut const_out = None;
+                if d > 0.0 {
+                    if ta > cur_t {
+                        let step = (ta - cur_t).as_secs();
+                        a = b.mul_add(step, a);
                         if t_active[0] {
-                            let (e, em1) = fast_exp_pair(-d / tau0);
-                            area -= c0 * tau0 * em1;
-                            v1 += c0 * e;
+                            c0 *= fast_exp(-step / tau0);
                         }
                         if t_active[1] {
-                            let (e, em1) = fast_exp_pair(-d / tau1);
-                            area -= c1 * tau1 * em1;
-                            v1 += c1 * e;
+                            c1 *= fast_exp(-step / tau1);
                         }
-                        let avg = area / d;
-                        if m == 1 {
-                            self.last = avg;
-                            out.push(avg);
-                        } else if (v1 - v0).abs() < 1e-10 {
-                            self.last = avg;
-                            out.resize(out.len() + m, avg);
+                        cur_t = ta;
+                    }
+                    let v0 = a + c0 + c1;
+                    let mut area = d * (0.5 * b).mul_add(d, a);
+                    let mut v1 = b.mul_add(d, a);
+                    if t_active[0] {
+                        let (e, em1) = fast_exp_pair(-d / tau0);
+                        area -= c0 * tau0 * em1;
+                        v1 += c0 * e;
+                    }
+                    if t_active[1] {
+                        let (e, em1) = fast_exp_pair(-d / tau1);
+                        area -= c1 * tau1 * em1;
+                        v1 += c1 * e;
+                    }
+                    let avg = area / d;
+                    if m == 1 || (v1 - v0).abs() < 1e-10 {
+                        self.last = avg;
+                        if whole_chunk {
+                            const_out = Some(avg);
                         } else {
-                            #[allow(clippy::cast_precision_loss)]
-                            let mf = m as f64;
-                            let dv = (v1 - v0) / mf;
-                            let base = avg - 0.5 * (mf - 1.0) * dv;
-                            out.reserve(m);
-                            for j in 0..m {
-                                #[allow(clippy::cast_precision_loss)]
-                                out.push((j as f64).mul_add(dv, base));
-                            }
-                            self.last = *out.last().unwrap_or(&avg);
+                            out.resize(out.len() + m, avg);
                         }
                     } else {
-                        let off = (tb - cur_t).as_secs();
-                        let mut v = b.mul_add(off, a);
-                        if t_active[0] {
-                            v += c0 * fast_exp(-off / tau0);
+                        #[allow(clippy::cast_precision_loss)]
+                        let mf = m as f64;
+                        let dv = (v1 - v0) / mf;
+                        let base = avg - 0.5 * (mf - 1.0) * dv;
+                        out.reserve(m);
+                        for j in 0..m {
+                            #[allow(clippy::cast_precision_loss)]
+                            out.push((j as f64).mul_add(dv, base));
                         }
-                        if t_active[1] {
-                            v += c1 * fast_exp(-off / tau1);
-                        }
-                        self.last = v;
+                        self.last = *out.last().unwrap_or(&avg);
+                    }
+                } else {
+                    let off = (tb - cur_t).as_secs();
+                    let mut v = b.mul_add(off, a);
+                    if t_active[0] {
+                        v += c0 * fast_exp(-off / tau0);
+                    }
+                    if t_active[1] {
+                        v += c1 * fast_exp(-off / tau1);
+                    }
+                    self.last = v;
+                    if whole_chunk {
+                        const_out = Some(v);
+                    } else {
                         out.resize(out.len() + m, v);
                     }
-                    i = end;
                 }
                 seg.t0 = cur_t;
                 seg.a = a;
                 seg.terms[0].0 = c0;
                 seg.terms[1].0 = c1;
                 self.seg = seg;
-                return;
+                return const_out;
             }
             // Active exponential terms: a rational ClockDomain produces at most two
             // adjacent integer tick counts per chunk, so a 2-slot register cache keeps
@@ -690,14 +724,14 @@ impl PinChannel {
             seg.terms[0].0 = c0;
             seg.terms[1].0 = c1;
             self.seg = seg;
-            return;
+            return None;
         }
         if !self.connected {
             let ct = c_h + C_SMOOTH;
             let tau = R_SMOOTH * c_h * C_SMOOTH / ct;
             let mut v_h = self.v_h;
             let mut v_f = self.v_f;
-            if stride > 1 && spans.len() >= 2 {
+            if stride > 1 {
                 // Once hold and smoothing caps have equilibrated (`|v_h - v_f - d_inf| < 1e-5`),
                 // the voltage moves almost purely linearly with the slow pin-current droop, so the
                 // whole slice can advance in one closed-form step instead of 8 macro-steps.
@@ -712,6 +746,7 @@ impl PinChannel {
                 while i < spans.len() {
                     let end = (i + step_stride).min(spans.len());
                     let m = end - i;
+                    let whole_step = whole_chunk && i == 0 && end == spans.len();
                     let d = (spans[end - 1].1 - spans[i].0).as_secs();
                     if d > 0.0 {
                         let v0 = v_f;
@@ -728,11 +763,13 @@ impl PinChannel {
                         let avg = (c_h.mul_add(-d_area, q_area) / ct) / d;
                         v_h = vf + dd;
                         v_f = vf;
-                        if m == 1 {
+                        if m == 1 || (vf - v0).abs() < 1e-10 {
                             self.last = avg;
-                            out.push(avg);
-                        } else if (vf - v0).abs() < 1e-10 {
-                            self.last = avg;
+                            if whole_step {
+                                self.v_h = v_h;
+                                self.v_f = v_f;
+                                return Some(avg);
+                            }
                             out.resize(out.len() + m, avg);
                         } else {
                             #[allow(clippy::cast_precision_loss)]
@@ -748,13 +785,18 @@ impl PinChannel {
                         }
                     } else {
                         self.last = v_f;
+                        if whole_step {
+                            self.v_h = v_h;
+                            self.v_f = v_f;
+                            return Some(v_f);
+                        }
                         out.resize(out.len() + m, v_f);
                     }
                     i = end;
                 }
                 self.v_h = v_h;
                 self.v_f = v_f;
-                return;
+                return None;
             }
             let mut d_bits = [u64::MAX; 2];
             let mut e_c = [(1.0, 0.0); 2];
@@ -794,7 +836,7 @@ impl PinChannel {
             }
             self.v_h = v_h;
             self.v_f = v_f;
-            return;
+            return None;
         }
         // Connected RC channel with no mid-chunk events.
         let tau = R_SMOOTH * C_SMOOTH;
@@ -821,12 +863,14 @@ impl PinChannel {
             tau1_raw
         };
         let mut cur_t = seg.t0;
-        if stride > 1 && spans.len() >= 2 {
+        if stride > 1 {
             let step_stride = (stride * 2).max(16);
             let mut i = 0;
+            let mut const_out = None;
             while i < spans.len() {
                 let end = (i + step_stride).min(spans.len());
                 let m = end - i;
+                let whole_step = whole_chunk && i == 0 && end == spans.len();
                 let ta = spans[i].0;
                 let tb = spans[end - 1].1;
                 let d = (tb - ta).as_secs();
@@ -881,9 +925,13 @@ impl PinChannel {
                     self.v_f = vf;
                     self.v_h = vh;
                     let avg = (area - hom * tau * em1_tau) / d;
-                    if m == 1 {
+                    if m == 1 || (vf - v0).abs() < 1e-10 {
                         self.last = avg;
-                        out.push(avg);
+                        if whole_step {
+                            const_out = Some(avg);
+                            break;
+                        }
+                        out.resize(out.len() + m, avg);
                     } else {
                         #[allow(clippy::cast_precision_loss)]
                         let mf = m as f64;
@@ -898,6 +946,10 @@ impl PinChannel {
                     }
                 } else {
                     self.last = self.v_f;
+                    if whole_step {
+                        const_out = Some(self.v_f);
+                        break;
+                    }
                     out.resize(out.len() + m, self.v_f);
                 }
                 i = end;
@@ -907,7 +959,7 @@ impl PinChannel {
             seg.terms[0].0 = c0;
             seg.terms[1].0 = c1;
             self.seg = seg;
-            return;
+            return const_out;
         }
         let mut d_bits = [u64::MAX; 2];
         let mut e_tau_c = [(1.0, 0.0); 2];
@@ -998,6 +1050,7 @@ impl PinChannel {
         seg.terms[0].0 = c0;
         seg.terms[1].0 = c1;
         self.seg = seg;
+        None
     }
 
     fn value(&self, t: Time) -> f64 {
@@ -1213,6 +1266,9 @@ struct Half {
     four_pole: Vec<LogicEdge>,
     // Per-chunk buffers and outputs.
     cv_buf: [Vec<f64>; 8],
+    /// When `Some(v)`, channel `k` is constant at `v` over the entire chunk and `cv_buf[k]`
+    /// was not filled (handed to the voice model as `Signal::Const(v)`).
+    cv_const: [Option<f64>; 8],
     dac2_buf: Vec<f64>,
     reset_buf: Vec<LogicEdge>,
     range_buf: Vec<LogicEdge>,
@@ -1304,6 +1360,7 @@ impl Half {
             dac2_in: Vec::new(),
             four_pole: Vec::new(),
             cv_buf: Default::default(),
+            cv_const: [None; 8],
             dac2_buf: Vec::new(),
             reset_buf: Vec::new(),
             range_buf: Vec::new(),
@@ -1333,6 +1390,7 @@ impl Half {
         };
         let inputs = voice_inputs(
             &self.cv_buf,
+            &self.cv_const,
             &self.dac2_buf,
             self.window.v5a,
             &self.reset_buf,
@@ -1354,6 +1412,7 @@ impl Half {
         self.prepare();
         let inputs = voice_inputs(
             &self.cv_buf,
+            &self.cv_const,
             &self.dac2_buf,
             self.window.v5a,
             &self.reset_buf,
@@ -1383,8 +1442,13 @@ impl Half {
         } else {
             1
         };
-        for (c, buf) in self.ch.iter_mut().zip(&mut self.cv_buf) {
-            c.sample_chunk(&self.spans, voice, w.hold_cap, fast_stride, buf);
+        for ((c, buf), c_const) in self
+            .ch
+            .iter_mut()
+            .zip(&mut self.cv_buf)
+            .zip(&mut self.cv_const)
+        {
+            *c_const = c.sample_chunk(&self.spans, voice, w.hold_cap, fast_stride, buf);
         }
         if fast_stride > 1 {
             self.filter.step_slice(&self.dac2_in, &mut self.dac2_buf);
@@ -1476,6 +1540,7 @@ fn stage_pair(l: &mut Half, r: &mut Half) {
     let n = l.window.n;
     let il = voice_inputs(
         &l.cv_buf,
+        &l.cv_const,
         &l.dac2_buf,
         l.window.v5a,
         &l.reset_buf,
@@ -1485,6 +1550,7 @@ fn stage_pair(l: &mut Half, r: &mut Half) {
     );
     let ir = voice_inputs(
         &r.cv_buf,
+        &r.cv_const,
         &r.dac2_buf,
         r.window.v5a,
         &r.reset_buf,
@@ -1512,6 +1578,7 @@ fn run_pair(l: &mut Half, r: &mut Half) {
     let n = l.window.n;
     let il = voice_inputs(
         &l.cv_buf,
+        &l.cv_const,
         &l.dac2_buf,
         l.window.v5a,
         &l.reset_buf,
@@ -1521,6 +1588,7 @@ fn run_pair(l: &mut Half, r: &mut Half) {
     );
     let ir = voice_inputs(
         &r.cv_buf,
+        &r.cv_const,
         &r.dac2_buf,
         r.window.v5a,
         &r.reset_buf,
@@ -1742,15 +1810,95 @@ impl Drop for Helper {
     }
 }
 
+/// Where the right voice's [`Half`] lives: inline on the calling thread when
+/// `parallel == false` (zero `Arc`/`Mutex` locks per chunk, for polyphonic voice pools)
+/// or behind a [`Helper`] thread when `parallel == true`.
+enum RightSlot {
+    Inline(Box<Half>),
+    Threaded(Helper),
+}
+
+enum RightRef<'a> {
+    Inline(&'a Half),
+    Threaded(MutexGuard<'a, Half>),
+}
+
+impl std::ops::Deref for RightRef<'_> {
+    type Target = Half;
+
+    #[inline]
+    fn deref(&self) -> &Half {
+        match self {
+            Self::Inline(h) => h,
+            Self::Threaded(g) => g,
+        }
+    }
+}
+
+enum RightGuard<'a> {
+    Inline(&'a mut Half),
+    Threaded(MutexGuard<'a, Half>),
+}
+
+impl std::ops::Deref for RightGuard<'_> {
+    type Target = Half;
+
+    #[inline]
+    fn deref(&self) -> &Half {
+        match self {
+            Self::Inline(h) => h,
+            Self::Threaded(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for RightGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Half {
+        match self {
+            Self::Inline(h) => h,
+            Self::Threaded(g) => g,
+        }
+    }
+}
+
+impl RightSlot {
+    fn new(half: Half, parallel: bool) -> Self {
+        if parallel {
+            Self::Threaded(Helper::new(half))
+        } else {
+            Self::Inline(Box::new(half))
+        }
+    }
+
+    #[inline]
+    fn get_ref(&self) -> RightRef<'_> {
+        match self {
+            Self::Inline(h) => RightRef::Inline(h),
+            Self::Threaded(helper) => RightRef::Threaded(helper.shared.half()),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> RightGuard<'_> {
+        match self {
+            Self::Inline(h) => RightGuard::Inline(h),
+            Self::Threaded(helper) => RightGuard::Threaded(helper.shared.half()),
+        }
+    }
+}
+
 /// The analog voice board on the codec's sample grid.
 pub struct VoiceLink {
     left: Half,
-    right: Helper,
+    right: RightSlot,
+    /// Cached `right.voice.tzfm().is_some_and(Tzfm::engaged)` refreshed on every chunk so
+    /// [`Self::next_tz_frame`] never acquires the right-voice mutex at 48 kHz.
+    right_tz_engaged: bool,
     /// The board's comparator on both I/V outputs.
     comparator_model: Comparator,
     supplies: Supplies,
     block: usize,
-    parallel: bool,
     /// Board tick (fractional) of analog time zero.
     origin: f64,
     /// Analog sample period, s (as the voices compute it).
@@ -1853,13 +2001,16 @@ impl VoiceLink {
         } else {
             p.block.max(1)
         };
+        let right_tz_engaged = right
+            .tzfm()
+            .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
         Self {
             left: Half::new(left, channels(0), h),
-            right: Helper::new(Half::new(right, channels(1), h)),
+            right: RightSlot::new(Half::new(right, channels(1), h), p.parallel),
+            right_tz_engaged,
             comparator_model,
             supplies,
             block,
-            parallel: p.parallel,
             origin,
             h,
             index: 0,
@@ -1907,33 +2058,33 @@ impl VoiceLink {
         if side == 0 {
             f(&self.left.voice)
         } else {
-            f(&self.right.shared.half().voice)
+            f(&self.right.get_ref().voice)
         }
     }
 
     /// Changes the ambient temperature of both voices, °C.
     pub fn set_ambient_temperature(&mut self, t_c: f64) {
         self.left.voice.set_ambient_temperature(t_c);
-        self.right.shared.half().voice.set_ambient_temperature(t_c);
+        self.right.get_mut().voice.set_ambient_temperature(t_c);
     }
 
     /// Switches both voices' active analog filter topology live with a ~2 ms crossfade.
     pub fn set_filter_type(&mut self, ty: bluebox_analog::filter::FilterType) {
         self.left.voice.set_filter_type(ty);
-        self.right.shared.half().voice.set_filter_type(ty);
+        self.right.get_mut().voice.set_filter_type(ty);
     }
 
     /// Switches both voices' VCA gate mode (see
     /// [`bluebox_analog::voice::Voice::set_vca_gate`]).
     pub fn set_vca_gate(&mut self, mode: bluebox_analog::vca_gate::VcaGate) {
         self.left.voice.set_vca_gate(mode);
-        self.right.shared.half().voice.set_vca_gate(mode);
+        self.right.get_mut().voice.set_vca_gate(mode);
     }
 
     /// Toggles thru-zero frequency reversal on both analog voices without resetting phase.
     pub fn set_thru_zero(&mut self, on: bool) {
         self.left.voice.set_tzfm_thru_zero(on);
-        self.right.shared.half().voice.set_tzfm_thru_zero(on);
+        self.right.get_mut().voice.set_tzfm_thru_zero(on);
     }
 
     /// Gain CV below which both voices' VCAs count as closed, V.
@@ -1981,7 +2132,7 @@ impl VoiceLink {
         if side == 0 {
             self.left.ch[k].last
         } else {
-            self.right.shared.half().ch[k].last
+            self.right.get_ref().ch[k].last
         }
     }
 
@@ -2007,7 +2158,7 @@ impl VoiceLink {
 
     fn set_probes(&mut self, on: bool) {
         self.left.probes = on.then(Box::default);
-        self.right.shared.half().probes = on.then(Box::default);
+        self.right.get_mut().probes = on.then(Box::default);
     }
 
     /// Starts or stops recording each voice's timing-capacitor voltage at the end of
@@ -2047,7 +2198,7 @@ impl VoiceLink {
         if e.side == 0 {
             self.left.ch[k].pending.push_back(e);
         } else {
-            self.right.shared.half().ch[k].pending.push_back(e);
+            self.right.get_mut().ch[k].pending.push_back(e);
         }
     }
 
@@ -2066,7 +2217,7 @@ impl VoiceLink {
             if level {
                 self.tmr1_rise = ta;
             }
-            self.right.shared.half().reset.push_back(e);
+            self.right.get_mut().reset.push_back(e);
         }
     }
 
@@ -2074,7 +2225,7 @@ impl VoiceLink {
     pub fn onset(&mut self, t: Time) {
         let ta = self.analog_time(t);
         self.left.onset.push_back(ta);
-        self.right.shared.half().onset.push_back(ta);
+        self.right.get_mut().onset.push_back(ta);
     }
 
     /// Range-switch drive of `side` changes at `t` (buffer delay included).
@@ -2083,7 +2234,7 @@ impl VoiceLink {
         if side == 0 {
             self.left.range.push_back(e);
         } else {
-            self.right.shared.half().range.push_back(e);
+            self.right.get_mut().range.push_back(e);
         }
     }
 
@@ -2093,69 +2244,78 @@ impl VoiceLink {
         self.four_pole.push_back(e);
     }
 
-    /// Applies a batch of pipeline events, acquiring the right-voice lock at most once.
+    /// Applies a batch of pipeline events, acquiring the right-voice lock at most once
+    /// (and zero times when running with [`RightSlot::Inline`]).
     pub(crate) fn apply_events(&mut self, events: &[crate::pipeline::VoiceEvent]) {
         use crate::pipeline::VoiceEvent;
-        let mut right_guard = None;
-        for &ev in events {
-            match ev {
-                VoiceEvent::Cv(e) => {
-                    let k = usize::from(e.ch);
-                    if e.side == 0 {
-                        self.left.ch[k].pending.push_back(e);
-                    } else {
-                        right_guard
-                            .get_or_insert_with(|| self.right.shared.half())
-                            .ch[k]
-                            .pending
-                            .push_back(e);
-                    }
-                }
-                VoiceEvent::Timer(timer, t, level) => {
-                    let ta = self.analog_time(t);
-                    let e = LogicEdge::new(ta, level);
-                    if timer & 1 == 0 {
-                        if level && self.tz_sync && ta - self.tmr1_rise < crate::tzfm::SYNC_WINDOW {
-                            self.left.tz.sync_queue.push_back(ta);
+        let origin = self.origin;
+        #[allow(clippy::cast_precision_loss)]
+        let analog_time = |t: Time| (t.0 as f64 - origin) / TICK_HZ as f64;
+        let left = &mut self.left;
+        let four_pole = &mut self.four_pole;
+        let tz_sync = &mut self.tz_sync;
+        let tz_records = &mut self.tz_records;
+        let tmr1_rise = &mut self.tmr1_rise;
+
+        macro_rules! dispatch {
+            ($right:expr) => {
+                for &ev in events {
+                    match ev {
+                        VoiceEvent::Cv(e) => {
+                            let k = usize::from(e.ch);
+                            if e.side == 0 {
+                                left.ch[k].pending.push_back(e);
+                            } else {
+                                $right.ch[k].pending.push_back(e);
+                            }
                         }
-                        self.left.reset.push_back(e);
-                    } else {
-                        if level {
-                            self.tmr1_rise = ta;
+                        VoiceEvent::Timer(timer, t, level) => {
+                            let ta = analog_time(t);
+                            let e = LogicEdge::new(ta, level);
+                            if timer & 1 == 0 {
+                                if level && *tz_sync && ta - *tmr1_rise < crate::tzfm::SYNC_WINDOW {
+                                    left.tz.sync_queue.push_back(ta);
+                                }
+                                left.reset.push_back(e);
+                            } else {
+                                if level {
+                                    *tmr1_rise = ta;
+                                }
+                                $right.reset.push_back(e);
+                            }
                         }
-                        right_guard
-                            .get_or_insert_with(|| self.right.shared.half())
-                            .reset
-                            .push_back(e);
+                        VoiceEvent::Range(side, t, level) => {
+                            let e = LogicEdge::new(analog_time(t), level);
+                            if side == 0 {
+                                left.range.push_back(e);
+                            } else {
+                                $right.range.push_back(e);
+                            }
+                        }
+                        VoiceEvent::FourPole(t, level) => {
+                            four_pole.push_back(LogicEdge::new(analog_time(t), level));
+                        }
+                        VoiceEvent::Tz(rec) => {
+                            *tz_sync = rec.sync;
+                            tz_records.push_back(rec);
+                        }
+                        VoiceEvent::Onset(t) => {
+                            let ta = analog_time(t);
+                            left.onset.push_back(ta);
+                            $right.onset.push_back(ta);
+                        }
                     }
                 }
-                VoiceEvent::Range(side, t, level) => {
-                    let e = LogicEdge::new(self.analog_time(t), level);
-                    if side == 0 {
-                        self.left.range.push_back(e);
-                    } else {
-                        right_guard
-                            .get_or_insert_with(|| self.right.shared.half())
-                            .range
-                            .push_back(e);
-                    }
-                }
-                VoiceEvent::FourPole(t, level) => {
-                    self.four_pole
-                        .push_back(LogicEdge::new(self.analog_time(t), level));
-                }
-                VoiceEvent::Tz(rec) => {
-                    self.tz_sync = rec.sync;
-                    self.tz_records.push_back(rec);
-                }
-                VoiceEvent::Onset(t) => {
-                    let ta = self.analog_time(t);
-                    self.left.onset.push_back(ta);
-                    right_guard
-                        .get_or_insert_with(|| self.right.shared.half())
-                        .onset
-                        .push_back(ta);
-                }
+            };
+        }
+
+        match &mut self.right {
+            RightSlot::Inline(r) => {
+                dispatch!(r);
+            }
+            RightSlot::Threaded(helper) => {
+                let mut right_guard = None;
+                dispatch!(right_guard.get_or_insert_with(|| helper.shared.half()));
             }
         }
     }
@@ -2204,19 +2364,14 @@ impl VoiceLink {
         if let Some(rec) = self.tz_records.pop_front() {
             let f0_changed = rec.f0[0].to_bits() != self.tz_last_f0[0].to_bits()
                 || rec.f0[1].to_bits() != self.tz_last_f0[1].to_bits();
-            let any_engaged = self
-                .left
-                .voice
-                .tzfm()
-                .is_some_and(bluebox_analog::tzfm::Tzfm::engaged)
-                || self
-                    .right
-                    .shared
-                    .half()
-                    .voice
-                    .tzfm()
-                    .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
-            if f0_changed && any_engaged && self.tz_pad > 0 {
+            let any_engaged = f0_changed
+                && (self.right_tz_engaged
+                    || self
+                        .left
+                        .voice
+                        .tzfm()
+                        .is_some_and(bluebox_analog::tzfm::Tzfm::engaged));
+            if any_engaged && self.tz_pad > 0 {
                 let prev = TzSample {
                     f0: self.tz_last_f0,
                     ..TzSample::default()
@@ -2228,7 +2383,7 @@ impl VoiceLink {
                 self.tz_pad = 0;
             }
             self.tz_last_f0 = rec.f0;
-            if !(f0_changed && any_engaged) && self.tz_up.try_idle_frame(&rec) {
+            if !any_engaged && self.tz_up.try_idle_frame(&rec) {
                 self.tz_frame_idle = true;
             } else {
                 self.tz_frame_idle = false;
@@ -2347,66 +2502,110 @@ impl VoiceLink {
             hold_cap: self.hold_cap,
         };
 
-        // The voices: the right one on the helper thread (unless the chunk is short, or
+        // The voices: the right one on the helper thread (unless inline, short, or
         // one voice modulates the other), the left one here.
         let t0 = left.voice.time();
         // Osc 1: dest 69 (osc 3) and 73 (osc 2); osc 2: dest 70 (osc 4) and 74 (osc 1).
-        let cross = if tz_all_idle {
-            let l_idle = left.set_tz_idle();
-            let mut r = self.right.shared.half();
-            r.take_inputs(left, &self.dac2_right);
-            let r_idle = r.set_tz_idle();
-            if !l_idle || !r_idle {
-                self.tz_chunk.clear();
-                self.tz_chunk.resize(
-                    n,
-                    TzSample {
-                        f0: self.tz_last_f0,
-                        ..TzSample::default()
-                    },
-                );
-                if !l_idle {
+        match &mut self.right {
+            RightSlot::Inline(r) => {
+                let cross = if tz_all_idle {
+                    let l_idle = left.set_tz_idle();
+                    r.take_inputs(left, &self.dac2_right);
+                    let r_idle = r.set_tz_idle();
+                    if !l_idle || !r_idle {
+                        self.tz_chunk.clear();
+                        self.tz_chunk.resize(
+                            n,
+                            TzSample {
+                                f0: self.tz_last_f0,
+                                ..TzSample::default()
+                            },
+                        );
+                        if !l_idle {
+                            left.set_tz(&self.tz_chunk, 0, 0, 4);
+                        }
+                        if !r_idle {
+                            r.set_tz(&self.tz_chunk, 1, 1, 5);
+                        }
+                    }
+                    r.tz.cross || left.tz.cross
+                } else {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
-                }
-                if !r_idle {
+                    r.take_inputs(left, &self.dac2_right);
                     r.set_tz(&self.tz_chunk, 1, 1, 5);
+                    r.tz.cross || left.tz.cross
+                };
+                if cross {
+                    run_pair(left, r);
+                    self.tz_pair_chunks += 1;
+                } else {
+                    left.run();
+                    r.run();
                 }
             }
-            r.tz.cross || left.tz.cross
-        } else {
-            left.set_tz(&self.tz_chunk, 0, 0, 4);
-            let mut r = self.right.shared.half();
-            r.take_inputs(left, &self.dac2_right);
-            r.set_tz(&self.tz_chunk, 1, 1, 5);
-            r.tz.cross || left.tz.cross
-        };
-        if cross {
-            let parallel = self.parallel && n >= PARALLEL_MIN;
-            if parallel {
-                self.right.post_job(JOB_PREPARE);
-                left.prepare();
-                self.right.wait();
-                stage_pair(left, &mut self.right.shared.half());
-                self.right.post_job(JOB_FINISH);
-                left.finish_staged();
-                self.right.wait();
-            } else {
-                run_pair(left, &mut self.right.shared.half());
-            }
-            self.tz_pair_chunks += 1;
-        } else {
-            let parallel = self.parallel && n >= PARALLEL_MIN;
-            if parallel {
-                self.right.post();
-            }
-            left.run();
-            if parallel {
-                self.right.wait();
-            } else {
-                self.right.shared.half().run();
+            RightSlot::Threaded(helper) => {
+                let cross = if tz_all_idle {
+                    let l_idle = left.set_tz_idle();
+                    let mut r = helper.shared.half();
+                    r.take_inputs(left, &self.dac2_right);
+                    let r_idle = r.set_tz_idle();
+                    if !l_idle || !r_idle {
+                        self.tz_chunk.clear();
+                        self.tz_chunk.resize(
+                            n,
+                            TzSample {
+                                f0: self.tz_last_f0,
+                                ..TzSample::default()
+                            },
+                        );
+                        if !l_idle {
+                            left.set_tz(&self.tz_chunk, 0, 0, 4);
+                        }
+                        if !r_idle {
+                            r.set_tz(&self.tz_chunk, 1, 1, 5);
+                        }
+                    }
+                    r.tz.cross || left.tz.cross
+                } else {
+                    left.set_tz(&self.tz_chunk, 0, 0, 4);
+                    let mut r = helper.shared.half();
+                    r.take_inputs(left, &self.dac2_right);
+                    r.set_tz(&self.tz_chunk, 1, 1, 5);
+                    r.tz.cross || left.tz.cross
+                };
+                if cross {
+                    let parallel = n >= PARALLEL_MIN;
+                    if parallel {
+                        helper.post_job(JOB_PREPARE);
+                        left.prepare();
+                        helper.wait();
+                        stage_pair(left, &mut helper.shared.half());
+                        helper.post_job(JOB_FINISH);
+                        left.finish_staged();
+                        helper.wait();
+                    } else {
+                        run_pair(left, &mut helper.shared.half());
+                    }
+                    self.tz_pair_chunks += 1;
+                } else {
+                    let parallel = n >= PARALLEL_MIN;
+                    if parallel {
+                        helper.post();
+                    }
+                    left.run();
+                    if parallel {
+                        helper.wait();
+                    } else {
+                        helper.shared.half().run();
+                    }
+                }
             }
         }
-        let right = self.right.shared.half();
+        let right = self.right.get_ref();
+        self.right_tz_engaged = right
+            .voice
+            .tzfm()
+            .is_some_and(bluebox_analog::tzfm::Tzfm::engaged);
         let left = &self.left;
         self.late_edges += late + left.late + right.late;
 
@@ -2478,8 +2677,10 @@ impl std::ops::DerefMut for VoicesGuard<'_> {
 }
 
 /// The inputs of one voice for a chunk.
+#[allow(clippy::too_many_arguments)]
 fn voice_inputs<'a>(
     cv: &'a [Vec<f64>; 8],
+    cv_const: &[Option<f64>; 8],
     dac2: &'a [f64],
     v5a: f64,
     reset: &'a [LogicEdge],
@@ -2487,16 +2688,20 @@ fn voice_inputs<'a>(
     four_pole: &'a [LogicEdge],
     onset: &'a [f64],
 ) -> VoiceInputs<'a> {
+    let sig = |k: usize| match cv_const[k] {
+        Some(v) => Signal::Const(v),
+        None => Signal::Samples(&cv[k]),
+    };
     VoiceInputs {
         cv: CvInputs {
-            wave_shape_a: Signal::Samples(&cv[0]),
-            pulse_width_a: Signal::Samples(&cv[1]),
-            wave_select: Signal::Samples(&cv[2]),
-            balance: Signal::Samples(&cv[3]),
-            frequency: Signal::Samples(&cv[4]),
-            filter_mod: Signal::Samples(&cv[5]),
-            resonance: Signal::Samples(&cv[6]),
-            gain: Signal::Samples(&cv[7]),
+            wave_shape_a: sig(0),
+            pulse_width_a: sig(1),
+            wave_select: sig(2),
+            balance: sig(3),
+            frequency: sig(4),
+            filter_mod: sig(5),
+            resonance: sig(6),
+            gain: sig(7),
             pulse_width_b: Signal::Const(v5a),
             ..CvInputs::stock()
         },
@@ -2693,5 +2898,181 @@ mod tests {
             assert_eq!(c, c1, "block {block}");
             assert_eq!(p, p1, "block {block}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn inline_right_slot_matches_threaded_bit_for_bit() {
+        let fs = 384_000.0;
+        let period = Time(20_000);
+        let volts = [2.5, 2.0, 4.0, 5.0, -3.0, 0.0, 0.0, 4.5];
+        let run = |parallel: bool, cross_tz: bool| {
+            let mut link = VoiceLink::new(
+                VoiceLinkParams {
+                    analog: AnalogParams {
+                        seed: 13,
+                        precision: bluebox_analog::precision::Precision::Fast,
+                        ..AnalogParams::default()
+                    },
+                    block: 128,
+                    parallel,
+                    ..VoiceLinkParams::default()
+                },
+                0.0,
+                fs,
+                Time::ZERO,
+                |_, ch| (Segment::constant(Time::ZERO, volts[usize::from(ch)]), false),
+                10e-9,
+            );
+            assert_eq!(matches!(link.right, RightSlot::Inline(_)), !parallel);
+            link.cv_event(CvEvent {
+                side: 1,
+                ch: 7,
+                cause: CvCause::Connect,
+                segment: Segment::constant(Time::from_us(200.0), 3.0),
+            });
+            link.cv_event(CvEvent {
+                side: 1,
+                ch: 7,
+                cause: CvCause::Disconnect,
+                segment: Segment::constant(Time::from_us(205.0), 3.0),
+            });
+            link.four_pole_edge(Time::from_us(300.0), true);
+            let mut adc = Vec::new();
+            let mut comp = Vec::new();
+            for k in 1..=1024u64 {
+                if k % 8 == 1 {
+                    let mut rec = TzFrame {
+                        f0: [440.0, 660.0],
+                        ..TzFrame::default()
+                    };
+                    if cross_tz && (256..640).contains(&k) {
+                        rec.depth[5] = 13_107;
+                        rec.osc = [8_192, -8_192];
+                    }
+                    link.queue_tz(rec);
+                    link.next_tz_frame();
+                }
+                let t = Time(period.0 * k);
+                #[allow(clippy::cast_precision_loss)]
+                let s = (k as f64 * 1e3 / fs * std::f64::consts::TAU).sin();
+                link.push_dac2([0.4 * s, -0.4 * s]);
+                link.instant(t);
+                if link.pending() >= 128 {
+                    link.flush();
+                    adc.extend(link.take_adc1());
+                    comp.extend(link.take_comparator());
+                }
+            }
+            link.flush();
+            adc.extend(link.take_adc1());
+            comp.extend(link.take_comparator());
+            (adc, comp, link.right_tz_engaged)
+        };
+        for cross_tz in [false, true] {
+            let (a_par, c_par, tz_par) = run(true, cross_tz);
+            let (a_inl, c_inl, tz_inl) = run(false, cross_tz);
+            assert_eq!(a_inl, a_par, "cross_tz={cross_tz}");
+            assert_eq!(c_inl, c_par, "cross_tz={cross_tz}");
+            assert_eq!(tz_inl, tz_par, "cross_tz={cross_tz}");
+        }
+    }
+
+    #[test]
+    fn fast_precision_const_cv_and_single_span() {
+        let fs = 384_000.0;
+        let period = Time(20_000);
+        let volts = [2.5, 2.0, 4.0, 5.0, -3.0, 0.0, 0.0, 4.5];
+        let mut link = VoiceLink::new(
+            VoiceLinkParams {
+                analog: AnalogParams {
+                    seed: 5,
+                    precision: bluebox_analog::precision::Precision::Fast,
+                    ..AnalogParams::default()
+                },
+                block: 64,
+                parallel: false,
+                ..VoiceLinkParams::default()
+            },
+            0.0,
+            fs,
+            Time::ZERO,
+            |_, ch| (Segment::constant(Time::ZERO, volts[usize::from(ch)]), false),
+            10e-9,
+        );
+        // Single-span chunk (len == 1) in Precision::Fast must use fast_exp_pair cleanly
+        // and detect constant channels via Signal::Const.
+        link.push_dac2([0.0, 0.0]);
+        link.instant(period);
+        link.flush();
+        // Direct constant channels (0, 2, 5, 6) must be flagged as Signal::Const without filling cv_buf.
+        for ch in [0, 2, 5, 6] {
+            assert_eq!(link.left.cv_const[ch], Some(volts[ch]), "ch {ch}");
+            assert!(link.left.cv_buf[ch].is_empty(), "ch {ch} skipped fill");
+        }
+        // Multi-span event-free chunk should also detect constant direct channels and settled RC channels.
+        for k in 2..=129u64 {
+            link.push_dac2([0.0, 0.0]);
+            link.instant(Time(period.0 * k));
+        }
+        link.flush();
+        for ch in [0, 2, 5, 6] {
+            assert_eq!(link.left.cv_const[ch], Some(volts[ch]), "multi ch {ch}");
+            assert!(link.left.cv_buf[ch].is_empty(), "multi ch {ch} skipped fill");
+        }
+        assert!(
+            link.take_adc1().all(|s| s[0].is_finite() && s[1].is_finite()),
+            "outputs finite"
+        );
+    }
+
+    #[test]
+    fn next_tz_frame_tracks_right_engaged_cache() {
+        let fs = 384_000.0;
+        let period = Time(20_000);
+        let volts = [2.5, 2.0, 4.0, 5.0, -3.0, 0.0, 0.0, 4.5];
+        let mut link = VoiceLink::new(
+            VoiceLinkParams {
+                analog: AnalogParams {
+                    seed: 9,
+                    ..AnalogParams::default()
+                },
+                block: 64,
+                parallel: false,
+                ..VoiceLinkParams::default()
+            },
+            0.0,
+            fs,
+            Time::ZERO,
+            |_, ch| (Segment::constant(Time::ZERO, volts[usize::from(ch)]), false),
+            10e-9,
+        );
+        assert!(!link.right_tz_engaged);
+        // Engage right voice TZFM (dest 1 = osc 4 -> osc 2).
+        for frame in 0..8u64 {
+            #[allow(clippy::cast_precision_loss)]
+            let rec = TzFrame {
+                f0: [440.0, 550.0 + frame as f64],
+                depth: [0, 16_384, 0, 0, 0, 0],
+                osc: [3_277, 6_554],
+                ..TzFrame::default()
+            };
+            link.queue_tz(rec);
+            link.next_tz_frame();
+            for s in 0..8u64 {
+                link.push_dac2([0.0, 0.0]);
+                link.instant(Time(period.0 * (frame * 8 + s + 1)));
+            }
+        }
+        link.flush();
+        assert!(link.right_tz_engaged, "right voice TZFM engaged after chunk");
+        // Verify subsequent f0 change with idle depth sees right_tz_engaged == true and does not stay idle.
+        let rec = TzFrame {
+            f0: [440.0, 880.0],
+            ..TzFrame::default()
+        };
+        link.queue_tz(rec);
+        link.next_tz_frame();
+        assert!(!link.tz_frame_idle, "f0 change while right engaged must upsample");
     }
 }

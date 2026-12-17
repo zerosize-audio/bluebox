@@ -110,6 +110,7 @@ pub use analog::{AnalogIn, AnalogParams};
 pub use bridge::ClockBridge;
 pub use control::ControlPins;
 pub use dsp::Oversampling;
+pub use dsp::fir::HalfBand2x;
 pub use regs::{ClockMode, ControlWord, Reg, Registers, SerialMode, WordWidth};
 
 use analog::{AdcPath, DacPath};
@@ -275,6 +276,36 @@ impl Ad1836 {
     pub const fn set_fast_dsp(&mut self, on: bool) {
         self.dac.set_fast_dsp(on);
         self.adc.set_fast_dsp(on);
+    }
+
+    /// Sets the enabled DAC channel bitmask (bits 0..6 for `[1L, 1R, 2L, 2R, 3L, 3R]`,
+    /// default `0x3F`). Disabled channels skip interpolation, H3 distortion, and Gaussian
+    /// noise and emit `0.0`.
+    pub const fn set_dac_mask(&mut self, mask: u8) {
+        self.dac.set_channel_mask(mask);
+    }
+
+    /// Sets the enabled ADC channel bitmask (bits 0..4 for `[1L, 1R, 2L, 2R]`, default
+    /// `0x0F`). Disabled channels skip decimation, clipping, and noise and emit `0`.
+    pub const fn set_adc_mask(&mut self, mask: u8) {
+        self.adc.set_channel_mask(mask);
+    }
+
+    /// Enables 48 kHz passthrough for DAC1 L/R (`ch = 0, 1`, default `false`).
+    ///
+    /// When enabled, DAC1 L/R bypasses FIR oversampling interpolation, applies the
+    /// channel gain/mute/de-emphasis plus 48 kHz H3/noise directly, stores the resulting
+    /// differential volts in [`Self::last_dac1_48k`], and emits `0.0` in the oversampled
+    /// [`Self::dac_out`] slots `0..2`.
+    pub const fn set_dac1_passthrough(&mut self, on: bool) {
+        self.dac.set_dac1_passthrough(on);
+    }
+
+    /// The last 48 kHz DAC1 `[L, R]` differential volts produced while
+    /// [`Self::set_dac1_passthrough`] is enabled (`[0.0; 2]` otherwise).
+    #[must_use]
+    pub const fn last_dac1_48k(&self) -> [f64; 2] {
+        self.dac.last_dac1_48k()
     }
 
     /// The configuration.
@@ -690,8 +721,14 @@ impl Ad1836 {
         let tap = self.dac_tap.take();
         let control = self.control;
         let fast = self.dac.fast_dsp();
+        let dac_mask = self.dac.channel_mask();
+        let adc_mask = self.adc.channel_mask();
+        let dac1_pass = self.dac.dac1_passthrough();
         *self = Self::new(self.cfg);
         self.set_fast_dsp(fast);
+        self.set_dac_mask(dac_mask);
+        self.set_adc_mask(adc_mask);
+        self.set_dac1_passthrough(dac1_pass);
         self.out = keep_out;
         self.inp = keep_in;
         self.test_adc = test;

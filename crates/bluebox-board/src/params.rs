@@ -202,6 +202,15 @@ pub struct BoardParams {
     pub engine: Engine,
     /// Emulator extensions.
     pub extensions: Extensions,
+    /// Run the codec/voice pipeline inline on the caller thread (no worker threads or
+    /// SPSC hops; intended for polyphonic voice pools that already parallelize across voices).
+    pub inline_pipeline: bool,
+    /// Bypass DAC1 L/R oversampling in the codec and emit 48 kHz main output frames directly
+    /// (eliminates the redundant 48 kHz → L×48 kHz → 48 kHz upsample/decimate round-trip).
+    pub dac1_passthrough: bool,
+    /// Enable high-quality 48 kHz DSP FX (fractional Tuned Feedback, cubic `f32` 3-tap delay,
+    /// and anti-aliased Output Distortion & Grunge) in place of stock 16-bit integer DSP FX.
+    pub hq_dsp_fx: bool,
 }
 
 impl Default for BoardParams {
@@ -218,6 +227,9 @@ impl Default for BoardParams {
             log_limit: 1 << 20,
             engine: Engine::Fast,
             extensions: Extensions::default(),
+            inline_pipeline: false,
+            dac1_passthrough: false,
+            hq_dsp_fx: false,
         }
     }
 }

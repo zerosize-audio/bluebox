@@ -111,8 +111,8 @@ use crate::bjt::{BjtModel, Q2N3904};
 use crate::filter_models::AltFilterState;
 pub use crate::filter_models::FilterType;
 use crate::physics::{
-    ELEMENTARY_CHARGE, T_REF_CURTIS, fast_exp, fast_logistic, fast_softplus, sample_sigma,
-    softplus, thermal_voltage,
+    ELEMENTARY_CHARGE, T_REF_CURTIS, fast_logistic, fast_softplus, sample_sigma, softplus,
+    thermal_voltage,
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
@@ -156,10 +156,70 @@ pub(crate) fn fast_tanh(x: f64) -> f64 {
     }
 }
 
+/// Fast `tan(x) / x` on `[0, 0.45 * π]` using Padé `[6/6]` in `x²` (max relative error
+/// `< 3.8e-9`, exact `1.0` at `x = 0`, single division).
+#[inline]
+pub(crate) fn fast_tan_ratio(x: f64) -> f64 {
+    let s = x * x;
+    let num = s.mul_add(s.mul_add(378.0 - s, -17_325.0), 135_135.0);
+    let den = s.mul_add(s.mul_add(s.mul_add(-28.0, 3_150.0), -62_370.0), 135_135.0);
+    num / den
+}
+
+/// Fast `tan(x)` on `[0, 0.45 * π]` (max relative error `< 3.8e-9`).
+#[inline]
+pub(crate) fn fast_tan(x: f64) -> f64 {
+    x * fast_tan_ratio(x)
+}
+
+/// High-accuracy zero-`libm` `eˣ` (Cody–Waite range reduction + degree-9 Taylor on
+/// `[-ln2/2, ln2/2]`, max relative error `< 1e-11`).
+#[inline]
+pub(crate) fn fast_exp_hi(x: f64) -> f64 {
+    const INV_LN2: f64 = std::f64::consts::LOG2_E;
+    const LN2_HI: f64 = 0.693_147_180_369_123_8;
+    const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+    if x < -708.0 {
+        return 0.0;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    let kf = (x * INV_LN2).round();
+    #[allow(clippy::cast_possible_truncation)]
+    let k = kf as i64;
+    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, x));
+    let p = r
+        .mul_add(
+            r.mul_add(
+                r.mul_add(
+                    r.mul_add(
+                        r.mul_add(
+                            r.mul_add(
+                                r.mul_add(r.mul_add(1.0 / 362_880.0, 1.0 / 40_320.0), 1.0 / 5_040.0),
+                                1.0 / 720.0,
+                            ),
+                            1.0 / 120.0,
+                        ),
+                        1.0 / 24.0,
+                    ),
+                    1.0 / 6.0,
+                ),
+                0.5,
+            ),
+            1.0,
+        )
+        .mul_add(r, 1.0);
+    #[allow(clippy::cast_sign_loss)]
+    let scale = f64::from_bits(((k + 1023) as u64) << 52);
+    p * scale
+}
+
 /// Four-lane `fast_tanh` using 2-wide NEON `float64x2_t` on aarch64.
 #[inline]
 #[cfg(target_arch = "aarch64")]
-fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
+#[allow(clippy::too_many_lines)]
+pub(crate) fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
     let max_a = x[0].abs().max(x[1].abs()).max(x[2].abs()).max(x[3].abs());
     if max_a <= 0.65 {
         use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64};
@@ -217,6 +277,7 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
             let c62370 = vdupq_n_f64(62370.0);
             let c3150 = vdupq_n_f64(3150.0);
             let c28 = vdupq_n_f64(28.0);
+            let one = vdupq_n_f64(1.0);
 
             let x0 = vld1q_f64(x.as_ptr());
             let x1 = vld1q_f64(x.as_ptr().add(2));
@@ -225,20 +286,12 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
 
             let n0 = vmulq_f64(
                 x0,
-                vfmaq_f64(
-                    c135,
-                    s0,
-                    vfmaq_f64(c17325, s0, vfmaq_f64(c378, s0, vdupq_n_f64(1.0))),
-                ),
+                vfmaq_f64(c135, s0, vfmaq_f64(c17325, s0, vfmaq_f64(c378, s0, one))),
             );
             let d0 = vfmaq_f64(c135, s0, vfmaq_f64(c62370, s0, vfmaq_f64(c3150, s0, c28)));
             let n1 = vmulq_f64(
                 x1,
-                vfmaq_f64(
-                    c135,
-                    s1,
-                    vfmaq_f64(c17325, s1, vfmaq_f64(c378, s1, vdupq_n_f64(1.0))),
-                ),
+                vfmaq_f64(c135, s1, vfmaq_f64(c17325, s1, vfmaq_f64(c378, s1, one))),
             );
             let d1 = vfmaq_f64(c135, s1, vfmaq_f64(c62370, s1, vfmaq_f64(c3150, s1, c28)));
 
@@ -250,18 +303,61 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
             out
         }
     } else {
-        [
-            fast_tanh(x[0]),
-            fast_tanh(x[1]),
-            fast_tanh(x[2]),
-            fast_tanh(x[3]),
-        ]
+        use std::arch::aarch64::{
+            vdivq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmaxq_f64, vminq_f64, vmulq_f64,
+            vst1q_f64,
+        };
+        // SAFETY: NEON (`float64x2_t`) is mandatory on all aarch64 targets, and
+        // `x`/`out` are 4-element `f64` arrays valid for two 2-lane loads/stores.
+        unsafe {
+            let lo = vdupq_n_f64(-11.0);
+            let hi = vdupq_n_f64(11.0);
+            let half = vdupq_n_f64(0.5);
+            let two = vdupq_n_f64(2.0);
+            let one = vdupq_n_f64(1.0);
+            let c135 = vdupq_n_f64(135_135.0);
+            let c17325 = vdupq_n_f64(17325.0);
+            let c378 = vdupq_n_f64(378.0);
+            let c62370 = vdupq_n_f64(62370.0);
+            let c3150 = vdupq_n_f64(3150.0);
+            let c28 = vdupq_n_f64(28.0);
+
+            let x0 = vminq_f64(vmaxq_f64(vld1q_f64(x.as_ptr()), lo), hi);
+            let x1 = vminq_f64(vmaxq_f64(vld1q_f64(x.as_ptr().add(2)), lo), hi);
+            let u0 = vmulq_f64(x0, half);
+            let u1 = vmulq_f64(x1, half);
+            let s0 = vmulq_f64(u0, u0);
+            let s1 = vmulq_f64(u1, u1);
+
+            let n0 = vmulq_f64(
+                u0,
+                vfmaq_f64(c135, s0, vfmaq_f64(c17325, s0, vfmaq_f64(c378, s0, one))),
+            );
+            let d0 = vfmaq_f64(c135, s0, vfmaq_f64(c62370, s0, vfmaq_f64(c3150, s0, c28)));
+            let n1 = vmulq_f64(
+                u1,
+                vfmaq_f64(c135, s1, vfmaq_f64(c17325, s1, vfmaq_f64(c378, s1, one))),
+            );
+            let d1 = vfmaq_f64(c135, s1, vfmaq_f64(c62370, s1, vfmaq_f64(c3150, s1, c28)));
+
+            let num0 = vmulq_f64(vmulq_f64(two, n0), d0);
+            let den0 = vfmaq_f64(vmulq_f64(n0, n0), d0, d0);
+            let num1 = vmulq_f64(vmulq_f64(two, n1), d1);
+            let den1 = vfmaq_f64(vmulq_f64(n1, n1), d1, d1);
+
+            let r0 = vdivq_f64(num0, den0);
+            let r1 = vdivq_f64(num1, den1);
+            let mut out = [0.0; 4];
+            vst1q_f64(out.as_mut_ptr(), r0);
+            vst1q_f64(out.as_mut_ptr().add(2), r1);
+            out
+        }
     }
 }
 
 #[inline]
 #[cfg(not(target_arch = "aarch64"))]
-fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
+pub(crate) fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
     [
         fast_tanh(x[0]),
         fast_tanh(x[1]),
@@ -273,7 +369,7 @@ fn fast_tanh_4(x: [f64; 4]) -> [f64; 4] {
 /// Four-lane reciprocal `1.0 / d` using 2-wide NEON `fdiv.2d` on aarch64.
 #[inline]
 #[cfg(target_arch = "aarch64")]
-fn recip_4(d: [f64; 4]) -> [f64; 4] {
+pub(crate) fn recip_4(d: [f64; 4]) -> [f64; 4] {
     use std::arch::aarch64::{vdivq_f64, vdupq_n_f64, vld1q_f64, vst1q_f64};
     // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; arrays have length 4.
     unsafe {
@@ -289,7 +385,7 @@ fn recip_4(d: [f64; 4]) -> [f64; 4] {
 
 #[inline]
 #[cfg(not(target_arch = "aarch64"))]
-fn recip_4(d: [f64; 4]) -> [f64; 4] {
+pub(crate) fn recip_4(d: [f64; 4]) -> [f64; 4] {
     [1.0 / d[0], 1.0 / d[1], 1.0 / d[2], 1.0 / d[3]]
 }
 
@@ -633,18 +729,35 @@ pub struct Filter<C: Cell = BipolarPair> {
     inv_e_est_01: [[f64; 2]; 2],
     e_23: [f64; 2],
     inv_e_23: [f64; 2],
-    /// Precomputed `t = 0.5` (`a <= 1.0`) coefficients for cells 0..2 (`[2-pole, 4-pole]`):
+    /// Precomputed `t = 0.5` coefficients for cells 0..2 (`[2-pole, 4-pole]`):
     /// `(inv_den, alpha, e, ht_gs, ht_gs_vs)`.
     #[allow(clippy::type_complexity)]
     half_01: [[(f64, f64, f64, f64, f64); 2]; 2],
-    /// Precomputed fused linear coefficients when all 4 cells have `a <= 1.0` and `g_clamp == 0`:
+    /// Precomputed `t = 0.5` coefficients for 2× internal sub-stepping (`0.5 * h`).
+    #[allow(clippy::type_complexity)]
+    half_01_sub: [[(f64, f64, f64, f64, f64); 2]; 2],
+    /// Precomputed fused linear coefficients when all 4 cells use `θ = 0.5` and `g_clamp == 0`:
     /// `(alpha, beta_w, beta_c, r_w, r_c)` for cells 0..2 (`[2-pole, 4-pole]`).
     #[allow(clippy::type_complexity)]
     half_fast: [[(f64, f64, f64, f64, f64); 2]; 2],
-    /// Effective capacitances `e[0..4]` when all 4 cells have `a <= 1.0` (`[2-pole, 4-pole]`).
+    /// Same as `half_fast` for 2× internal sub-stepping (`0.5 * h`).
+    #[allow(clippy::type_complexity)]
+    half_fast_sub: [[(f64, f64, f64, f64, f64); 2]; 2],
+    /// Effective capacitances `e[0..4]` when all 4 cells use `θ = 0.5` (`[2-pole, 4-pole]`).
     e_half: [[f64; 4]; 2],
-    /// Maximum `i_f` where all 4 cells satisfy `a <= 1.0` when `g_clamp == 0` (`[2-pole, 4-pole]`).
+    /// Effective capacitances `e[0..4]` for 2× internal sub-stepping (`0.5 * h`).
+    e_half_sub: [[f64; 4]; 2],
+    /// Maximum `i_f` where all 4 cells stay on `θ = 0.5` when `g_clamp == 0` (`[2-pole, 4-pole]`).
     i_f_half_max: [f64; 2],
+    /// Same ceiling for 2× internal sub-stepping (`0.5 * h`).
+    i_f_half_max_sub: [f64; 2],
+    /// Precomputed bilinear prewarp angle scale `π * (f_mean / i_f)` for `[2-pole, 4-pole]`.
+    warp_x_scale: [f64; 2],
+    /// Precomputed 4-pole switch-resistance prewarp correction `(0.25 * r_on_mean) / (2 * V_T)`
+    /// for `[2-pole, 4-pole]` (`0.0` in 2-pole).
+    warp_ron_scale: [f64; 2],
+    /// Previous sample's pin-15 voltage for midpoint interpolation during 2× internal sub-stepping.
+    prev_sig: f64,
     sig_i_f: f64,
     sig_cached: f64,
     mode: FilterType,
@@ -748,9 +861,16 @@ impl<C: Cell> Filter<C> {
             e_23,
             inv_e_23,
             half_01: [[(0.0, 0.0, 0.0, 0.0, 0.0); 2]; 2],
+            half_01_sub: [[(0.0, 0.0, 0.0, 0.0, 0.0); 2]; 2],
             half_fast: [[(0.0, 0.0, 0.0, 0.0, 0.0); 2]; 2],
+            half_fast_sub: [[(0.0, 0.0, 0.0, 0.0, 0.0); 2]; 2],
             e_half: [[0.0; 4]; 2],
+            e_half_sub: [[0.0; 4]; 2],
             i_f_half_max: [0.0; 2],
+            i_f_half_max_sub: [0.0; 2],
+            warp_x_scale: [0.0; 2],
+            warp_ron_scale: [0.0; 2],
+            prev_sig: 0.0,
             sig_i_f: -1.0,
             sig_cached: 0.0,
             mode: FilterType::Cem3396,
@@ -788,6 +908,7 @@ impl<C: Cell> Filter<C> {
         self.inv_vl = 1.0 / (2.0 * self.vt * p.fb_range);
         self.inv_r_on = [1.0 / self.sw[0].r_on, 1.0 / self.sw[1].r_on];
         let half_h = 0.5 * self.h;
+        let half_h_sub = 0.25 * self.h;
         for i in 0..2 {
             let c_ext = p.c_ext[i];
             let cp = p.c_node[i];
@@ -809,17 +930,52 @@ impl<C: Cell> Filter<C> {
                 let r_c = c_ext * beta_c;
                 self.half_fast[fp][i] = (alpha, beta_w, beta_c, r_w, r_c);
                 self.e_half[fp][i] = e;
+
+                let ht_gs_s = half_h_sub * gs;
+                let inv_den_s = 1.0 / (cj + c_ext + ht_gs_s);
+                let alpha_s = c_ext * inv_den_s;
+                let e_s = c_ext.mul_add(1.0 - alpha_s, cp);
+                self.half_01_sub[fp][i] = (inv_den_s, alpha_s, e_s, ht_gs_s, ht_gs_s * vs);
+                let beta_w_s = (cj + c_ext - ht_gs_s) * inv_den_s;
+                let beta_c_s = (2.0 * ht_gs_s * vs) * inv_den_s;
+                let r_w_s = c_ext * (beta_w_s - 1.0);
+                let r_c_s = c_ext * beta_c_s;
+                self.half_fast_sub[fp][i] = (alpha_s, beta_w_s, beta_c_s, r_w_s, r_c_s);
+                self.e_half_sub[fp][i] = e_s;
             }
         }
+        // At 2× OS (`fs < 150 kHz`), raise the grounded-cell θ = 0.5 ceiling from `a <= 1.0`
+        // (~15.3 kHz) to `a <= 4.0` (~61.1 kHz) so open/bright 4-pole patches stay on the
+        // trapezoidal `half_fast` branch without artificial HF damping, while keeping stiff
+        // floating 2-pole cells (`e_est ~ 10 pF`) and 8× OS (`fs >= 150 kHz`) at `a <= 1.0`.
+        let grounded_a_max = if self.fs < 150_000.0 { 4.0 } else { 1.0 };
         for fp in 0..2 {
             self.e_half[fp][2] = self.e_23[0];
             self.e_half[fp][3] = self.e_23[1];
-            let m0 = 1.0 / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
-            let m1 = 1.0 / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
-            let m2 = 1.0 / (self.h * p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0]);
-            let m3 = 1.0 / (self.h * p.gm_ratio[3] * self.inv_2vt * self.inv_k4 * self.inv_e_23[1]);
+            self.e_half_sub[fp][2] = self.e_23[0];
+            self.e_half_sub[fp][3] = self.e_23[1];
+            let a01_max = if fp == 1 { grounded_a_max } else { 1.0 };
+            let m0 = a01_max / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
+            let m1 = a01_max / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
+            let m2 = grounded_a_max / (self.h * p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0]);
+            let m3 = grounded_a_max
+                / (self.h * p.gm_ratio[3] * self.inv_2vt * self.inv_k4 * self.inv_e_23[1]);
             self.i_f_half_max[fp] = m0.min(m1).min(m2).min(m3) * 0.999_999;
+            self.i_f_half_max_sub[fp] = 2.0 * self.i_f_half_max[fp];
         }
+        // Per-unit mean grounded pole angular frequency per ampere (`ω_mean / i_f`),
+        // multiplied by 0.5 so `x = π * f_mean * h = i_f * h * warp_x_scale[fp]`.
+        let w2 = p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0];
+        let w3 = p.gm_ratio[3] * self.inv_2vt * self.inv_k4 * self.inv_e_23[1];
+        let w0 = p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[1][0];
+        let w1 = p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[1][1];
+        self.warp_x_scale = [0.25 * (w2 + w3), 0.125 * (w0 + w1 + w2 + w3)];
+        self.warp_ron_scale = [
+            0.0,
+            0.125
+                * self.inv_2vt
+                * (p.gm_ratio[0] * self.sw[0].r_on + p.gm_ratio[1] * self.sw[1].r_on),
+        ];
         self.sig_i_f = -1.0;
         self.expo_key = (u64::MAX, u64::MAX);
         self.res_key = u64::MAX;
@@ -866,6 +1022,7 @@ impl<C: Cell> Filter<C> {
             self.u = dc;
             self.u_prev = dc;
             self.g_clamp = 0.0;
+            self.prev_sig = dc / self.p.in_div;
         }
         self.mode = ty;
         self.alt.on_switch(ty);
@@ -979,14 +1136,13 @@ impl<C: Cell> Filter<C> {
     }
 
     /// The expo solve warm-started from the previous solution with its exponential
-    /// known. Once the Newton step is below 3e-3 a Halley step finishes it (remaining
-    /// error ~ step³ < 1e-11 in ln I) and the new exponential comes from the series of
-    /// `e^−d` (exact to 1e-12), so a slowly moving control voltage costs no
-    /// transcendental call at all.
+    /// known. Once the Newton step is below `0.04` a Halley step finishes it and the
+    /// new exponential comes from the degree-5 series of `e^−d − 1` (`< 6e-12` at
+    /// `|d| = 0.04`), so slowly moving control voltages cost no transcendental call at all.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn update_expo_fast(&mut self, x_volts: f64) {
-        const SMALL: f64 = 3e-3;
+        const SMALL: f64 = 0.04;
         let x = (x_volts + self.p.expo_vos) * self.inv_vt;
         let rv = self.rv_vt;
         let y = self.ln_i_f;
@@ -1002,36 +1158,97 @@ impl<C: Cell> Filter<C> {
             let d = if e_rv * dy.abs() < 1e-10 {
                 dy
             } else {
-                g / (0.5 * dy).mul_add(-e_rv, g1)
+                let d0 = g / (0.5 * dy).mul_add(-e_rv, g1);
+                let corr = d0.mul_add(d0.mul_add(-1.0 / 24.0, 1.0 / 6.0), -0.5);
+                g / (e_rv * d0).mul_add(corr, g1)
             };
             self.ln_i_f = y - d;
-            let em1 = d * d.mul_add(d.mul_add(d.mul_add(1.0 / 24.0, -1.0 / 6.0), 0.5), -1.0);
+            let em1 = d * d.mul_add(
+                d.mul_add(
+                    d.mul_add(d.mul_add(-1.0 / 120.0, 1.0 / 24.0), -1.0 / 6.0),
+                    0.5,
+                ),
+                -1.0,
+            );
             self.i_f = e.mul_add(em1, e);
             return;
         }
-        self.update_expo_fast_slow(x, y, dy);
+        self.update_expo_fast_slow(x);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn update_expo_fast_slow(&mut self, x: f64, mut y: f64, first_dy: f64) {
-        const SMALL: f64 = 3e-3;
+    /// Direct Lambert-W / Halley solver for large expo steps: solves
+    /// `y + rv * exp(y) = c` starting from `y0 = c = ln_ref + x + i_ref * rv`,
+    /// `e0 = fast_exp(y0)`. Converges to `< 1e-11` across the entire 15+ octave range
+    /// in a single `fast_exp` call for nearly all audio frequencies.
+    #[inline]
+    fn update_expo_fast_slow(&mut self, x: f64) {
         let rv = self.rv_vt;
-        y -= first_dy.clamp(-2.0, 2.0);
-        let mut e = fast_exp(y);
-        for _ in 0..29 {
-            let g = y - self.ln_ref + (e - self.i_ref_t) * rv - x;
-            let g1 = e.mul_add(rv, 1.0);
-            let dy = g / g1;
-            if dy.abs() < SMALL {
-                let d = g / (0.5 * dy).mul_add(-(e * rv), g1);
-                y -= d;
-                let em1 = d * d.mul_add(d.mul_add(d.mul_add(1.0 / 24.0, -1.0 / 6.0), 0.5), -1.0);
-                e = e.mul_add(em1, e);
-                break;
+        let c = self.ln_ref + x + self.i_ref_t * rv;
+        let e0 = fast_exp_hi(c);
+        if !e0.is_finite() {
+            // Unphysical overflow guard (`c > 709`): asymptotically `y ≈ ln(c / rv)`.
+            let mut y = (c / rv.max(1e-12)).max(1e-12).ln();
+            let mut e = fast_exp_hi(y);
+            for _ in 0..8 {
+                let e_rv = e * rv;
+                let g = y + e_rv - c;
+                let g1 = e_rv + 1.0;
+                let dy = g / g1;
+                let d = g / (0.5 * dy).mul_add(-e_rv, g1);
+                y -= d.clamp(-2.0, 2.0);
+                e = fast_exp_hi(y);
+                if d.abs() < 1e-11 {
+                    break;
+                }
             }
-            y -= dy.clamp(-2.0, 2.0);
-            e = fast_exp(y);
+            self.ln_i_f = y;
+            self.i_f = e;
+            return;
+        }
+        let z = e0 * rv;
+        let g1 = z + 1.0;
+        let dy = z / g1;
+        let d = z / (0.5 * dy).mul_add(-z, g1);
+        let mut y = c - d;
+        let mut e = if d < 0.05 {
+            let em1 = d * d.mul_add(
+                d.mul_add(
+                    d.mul_add(d.mul_add(-1.0 / 120.0, 1.0 / 24.0), -1.0 / 6.0),
+                    0.5,
+                ),
+                -1.0,
+            );
+            e0.mul_add(em1, e0)
+        } else {
+            fast_exp_hi(y)
+        };
+        // At high cutoff (`z > 2e-3`, > ~2 kHz), 1–2 cheap Halley polish steps remove the
+        // `O(z^4)` residual to `< 1e-11` without another `fast_exp_hi` below ~45 kHz.
+        if z > 2e-3 {
+            for _ in 0..2 {
+                let e_rv = e * rv;
+                let g = y + e_rv - c;
+                if g.abs() < 1e-11 {
+                    break;
+                }
+                let g1_p = e_rv + 1.0;
+                let dy_p = g / g1_p;
+                let d_p = g / (0.5 * dy_p).mul_add(-e_rv, g1_p);
+                y -= d_p;
+                if d_p.abs() < 0.05 {
+                    let em1 = d_p
+                        * d_p.mul_add(
+                            d_p.mul_add(
+                                d_p.mul_add(d_p.mul_add(-1.0 / 120.0, 1.0 / 24.0), -1.0 / 6.0),
+                                0.5,
+                            ),
+                            -1.0,
+                        );
+                    e = e.mul_add(em1, e);
+                } else {
+                    e = fast_exp_hi(y);
+                }
+            }
         }
         self.ln_i_f = y;
         self.i_f = e;
@@ -1349,22 +1566,18 @@ impl<C: Cell> Filter<C> {
         self.alt.finish_out(clamped)
     }
 
-    /// Dedicated branch-free [`Precision::Fast`] path for [`Filter::step_controlled`].
+    /// Dedicated [`Precision::Fast`] path for [`Filter::step_controlled`].
+    ///
+    /// At 2× OS (`fs < 150 kHz`), applies bilinear frequency prewarping (`h_w = h * tan(x)/x`)
+    /// to grounded cells, raises the grounded `θ = 0.5` ceiling to `a <= 4.0`, and performs
+    /// filter-only 2× internal sub-stepping when actively resonant or driven to suppress
+    /// nonlinear `tanh` folding without paying global 4× OS cost.
     #[inline]
     #[allow(clippy::too_many_lines)]
     fn step_controlled_fast(&mut self, v15: f64, c: Control, four_pole: bool, z: [f64; 4]) -> f64 {
         let i_f = c.i_f;
-        let h = self.h;
         let k = c.k;
         let inv_k4 = self.inv_k4;
-        let vt = self.vt;
-        let inv_2vt = self.inv_2vt;
-        let x_in = v15 * self.p.in_div;
-        let x_ref = if self.mode == FilterType::Cem3396 {
-            x_in * self.p.comp
-        } else {
-            self.alt.track_dc(x_in)
-        };
         let i_tail = [
             i_f * self.p.gm_ratio[0],
             i_f * self.p.gm_ratio[1],
@@ -1388,12 +1601,122 @@ impl<C: Cell> Filter<C> {
             0.0
         };
 
-        let half_h = 0.5 * h;
+        let x_in = v15 * self.p.in_div;
+        let x_dc_alt = if self.mode == FilterType::Cem3396 {
+            0.0
+        } else {
+            self.alt.track_dc(x_in)
+        };
+
+        let substep = self.fs < 150_000.0
+            && (k > 0.5 || v15.abs() > 0.35 || (x_in - self.v[0]).abs() > 0.018);
+        if substep {
+            let v15_mid = 0.5 * (self.prev_sig + v15);
+            let x_mid = v15_mid * self.p.in_div;
+            let x_ref_mid = if self.mode == FilterType::Cem3396 {
+                x_mid * self.p.comp
+            } else {
+                x_dc_alt
+            };
+            self.step_controlled_fast_core(
+                x_mid, x_ref_mid, i_f, k, i_tail, g_o, sig, four_pole, z, true,
+            );
+            let x_ref = if self.mode == FilterType::Cem3396 {
+                x_in * self.p.comp
+            } else {
+                x_dc_alt
+            };
+            self.step_controlled_fast_core(
+                x_in, x_ref, i_f, k, i_tail, g_o, sig, four_pole, z, true,
+            );
+        } else {
+            let x_ref = if self.mode == FilterType::Cem3396 {
+                x_in * self.p.comp
+            } else {
+                x_dc_alt
+            };
+            self.step_controlled_fast_core(
+                x_in, x_ref, i_f, k, i_tail, g_o, sig, four_pole, z, false,
+            );
+        }
+        self.prev_sig = v15;
+
+        let v = self.v;
+        let u = self.u;
+        let v_tap = if self.mode == FilterType::Cem3396 {
+            v[3]
+        } else {
+            self.mode
+                .mix_cem_stages([u, v[0], v[1], v[2], v[3] * inv_k4], four_pole, k)
+                * self.p.k4
+        };
+        let out = self.p.out_gain.mul_add(-v_tap, self.p.v_out_q);
+        let clamped = if out > self.out_lo_safe && out < self.out_hi_safe {
+            out
+        } else {
+            let (lo, hi) = self.p.out_rails;
+            let inv_soft = 1.0 / OUT_SOFT;
+            let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
+            out - OUT_SOFT * fast_softplus(a_hi) + OUT_SOFT * fast_softplus(a_lo)
+        };
+        self.alt.finish_out(clamped)
+    }
+
+    /// Single fast-mode integration step of duration `h` (`sub == false`) or `0.5 * h`
+    /// (`sub == true`), advancing `self.v`, `self.u`, `self.w`, `self.f_prev`, and
+    /// `self.g_clamp`.
+    #[inline]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_controlled_fast_core(
+        &mut self,
+        x_in: f64,
+        x_ref: f64,
+        i_f: f64,
+        k: f64,
+        i_tail: [f64; 4],
+        g_o: [f64; 4],
+        sig: f64,
+        four_pole: bool,
+        z: [f64; 4],
+        sub: bool,
+    ) {
+        let h = if sub { 0.5 * self.h } else { self.h };
+        let inv_k4 = self.inv_k4;
+        let vt = self.vt;
+        let inv_2vt = self.inv_2vt;
+        let fast_2x = self.fs < 150_000.0;
         let fp = usize::from(four_pole);
-        let (e, r, ht_arr, alpha, beta) = if i_f <= self.i_f_half_max[fp] && self.g_clamp == 0.0 {
-            let e = self.e_half[fp];
-            let (al0, bw0, bc0, rw0, rc0) = self.half_fast[fp][0];
-            let (al1, bw1, bc1, rw1, rc1) = self.half_fast[fp][1];
+        let h_w = if fast_2x {
+            let base_x = i_f * h * self.warp_x_scale[fp];
+            let x = (base_x * self.warp_ron_scale[fp].mul_add(i_f, 1.0))
+                .min(0.45 * std::f64::consts::PI);
+            h * fast_tan_ratio(x)
+        } else {
+            h
+        };
+        let half_h = 0.5 * h;
+        let half_hw = 0.5 * h_w;
+        let i_f_half_max = if sub {
+            self.i_f_half_max_sub[fp]
+        } else {
+            self.i_f_half_max[fp]
+        };
+        let (e, r, ht_arr, alpha, beta) = if i_f <= i_f_half_max && self.g_clamp == 0.0 {
+            let e = if sub {
+                self.e_half_sub[fp]
+            } else {
+                self.e_half[fp]
+            };
+            let (al0, bw0, bc0, rw0, rc0) = if sub {
+                self.half_fast_sub[fp][0]
+            } else {
+                self.half_fast[fp][0]
+            };
+            let (al1, bw1, bc1, rw1, rc1) = if sub {
+                self.half_fast_sub[fp][1]
+            } else {
+                self.half_fast[fp][1]
+            };
             let beta = [
                 bw0.mul_add(self.w[0], (-al0).mul_add(self.v[0], bc0)),
                 bw1.mul_add(self.w[1], (-al1).mul_add(self.v[1], bc1)),
@@ -1404,7 +1727,7 @@ impl<C: Cell> Filter<C> {
                     self.v[0],
                     rw0.mul_add(
                         self.w[0],
-                        half_h
+                        half_hw
                             .mul_add(self.f_prev[0], (h_sig * self.sqrt_gm[0]).mul_add(z[0], rc0)),
                     ),
                 ),
@@ -1412,26 +1735,27 @@ impl<C: Cell> Filter<C> {
                     self.v[1],
                     rw1.mul_add(
                         self.w[1],
-                        half_h
+                        half_hw
                             .mul_add(self.f_prev[1], (h_sig * self.sqrt_gm[1]).mul_add(z[1], rc1)),
                     ),
                 ),
                 e[2].mul_add(
                     self.v[2],
-                    half_h.mul_add(self.f_prev[2], h_sig * self.sqrt_gm[2] * z[2]),
+                    half_hw.mul_add(self.f_prev[2], h_sig * self.sqrt_gm[2] * z[2]),
                 ),
                 e[3].mul_add(
                     self.v[3],
-                    half_h.mul_add(self.f_prev[3], h_sig * self.sqrt_gm[3] * z[3]),
+                    half_hw.mul_add(self.f_prev[3], h_sig * self.sqrt_gm[3] * z[3]),
                 ),
             ];
-            (e, r, [half_h; 4], [al0, al1], beta)
+            (e, r, [half_hw; 4], [al0, al1], beta)
         } else {
             let mut e = [0.0; 4];
             let mut r = [0.0; 4];
             let mut ht_arr = [0.0; 4];
             let mut alpha = [0.0; 2];
             let mut beta = [0.0; 2];
+            let grounded_a_max = if fast_2x { 4.0 } else { 1.0 };
             for i in 0..2 {
                 let c_ext = self.p.c_ext[i];
                 let cp = self.p.c_node[i];
@@ -1440,10 +1764,16 @@ impl<C: Cell> Filter<C> {
                 let s = self.sw[i];
                 let cj = s.c_off;
                 let a = h * lin_g * self.inv_e_est_01[fp][i];
+                let a_max = if four_pole { grounded_a_max } else { 1.0 };
                 let (v0, w0) = (self.v[i], self.w[i]);
-                if a <= 1.0 {
-                    let (inv_den, al, ei, ht_gs, ht_gs_vs) = self.half_01[fp][i];
-                    ht_arr[i] = half_h;
+                if a <= a_max {
+                    let (inv_den, al, ei, ht_gs, ht_gs_vs) = if sub {
+                        self.half_01_sub[fp][i]
+                    } else {
+                        self.half_01[fp][i]
+                    };
+                    let ht_i = if four_pole { half_hw } else { half_h };
+                    ht_arr[i] = ht_i;
                     alpha[i] = al;
                     let vs = if four_pole { s.v_off } else { 0.0 };
                     beta[i] =
@@ -1452,7 +1782,7 @@ impl<C: Cell> Filter<C> {
                     r[i] = cp * v0
                         + c_ext * (v0 - w0)
                         + c_ext * beta[i]
-                        + half_h * self.f_prev[i]
+                        + ht_i * self.f_prev[i]
                         + h * n;
                 } else {
                     let (gs, vs) = if four_pole {
@@ -1482,9 +1812,10 @@ impl<C: Cell> Filter<C> {
                 e[i] = ei;
                 let g_cl = if i == 3 { self.g_clamp } else { 0.0 };
                 let a = h * (lin_g + g_cl) * self.inv_e_23[i - 2];
-                if a <= 1.0 {
-                    ht_arr[i] = half_h;
-                    r[i] = ei.mul_add(self.v[i], half_h.mul_add(self.f_prev[i], h * n));
+                let a_max = if g_cl == 0.0 { grounded_a_max } else { 1.0 };
+                if a <= a_max {
+                    ht_arr[i] = half_hw;
+                    r[i] = ei.mul_add(self.v[i], half_hw.mul_add(self.f_prev[i], h * n));
                 } else {
                     let t = 1.0 - 0.5 / a;
                     ht_arr[i] = h * t;
@@ -1493,6 +1824,15 @@ impl<C: Cell> Filter<C> {
             }
             (e, r, ht_arr, alpha, beta)
         };
+
+        // Precompute `e + ht * g_o` outside the Newton loop so `e` and `g_o` do not stay live
+        // across iterations and 4 FMAs per iteration are eliminated.
+        let e_go = [
+            ht_arr[0].mul_add(g_o[0], e[0]),
+            ht_arr[1].mul_add(g_o[1], e[1]),
+            ht_arr[2].mul_add(g_o[2], e[2]),
+            ht_arr[3].mul_add(g_o[3], e[3]),
+        ];
 
         let vl = 2.0 * vt * self.p.fb_range;
         let inv_vl = self.inv_vl;
@@ -1510,41 +1850,40 @@ impl<C: Cell> Filter<C> {
         let hi_safe = self.cell4_hi_safe;
 
         for iter in 0..12 {
+            // Fused `vd -> tanh -> ic, g -> ht*g -> inv_den -> aa, bb`.
             let vd = [u - v[0], v[0] - v[1], v[1] - v[2], v[2] - v[3] * inv_k4];
             let (ic, g) = self.cell.current_fast_4(vd, i_tail, vt, inv_2vt);
-            lin_vd = vd;
-            lin_ic = ic;
-            lin_g = g;
             let (icl, gcl) = if v[3] > lo_safe && v[3] < hi_safe {
                 (0.0, 0.0)
             } else {
                 self.clamp4_fast(v[3], i_tail[3])
             };
-            // `f0 - g * x - fv * v` simplifies algebraically to `ic - g * vd + icl + gcl * v`.
+            let ht_g0 = ht_arr[0] * g[0];
+            let ht_g1 = ht_arr[1] * g[1];
+            let ht_g2 = ht_arr[2] * g[2];
+            let ht_g3 = ht_arr[3] * g[3];
             let inv_den = recip_4([
-                ht_arr[0].mul_add(g[0] + g_o[0], e[0]),
-                ht_arr[1].mul_add(g[1] + g_o[1], e[1]),
-                ht_arr[2].mul_add(g[2] + g_o[2], e[2]),
-                ht_arr[3].mul_add(g[3].mul_add(inv_k4, g_o[3] + gcl), e[3]),
+                e_go[0] + ht_g0,
+                e_go[1] + ht_g1,
+                e_go[2] + ht_g2,
+                ht_g3.mul_add(inv_k4, ht_arr[3].mul_add(gcl, e_go[3])),
             ]);
-            let aa0 = ht_arr[0].mul_add(g[0].mul_add(-vd[0], ic[0]), r[0]) * inv_den[0];
-            let bb0 = ht_arr[0] * g[0] * inv_den[0];
-            let aa1 = ht_arr[1].mul_add(g[1].mul_add(-vd[1], ic[1]), r[1]) * inv_den[1];
-            let bb1 = ht_arr[1] * g[1] * inv_den[1];
-            let aa2 = ht_arr[2].mul_add(g[2].mul_add(-vd[2], ic[2]), r[2]) * inv_den[2];
-            let bb2 = ht_arr[2] * g[2] * inv_den[2];
-            let aa3 = ht_arr[3].mul_add(g[3].mul_add(-vd[3], ic[3]) + gcl.mul_add(v[3], icl), r[3])
+            let aa0 = ht_g0.mul_add(-vd[0], ht_arr[0].mul_add(ic[0], r[0])) * inv_den[0];
+            let bb0 = ht_g0 * inv_den[0];
+            let aa1 = ht_g1.mul_add(-vd[1], ht_arr[1].mul_add(ic[1], r[1])) * inv_den[1];
+            let bb1 = ht_g1 * inv_den[1];
+            let aa2 = ht_g2.mul_add(-vd[2], ht_arr[2].mul_add(ic[2], r[2])) * inv_den[2];
+            let bb2 = ht_g2 * inv_den[2];
+            let aa3 = ht_g3.mul_add(-vd[3], ht_arr[3].mul_add(ic[3] + gcl.mul_add(v[3], icl), r[3]))
                 * inv_den[3];
-            let bb3 = ht_arr[3] * g[3] * inv_den[3];
+            let bb3 = ht_g3 * inv_den[3];
 
             let y = v[3] * inv_k4;
             let tf = fast_tanh((y - x_ref) * inv_vl);
             let dfb = tf.mul_add(-tf, 1.0);
             let u0 = x_in - k * vl.mul_add(tf, -(dfb * y));
             let kappa = k * dfb * inv_k4;
-            let pp1 = bb1.mul_add(aa0, aa1);
-            let pp2 = bb2.mul_add(pp1, aa2);
-            let pp = bb3.mul_add(pp2, aa3);
+            let pp = bb3.mul_add(bb2.mul_add(bb1.mul_add(aa0, aa1), aa2), aa3);
             let qq = bb0 * bb1 * bb2 * bb3;
             let v3 = qq.mul_add(u0, pp) / qq.mul_add(kappa, 1.0);
             let un = kappa.mul_add(-v3, u0);
@@ -1563,7 +1902,10 @@ impl<C: Cell> Filter<C> {
             // With quadratic Newton convergence (curvature ~1/(2 V_T) ≈ 18.6 V^-1), a
             // first-iteration step below 1.2e-4 V leaves residual error < 3e-7 V,
             // saving a redundant verification iteration on smooth samples.
-            if err < TOL_FAST || (iter == 0 && err < 1.2e-4) {
+            if err < TOL_FAST || (iter == 0 && err < 1.2e-4) || iter == 11 {
+                lin_vd = vd;
+                lin_ic = ic;
+                lin_g = g;
                 break;
             }
         }
@@ -1587,23 +1929,6 @@ impl<C: Cell> Filter<C> {
         self.w[1] = alpha[1].mul_add(v[1], beta[1]);
         self.v = v;
         self.u = u;
-        let v_tap = if self.mode == FilterType::Cem3396 {
-            v[3]
-        } else {
-            self.mode
-                .mix_cem_stages([u, v[0], v[1], v[2], v[3] * inv_k4], four_pole, k)
-                * self.p.k4
-        };
-        let out = self.p.out_gain.mul_add(-v_tap, self.p.v_out_q);
-        let clamped = if out > self.out_lo_safe && out < self.out_hi_safe {
-            out
-        } else {
-            let (lo, hi) = self.p.out_rails;
-            let inv_soft = 1.0 / OUT_SOFT;
-            let (a_hi, a_lo) = ((out - hi) * inv_soft, (lo - out) * inv_soft);
-            out - OUT_SOFT * fast_softplus(a_hi) + OUT_SOFT * fast_softplus(a_lo)
-        };
-        self.alt.finish_out(clamped)
     }
 }
 
@@ -1830,5 +2155,162 @@ mod tests {
             max_switch_step < 0.25,
             "live filter switch step too sharp: {max_switch_step:.4} V"
         );
+    }
+
+    #[test]
+    fn fast_tan_ratio_accuracy_across_prewarp_range() {
+        assert!((fast_tan_ratio(0.0) - 1.0).abs() < 1e-15);
+        let mut max_rel = 0.0_f64;
+        for i in 1..=2000 {
+            let x = (0.45 * std::f64::consts::PI) * f64::from(i) / 2000.0;
+            let exact = x.tan() / x;
+            let approx = fast_tan_ratio(x);
+            max_rel = max_rel.max((approx - exact).abs() / exact);
+        }
+        assert!(max_rel < 1e-6, "fast_tan_ratio max_rel = {max_rel:.3e}");
+    }
+
+    #[test]
+    fn fast_tanh_4_matches_exact_across_all_regimes() {
+        let cases: [[f64; 4]; 6] = [
+            [0.0, 0.1, -0.35, 0.64],
+            [0.65, 1.2, -1.9, 2.0],
+            [2.01, -3.5, 0.15, 7.5],
+            [-11.0, 11.0, -25.0, 40.0],
+            [2.5, 0.0, -0.001, -4.2],
+            [-2.05, 2.05, -0.5, 0.5],
+        ];
+        for c in cases {
+            let got = fast_tanh_4(c);
+            for i in 0..4 {
+                let exact = c[i].tanh();
+                let err = (got[i] - exact).abs();
+                assert!(
+                    err < 2e-8,
+                    "fast_tanh_4({c:?})[{i}]: got {} vs exact {exact} (err {err:.3e})",
+                    got[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_expo_fast_matches_reference_across_fifteen_octaves() {
+        let mut d = Draw::new(Rng::new(19), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        let mut f_ref = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+        let mut f_fast = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+        f_fast.set_precision(Precision::Fast);
+
+        // Large jumps across the full −2.5..+5.0 V (~15-octave) sweep range.
+        for v_freq in [5.0, -2.5, 3.5, -2.0, 0.0, -1.5, 4.5, -2.4, 1.0, -2.5] {
+            f_ref.control(v_freq, 0.0, 0.0, 0.0);
+            f_fast.control(v_freq, 0.0, 0.0, 0.0);
+            let rel = (f_fast.tail_current() - f_ref.tail_current()).abs() / f_ref.tail_current();
+            assert!(
+                rel < 1e-9,
+                "large jump v_freq={v_freq}: rel err {rel:.3e} ({} vs {})",
+                f_fast.tail_current(),
+                f_ref.tail_current()
+            );
+        }
+        // Small smooth steps testing the widened `|dy| < 0.04` no-exp path.
+        let mut v = 2.0;
+        for _ in 0..400 {
+            v -= 0.011;
+            f_ref.control(v, 0.0, 0.0, 0.0);
+            f_fast.control(v, 0.0, 0.0, 0.0);
+            let rel = (f_fast.tail_current() - f_ref.tail_current()).abs() / f_ref.tail_current();
+            assert!(
+                rel < 1e-8,
+                "smooth sweep v={v:.3}: rel err {rel:.3e} ({} vs {})",
+                f_fast.tail_current(),
+                f_ref.tail_current()
+            );
+        }
+    }
+
+    /// Small-signal complex transfer gain `H(freq)` at `fs` via exact coherent demodulation.
+    fn small_signal_transfer(
+        p: &FilterParams,
+        fs: f64,
+        prec: Precision,
+        v_freq: f64,
+        freq: f64,
+    ) -> (f64, f64) {
+        let mut f = Filter::new(*p, fs, T_REF_CURTIS, T_REF_CURTIS, false);
+        f.set_precision(prec);
+        let amp = 0.004;
+        let settle = 2_000_usize;
+        let cycles = 32.0_f64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = (cycles * fs / freq).round() as usize;
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for i in 0..(settle + n) {
+            #[allow(clippy::cast_precision_loss)]
+            let ph = std::f64::consts::TAU * freq * (i as f64) / fs;
+            let y = f.step(amp * ph.sin(), v_freq, 0.0, 0.0, 0.0, true, [0.0; 4]) - p.v_out_q;
+            if i >= settle {
+                re += y * ph.sin();
+                im += y * ph.cos();
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let scale = 2.0 / ((n as f64) * amp);
+        (re * scale, im * scale)
+    }
+
+    #[test]
+    fn fast_96k_cutoff_tracks_within_two_cents_at_10_to_15_khz() {
+        let mut d = Draw::new(Rng::new(3), Tolerances::nominal());
+        let p = FilterParams::draw(&mut d, 12.0, -5.0);
+        // v_freq = -1.33 V (~10 kHz) and -1.62 V (~15 kHz) on nominal 0.5 V/oct unit.
+        for v_freq in [-1.33, -1.62] {
+            let mut probe = Filter::new(p, 96_000.0, T_REF_CURTIS, T_REF_CURTIS, false);
+            probe.set_precision(Precision::Fast);
+            probe.control(v_freq, 0.0, 0.0, 0.0);
+            let fc = probe.cutoff_hz();
+            assert!((9_500.0..16_000.0).contains(&fc), "unexpected fc={fc}");
+
+            // Binary-search the exact −180° phase-crossing frequency (the 4-pole pole /
+            // self-oscillation frequency) for both 384 kHz Reference and 96 kHz Fast.
+            let find_f180 = |fs: f64, prec: Precision| -> f64 {
+                let (mut lo, mut hi) = (0.9 * fc, 1.1 * fc);
+                for _ in 0..18 {
+                    let mid = 0.5 * (lo + hi);
+                    let (re, im) = small_signal_transfer(&p, fs, prec, v_freq, mid);
+                    // Filter output is inverting (`-out_gain * v3`): at DC, H = +1 (in-phase
+                    // with sin? No: inverting output gives re < 0 at DC, so at -180 deg
+                    // `re > 0` and `im` crosses from `+` (above -180) to `-` (below -180)).
+                    // Use phase sign: as f rises past f_180, `im` flips sign.
+                    let _ = re;
+                    if im > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                0.5 * (lo + hi)
+            };
+
+            // Compare 96 kHz Fast against the true continuous-time pole frequency (obtained by
+            // unwarping the 384 kHz Reference bilinear frequency, which itself sits −4 to −9
+            // cents flat at 10–15 kHz).
+            let fs_ref = 384_000.0;
+            let f_ref_disc = find_f180(fs_ref, Precision::Reference);
+            let f_cont = (fs_ref / std::f64::consts::PI)
+                * (std::f64::consts::PI * f_ref_disc / fs_ref).tan();
+            let f_fast = find_f180(96_000.0, Precision::Fast);
+            let cents = 1200.0 * (f_fast / f_cont).log2();
+            eprintln!(
+                "fc={fc:.1} Hz (v_freq={v_freq}): 96k Fast={f_fast:.2} Hz vs cont={f_cont:.2} Hz \
+                 (384k Ref={f_ref_disc:.2} Hz), err={cents:+.2} cents"
+            );
+            assert!(
+                cents.abs() < 2.0,
+                "fc={fc:.1} Hz (v_freq={v_freq}): 96k Fast={f_fast:.2} Hz vs cont={f_cont:.2} Hz ({cents:+.2} cents)"
+            );
+        }
     }
 }

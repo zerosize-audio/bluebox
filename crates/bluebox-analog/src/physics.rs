@@ -161,24 +161,20 @@ pub(crate) fn fast_logistic(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn exprel(x: f64) -> f64 {
-    if x.abs() < 0.06 {
-        // Degree-7 Taylor polynomial: |R_7| <= 0.06^8 / 9! < 4.7e-16 (full f64 accuracy).
-        x.mul_add(
-            x.mul_add(
-                x.mul_add(
-                    x.mul_add(
-                        x.mul_add(
-                            x.mul_add(x.mul_add(1.0 / 40_320.0, 1.0 / 5_040.0), 1.0 / 720.0),
-                            1.0 / 120.0,
-                        ),
-                        1.0 / 24.0,
-                    ),
-                    1.0 / 6.0,
-                ),
-                0.5,
-            ),
-            1.0,
-        )
+    if x.abs() < 0.25 {
+        // Degree-10 Taylor polynomial evaluated via Estrin's scheme:
+        // |R_10| <= 0.25^11 / 12! * 1.02 < 5.1e-16 (full f64 accuracy).
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        let p0 = x.mul_add(0.5, 1.0);
+        let p1 = x.mul_add(1.0 / 24.0, 1.0 / 6.0);
+        let p2 = x.mul_add(1.0 / 720.0, 1.0 / 120.0);
+        let p3 = x.mul_add(1.0 / 40_320.0, 1.0 / 5_040.0);
+        let p4 = x.mul_add(1.0 / 3_628_800.0, 1.0 / 362_880.0);
+        let q0 = x2.mul_add(p1, p0);
+        let q1 = x2.mul_add(p3, p2);
+        let q2 = x2.mul_add(1.0 / 39_916_800.0, p4);
+        x4.mul_add(x4.mul_add(q2, q1), q0)
     } else {
         x.exp_m1() / x
     }
@@ -259,7 +255,10 @@ mod tests {
 
     #[test]
     fn exprel_matches_the_definition_on_both_sides_of_the_switch() {
-        for x in [-3.0_f64, -1e-4, -9e-6, -1e-12, 0.0, 1e-12, 9e-6, 1e-4, 2.0] {
+        for x in [
+            -3.0_f64, -0.251, -0.249_999, -0.1, -1e-4, -9e-6, -1e-12, 0.0, 1e-12, 9e-6, 1e-4, 0.1,
+            0.249_999, 0.251, 2.0,
+        ] {
             let want = if x == 0.0 { 1.0 } else { x.exp_m1() / x };
             assert!((exprel(x) - want).abs() < 1e-15, "{x}");
         }

@@ -161,7 +161,7 @@ fn get_shared_cache(words: &[u16], ff_enabled: bool) -> Arc<SharedCache> {
     if let Some(c) = map.get(&key) {
         return Arc::clone(c);
     }
-    let isa = make_isa("none");
+    let isa = make_isa("speed");
     let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
     let target_cfg = module.target_config();
     let mut ctx = module.make_context();
@@ -310,7 +310,7 @@ impl PicJit {
     pub(crate) fn clear(&mut self) {
         // Flash was modified at runtime: detach from the process-wide immutable cache.
         self.shared = None;
-        let isa = make_isa("none");
+        let isa = make_isa("speed");
         let mut module = JITModule::new(JITBuilder::with_isa(isa.clone(), default_libcall_names()));
         self.isa = isa;
         self.target_cfg = module.target_config();
@@ -824,6 +824,19 @@ fn mem_disp() -> MemFlagsData {
         .with_alias_region(Some(AliasRegion::from_u32(3)))
 }
 
+/// Immutable pointer fields inside [`JitState`] (never modified while inside `enter`).
+fn mem_state_const() -> MemFlagsData {
+    MemFlagsData::trusted()
+        .with_readonly(true)
+        .with_can_move(true)
+        .with_alias_region(Some(AliasRegion::from_u32(4)))
+}
+
+/// Per-SFR write counter array (`Pic18::stats.sfr_writes`), disjoint from RAM/stack/FSR.
+fn mem_sfr_stats() -> MemFlagsData {
+    MemFlagsData::trusted().with_alias_region(Some(AliasRegion::from_u32(5)))
+}
+
 struct Emitter<'a> {
     b: FunctionBuilder<'a>,
     ptr_ty: ir::Type,
@@ -960,7 +973,7 @@ impl Emitter<'_> {
         self.b.switch_to_block(b_lookup);
         let disp = self.b.ins().load(
             self.ptr_ty,
-            mem_state(),
+            mem_state_const(),
             self.v_state,
             offset_of!(JitState, dispatch) as i32,
         );
@@ -1009,7 +1022,7 @@ impl Emitter<'_> {
         self.b.switch_to_block(b_lookup);
         let disp = self.b.ins().load(
             self.ptr_ty,
-            mem_state(),
+            mem_state_const(),
             self.v_state,
             offset_of!(JitState, dispatch) as i32,
         );
@@ -1073,7 +1086,7 @@ impl Emitter<'_> {
         self.flush_to_state(v_pc);
         let fptr = self.b.ins().load(
             self.ptr_ty,
-            mem_state(),
+            mem_state_const(),
             self.v_state,
             offset_of!(JitState, fallback) as i32,
         );
@@ -1213,7 +1226,7 @@ impl Emitter<'_> {
     fn emit_indirect_ptr(&mut self, n: u8, mode: IndMode, b_fb: Block) -> Value {
         let fsr_ptr = self.b.ins().load(
             self.ptr_ty,
-            mem_state(),
+            mem_state_const(),
             self.v_state,
             offset_of!(JitState, fsr) as i32,
         );
@@ -1303,13 +1316,13 @@ impl Emitter<'_> {
             FileLoc::DirectSfr(ea) => {
                 let pic = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, pic) as i32,
                 );
                 let fptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, read_sfr) as i32,
                 );
@@ -1328,7 +1341,7 @@ impl Emitter<'_> {
             FileLoc::FsrLo(n) => {
                 let fsr_ptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, fsr) as i32,
                 );
@@ -1341,7 +1354,7 @@ impl Emitter<'_> {
             FileLoc::FsrHi(n) => {
                 let fsr_ptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, fsr) as i32,
                 );
@@ -1362,14 +1375,14 @@ impl Emitter<'_> {
     fn bump_sfr_write(&mut self, ea: u16) {
         let ptr = self.b.ins().load(
             self.ptr_ty,
-            mem_state(),
+            mem_state_const(),
             self.v_state,
             offset_of!(JitState, sfr_writes) as i32,
         );
         let off = i32::from(ea - 0xF80) * 8;
-        let cur = self.b.ins().load(I64, mem_stack(), ptr, off);
+        let cur = self.b.ins().load(I64, mem_sfr_stats(), ptr, off);
         let next = self.b.ins().iadd_imm_s(cur, 1);
-        self.b.ins().store(mem_stack(), next, ptr, off);
+        self.b.ins().store(mem_sfr_stats(), next, ptr, off);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1402,7 +1415,7 @@ impl Emitter<'_> {
             FileLoc::FsrLo(n) => {
                 let fsr_ptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, fsr) as i32,
                 );
@@ -1422,7 +1435,7 @@ impl Emitter<'_> {
             FileLoc::FsrHi(n) => {
                 let fsr_ptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, fsr) as i32,
                 );
@@ -1454,7 +1467,7 @@ impl Emitter<'_> {
                 );
                 let fptr = self.b.ins().load(
                     self.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     self.v_state,
                     offset_of!(JitState, write_sfr) as i32,
                 );
@@ -1532,7 +1545,14 @@ fn build_ir(
     ptr_ty: ir::Type,
     ff_enabled: bool,
 ) -> Vec<usize> {
-    for (id, what) in [(0, "state"), (1, "ram"), (2, "stack"), (3, "dispatch")] {
+    for (id, what) in [
+        (0, "state"),
+        (1, "ram"),
+        (2, "stack"),
+        (3, "dispatch"),
+        (4, "state_const"),
+        (5, "sfr_stats"),
+    ] {
         let r = func.dfg.alias_regions.insert(ir::AliasRegionData {
             user_id: id,
             description: what.into(),
@@ -1829,7 +1849,7 @@ fn build_ir(
                 }
                 let stack_ptr = em.b.ins().load(
                     em.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     em.v_state,
                     offset_of!(JitState, stack) as i32,
                 );
@@ -1937,7 +1957,7 @@ fn build_ir(
                     em.flush_to_state(v_tpc);
                     let fptr = em.b.ins().load(
                         em.ptr_ty,
-                        mem_state(),
+                        mem_state_const(),
                         em.v_state,
                         offset_of!(JitState, fast_fwd) as i32,
                     );
@@ -1980,7 +2000,7 @@ fn build_ir(
                 em.b.def_var(em.v_sp, new_sp);
                 let stack_ptr = em.b.ins().load(
                     em.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     em.v_state,
                     offset_of!(JitState, stack) as i32,
                 );
@@ -2037,7 +2057,7 @@ fn build_ir(
                 let val = i64::from(((op & 0x0F) << 8) | (w2 & 0xFF));
                 let fsr_ptr = em.b.ins().load(
                     em.ptr_ty,
-                    mem_state(),
+                    mem_state_const(),
                     em.v_state,
                     offset_of!(JitState, fsr) as i32,
                 );
@@ -2299,7 +2319,7 @@ fn build_ir(
                             );
                             let fptr = em.b.ins().load(
                                 em.ptr_ty,
-                                mem_state(),
+                                mem_state_const(),
                                 em.v_state,
                                 offset_of!(JitState, rmw_port) as i32,
                             );

@@ -586,6 +586,11 @@ impl TzTap {
             || self.cross_dig[1].load(Ordering::Relaxed) != 0
     }
 
+    /// Sets the published audio-rate self-TZFM depth (`0`: `1→1`, `1`: `2→2`, `2`: `3→3`, `3`: `4→4`).
+    pub fn set_self_depth(&self, k: usize, v: i32) {
+        self.self_fm[k].store(bluebox_mod_core::clamp_mod_depth(v), Ordering::Relaxed);
+    }
+
     /// The published audio-rate self-TZFM depth (`0`: `1→1`, `1`: `2→2`, `2`: `3→3`, `3`: `4→4`).
     #[must_use]
     pub fn self_depth(&self, k: usize) -> i32 {
@@ -1095,18 +1100,51 @@ impl DepthRamp {
     }
 }
 
+/// 23-tap symmetric equiripple half-band FIR (`K = 6`, `fp = 24.0 kHz` at 192 kHz):
+/// −104.7 dB stopband on 72–96 kHz, <0.0001 dB droop at 20 kHz, unity DC gain.
+const HB23_K: usize = 6;
+const HB23_HIST: usize = 21;
+const HB23_CENTER: f64 = 0.500_002_911_578_703_9;
+const HB23_ODD: [f64; HB23_K] = [
+    0.309_420_649_049_867_2,
+    -0.081_981_925_994_215_9,
+    0.030_552_501_784_017_0,
+    -0.010_158_964_175_167_7,
+    0.002_513_253_134_848_3,
+    -0.000_346_969_584_370_2,
+];
+
+/// Consecutive idle 48 kHz frames (>1 audio block) after which [`TzUpsampler::try_idle_frame`]
+/// skips per-frame DC-blocker and interpolator history maintenance until TZFM re-engages.
+const IDLE_SKIP_FRAMES: u32 = 64;
+
+/// Evaluates the 23-tap symmetric half-band FIR centered at `win[11]` (`win.len() >= 23`).
+#[inline]
+fn eval_hb23(win: &[f64]) -> f64 {
+    let mut acc = HB23_CENTER * win[11];
+    for (m, &c) in HB23_ODD.iter().enumerate() {
+        let off = 2 * m + 1;
+        acc = c.mul_add(win[11 - off] + win[11 + off], acc);
+    }
+    acc
+}
+
 /// Frame records to analog samples (see the module documentation).
 #[derive(Debug, Clone)]
 pub struct TzUpsampler {
     l: usize,
     interp: [Interp; 2],
-    /// Last 3 192 kHz samples from the prior frame per digital osc (for half-band 2×
-    /// decimation and Catmull–Rom 8×/16× interpolation of direct `osc_4x` feeds).
-    hist_4x: [[f64; 3]; 2],
+    /// Last 21 192 kHz samples from prior frames per digital osc (for 23-tap half-band
+    /// 2× decimation and Catmull–Rom 8×/16× interpolation of direct `osc_4x` feeds).
+    hist_4x: [[f64; HB23_HIST]; 2],
     /// Transparent ~5 Hz 1-pole DC blocker state on the 192 kHz `osc_4x` digital modulator
     /// feed so asymmetric Osc 3/4 wavetables never bend analog carrier pitch during TZFM
     /// depth sweeps.
     dc_4x: [f64; 2],
+    /// Consecutive idle 48 kHz frames elapsed.
+    idle_frames: u32,
+    /// True once idle history updates have been bypassed; triggers clean seeding on engagement.
+    idle_skipped: bool,
     ramp: [DepthRamp; DESTS],
     ramp_cross: [DepthRamp; 2],
     ramp_self: [DepthRamp; 2],
@@ -1136,8 +1174,10 @@ impl TzUpsampler {
         Self {
             l: os.factor(),
             interp: [Interp::new(os), Interp::new(os)],
-            hist_4x: [[0.0; 3]; 2],
+            hist_4x: [[0.0; HB23_HIST]; 2],
             dc_4x: [0.0; 2],
+            idle_frames: 0,
+            idle_skipped: false,
             ramp: [DepthRamp::default(); DESTS],
             ramp_cross: [DepthRamp::default(); 2],
             ramp_self: [DepthRamp::default(); 2],
@@ -1162,13 +1202,19 @@ impl TzUpsampler {
     }
 
     /// Fast path when every depth is and stays 0: updates the modulator interpolator
-    /// histories and returns `true` without materializing `TzSample` structs.
+    /// histories for one block after going idle, then skips history/DC-blocker work
+    /// completely until TZFM engages (cleanly seeding on engagement).
     pub fn try_idle_frame(&mut self, rec: &TzFrame) -> bool {
         // 5 Hz 1-pole DC blocker coefficient at 192 kHz (`1 - exp(-2π·5/192000)`).
         const DC_ALPHA_192K: f64 = 1.636_112_274_195_104e-4;
         if !self.idle_with(rec) {
             return false;
         }
+        if self.idle_frames >= IDLE_SKIP_FRAMES {
+            self.idle_skipped = true;
+            return true;
+        }
+        self.idle_frames += 1;
         for k in 0..2 {
             let x = f64::from(rec.osc[k]) / 32768.0;
             self.interp[k].push_history(x);
@@ -1181,26 +1227,46 @@ impl TzUpsampler {
                     *v = y;
                 }
                 self.dc_4x[k] = dc;
-                self.hist_4x[k] = [s[1], s[2], s[3]];
+                self.hist_4x[k].copy_within(4..HB23_HIST, 0);
+                self.hist_4x[k][HB23_HIST - 4..].copy_from_slice(&s);
             }
         }
         true
     }
 
     /// The analog samples of one frame, into `out` (cleared first). While every depth
-    /// is and stays 0 the modulators are only remembered (their samples are 0).
+    /// is and stays 0 the modulators are only remembered for one block (their samples are 0).
+    #[allow(clippy::too_many_lines)]
     pub fn frame(&mut self, rec: &TzFrame, out: &mut Vec<TzSample>) {
         // 5 Hz 1-pole DC blocker coefficient at 192 kHz (`1 - exp(-2π·5/192000)`).
         const DC_ALPHA_192K: f64 = 1.636_112_274_195_104e-4;
         let factor = self.l;
         let idle = self.idle_with(rec);
+        let reseed = if idle {
+            if self.idle_frames >= IDLE_SKIP_FRAMES {
+                self.idle_skipped = true;
+            } else {
+                self.idle_frames += 1;
+            }
+            false
+        } else {
+            self.idle_frames = 0;
+            std::mem::take(&mut self.idle_skipped)
+        };
         let mut tmp = [0.0f64; 16];
         for k in 0..2 {
             let x = f64::from(rec.osc[k]) / 32768.0;
-            if let Some(sub) = rec.osc_4x {
-                // Keep 48 kHz DAC interpolator warm in case the user toggles Osc 3/4 back to stock.
-                self.interp[k].push_history(x);
-                let hist = self.hist_4x[k];
+            if idle && self.idle_skipped {
+                tmp = [0.0; 16];
+            } else if let Some(sub) = rec.osc_4x {
+                if reseed {
+                    self.interp[k].hist.fill(x);
+                    self.dc_4x[k] = 0.0;
+                    self.hist_4x[k].fill(sub[k][0]);
+                } else {
+                    // Keep 48 kHz DAC interpolator warm in case the user toggles Osc 3/4 back to stock.
+                    self.interp[k].push_history(x);
+                }
                 let mut seg = sub[k];
                 let mut dc = self.dc_4x[k];
                 for val in &mut seg {
@@ -1209,16 +1275,18 @@ impl TzUpsampler {
                     *val = hp;
                 }
                 self.dc_4x[k] = dc;
+                let mut win = [0.0f64; HB23_HIST + 4];
+                win[..HB23_HIST].copy_from_slice(&self.hist_4x[k]);
+                win[HB23_HIST..].copy_from_slice(&seg);
                 if idle {
                     tmp = [0.0; 16];
                 } else {
-                    // 7-sample contiguous window `[h0, h1, h2, s0, s1, s2, s3]` at 192 kHz.
-                    let win = [hist[0], hist[1], hist[2], seg[0], seg[1], seg[2], seg[3]];
                     match factor {
                         2 => {
-                            // 2:1 half-band decimation 192 kHz → 96 kHz (unity DC, zero 96 kHz Nyquist).
-                            tmp[0] = 0.25 * win[2] + 0.5 * win[3] + 0.25 * win[4];
-                            tmp[1] = 0.25 * win[4] + 0.5 * win[5] + 0.25 * win[6];
+                            // 2:1 23-tap symmetric half-band decimation 192 kHz → 96 kHz
+                            // (−104.7 dB stopband on 72–96 kHz, <0.0001 dB droop at 20 kHz).
+                            tmp[0] = eval_hb23(&win[0..23]);
+                            tmp[1] = eval_hb23(&win[2..25]);
                         }
                         4 => {
                             // Exact 1:1 192 kHz direct tap (zero resampling, zero latency).
@@ -1226,16 +1294,18 @@ impl TzUpsampler {
                         }
                         8 => {
                             // 1:2 Catmull–Rom cubic interpolation 192 kHz → 384 kHz.
+                            let w7 = &win[HB23_HIST - 3..];
                             for j in 0..4 {
-                                let (p0, p1, p2, p3) = (win[j], win[j + 1], win[j + 2], win[j + 3]);
+                                let (p0, p1, p2, p3) = (w7[j], w7[j + 1], w7[j + 2], w7[j + 3]);
                                 tmp[2 * j] = p1;
                                 tmp[2 * j + 1] = catmull_rom(p0, p1, p2, p3, 0.5);
                             }
                         }
                         _ => {
                             // 1:4 Catmull–Rom cubic interpolation 192 kHz → 768 kHz.
+                            let w7 = &win[HB23_HIST - 3..];
                             for j in 0..4 {
-                                let (p0, p1, p2, p3) = (win[j], win[j + 1], win[j + 2], win[j + 3]);
+                                let (p0, p1, p2, p3) = (w7[j], w7[j + 1], w7[j + 2], w7[j + 3]);
                                 tmp[4 * j] = p1;
                                 tmp[4 * j + 1] = catmull_rom(p0, p1, p2, p3, 0.25);
                                 tmp[4 * j + 2] = catmull_rom(p0, p1, p2, p3, 0.5);
@@ -1244,11 +1314,14 @@ impl TzUpsampler {
                         }
                     }
                 }
-                self.hist_4x[k] = [seg[1], seg[2], seg[3]];
+                self.hist_4x[k].copy_from_slice(&win[4..]);
             } else if idle {
                 self.interp[k].push_history(x);
                 tmp = [0.0; 16];
             } else {
+                if reseed {
+                    self.interp[k].hist.fill(x);
+                }
                 self.interp[k].push(x, &mut tmp[..factor]);
             }
             for (b, &v) in self.buf.iter_mut().zip(&tmp[..factor]) {
@@ -1523,5 +1596,65 @@ mod tests {
             assert_eq!(osc_freq_redirect_for(src, 2, false).len(), 1);
             assert_eq!(osc_freq_redirect_for(src, 5, false).len(), 2);
         }
+    }
+
+    #[test]
+    fn hb23_decimator_has_deep_stopband_and_flat_passband() {
+        let mut h = [0.0f64; 23];
+        h[11] = HB23_CENTER;
+        for (m, &c) in HB23_ODD.iter().enumerate() {
+            let off = 2 * m + 1;
+            h[11 - off] = c;
+            h[11 + off] = c;
+        }
+        let mag_db = |f: f64| -> f64 {
+            let w = std::f64::consts::TAU * f / 192_000.0;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (k, &c) in h.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let (s, co) = (w * k as f64).sin_cos();
+                re += c * co;
+                im -= c * s;
+            }
+            20.0 * re.hypot(im).max(1e-15).log10()
+        };
+        let droop_20k = mag_db(20_000.0).abs();
+        let stop_72_96 = (720..=960)
+            .map(|i| mag_db(f64::from(i) * 100.0))
+            .fold(f64::MIN, f64::max);
+        assert!(droop_20k < 0.05, "20 kHz droop too large: {droop_20k} dB");
+        assert!(stop_72_96 < -80.0, "stopband too shallow: {stop_72_96} dB");
+    }
+
+    #[test]
+    fn try_idle_frame_skips_after_one_block_and_seeds_cleanly_on_engage() {
+        let mut u = TzUpsampler::new(2);
+        let idle_rec = TzFrame {
+            osc: [16384, -16384],
+            osc_4x: Some([[0.25; 4], [-0.25; 4]]),
+            depth: [0; DESTS],
+            cross_dig: [0; 2],
+            self_fm: [0; 2],
+            f0: [220.0, 220.0],
+            sync: false,
+        };
+        for _ in 0..100 {
+            assert!(u.try_idle_frame(&idle_rec));
+        }
+        assert!(u.idle_skipped, "should have entered idle skip after >1 block");
+        let mut out = Vec::new();
+        let active_rec = TzFrame {
+            osc: [16384, -16384],
+            osc_4x: None,
+            depth: [32767, 0, 0, 0, 0, 0],
+            cross_dig: [0; 2],
+            self_fm: [0; 2],
+            f0: [220.0, 220.0],
+            sync: false,
+        };
+        u.frame(&active_rec, &mut out);
+        assert!(!u.idle_skipped);
+        assert!((out[1].m[0] - 0.5).abs() < 3e-3, "reseeded DC L: {out:?}");
+        assert!((out[1].m[1] + 0.5).abs() < 3e-3, "reseeded DC R: {out:?}");
     }
 }

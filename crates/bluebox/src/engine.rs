@@ -8,6 +8,7 @@
 //! Control changes (parameters, program loads, settings) come through a lock-free
 //! queue that both the GUI and the audio thread (automation) may push to.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
@@ -15,18 +16,33 @@ use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use ad1836::dsp::Decimator;
 use bluebox_analog::filter::FilterType;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_board::{
-    BoardParams, Engine as BoardEngine, Extensions, Machine, Time, VoiceLinkParams, files,
+    AudioFrame, BoardParams, Engine as BoardEngine, Extensions, Machine, Time, VoiceLinkParams,
+    files,
 };
 use crossbeam_queue::ArrayQueue;
 
-use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, pan_stereo, voice_pan_position};
+use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, voice_pan_position};
 use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
+
+thread_local! {
+    static IN_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as an audio processing thread so sample-accurate parameter
+/// callbacks skip per-parameter `unpark` syscalls and let `Bluebox::process` coalesce wakeups.
+pub(crate) fn mark_audio_thread() {
+    IN_AUDIO_THREAD.with(|flag| flag.set(true));
+}
+
+/// Whether the calling thread has been marked as an audio processing thread.
+pub(crate) fn is_audio_thread() -> bool {
+    IN_AUDIO_THREAD.with(Cell::get)
+}
 
 /// The codec's sample rate.
 pub const CODEC_RATE: f64 = 48_000.0;
@@ -70,8 +86,11 @@ pub struct MidiEvent {
 /// A control change.
 #[derive(Debug, Clone)]
 pub enum Control {
-    /// Program parameter `n` (0–127) or sequencer step `n − 128` (128–191) to `v`.
+    /// Program parameter `n` (0–127) or sequencer step `n − 128` (128–191) to `v` (immediate).
     Param(u8, u8),
+    /// Program parameter `n` (0–127) or sequencer step `n − 128` (128–191) to `v` at codec
+    /// sample timestamp `at_sample` (sample-accurate host automation).
+    ParamAt(u8, u8, u64),
     /// A whole program (parameters and sequence) into the edit buffer.
     Load(Box<[u8; 192]>),
     /// Start or stop the sequencer (the panel's START/STOP button).
@@ -84,6 +103,8 @@ pub enum Control {
     Gate(GateMode),
     /// The analog filter topology / multimode response (takes effect at once).
     FilterType(FilterType),
+    /// The analog filter topology / multimode response at codec sample timestamp `at_sample`.
+    FilterTypeAt(FilterType, u64),
     /// Main (global) parameter `n` to `v`.
     Main(u8, u8),
     /// All notes off.
@@ -163,6 +184,8 @@ pub struct Shared {
     voice_spread: AtomicU8,
     /// Active analog filter topology (`FilterType` as `u8`, live / no restart).
     filter_type: AtomicU8,
+    /// Current codec-sample automation stamp (`0` = immediate / UI outside audio streaming).
+    pub automation_stamp: AtomicU64,
     /// Control changes for the engine.
     pub controls: ArrayQueue<Control>,
     stop: AtomicBool,
@@ -192,6 +215,7 @@ impl Shared {
             active_polyphony: AtomicU8::new(u8::MAX),
             voice_spread: AtomicU8::new(0),
             filter_type: AtomicU8::new(FilterType::default() as u8),
+            automation_stamp: AtomicU64::new(0),
             controls: ArrayQueue::new(4096),
             stop: AtomicBool::new(false),
             parked: AtomicBool::new(false),
@@ -307,12 +331,18 @@ impl Shared {
         }
     }
 
-    /// Queues a control change; drops it if the queue is full.
-    pub fn send(&self, c: Control) {
+    /// Queues a control change without waking the engine thread (used on the audio thread
+    /// during sample-accurate automation so `process()` coalesces wakeups); drops it if full.
+    pub fn send_quiet(&self, c: Control) {
         if matches!(c, Control::Panic) {
             self.panic_gen.fetch_add(1, Ordering::Release);
         }
         let _ = self.controls.push(c);
+    }
+
+    /// Queues a control change and wakes the engine thread; drops it if the queue is full.
+    pub fn send(&self, c: Control) {
+        self.send_quiet(c);
         self.wake();
     }
 }
@@ -518,6 +548,31 @@ struct ScheduledMidi {
     len: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduledControlKind {
+    Param(u8, u8),
+    FilterType(FilterType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScheduledControl {
+    stamp: u64,
+    kind: ScheduledControlKind,
+}
+
+/// Inserts `item` into `queue` keeping timestamps non-decreasing.
+fn insert_sorted_control(queue: &mut VecDeque<ScheduledControl>, item: ScheduledControl) {
+    if queue.back().is_none_or(|b| b.stamp <= item.stamp) {
+        queue.push_back(item);
+    } else {
+        let pos = queue
+            .iter()
+            .position(|c| c.stamp > item.stamp)
+            .unwrap_or(queue.len());
+        queue.insert(pos, item);
+    }
+}
+
 /// How long a START/STOP sent by a voice outranks the panel's (lagging) state.
 const SEQ_SETTLE_MS: f64 = 150.0;
 
@@ -532,18 +587,20 @@ fn seq_state(intent: &mut Option<(bool, Time)>, panel: bool, now: Time) -> bool 
     }
 }
 
-/// One full emulated synth voice (digital board + analog voices + decimator + DC blocker +
-/// anti-click voice-stealing envelope).
+/// One full emulated synth voice (digital board + analog voices + DC blocker + anti-click
+/// voice-stealing envelope). With `dac1_passthrough == true`, the board emits 48 kHz
+/// differential volts directly without a redundant oversampled DAC1 + decimator round-trip.
 struct VoiceSlot {
     board: Machine,
     t0: Time,
     base: u64,
     sched: u64,
     out_sample_idx: u64,
-    dec: [Decimator; 2],
     dc: [DcBlocker; 2],
     steal_env: StealEnvelope,
     pending_midi: VecDeque<ScheduledMidi>,
+    pending_controls: VecDeque<ScheduledControl>,
+    audio_scratch: Vec<AudioFrame>,
     out_buf: VecDeque<[f32; 2]>,
     rms: f32,
     /// The sequencer state this slot last asked for, and the board time until which it
@@ -553,6 +610,20 @@ struct VoiceSlot {
 }
 
 impl VoiceSlot {
+    /// Rebases this voice's scheduling timeline to `sched` at its current `board.now()` so
+    /// waking from sleep never fast-forwards elapsed wall time.
+    fn rebase(&mut self, sched: u64) {
+        self.base = sched;
+        self.sched = sched;
+        self.out_sample_idx = sched;
+        self.t0 = self.board.now();
+        self.out_buf.clear();
+    }
+
+    fn enqueue_control(&mut self, item: ScheduledControl) {
+        insert_sorted_control(&mut self.pending_controls, item);
+    }
+
     fn enqueue_routed(&mut self, msg: RoutedMidi) {
         if let Some(at) = msg.steal_fade_at {
             self.steal_env.schedule(at);
@@ -587,18 +658,34 @@ impl VoiceSlot {
         }
     }
 
+    fn apply_scheduled_control(&mut self, kind: ScheduledControlKind) {
+        match kind {
+            ScheduledControlKind::Param(n, v) if n < 128 => {
+                self.board.midi_send(&param_message(n, v));
+            }
+            ScheduledControlKind::Param(n, v) => {
+                self.board.midi_send(&step_message(n - 128, v));
+            }
+            ScheduledControlKind::FilterType(ty) => {
+                self.board.set_filter_type(ty);
+            }
+        }
+    }
+
     fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
         let b = &mut self.board;
         match c {
-            Control::Param(n, v) if *n < 128 => {
+            Control::Param(n, v) | Control::ParamAt(n, v, _) if *n < 128 => {
                 b.midi_send(&param_message(*n, *v));
                 None
             }
-            Control::Param(n, v) => {
+            Control::Param(n, v) | Control::ParamAt(n, v, _) => {
                 b.midi_send(&step_message(*n - 128, *v));
                 None
             }
             Control::Load(p) => {
+                self.pending_controls
+                    .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
                 b.midi_send(&program_message(p));
                 None
             }
@@ -630,7 +717,7 @@ impl VoiceSlot {
                 b.set_vca_gate(gate(*g));
                 None
             }
-            Control::FilterType(ty) => {
+            Control::FilterType(ty) | Control::FilterTypeAt(ty, _) => {
                 b.set_filter_type(*ty);
                 None
             }
@@ -670,6 +757,14 @@ impl VoiceSlot {
 
     fn step_to(&mut self, target_sched: u64, flush: bool) {
         while self.sched < target_sched {
+            // Parameter changes at `self.sched` precede MIDI notes at the same sample.
+            while let Some(sc) = self.pending_controls.front().copied() {
+                if sc.stamp > self.sched {
+                    break;
+                }
+                self.pending_controls.pop_front();
+                self.apply_scheduled_control(sc.kind);
+            }
             while let Some(ev) = self.pending_midi.front().copied() {
                 if ev.stamp > self.sched {
                     break;
@@ -684,6 +779,9 @@ impl VoiceSlot {
                 }
             }
             let mut next = target_sched;
+            if let Some(sc) = self.pending_controls.front() {
+                next = next.min(sc.stamp.max(self.sched + 1));
+            }
             if let Some(ev) = self.pending_midi.front() {
                 next = next.min(ev.stamp.max(self.sched + 1));
             }
@@ -696,29 +794,25 @@ impl VoiceSlot {
     }
 
     fn drain_frames(&mut self, flush: bool) {
-        let frames = if flush {
-            self.board.take_audio()
+        if flush {
+            self.board.take_audio_into(&mut self.audio_scratch);
         } else {
-            self.board.poll_audio()
-        };
-        for f in frames {
-            let l = self.dec[0].push_fast(f.main[0]);
-            let r = self.dec[1].push_fast(f.main[1]);
-            if let (Some(l), Some(r)) = (l, r) {
-                let l = self.dc[0].process(l);
-                let r = self.dc[1].process(r);
-                #[allow(clippy::cast_possible_truncation)]
-                let raw_l = (l / DAC_FULL_SCALE_PEAK) as f32;
-                #[allow(clippy::cast_possible_truncation)]
-                let raw_r = (r / DAC_FULL_SCALE_PEAK) as f32;
-                let g = self.steal_env.next_gain(self.out_sample_idx);
-                self.out_sample_idx += 1;
-                let out_l = raw_l * g;
-                let out_r = raw_r * g;
-                let amp = out_l.abs().max(out_r.abs());
-                self.rms = self.rms * 0.996 + amp * 0.004;
-                self.out_buf.push_back([out_l, out_r]);
-            }
+            self.board.poll_audio_into(&mut self.audio_scratch);
+        }
+        for f in &self.audio_scratch {
+            let l = self.dc[0].process(f.main[0]);
+            let r = self.dc[1].process(f.main[1]);
+            #[allow(clippy::cast_possible_truncation)]
+            let raw_l = (l / DAC_FULL_SCALE_PEAK) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let raw_r = (r / DAC_FULL_SCALE_PEAK) as f32;
+            let g = self.steal_env.next_gain(self.out_sample_idx);
+            self.out_sample_idx += 1;
+            let out_l = raw_l * g;
+            let out_r = raw_r * g;
+            let amp = out_l.abs().max(out_r.abs());
+            self.rms = self.rms * 0.996 + amp * 0.004;
+            self.out_buf.push_back([out_l, out_r]);
         }
     }
 }
@@ -865,39 +959,174 @@ impl Drop for VoiceWorker {
     }
 }
 
+/// Cached per-voice constant-power true-stereo panner gains (`[cos_a, mix_self, mix_cross]`).
+#[derive(Debug, Clone, Copy)]
+struct CachedPan {
+    positive: bool,
+    centered: bool,
+    cos_a: f32,
+    mix_self: f32,
+    mix_cross: f32,
+}
+
+impl CachedPan {
+    const IDENTITY: Self = Self {
+        positive: false,
+        centered: true,
+        cos_a: 1.0,
+        mix_self: 1.0,
+        mix_cross: 0.0,
+    };
+
+    fn from_pan(pan: f32) -> Self {
+        let pan = pan.clamp(-1.0, 1.0);
+        if pan.abs() < 1e-6 {
+            return Self::IDENTITY;
+        }
+        let amt = pan.abs();
+        let (sin_a, cos_a) = (amt * std::f32::consts::FRAC_PI_2).sin_cos();
+        let mix = (1.0 + sin_a * sin_a).sqrt();
+        let blend = amt * 0.5;
+        Self {
+            positive: pan > 0.0,
+            centered: false,
+            cos_a,
+            mix_self: mix * (1.0 - blend),
+            mix_cross: mix * blend,
+        }
+    }
+
+    #[inline]
+    fn apply(self, sample: [f32; 2]) -> [f32; 2] {
+        if self.centered {
+            return sample;
+        }
+        let [left, right] = sample;
+        if self.positive {
+            [
+                self.cos_a * left,
+                self.mix_self * right + self.mix_cross * left,
+            ]
+        } else {
+            [
+                self.mix_self * left + self.mix_cross * right,
+                self.cos_a * right,
+            ]
+        }
+    }
+}
+
+/// Snapshot of live voice settings used to bring a waking voice up to date.
+struct WakeSync<'a> {
+    program: &'a [u8; 192],
+    filter_type: FilterType,
+    gate_mode: GateMode,
+    host_sync: bool,
+    seq_mode: SeqMode,
+}
+
+/// Recomputes cached stereo panner gains for `n` voices at `spread`.
+fn recompute_pan(pan_positions: &[f32; 8], cached_pan: &mut [CachedPan; 8], n: usize, spread: f32) {
+    if spread <= 1e-5 {
+        for slot in cached_pan.iter_mut().take(n) {
+            *slot = CachedPan::IDENTITY;
+        }
+        return;
+    }
+    for v in 0..n {
+        cached_pan[v] = CachedPan::from_pan(pan_positions[v] * spread);
+    }
+}
+
 /// Manages `N` full emulated voices (`1` mono inline, or `4`/`8` in parallel across cores).
 struct VoicePool {
     primary: VoiceSlot,
     helpers: Vec<VoiceWorker>,
-    pan_positions: Vec<f32>,
+    pan_positions: [f32; 8],
+    cached_pan: [CachedPan; 8],
     smoothed_spread: f32,
     mix_gain: f32,
+    /// Per-voice sleep state (`true` => idle voice skipped in `step_all` and `drain_mixed`).
+    sleeping: [bool; 8],
+    /// Dirty state accumulated while a voice was sleeping, flushed on wake.
+    dirty_load: [bool; 8],
+    dirty_params: [[bool; 192]; 8],
+    dirty_filter: [bool; 8],
+    dirty_gate: [bool; 8],
+    dirty_host_sync: [bool; 8],
+    dirty_cc_mask: [[u64; 2]; 8],
+    last_cc: [Option<[u8; 3]>; 128],
+    dirty_pitch_bend: [bool; 8],
+    last_pitch_bend: Option<[u8; 3]>,
+    dirty_pressure: [bool; 8],
+    last_pressure: Option<[u8; 2]>,
+    /// Last `target_sched` stepped by `step_all`, for exact silence accounting when all
+    /// voices are sleeping simultaneously.
+    last_sched: u64,
+    /// Zero frames owed to the audio ring buffer from chunks stepped while all voices slept.
+    silent_pending: usize,
 }
 
 impl VoicePool {
-    fn new(mut slots: Vec<VoiceSlot>, initial_spread: f32) -> Self {
+    fn new(mut slots: Vec<VoiceSlot>, initial_spread: f32, initial_sched: u64) -> Self {
         assert!(!slots.is_empty(), "VoicePool requires at least one voice");
+        assert!(slots.len() <= 8, "VoicePool supports at most 8 voices");
         let n = slots.len();
         #[allow(clippy::cast_precision_loss)]
         let mix_gain = if n == 1 { 1.0 } else { 1.0 / (n as f32).sqrt() };
-        let pan_positions = (0..n).map(|v| voice_pan_position(v, n)).collect();
+        let mut pan_positions = [0.0_f32; 8];
+        for (v, slot) in pan_positions.iter_mut().enumerate().take(n) {
+            *slot = voice_pan_position(v, n);
+        }
         let primary = slots.remove(0);
         let helpers = slots
             .into_iter()
             .enumerate()
             .map(|(i, slot)| VoiceWorker::spawn(i + 1, slot))
             .collect();
-        Self {
+        let spread = initial_spread.clamp(0.0, 1.0);
+        let mut pool = Self {
             primary,
             helpers,
             pan_positions,
-            smoothed_spread: initial_spread.clamp(0.0, 1.0),
+            cached_pan: [CachedPan::IDENTITY; 8],
+            smoothed_spread: spread,
             mix_gain,
-        }
+            sleeping: [false; 8],
+            dirty_load: [false; 8],
+            dirty_params: [[false; 192]; 8],
+            dirty_filter: [false; 8],
+            dirty_gate: [false; 8],
+            dirty_host_sync: [false; 8],
+            dirty_cc_mask: [[0; 2]; 8],
+            last_cc: [None; 128],
+            dirty_pitch_bend: [false; 8],
+            last_pitch_bend: None,
+            dirty_pressure: [false; 8],
+            last_pressure: None,
+            last_sched: initial_sched,
+            silent_pending: 0,
+        };
+        pool.recompute_pan();
+        pool
+    }
+
+    fn recompute_pan(&mut self) {
+        let n = self.len();
+        recompute_pan(
+            &self.pan_positions,
+            &mut self.cached_pan,
+            n,
+            self.smoothed_spread,
+        );
     }
 
     fn len(&self) -> usize {
         1 + self.helpers.len()
+    }
+
+    fn is_sleeping(&self, voice: usize) -> bool {
+        voice < self.len() && self.sleeping[voice]
     }
 
     fn dead_mask(&self) -> u16 {
@@ -910,20 +1139,314 @@ impl VoicePool {
         mask
     }
 
-    fn apply_control(&mut self, c: &Control, seq_mode: SeqMode) -> Option<bool> {
-        let seq = self.primary.apply_control(c, seq_mode);
-        for h in &self.helpers {
+    /// Synchronizes all dirty state accumulated while voice `voice` was sleeping and rebases
+    /// its board timeline to `sched`.
+    fn flush_dirty_to_slot(&mut self, voice: usize, slot: &mut VoiceSlot, sched: u64, sync: &WakeSync<'_>) {
+        slot.rebase(sched);
+        if self.dirty_gate[voice] {
+            slot.board.set_vca_gate(gate(sync.gate_mode));
+            self.dirty_gate[voice] = false;
+        }
+        if self.dirty_filter[voice] {
+            slot.board.set_filter_type(sync.filter_type);
+            self.dirty_filter[voice] = false;
+        }
+        if self.dirty_host_sync[voice] {
+            let v = if sync.host_sync { 2 } else { 0 };
+            let _ = slot.apply_control(&Control::Main(MAIN_MIDI_CLOCK, v), sync.seq_mode);
+            self.dirty_host_sync[voice] = false;
+        }
+        let changed = self.dirty_params[voice].iter().filter(|&&d| d).count();
+        if self.dirty_load[voice] || changed > BURST {
+            slot.pending_controls
+                .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
+            slot.board.midi_send(&program_message(sync.program));
+        } else if changed > 0 {
+            for n in 0..192u8 {
+                if self.dirty_params[voice][usize::from(n)] {
+                    let v = sync.program[usize::from(n)];
+                    if n < 128 {
+                        slot.board.midi_send(&param_message(n, v));
+                    } else {
+                        slot.board.midi_send(&step_message(n - 128, v));
+                    }
+                }
+            }
+        }
+        self.dirty_load[voice] = false;
+        self.dirty_params[voice].fill(false);
+
+        for word in 0..2 {
+            let mut bits = self.dirty_cc_mask[voice][word];
+            self.dirty_cc_mask[voice][word] = 0;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let cc = word * 64 + bit;
+                if let Some(msg) = self.last_cc[cc] {
+                    slot.board.midi_send(&msg);
+                }
+            }
+        }
+        if self.dirty_pitch_bend[voice] {
+            self.dirty_pitch_bend[voice] = false;
+            if let Some(msg) = self.last_pitch_bend {
+                slot.board.midi_send(&msg);
+            }
+        }
+        if self.dirty_pressure[voice] {
+            self.dirty_pressure[voice] = false;
+            if let Some(msg) = self.last_pressure {
+                slot.board.midi_send(&msg);
+            }
+        }
+    }
+
+    fn wake_voice(&mut self, voice: usize, sched: u64, sync: &WakeSync<'_>) {
+        if voice >= self.len() || !self.sleeping[voice] {
+            return;
+        }
+        if voice == 0 {
+            // Temporarily split borrow by moving flush fields via index through helper.
+            let dirty_gate = std::mem::take(&mut self.dirty_gate[0]);
+            let dirty_filter = std::mem::take(&mut self.dirty_filter[0]);
+            let dirty_host_sync = std::mem::take(&mut self.dirty_host_sync[0]);
+            let dirty_load = std::mem::take(&mut self.dirty_load[0]);
+            let dirty_params = std::mem::replace(&mut self.dirty_params[0], [false; 192]);
+            let dirty_cc_mask = std::mem::take(&mut self.dirty_cc_mask[0]);
+            let dirty_bend = std::mem::take(&mut self.dirty_pitch_bend[0]);
+            let dirty_aftertouch = std::mem::take(&mut self.dirty_pressure[0]);
+
+            let slot = &mut self.primary;
+            slot.rebase(sched);
+            if dirty_gate {
+                slot.board.set_vca_gate(gate(sync.gate_mode));
+            }
+            if dirty_filter {
+                slot.board.set_filter_type(sync.filter_type);
+            }
+            if dirty_host_sync {
+                let v = if sync.host_sync { 2 } else { 0 };
+                let _ = slot.apply_control(&Control::Main(MAIN_MIDI_CLOCK, v), sync.seq_mode);
+            }
+            let changed = dirty_params.iter().filter(|&&d| d).count();
+            if dirty_load || changed > BURST {
+                slot.pending_controls
+                    .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
+                slot.board.midi_send(&program_message(sync.program));
+            } else if changed > 0 {
+                for n in 0..192u8 {
+                    if dirty_params[usize::from(n)] {
+                        let v = sync.program[usize::from(n)];
+                        if n < 128 {
+                            slot.board.midi_send(&param_message(n, v));
+                        } else {
+                            slot.board.midi_send(&step_message(n - 128, v));
+                        }
+                    }
+                }
+            }
+            for (word, mut bits) in dirty_cc_mask.into_iter().enumerate() {
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let cc = word * 64 + bit;
+                    if let Some(msg) = self.last_cc[cc] {
+                        slot.board.midi_send(&msg);
+                    }
+                }
+            }
+            if dirty_bend && let Some(msg) = self.last_pitch_bend {
+                slot.board.midi_send(&msg);
+            }
+            if dirty_aftertouch && let Some(msg) = self.last_pressure {
+                slot.board.midi_send(&msg);
+            }
+        } else if let Some(h) = self.helpers.get(voice - 1) {
             if h.shared.dead.load(Ordering::Acquire) {
+                return;
+            }
+            let sh = Arc::clone(&h.shared);
+            let mut slot = lock_slot(&sh.slot);
+            self.flush_dirty_to_slot(voice, &mut slot, sched, sync);
+        }
+        self.sleeping[voice] = false;
+    }
+
+    fn wake_all(&mut self, sched: u64, sync: &WakeSync<'_>) {
+        for v in 0..self.len() {
+            self.wake_voice(v, sched, sync);
+        }
+    }
+
+    fn try_sleep_voices(&mut self, router: &PolyRouter, seq_running: bool) {
+        if self.helpers.is_empty() || seq_running {
+            return;
+        }
+        if !self.sleeping[0]
+            && router.is_sleepable(0)
+            && self.primary.pending_midi.is_empty()
+            && self.primary.pending_controls.is_empty()
+        {
+            self.sleeping[0] = true;
+            self.primary.out_buf.clear();
+            self.primary.rms = 0.0;
+        }
+        for (i, h) in self.helpers.iter().enumerate() {
+            let v = i + 1;
+            if self.sleeping[v] || h.shared.dead.load(Ordering::Acquire) || !router.is_sleepable(v)
+            {
                 continue;
             }
             let mut slot = lock_slot(&h.shared.slot);
-            let _ = slot.apply_control(c, seq_mode);
+            if slot.pending_midi.is_empty() && slot.pending_controls.is_empty() {
+                self.sleeping[v] = true;
+                slot.out_buf.clear();
+                slot.rms = 0.0;
+            }
+        }
+    }
+
+    fn mark_dirty_control(&mut self, voice: usize, c: &Control) {
+        match c {
+            Control::Param(n, _) | Control::ParamAt(n, _, _) => {
+                if let Some(flag) = self.dirty_params[voice].get_mut(usize::from(*n)) {
+                    *flag = true;
+                }
+            }
+            Control::Load(_) => {
+                self.dirty_load[voice] = true;
+                self.dirty_params[voice].fill(false);
+            }
+            Control::FilterType(_) | Control::FilterTypeAt(_, _) => {
+                self.dirty_filter[voice] = true;
+            }
+            Control::Gate(_) => {
+                self.dirty_gate[voice] = true;
+            }
+            Control::Main(MAIN_MIDI_CLOCK, _) => {
+                self.dirty_host_sync[voice] = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_control(&mut self, c: &Control, sched: u64, sync: &WakeSync<'_>) -> Option<bool> {
+        let needs_wake_all = match c {
+            Control::StartStop => sync.seq_mode != SeqMode::Disabled,
+            Control::SeqSet(true) | Control::SeqRestart => true,
+            Control::Main(n, _) => *n != MAIN_MIDI_CLOCK,
+            _ => false,
+        };
+        if needs_wake_all {
+            self.wake_all(sched, sync);
+        }
+
+        let seq = if self.sleeping[0] {
+            self.mark_dirty_control(0, c);
+            None
+        } else {
+            self.primary.apply_control(c, sync.seq_mode)
+        };
+        for i in 0..self.helpers.len() {
+            let v = i + 1;
+            if self.helpers[i].shared.dead.load(Ordering::Acquire) {
+                continue;
+            }
+            if self.sleeping[v] {
+                self.mark_dirty_control(v, c);
+                continue;
+            }
+            let mut slot = lock_slot(&self.helpers[i].shared.slot);
+            let _ = slot.apply_control(c, sync.seq_mode);
         }
         seq
     }
 
-    fn enqueue_routed(&mut self, routed: &[RoutedMidi]) {
+    fn enqueue_control(&mut self, sc: ScheduledControl) {
+        if self.sleeping[0] {
+            match sc.kind {
+                ScheduledControlKind::Param(n, _) => {
+                    if let Some(flag) = self.dirty_params[0].get_mut(usize::from(n)) {
+                        *flag = true;
+                    }
+                }
+                ScheduledControlKind::FilterType(_) => {
+                    self.dirty_filter[0] = true;
+                }
+            }
+        } else {
+            self.primary.enqueue_control(sc);
+        }
+        for i in 0..self.helpers.len() {
+            let v = i + 1;
+            if self.helpers[i].shared.dead.load(Ordering::Acquire) {
+                continue;
+            }
+            if self.sleeping[v] {
+                match sc.kind {
+                    ScheduledControlKind::Param(n, _) => {
+                        if let Some(flag) = self.dirty_params[v].get_mut(usize::from(n)) {
+                            *flag = true;
+                        }
+                    }
+                    ScheduledControlKind::FilterType(_) => {
+                        self.dirty_filter[v] = true;
+                    }
+                }
+                continue;
+            }
+            let mut slot = lock_slot(&self.helpers[i].shared.slot);
+            slot.enqueue_control(sc);
+        }
+    }
+
+    fn enqueue_routed(&mut self, routed: &[RoutedMidi], sched: u64, sync: &WakeSync<'_>) {
         for &msg in routed {
+            if msg.voice >= self.len() {
+                continue;
+            }
+            let status_byte = msg.data[0];
+            let status = status_byte & 0xF0;
+
+            // Track global continuous controller values so sleeping voices inherit them on wake.
+            if status == 0xB0 && msg.len >= 3 {
+                let cc = usize::from(msg.data[1] & 0x7F);
+                if !matches!(cc, 64 | 120 | 123) {
+                    self.last_cc[cc] = Some(msg.data);
+                }
+            } else if status == 0xE0 && msg.len >= 3 {
+                self.last_pitch_bend = Some(msg.data);
+            } else if status == 0xD0 && msg.len >= 2 {
+                self.last_pressure = Some([msg.data[0], msg.data[1]]);
+            }
+
+            if self.sleeping[msg.voice] {
+                // Idle sleeping voices ignore clock/stop/note-off and defer CC/pitch-bend/pressure.
+                if matches!(status_byte, 0xF8 | 0xFC | INTERNAL_SEQ_STOP)
+                    || status == 0x80
+                    || (status == 0x90 && msg.len >= 3 && msg.data[2] == 0)
+                {
+                    continue;
+                }
+                if status == 0xB0 && msg.len >= 3 {
+                    let cc = usize::from(msg.data[1] & 0x7F);
+                    if !matches!(cc, 64 | 120 | 123) {
+                        self.dirty_cc_mask[msg.voice][cc / 64] |= 1u64 << (cc % 64);
+                    }
+                    continue;
+                }
+                if status == 0xE0 && msg.len >= 3 {
+                    self.dirty_pitch_bend[msg.voice] = true;
+                    continue;
+                }
+                if status == 0xD0 && msg.len >= 2 {
+                    self.dirty_pressure[msg.voice] = true;
+                    continue;
+                }
+                self.wake_voice(msg.voice, sched, sync);
+            }
+
             if msg.voice == 0 {
                 self.primary.enqueue_routed(msg);
             } else if let Some(h) = self.helpers.get(msg.voice - 1)
@@ -936,17 +1459,36 @@ impl VoicePool {
     }
 
     fn step_all(&mut self, target_sched: u64, flush: bool) {
+        let delta = usize::try_from(target_sched.saturating_sub(self.last_sched)).unwrap_or(0);
+        self.last_sched = target_sched;
+
         if self.helpers.is_empty() {
             self.primary.step_to(target_sched, flush);
             return;
         }
-        let mut gens = [0u64; 8];
+
+        let mut gens = [0u64; 7];
+        let mut posted = [false; 7];
+        let mut any_awake = !self.sleeping[0];
         for (i, h) in self.helpers.iter().enumerate() {
+            let v = i + 1;
+            if self.sleeping[v] || h.shared.dead.load(Ordering::Acquire) {
+                continue;
+            }
+            any_awake = true;
             gens[i] = h.post(target_sched, flush);
+            posted[i] = true;
         }
-        self.primary.step_to(target_sched, flush);
+        if !self.sleeping[0] {
+            self.primary.step_to(target_sched, flush);
+        }
         for (i, h) in self.helpers.iter().enumerate() {
-            h.wait(gens[i]);
+            if posted[i] {
+                h.wait(gens[i]);
+            }
+        }
+        if !any_awake {
+            self.silent_pending = self.silent_pending.saturating_add(delta);
         }
     }
 
@@ -958,8 +1500,8 @@ impl VoicePool {
         flush_pad: bool,
     ) {
         rms_out.clear();
-        rms_out.push(self.primary.rms);
         if self.helpers.is_empty() {
+            rms_out.push(self.primary.rms);
             while let Some(s) = self.primary.out_buf.front().copied() {
                 if audio.push(s).is_err() {
                     break;
@@ -969,50 +1511,85 @@ impl VoicePool {
             return;
         }
 
-        let mut guards = Vec::with_capacity(self.helpers.len());
-        for h in &self.helpers {
-            if h.shared.dead.load(Ordering::Acquire) {
+        let primary_awake = !self.sleeping[0];
+        rms_out.push(if primary_awake { self.primary.rms } else { 0.0 });
+
+        let mut guards: [Option<std::sync::MutexGuard<'_, VoiceSlot>>; 7] =
+            std::array::from_fn(|_| None);
+        let mut any_awake = primary_awake;
+        for (i, h) in self.helpers.iter().enumerate() {
+            let v = i + 1;
+            if self.sleeping[v] || h.shared.dead.load(Ordering::Acquire) {
                 rms_out.push(0.0);
-                guards.push(None);
             } else {
                 let g = lock_slot(&h.shared.slot);
                 rms_out.push(g.rms);
-                guards.push(Some(g));
+                guards[i] = Some(g);
+                any_awake = true;
             }
         }
 
-        let avail = if flush_pad {
-            let mut max_len = self.primary.out_buf.len();
-            for g in guards.iter().flatten() {
-                max_len = max_len.max(g.out_buf.len());
-            }
-            max_len
-        } else {
-            let mut min_len = self.primary.out_buf.len();
-            for g in guards.iter().flatten() {
-                min_len = min_len.min(g.out_buf.len());
-            }
-            min_len
+        // Flush any pending silence owed from earlier all-sleeping steps first.
+        while self.silent_pending > 0 && audio.push([0.0; 2]).is_ok() {
+            self.silent_pending -= 1;
         }
+        if !any_awake {
+            return;
+        }
+
+        let helper_count = self.helpers.len();
+        let avail = Self::available_mix_frames(
+            primary_awake,
+            self.primary.out_buf.len(),
+            &guards[..helper_count],
+            flush_pad,
+        )
         .min(audio.slots());
 
         let gain = self.mix_gain;
+        let n_voices = 1 + helper_count;
         let target_spread = target_spread.clamp(0.0, 1.0);
+        let spread_moving = (target_spread - self.smoothed_spread).abs() > 1e-6;
+        if !spread_moving && (self.smoothed_spread - target_spread).abs() > 0.0 {
+            self.smoothed_spread = target_spread;
+            recompute_pan(
+                &self.pan_positions,
+                &mut self.cached_pan,
+                n_voices,
+                self.smoothed_spread,
+            );
+        }
+        let apply_pan = spread_moving || self.smoothed_spread > 1e-5;
+
         for _ in 0..avail {
-            self.smoothed_spread += (target_spread - self.smoothed_spread) * 0.002;
-            let spread = self.smoothed_spread;
-            let p0 = self.primary.out_buf.pop_front().unwrap_or([0.0; 2]);
-            let mut sum = if spread > 1e-5 {
-                pan_stereo(p0, self.pan_positions[0] * spread)
+            if spread_moving {
+                self.smoothed_spread += (target_spread - self.smoothed_spread) * 0.002;
+                if (target_spread - self.smoothed_spread).abs() <= 1e-6 {
+                    self.smoothed_spread = target_spread;
+                }
+                recompute_pan(
+                    &self.pan_positions,
+                    &mut self.cached_pan,
+                    n_voices,
+                    self.smoothed_spread,
+                );
+            }
+            let mut sum = if primary_awake {
+                let p0 = self.primary.out_buf.pop_front().unwrap_or([0.0; 2]);
+                if apply_pan {
+                    self.cached_pan[0].apply(p0)
+                } else {
+                    p0
+                }
             } else {
-                p0
+                [0.0; 2]
             };
-            for (idx, g) in guards.iter_mut().enumerate() {
+            for (idx, g) in guards[..helper_count].iter_mut().enumerate() {
                 if let Some(g) = g.as_mut()
                     && let Some(s) = g.out_buf.pop_front()
                 {
-                    let s = if spread > 1e-5 {
-                        pan_stereo(s, self.pan_positions[idx + 1] * spread)
+                    let s = if apply_pan {
+                        self.cached_pan[idx + 1].apply(s)
                     } else {
                         s
                     };
@@ -1026,6 +1603,31 @@ impl VoicePool {
             }
         }
     }
+
+    fn available_mix_frames(
+        primary_awake: bool,
+        primary_len: usize,
+        guards: &[Option<std::sync::MutexGuard<'_, VoiceSlot>>],
+        flush_pad: bool,
+    ) -> usize {
+        if flush_pad {
+            let mut max_len = if primary_awake { primary_len } else { 0 };
+            for g in guards.iter().flatten() {
+                max_len = max_len.max(g.out_buf.len());
+            }
+            max_len
+        } else {
+            let mut min_len = if primary_awake {
+                primary_len
+            } else {
+                usize::MAX
+            };
+            for g in guards.iter().flatten() {
+                min_len = min_len.min(g.out_buf.len());
+            }
+            if min_len == usize::MAX { 0 } else { min_len }
+        }
+    }
 }
 
 struct Worker {
@@ -1036,6 +1638,8 @@ struct Worker {
     router: PolyRouter,
     routed_scratch: Vec<RoutedMidi>,
     rms_scratch: Vec<f32>,
+    scheduled_controls: VecDeque<ScheduledControl>,
+    filter_type: FilterType,
     /// Codec samples of board time scheduled.
     sched: u64,
     /// Highest MIDI event stamp routed so far (keeps stamps monotonic across underruns).
@@ -1050,6 +1654,7 @@ impl Worker {
         midi: rtrb::Consumer<MidiEvent>,
         audio: rtrb::Producer<[f32; 2]>,
     ) -> Self {
+        let filter_type = shared.filter_type();
         Self {
             shared,
             midi,
@@ -1058,6 +1663,8 @@ impl Worker {
             router: PolyRouter::new(1),
             routed_scratch: Vec::with_capacity(64),
             rms_scratch: Vec::with_capacity(8),
+            scheduled_controls: VecDeque::with_capacity(64),
+            filter_type,
             sched: 0,
             last_ev_stamp: 0,
             active_os: None,
@@ -1072,6 +1679,16 @@ impl Worker {
     fn desired_os(&self) -> OversamplingMode {
         let offline = self.shared.offline.load(Ordering::Acquire);
         self.shared.desired_oversampling(offline)
+    }
+
+    fn wake_sync<'a>(&self, program: &'a [u8; 192], settings: &Settings) -> WakeSync<'a> {
+        WakeSync {
+            program,
+            filter_type: self.filter_type,
+            gate_mode: settings.gate,
+            host_sync: settings.host_sync,
+            seq_mode: self.shared.seq_mode(),
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1099,11 +1716,14 @@ impl Worker {
                         dirty = [false; 192];
                         load = false;
                         seq_cmd = None;
+                        self.scheduled_controls.clear();
                     }
                     Control::Polyphony(_) => {}
                     Control::Load(p) => {
                         program = *p;
                         load = true;
+                        self.scheduled_controls
+                            .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
                     }
                     Control::Param(n, v) => {
                         if let Some(slot) = program.get_mut(usize::from(n)) {
@@ -1111,12 +1731,50 @@ impl Worker {
                             dirty[usize::from(n)] = true;
                         }
                     }
+                    Control::ParamAt(n, v, stamp) => {
+                        if let Some(slot) = program.get_mut(usize::from(n)) {
+                            *slot = v;
+                            if stamp <= self.sched {
+                                dirty[usize::from(n)] = true;
+                            } else if !pending_restart {
+                                insert_sorted_control(
+                                    &mut self.scheduled_controls,
+                                    ScheduledControl {
+                                        stamp,
+                                        kind: ScheduledControlKind::Param(n, v),
+                                    },
+                                );
+                            }
+                        }
+                    }
                     Control::SeqSet(want) => seq_cmd = Some(Some(want)),
                     Control::SeqRestart => seq_cmd = Some(None),
                     Control::Gate(g) => {
                         settings.gate = g;
                         if !pending_restart {
-                            self.apply(&Control::Gate(g));
+                            self.apply(&Control::Gate(g), &program, &settings);
+                        }
+                    }
+                    Control::FilterType(ty) => {
+                        self.filter_type = ty;
+                        if !pending_restart {
+                            self.apply(&Control::FilterType(ty), &program, &settings);
+                        }
+                    }
+                    Control::FilterTypeAt(ty, stamp) => {
+                        self.filter_type = ty;
+                        if !pending_restart {
+                            if stamp <= self.sched {
+                                self.apply(&Control::FilterType(ty), &program, &settings);
+                            } else {
+                                insert_sorted_control(
+                                    &mut self.scheduled_controls,
+                                    ScheduledControl {
+                                        stamp,
+                                        kind: ScheduledControlKind::FilterType(ty),
+                                    },
+                                );
+                            }
                         }
                     }
                     Control::Main(n, v) => {
@@ -1124,19 +1782,19 @@ impl Worker {
                             settings.host_sync = v == 2;
                         }
                         if !pending_restart {
-                            self.apply(&Control::Main(n, v));
+                            self.apply(&Control::Main(n, v), &program, &settings);
                         }
                     }
                     Control::Panic => {
                         seq_cmd = None;
                         self.router.reset();
                         if !pending_restart {
-                            self.apply(&Control::Panic);
+                            self.apply(&Control::Panic, &program, &settings);
                         }
                     }
-                    c => {
+                    c @ Control::StartStop => {
                         if !pending_restart {
-                            self.apply(&c);
+                            self.apply(&c, &program, &settings);
                         }
                     }
                 }
@@ -1158,16 +1816,20 @@ impl Worker {
             }
             if let Some(cmd) = seq_cmd {
                 match cmd {
-                    Some(want) => self.apply(&Control::SeqSet(want)),
-                    None => self.apply(&Control::SeqRestart),
+                    Some(want) => self.apply(&Control::SeqSet(want), &program, &settings),
+                    None => self.apply(&Control::SeqRestart, &program, &settings),
                 }
             }
             let changed = dirty.iter().filter(|d| **d).count();
             if load || changed > BURST {
-                self.apply(&Control::Load(Box::new(program)));
+                self.apply(&Control::Load(Box::new(program)), &program, &settings);
             } else if changed > 0 {
                 for n in (0..192u8).filter(|&n| dirty[usize::from(n)]) {
-                    self.apply(&Control::Param(n, program[usize::from(n)]));
+                    self.apply(
+                        &Control::Param(n, program[usize::from(n)]),
+                        &program,
+                        &settings,
+                    );
                 }
             }
             if self.pool.is_none() {
@@ -1177,11 +1839,12 @@ impl Worker {
                     self.sched += 1;
                 }
                 while self.midi.pop().is_ok() {}
+                self.scheduled_controls.clear();
                 self.wait(Duration::from_millis(2));
                 continue;
             }
             let t_step = Instant::now();
-            if self.step() {
+            if self.step(&program, &settings) {
                 window.2 += t_step.elapsed();
             } else {
                 self.wait(Duration::from_millis(1));
@@ -1236,7 +1899,7 @@ impl Worker {
         settings: &Settings,
         program: &[u8; 192],
         os_mode: OversamplingMode,
-        parallel_right: bool,
+        n_voices: usize,
     ) -> Option<VoiceSlot> {
         let oversampling = os_mode.to_codec();
         let mut params = BoardParams {
@@ -1247,6 +1910,9 @@ impl Worker {
                 tzfm: true,
                 math_osc: settings.math_osc,
             },
+            inline_pipeline: n_voices > 1,
+            dac1_passthrough: true,
+            hq_dsp_fx: settings.hq_dsp_fx,
             // Diagnostic logs are not needed and would grow.
             log_limit: 0,
             ..BoardParams::default()
@@ -1269,7 +1935,7 @@ impl Worker {
             TzCore::Circuit
         };
         link.tz_thru_zero = settings.tzfm;
-        link.parallel = parallel_right;
+        link.parallel = n_voices == 1;
         b.connect_voices(link);
         b.set_vca_gate(gate(settings.gate));
 
@@ -1293,21 +1959,21 @@ impl Worker {
             b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
         }
         let end = b.midi_send(&program_message(program));
-        // Drop pre-boot power-up audio, then prime the decimators and DC blockers on the
-        // 300 ms post-boot settle window so the AD1836 DAC's 55 mV offset starts at 0.
-        let _ = b.take_audio();
+        // Drop pre-boot power-up audio, then prime the DC blockers on the 300 ms post-boot
+        // settle window so the AD1836 DAC's 55 mV offset starts at 0.
+        let mut audio_scratch = Vec::with_capacity(256);
+        b.take_audio_into(&mut audio_scratch);
         b.run_until(end + Time::from_ms(300.0));
-        let mut dec = [Decimator::new(oversampling), Decimator::new(oversampling)];
         let mut dc = [
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
         ];
-        for f in b.take_audio() {
-            if let (Some(l), Some(r)) = (dec[0].push_fast(f.main[0]), dec[1].push_fast(f.main[1])) {
-                let _ = dc[0].process(l);
-                let _ = dc[1].process(r);
-            }
+        b.take_audio_into(&mut audio_scratch);
+        for f in &audio_scratch {
+            let _ = dc[0].process(f.main[0]);
+            let _ = dc[1].process(f.main[1]);
         }
+        audio_scratch.clear();
         let t0 = b.now();
         Some(VoiceSlot {
             board: b,
@@ -1315,10 +1981,11 @@ impl Worker {
             base: 0,
             sched: 0,
             out_sample_idx: 0,
-            dec,
             dc,
             steal_env: StealEnvelope::default(),
             pending_midi: VecDeque::with_capacity(32),
+            pending_controls: VecDeque::with_capacity(16),
+            audio_scratch,
             out_buf: VecDeque::with_capacity(512),
             rms: 0.0,
             seq_intent: None,
@@ -1337,6 +2004,8 @@ impl Worker {
         self.pool = None;
         self.active_os = None;
         self.active_poly = None;
+        self.scheduled_controls.clear();
+        self.filter_type = self.shared.filter_type();
         self.shared.set_active_oversampling(None);
         self.shared.set_active_polyphony(None);
         self.shared.set_status(Status::Booting);
@@ -1358,7 +2027,6 @@ impl Worker {
         };
 
         let n_voices = poly_mode.voices();
-        let parallel_right = n_voices == 1;
         let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
             vec![Self::boot_one(
                 &self.shared,
@@ -1367,7 +2035,7 @@ impl Worker {
                 settings,
                 program,
                 os_mode,
-                parallel_right,
+                n_voices,
             )]
         } else {
             std::thread::scope(|s| {
@@ -1385,7 +2053,7 @@ impl Worker {
                                 settings,
                                 program,
                                 os_mode,
-                                parallel_right,
+                                n_voices,
                             )
                         })
                     })
@@ -1427,7 +2095,7 @@ impl Worker {
             .seq_running
             .store(seq_running, Ordering::Relaxed);
         let initial_spread = f32::from(self.shared.voice_spread()) / 100.0;
-        self.pool = Some(VoicePool::new(slots, initial_spread));
+        self.pool = Some(VoicePool::new(slots, initial_spread, self.sched));
         self.active_os = Some(os_mode);
         self.active_poly = Some(poly_mode);
         self.shared.set_active_oversampling(Some(os_mode));
@@ -1437,13 +2105,19 @@ impl Worker {
         self.shared.set_status(Status::Running);
     }
 
-    fn apply(&mut self, c: &Control) {
+    fn apply(&mut self, c: &Control, program: &[u8; 192], settings: &Settings) {
+        let sync = self.wake_sync(program, settings);
+        let sched = self.sched;
         let Some(pool) = self.pool.as_mut() else {
             return;
         };
-        let seq_mode = self.shared.seq_mode();
-        if let Some(running) = pool.apply_control(c, seq_mode) {
+        if let Some(running) = pool.apply_control(c, sched, &sync) {
             self.shared.seq_running.store(running, Ordering::Relaxed);
+            if running {
+                for v in 0..self.router.len() {
+                    self.router.wake_voice(v);
+                }
+            }
         }
     }
 
@@ -1470,7 +2144,7 @@ impl Worker {
     }
 
     /// Runs one chunk if the host leaves room; false if there was nothing to do.
-    fn step(&mut self) -> bool {
+    fn step(&mut self, program: &[u8; 192], settings: &Settings) -> bool {
         let limit = self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if self.sched >= limit {
             if self.shared.offline.load(Ordering::Acquire)
@@ -1486,35 +2160,59 @@ impl Worker {
             }
             return false;
         }
+        let sync = self.wake_sync(program, settings);
+        let cur_sched = self.sched;
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
         if pool.len() > 1 {
             self.router.sync_dead(pool.dead_mask());
         }
-        let chunk_end = (self.sched + CHUNK).min(limit);
+        let chunk_end = (cur_sched + CHUNK).min(limit);
+
+        // Drain sample-accurate stamped parameter/filter automation due within this chunk.
+        while let Some(mut sc) = self.scheduled_controls.front().copied() {
+            if sc.stamp >= chunk_end {
+                break;
+            }
+            self.scheduled_controls.pop_front();
+            sc.stamp = sc.stamp.max(cur_sched);
+            pool.enqueue_control(sc);
+        }
+
         self.routed_scratch.clear();
         while let Ok(mut ev) = self.midi.peek().copied() {
             if ev.stamp >= chunk_end {
                 break;
             }
             let _ = self.midi.pop();
-            ev.stamp = ev.stamp.max(self.sched).max(self.last_ev_stamp);
+            ev.stamp = ev.stamp.max(cur_sched).max(self.last_ev_stamp);
             self.last_ev_stamp = ev.stamp;
             self.router.route(ev, &mut self.routed_scratch);
         }
         if !self.routed_scratch.is_empty() {
-            pool.enqueue_routed(&self.routed_scratch);
+            pool.enqueue_routed(&self.routed_scratch, cur_sched, &sync);
         }
         pool.step_all(chunk_end, false);
         self.sched = chunk_end;
-        let running = pool.primary.seq_running();
+        let running = if pool.is_sleeping(0) {
+            false
+        } else {
+            pool.primary.seq_running()
+        };
         self.shared.seq_running.store(running, Ordering::Relaxed);
+        if running && pool.len() > 1 {
+            pool.wake_all(chunk_end, &sync);
+            for v in 0..self.router.len() {
+                self.router.wake_voice(v);
+            }
+        }
         let target_spread = f32::from(self.shared.voice_spread()) / 100.0;
         pool.drain_mixed(&mut self.audio, &mut self.rms_scratch, target_spread, false);
         if pool.len() > 1 {
             self.router.sync_dead(pool.dead_mask());
             self.router.update_rms(&self.rms_scratch);
+            pool.try_sleep_voices(&self.router, running);
         }
         true
     }
@@ -1902,21 +2600,20 @@ mod tests {
             base: 0,
             sched: 0,
             out_sample_idx: 0,
-            dec: [
-                Decimator::new(ad1836::dsp::Oversampling::X2),
-                Decimator::new(ad1836::dsp::Oversampling::X2),
-            ],
             dc: [
                 DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
                 DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
             ],
             steal_env: StealEnvelope::default(),
             pending_midi: VecDeque::new(),
+            pending_controls: VecDeque::new(),
+            audio_scratch: Vec::new(),
             out_buf: VecDeque::new(),
             rms: 0.0,
             seq_intent: None,
         };
-        w.pool = Some(VoicePool::new(vec![slot], 0.0));
+        let settings = Settings::default();
+        w.pool = Some(VoicePool::new(vec![slot], 0.0, 0));
         let settle = |w: &mut Worker, ms: f64| {
             let b = &mut w.pool.as_mut().expect("pool").primary.board;
             let t = b.now() + Time::from_ms(ms);
@@ -1933,9 +2630,9 @@ mod tests {
         };
 
         // Two restarts 10 ms apart (an arpeggio in Note mode).
-        w.apply(&Control::SeqRestart);
+        w.apply(&Control::SeqRestart, &prog, &settings);
         settle(&mut w, 10.0);
-        w.apply(&Control::SeqRestart);
+        w.apply(&Control::SeqRestart, &prog, &settings);
         settle(&mut w, 300.0);
         assert!(
             running(&w),
@@ -1943,12 +2640,12 @@ mod tests {
         );
 
         // A stop 10 ms after a start.
-        w.apply(&Control::SeqSet(false));
+        w.apply(&Control::SeqSet(false), &prog, &settings);
         settle(&mut w, 300.0);
         assert!(!running(&w));
-        w.apply(&Control::SeqRestart);
+        w.apply(&Control::SeqRestart, &prog, &settings);
         settle(&mut w, 10.0);
-        w.apply(&Control::SeqSet(false));
+        w.apply(&Control::SeqSet(false), &prog, &settings);
         settle(&mut w, 300.0);
         assert!(!running(&w), "a quick stop after a start must stop it");
         assert!(!sh.seq_running.load(Ordering::Relaxed));
@@ -2059,5 +2756,191 @@ mod tests {
         wait_for("no firmware", || sh.status() == Status::NoFirmware);
         drop(e);
         std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    #[test]
+    fn cached_pan_matches_pan_stereo_across_range() {
+        let sample = [0.35_f32, -0.72_f32];
+        for step in -20_i16..=20 {
+            let pan = f32::from(step) / 20.0;
+            let expected = crate::poly::pan_stereo(sample, pan);
+            let got = CachedPan::from_pan(pan).apply(sample);
+            assert!(
+                (got[0] - expected[0]).abs() < 1e-6 && (got[1] - expected[1]).abs() < 1e-6,
+                "pan={pan}: got={got:?} expected={expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduled_controls_order_by_stamp_and_send_quiet_enqueues() {
+        let sh = shared();
+        sh.send_quiet(Control::ParamAt(16, 42, 2000));
+        sh.send_quiet(Control::FilterTypeAt(FilterType::CemBandPass, 1800));
+        assert!(matches!(
+            sh.controls.pop(),
+            Some(Control::ParamAt(16, 42, 2000))
+        ));
+        assert!(matches!(
+            sh.controls.pop(),
+            Some(Control::FilterTypeAt(FilterType::CemBandPass, 1800))
+        ));
+
+        let mut q = VecDeque::new();
+        insert_sorted_control(
+            &mut q,
+            ScheduledControl {
+                stamp: 300,
+                kind: ScheduledControlKind::Param(16, 10),
+            },
+        );
+        insert_sorted_control(
+            &mut q,
+            ScheduledControl {
+                stamp: 100,
+                kind: ScheduledControlKind::FilterType(FilterType::Ladder),
+            },
+        );
+        insert_sorted_control(
+            &mut q,
+            ScheduledControl {
+                stamp: 200,
+                kind: ScheduledControlKind::Param(16, 20),
+            },
+        );
+        insert_sorted_control(
+            &mut q,
+            ScheduledControl {
+                stamp: 200,
+                kind: ScheduledControlKind::Param(17, 30),
+            },
+        );
+        let stamps: Vec<u64> = q.iter().map(|c| c.stamp).collect();
+        assert_eq!(stamps, [100, 200, 200, 300]);
+        assert_eq!(q[1].kind, ScheduledControlKind::Param(16, 20));
+        assert_eq!(q[2].kind, ScheduledControlKind::Param(17, 30));
+    }
+
+    fn make_dummy_slot(fw: &pic18::FirmwareImage) -> VoiceSlot {
+        let b = Machine::new(
+            fw,
+            &[],
+            BoardParams {
+                engine: BoardEngine::Fast,
+                inline_pipeline: true,
+                dac1_passthrough: true,
+                log_limit: 0,
+                ..BoardParams::default()
+            },
+        );
+        let t0 = b.now();
+        VoiceSlot {
+            board: b,
+            t0,
+            base: 0,
+            sched: 0,
+            out_sample_idx: 0,
+            dc: [
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+                DcBlocker::new(DC_BLOCK_HZ, CODEC_RATE),
+            ],
+            steal_env: StealEnvelope::default(),
+            pending_midi: VecDeque::new(),
+            pending_controls: VecDeque::new(),
+            audio_scratch: Vec::new(),
+            out_buf: VecDeque::new(),
+            rms: 0.0,
+            seq_intent: None,
+        }
+    }
+
+    #[test]
+    fn poly_voice_sleeps_tracks_dirty_state_and_rebases_on_note_on_wake() {
+        let fw = pic18::FirmwareImage::from_hex(":00000001FF\n").expect("empty hex");
+        let mut pool = VoicePool::new(vec![make_dummy_slot(&fw), make_dummy_slot(&fw)], 0.5, 0);
+        let mut router = PolyRouter::new(2);
+        let (mut audio_tx, mut audio_rx) = rtrb::RingBuffer::new(1024);
+        let mut rms_scratch = Vec::with_capacity(2);
+        let mut program = crate::table::init_program();
+
+        // Drive router past SLEEP_QUIET_CHUNKS of silence -> both voices enter sleep.
+        for _ in 0..crate::poly::SLEEP_QUIET_CHUNKS {
+            router.update_rms(&[0.0, 0.0]);
+        }
+        pool.try_sleep_voices(&router, false);
+        assert!(pool.is_sleeping(0));
+        assert!(pool.is_sleeping(1));
+
+        // While sleeping, stepping emits silence without advancing board time.
+        let t0_before = pool.primary.board.now();
+        let t1_before = lock_slot(&pool.helpers[0].shared.slot).board.now();
+        pool.step_all(10_000, false);
+        assert_eq!(pool.primary.board.now(), t0_before);
+        assert_eq!(lock_slot(&pool.helpers[0].shared.slot).board.now(), t1_before);
+        pool.drain_mixed(&mut audio_tx, &mut rms_scratch, 0.5, false);
+        assert_eq!(rms_scratch, [0.0, 0.0]);
+        let mut drained = 0usize;
+        while let Ok(s) = audio_rx.pop() {
+            assert_eq!(s, [0.0, 0.0]);
+            drained += 1;
+        }
+        assert!(drained > 0);
+
+        // Knob turns & filter type changes mark dirty without waking sleeping voices.
+        program[16] = 77;
+        let sync_dirty = WakeSync {
+            program: &program,
+            filter_type: FilterType::CemHighPass,
+            gate_mode: GateMode::ZeroCross,
+            host_sync: true,
+            seq_mode: SeqMode::Note,
+        };
+        let _ = pool.apply_control(&Control::Param(16, 77), 10_000, &sync_dirty);
+        let _ = pool.apply_control(
+            &Control::FilterType(FilterType::CemHighPass),
+            10_000,
+            &sync_dirty,
+        );
+        assert!(pool.is_sleeping(0) && pool.is_sleeping(1));
+        assert!(pool.dirty_params[0][16] && pool.dirty_filter[0]);
+        assert!(pool.dirty_params[1][16] && pool.dirty_filter[1]);
+
+        // MIDI clock (0xF8) does NOT wake sleeping voices.
+        let mut events = Vec::new();
+        router.route(
+            MidiEvent {
+                stamp: 10_000,
+                data: [0xF8, 0, 0],
+                len: 1,
+            },
+            &mut events,
+        );
+        pool.enqueue_routed(&events, 10_000, &sync_dirty);
+        assert!(pool.is_sleeping(0) && pool.is_sleeping(1));
+
+        // Note On wakes ONLY the allocated voice (voice 0), syncs dirty state, and rebases.
+        events.clear();
+        router.route(
+            MidiEvent {
+                stamp: 10_020,
+                data: [0x90, 60, 100],
+                len: 3,
+            },
+            &mut events,
+        );
+        pool.enqueue_routed(&events, 10_000, &sync_dirty);
+        assert!(!pool.is_sleeping(0) && pool.is_sleeping(1));
+        assert!(!pool.dirty_params[0][16] && !pool.dirty_filter[0]);
+        assert!(pool.dirty_params[1][16]);
+        assert_eq!((pool.primary.base, pool.primary.sched, pool.primary.t0), (10_000, 10_000, t0_before));
+
+        pool.step_all(10_128, false);
+        let elapsed_secs = (pool.primary.board.now() - t0_before).as_secs();
+        let want_secs = 128.0 / CODEC_RATE;
+        assert!(
+            (elapsed_secs - want_secs).abs() < 1e-5,
+            "woken voice must advance by 128 samples ({want_secs:.6} s), got {elapsed_secs:.6} s"
+        );
+        assert_eq!(lock_slot(&pool.helpers[0].shared.slot).board.now(), t1_before);
     }
 }

@@ -407,13 +407,12 @@ pub struct Voice {
     out: OutputStage,
     pins: CvPins,
     four_pole: bool,
-    /// Continuous-time anti-aliasing kernel overlap-add state (up to 6-tap kernel:
-    /// `kernel_buf[0]` holds the already-accumulated contribution to the current sample,
-    /// `kernel_buf[1..5]` to the next four samples).
-    kernel_buf: [f64; 5],
-    /// Anti-aliased `osc_a` mod-matrix tap overlap-add state (`CubicSf3` on converter A
-    /// moments, avoiding boxcar `sinc¹` fold-back into the 12 kHz DSP mod matrix).
-    osc_a_buf: [f64; 5],
+    /// Continuous-time anti-aliasing kernel overlap-add state (up to 6-tap kernel):
+    /// lane 0 holds the mixer output (`mix`), lane 1 holds the `CubicSf3` anti-aliased
+    /// `osc_a` mod-matrix tap, packed `[mix, osc_a]` for 2-lane NEON updates on aarch64.
+    kernel_buf: [[f64; 2]; 5],
+    /// Precomputed `comp.converter_b.shaper(0.0)` (converter B's CT pin is grounded).
+    s_b: f64,
     /// Optional 2×-OS 3-tap post-VCF HF tilt trim (`[-a, 1+2a, -a]`, `a = 30/512`),
     /// active only at `fs < 120 kHz` with `CubicSf3` to flatten 20 kHz droop from
     /// −0.73 dB to ±0.05 dB without touching 4×/8×/16× OS or adding pre-VCF overshoot.
@@ -429,8 +428,13 @@ pub struct Voice {
     /// (pin-15 current, four cells, VCA per sample).
     noise_dco: Vec<f64>,
     noise_vcf: Vec<f64>,
-    /// Converter-side results of a block for the filter-side pass.
+    /// Slim converter-side results of a block for the filter pass (32 B/sample).
     stage: Vec<Staged>,
+    /// Filter-output pin voltages for a block, written by the filter pass and consumed by
+    /// the VCA/output pass (compact 8 B/sample).
+    stage_vcf: Vec<f64>,
+    /// Optional converter-side probe staging (populated only when `probes.is_some()`).
+    stage_probes: Vec<ProbeStage>,
     /// Thru-zero FM add-on on converter A.
     tz: Option<Box<Tzfm>>,
     /// Converter A's normalised slope over the last sample (cross-voice modulator).
@@ -483,6 +487,22 @@ struct Cursor {
     noise: bool,
     pin15_noise: bool,
     vcf_per_sample: usize,
+    record_probes: bool,
+}
+
+/// Whether `m` carries a potentially non-zero self-PM feedback weight.
+const fn modulator_uses_self(m: &Modulator<'_>) -> bool {
+    match m {
+        Modulator::MixWithSelf {
+            own: Signal::Samples(_),
+            ..
+        } => true,
+        Modulator::MixWithSelf {
+            own: Signal::Const(w),
+            ..
+        } => *w != 0.0,
+        Modulator::Samples(_) | Modulator::OtherVoice | Modulator::Mix { .. } => false,
+    }
 }
 
 fn tz_len_ok(tz: &TzfmInputs<'_>, n: usize) -> bool {
@@ -635,11 +655,20 @@ pub fn stage_pair_split(
         vr.begin_block(n, inputs[1], or, pr),
     ];
     let idle_tz = TzfmInputs::default();
-    let one_way_sub = (cross[0] || cross[1]) && vl.fs < COUPLED_BASE_HZ;
+    let self_pm = tz.map(|t| t.is_some_and(|t| modulator_uses_self(&t.modulator)));
+    let one_way_sub =
+        (cross[0] || cross[1] || self_pm[0] || self_pm[1]) && vl.fs < COUPLED_BASE_HZ;
     if ((cross[0] && cross[1]) || one_way_sub) && vl.tz.is_some() && vr.tz.is_some() {
         let tz0 = tz[0].unwrap_or(&idle_tz);
         let tz1 = tz[1].unwrap_or(&idle_tz);
-        process_pair_coupled([vl, vr], n, inputs, [tz0, tz1], &mut cur);
+        process_pair_coupled(
+            [vl, vr],
+            n,
+            inputs,
+            [tz0, tz1],
+            &mut cur,
+            [&mut ol.osc_a, &mut or.osc_a],
+        );
     } else {
         vl.coupled_prev_w = None;
         vr.coupled_prev_w = None;
@@ -648,12 +677,11 @@ pub fn stage_pair_split(
         let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
         let fb_alpha = [vl.self_fb_alpha, vr.self_fb_alpha];
         let inv_h = [vl.inv_h, vr.inv_h];
-        let v_peak = [vl.conv_a.params().v_peak, vr.conv_a.params().v_peak];
-        let v_zero = [vl.conv_a.params().v_zero, vr.conv_a.params().v_zero];
         for i in 0..n {
             for &k in &order {
                 let other = last[1 - k];
                 let v = if k == 0 { &mut *vl } else { &mut *vr };
+                let osc_a_out = if k == 0 { &mut ol.osc_a } else { &mut or.osc_a };
                 let tzk = tz[k].map(|t| {
                     let (m, next_ph) = match t.modulator {
                         Modulator::Samples(s) => (s.at(i), 0.0),
@@ -667,37 +695,8 @@ pub fn stage_pair_split(
                             own: w_own,
                         } => {
                             let beta = SELF_PM_CYCLES * w_own.at(i);
-                            let ph = if beta != 0.0 && v.tz.is_some() {
-                                let (ea, _) = v.select(inputs[k].cv.wave_select.at(i));
-                                let v_pw =
-                                    inputs[k].cv.pulse_width_a.at(i) + v.conv_a.params().pw_offset;
-                                let pa = v.conv_a.params();
-                                let drive = TzDrive {
-                                    i0: v.conv_a.charge_current(),
-                                    i_os: pa.i_offset,
-                                    v_a: pa.mirror_va,
-                                    c_t: pa.ct + pa.c_stray,
-                                    v_ref: v.conv_a.ct_voltage(),
-                                    resetting: v.conv_a.resetting(),
-                                    v_pw,
-                                };
-                                let f0 = t.f0.map(|f| f.at(i));
-                                let tz_core = v.tz.as_deref().expect("tz checked above");
-                                let v_pk = tz_core.v_pk(&drive, f0);
-                                let v_eq = tz_core.current_v_eq(&drive, v_pk);
-                                self_pm_offset(
-                                    v_eq,
-                                    v_pk,
-                                    beta,
-                                    &v.shaper_a,
-                                    ea,
-                                    v_pw,
-                                    v_peak[k],
-                                    v_zero[k],
-                                )
-                            } else {
-                                beta * self_fb[k]
-                            };
+                            let ph =
+                                v.compute_self_pm_phase(i, inputs[k], t, beta, self_fb[k]);
                             (w_other.at(i).mul_add(other, samples.at(i)), ph)
                         }
                     };
@@ -708,7 +707,7 @@ pub fn stage_pair_split(
                 if tzk.is_none() {
                     self_ph[k] = 0.0;
                 }
-                let out_m = v.converter_sample(i, inputs[k], &mut cur[k], tzk);
+                let out_m = v.converter_sample(i, inputs[k], &mut cur[k], tzk, osc_a_out);
                 last[k] = out_m;
                 self_fb[k] += fb_alpha[k] * (out_m - self_fb[k]);
             }
@@ -944,8 +943,10 @@ fn process_pair_coupled(
     inputs: [&VoiceInputs<'_>; 2],
     tz: [&TzfmInputs<'_>; 2],
     cur: &mut [Cursor; 2],
+    osc_a_out: [&mut Vec<f64>; 2],
 ) {
     let [vl, vr] = voices;
+    let [osc_a_l, osc_a_r] = osc_a_out;
     let h = vl.h;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let sub_max = (COUPLED_TARGET_HZ / vl.fs).round().clamp(1.0, 8.0) as usize;
@@ -1044,31 +1045,65 @@ fn process_pair_coupled(
             && v_active[1]
             && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0)
             && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0);
-        let one_way_active = !coupling_active
-            && vl.fs < COUPLED_BASE_HZ
-            && ((v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0))
-                || (v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0)));
         let has_self =
             prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0 || prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0;
-        let (sub, dt, self_alpha) = if coupling_active {
-            let est_peak = |tz_opt: Option<&Tzfm>,
+        let one_way_active = !coupling_active
+            && vl.fs < COUPLED_BASE_HZ
+            && ((v_active[0]
+                && (prev_w[0].2 != 0.0
+                    || cur_w[0].2 != 0.0
+                    || prev_w[0].3 != 0.0
+                    || cur_w[0].3 != 0.0))
+                || (v_active[1]
+                    && (prev_w[1].2 != 0.0
+                        || cur_w[1].2 != 0.0
+                        || prev_w[1].3 != 0.0
+                        || cur_w[1].3 != 0.0)));
+        let need_mod_from = [
+            v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0),
+            v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0),
+        ];
+        let f0_fallback = [
+            (vl.measured_period > 0.0 && vl.measured_period.is_finite())
+                .then_some(1.0 / vl.measured_period),
+            (vr.measured_period > 0.0 && vr.measured_period.is_finite())
+                .then_some(1.0 / vr.measured_period),
+        ];
+        let (sub, dt, self_alpha) = if coupling_active || one_way_active {
+            let est_peak = |active: bool,
+                            tz_opt: Option<&Tzfm>,
+                            fallback_f0: Option<f64>,
                             w0: (f64, f64, f64, f64, Option<f64>),
                             w1: (f64, f64, f64, f64, Option<f64>)|
              -> f64 {
+                if !active {
+                    return 0.0;
+                }
                 let f0 =
                     w1.4.filter(|f| f.is_finite() && *f > 0.0)
                         .or_else(|| {
                             let p = tz_opt.map_or(f64::NAN, Tzfm::measured_period);
                             (p.is_finite() && p > 0.0).then_some(1.0 / p)
                         })
+                        .or(fallback_f0)
                         .unwrap_or(COUPLED_HIGH_FREQ_HZ);
                 let d_max = (w0.0 * (w0.2.abs() + w0.1.abs()))
                     .abs()
                     .max((w1.0 * (w1.2.abs() + w1.1.abs())).abs());
-                f0 * (1.0 + 4.0 * d_max)
+                let self_boost = 4.0 * w0.3.abs().max(w1.3.abs());
+                f0 * (1.0 + 4.0 * d_max + self_boost)
             };
-            let peak_hz = est_peak(vl.tz.as_deref(), prev_w[0], cur_w[0]).max(est_peak(
+            let peak_hz = est_peak(
+                v_active[0] || need_mod_from[0],
+                vl.tz.as_deref(),
+                f0_fallback[0],
+                prev_w[0],
+                cur_w[0],
+            )
+            .max(est_peak(
+                v_active[1] || need_mod_from[1],
                 vr.tz.as_deref(),
+                f0_fallback[1],
                 prev_w[1],
                 cur_w[1],
             ));
@@ -1077,8 +1112,6 @@ fn process_pair_coupled(
             } else {
                 (sub_mid, dt_mid, self_alpha_mid)
             }
-        } else if one_way_active {
-            (sub_mid, dt_mid, self_alpha_mid)
         } else {
             (1, h, self_alpha_1)
         };
@@ -1090,12 +1123,6 @@ fn process_pair_coupled(
             prev_w[1].4.map(f64::to_bits) == cur_w[1].4.map(f64::to_bits),
         ];
         let mut v_pk_dirty = [!const_f0[0], !const_f0[1]];
-        let f0_fallback = [
-            (vl.measured_period > 0.0 && vl.measured_period.is_finite())
-                .then_some(1.0 / vl.measured_period),
-            (vr.measured_period > 0.0 && vr.measured_period.is_finite())
-                .then_some(1.0 / vr.measured_period),
-        ];
         let mut cached_v_pk = [
             vl.tz
                 .as_deref()
@@ -1148,116 +1175,141 @@ fn process_pair_coupled(
                 v_pk_dirty[1] = false;
             }
             let v_pk = cached_v_pk;
+            let mut self_rate = [0.0_f64; 2];
             let v_now = [
-                if v_active[0] {
-                    vl.tz
-                        .as_deref()
-                        .expect("tz checked above")
-                        .current_v_eq(&prep[0].drive, v_pk[0])
+                if coupling_active || (has_self && wm[0].3 != 0.0) {
+                    if v_active[0] {
+                        vl.tz
+                            .as_deref()
+                            .expect("tz checked above")
+                            .current_v_eq(&prep[0].drive, v_pk[0])
+                    } else {
+                        unmodulated_v_eq(&prep[0], v_pk[0], h, t_s)
+                    }
                 } else {
-                    unmodulated_v_eq(&prep[0], v_pk[0], h, t_s)
+                    0.0
                 },
-                if v_active[1] {
-                    vr.tz
-                        .as_deref()
-                        .expect("tz checked above")
-                        .current_v_eq(&prep[1].drive, v_pk[1])
+                if coupling_active || (has_self && wm[1].3 != 0.0) {
+                    if v_active[1] {
+                        vr.tz
+                            .as_deref()
+                            .expect("tz checked above")
+                            .current_v_eq(&prep[1].drive, v_pk[1])
+                    } else {
+                        unmodulated_v_eq(&prep[1], v_pk[1], h, t_s)
+                    }
                 } else {
-                    unmodulated_v_eq(&prep[1], v_pk[1], h, t_s)
+                    0.0
                 },
             ];
-            let mut self_rate = [0.0_f64; 2];
             if has_self {
                 for k in 0..2 {
-                    let sh = if k == 0 { &vl.shaper_a } else { &vr.shaper_a };
-                    let next_ph = self_pm_offset(
-                        v_now[k],
-                        v_pk[k],
-                        SELF_PM_CYCLES * wm[k].3,
-                        sh,
-                        prep[k].ea,
-                        prep[k].v_pw,
-                        v_peak[k],
-                        v_zero[k],
-                    );
-                    self_rate[k] = (next_ph - self_ph[k]) * inv_dt;
-                    self_ph[k] = next_ph;
+                    if wm[k].3 != 0.0 {
+                        let sh = if k == 0 { &vl.shaper_a } else { &vr.shaper_a };
+                        let next_ph = self_pm_offset(
+                            v_now[k],
+                            v_pk[k],
+                            SELF_PM_CYCLES * wm[k].3,
+                            sh,
+                            prep[k].ea,
+                            prep[k].v_pw,
+                            v_peak[k],
+                            v_zero[k],
+                        );
+                        self_rate[k] = (next_ph - self_ph[k]) * inv_dt;
+                        self_ph[k] = next_ph;
+                    } else if self_ph[k] != 0.0 {
+                        self_rate[k] = -self_ph[k] * inv_dt;
+                        self_ph[k] = 0.0;
+                    }
                 }
             } else {
                 self_ph = [0.0; 2];
             }
-            let m_now = [
-                instant_mod_out(
-                    v_now[0],
-                    v_pk[0],
-                    &vl.shaper_a,
-                    prep[0].ea,
-                    prep[0].v_pw,
-                    v_peak[0],
-                    v_zero[0],
-                ),
-                instant_mod_out(
-                    v_now[1],
-                    v_pk[1],
-                    &vr.shaper_a,
-                    prep[1].ea,
-                    prep[1].v_pw,
-                    v_peak[1],
-                    v_zero[1],
-                ),
-            ];
-            let t_mid = t_s + 0.5 * dt;
-            let v_mid = [
-                if v_active[0] {
-                    vl.tz.as_deref().expect("tz checked above").predict_v_eq(
-                        0.5 * dt,
-                        &prep[0].drive,
+            let m_now = if coupling_active {
+                [
+                    instant_mod_out(
+                        v_now[0],
                         v_pk[0],
-                        ws[0].0 * ws[0].2.mul_add(m_now[1], ws[0].1),
-                        self_rate[0],
-                        ws[0].4,
-                    )
-                } else {
-                    unmodulated_v_eq(&prep[0], v_pk[0], h, t_mid)
-                },
-                if v_active[1] {
-                    vr.tz.as_deref().expect("tz checked above").predict_v_eq(
-                        0.5 * dt,
-                        &prep[1].drive,
+                        &vl.shaper_a,
+                        prep[0].ea,
+                        prep[0].v_pw,
+                        v_peak[0],
+                        v_zero[0],
+                    ),
+                    instant_mod_out(
+                        v_now[1],
                         v_pk[1],
-                        ws[1].0 * ws[1].2.mul_add(m_now[0], ws[1].1),
-                        self_rate[1],
-                        ws[1].4,
+                        &vr.shaper_a,
+                        prep[1].ea,
+                        prep[1].v_pw,
+                        v_peak[1],
+                        v_zero[1],
+                    ),
+                ]
+            } else {
+                [0.0; 2]
+            };
+            let t_mid = t_s + 0.5 * dt;
+            // Only evaluate midpoint prediction and `instant_mod_out` for voices whose
+            // output actually modulates the other voice (skips the unmodulated carrier
+            // side during one-way FM and both sides during standalone self-PM).
+            let m_mid = [
+                if need_mod_from[0] {
+                    let vm = if v_active[0] {
+                        vl.tz.as_deref().expect("tz checked above").predict_v_eq(
+                            0.5 * dt,
+                            &prep[0].drive,
+                            v_pk[0],
+                            ws[0].0 * ws[0].2.mul_add(m_now[1], ws[0].1),
+                            self_rate[0],
+                            ws[0].4,
+                        )
+                    } else {
+                        unmodulated_v_eq(&prep[0], v_pk[0], h, t_mid)
+                    };
+                    instant_mod_out(
+                        vm,
+                        v_pk[0],
+                        &vl.shaper_a,
+                        prep[0].ea,
+                        prep[0].v_pw,
+                        v_peak[0],
+                        v_zero[0],
                     )
                 } else {
-                    unmodulated_v_eq(&prep[1], v_pk[1], h, t_mid)
+                    0.0
                 },
-            ];
-            let m_mid = [
-                instant_mod_out(
-                    v_mid[0],
-                    v_pk[0],
-                    &vl.shaper_a,
-                    prep[0].ea,
-                    prep[0].v_pw,
-                    v_peak[0],
-                    v_zero[0],
-                ),
-                instant_mod_out(
-                    v_mid[1],
-                    v_pk[1],
-                    &vr.shaper_a,
-                    prep[1].ea,
-                    prep[1].v_pw,
-                    v_peak[1],
-                    v_zero[1],
-                ),
+                if need_mod_from[1] {
+                    let vm = if v_active[1] {
+                        vr.tz.as_deref().expect("tz checked above").predict_v_eq(
+                            0.5 * dt,
+                            &prep[1].drive,
+                            v_pk[1],
+                            ws[1].0 * ws[1].2.mul_add(m_now[0], ws[1].1),
+                            self_rate[1],
+                            ws[1].4,
+                        )
+                    } else {
+                        unmodulated_v_eq(&prep[1], v_pk[1], h, t_mid)
+                    };
+                    instant_mod_out(
+                        vm,
+                        v_pk[1],
+                        &vr.shaper_a,
+                        prep[1].ea,
+                        prep[1].v_pw,
+                        v_peak[1],
+                        v_zero[1],
+                    )
+                } else {
+                    0.0
+                },
             ];
 
             // Stage 2 (RK2 corrector): advance active TZFM cores over [t_s, t_s + dt] at the
             // constant midpoint rate (`a₁ = 0`, zero `a_prev` lag) with exact analytical
             // moment accumulation; unmodulated one-way modulators reuse exact `ma_dco`.
-            let mut sub_mod = m_mid;
             for k in 0..2 {
                 if !v_active[k] {
                     continue;
@@ -1311,8 +1363,9 @@ fn process_pair_coupled(
                     used_tz[k] = true;
                     accumulate_shifted_moments(&mut ma_tot[k], &mt, t_s);
                     if has_self {
-                        sub_mod[k] =
+                        let sm =
                             moments_mod_out(&mt, inv_dt, prep[k].ea, prep[k].v_pw, v_zero[k]);
+                        self_fb[k] += self_alpha * (sm - self_fb[k]);
                     }
                 } else {
                     let s_avg = prep[k].ma_dco.slope[0] * v.inv_h;
@@ -1325,23 +1378,18 @@ fn process_pair_coupled(
                     };
                     accumulate_shifted_moments(&mut ma_tot[k], &fallback, t_s);
                     if has_self {
-                        sub_mod[k] = moments_mod_out(
+                        let sm = moments_mod_out(
                             &prep[k].ma_dco,
                             v.inv_h,
                             prep[k].ea,
                             prep[k].v_pw,
                             v_zero[k],
                         );
+                        self_fb[k] += self_alpha * (sm - self_fb[k]);
                     }
                 }
                 if f0.is_none() && nsr > 0 {
                     v_pk_dirty[k] = true;
-                }
-            }
-
-            if has_self {
-                for k in 0..2 {
-                    self_fb[k] += self_alpha * (sub_mod[k] - self_fb[k]);
                 }
             }
         }
@@ -1349,6 +1397,7 @@ fn process_pair_coupled(
         prev_w = cur_w;
         for k in 0..2 {
             let v = if k == 0 { &mut *vl } else { &mut *vr };
+            let osc_a_vec = if k == 0 { &mut *osc_a_l } else { &mut *osc_a_r };
             let (ma, ct) = if used_tz[k] {
                 let ct = match v.tz.as_deref() {
                     Some(tz) if tz.engaged() => tz.v_eq(),
@@ -1367,8 +1416,9 @@ fn process_pair_coupled(
                 prep[k].ea,
                 prep[k].eb,
                 prep[k].v_pw,
+                osc_a_vec,
             );
-            if !has_self {
+            if !(has_self && v_active[k]) {
                 self_fb[k] += v.self_fb_alpha * (last[k] - self_fb[k]);
             }
         }
@@ -1387,20 +1437,22 @@ fn process_pair_coupled(
     vr.last_self_phase = self_ph[1];
 }
 
-/// One sample's converter-side results.
+/// Slim converter-side results of one sample for the filter pass (32 bytes).
 #[derive(Debug, Clone, Copy)]
 struct Staged {
     v15: f64,
     control: Control,
     four_pole: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<Staged>() == 32);
+
+/// Optional converter-side probe values captured only when [`Probes`] are requested.
+#[derive(Debug, Clone, Copy)]
+struct ProbeStage {
     ct: f64,
     mix: f64,
-    /// Converter A's normalised slope.
     slope: f64,
-    /// Converter A's pre-level oscillator output (slope or pulse, `−1..=1`).
-    osc_a: f64,
-    /// Filter-output pin voltage (filled by the filter pass).
-    vcf: f64,
 }
 
 impl Voice {
@@ -1434,6 +1486,7 @@ impl Voice {
         let mut pins = comp.pins.clone();
         pins.set_temperature(t_chip);
         let converter_a = comp.converter_a;
+        let s_b = comp.converter_b.shaper(0.0);
         let h = 1.0 / fs;
         let vt = thermal_voltage(t_chip);
         let bal_scale = comp.mixer.bal_slope / vt;
@@ -1452,8 +1505,8 @@ impl Voice {
             t_ambient,
             t_chip,
             four_pole: false,
-            kernel_buf: [0.0; 5],
-            osc_a_buf: [0.0; 5],
+            kernel_buf: [[0.0; 2]; 5],
+            s_b,
             hf_trim_en: fs < 120_000.0 && params.kernel == AntiAliasKernel::CubicSf3,
             hf_trim_z: [0.0; 2],
             rng_dco: Rng::stream(params.seed, "noise.dco"),
@@ -1465,6 +1518,8 @@ impl Voice {
             noise_dco: Vec::new(),
             noise_vcf: Vec::new(),
             stage: Vec::new(),
+            stage_vcf: Vec::new(),
+            stage_probes: Vec::new(),
             tz: None,
             last_mod: 0.0,
             last_self_fb: 0.0,
@@ -1724,7 +1779,7 @@ impl Voice {
         self.last_self_phase = 0.0;
         self.coupled_prev_w = None;
         for i in 0..n {
-            let out_m = self.converter_sample(i, inputs, &mut cur, None);
+            let out_m = self.converter_sample(i, inputs, &mut cur, None, &mut out.osc_a);
             self.last_mod = out_m;
             self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
         }
@@ -1773,19 +1828,31 @@ impl Voice {
             Modulator::Samples(ms) => {
                 self.last_self_phase = 0.0;
                 for i in 0..n {
-                    let out_m =
-                        self.converter_sample(i, inputs, &mut cur, Some((tz, ms.at(i), 0.0)));
+                    let out_m = self.converter_sample(
+                        i,
+                        inputs,
+                        &mut cur,
+                        Some((tz, ms.at(i), 0.0)),
+                        &mut out.osc_a,
+                    );
                     self.last_mod = out_m;
                     self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
                 }
             }
             Modulator::MixWithSelf { samples, own, .. } => {
                 for i in 0..n {
-                    let next_ph = SELF_PM_CYCLES * own.at(i) * self.last_self_fb;
+                    let beta = SELF_PM_CYCLES * own.at(i);
+                    let next_ph =
+                        self.compute_self_pm_phase(i, inputs, tz, beta, self.last_self_fb);
                     let rate = (next_ph - self.last_self_phase) * self.inv_h;
                     self.last_self_phase = next_ph;
-                    let out_m =
-                        self.converter_sample(i, inputs, &mut cur, Some((tz, samples.at(i), rate)));
+                    let out_m = self.converter_sample(
+                        i,
+                        inputs,
+                        &mut cur,
+                        Some((tz, samples.at(i), rate)),
+                        &mut out.osc_a,
+                    );
                     self.last_mod = out_m;
                     self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
                 }
@@ -1903,6 +1970,7 @@ impl Voice {
         out.adc1.reserve(n);
         out.iv_out.reserve(n);
         out.osc_a.reserve(n);
+        let record_probes = probes.is_some();
         if let Some(p) = probes {
             p.clear();
         }
@@ -1940,11 +2008,62 @@ impl Voice {
         // are independent of each other (so the core overlaps them), and two short loops
         // keep each chain visible to the out-of-order window.
         self.stage.clear();
+        self.stage.reserve(n);
+        self.stage_probes.clear();
+        if record_probes {
+            self.stage_probes.reserve(n);
+        }
         Cursor {
             noise,
             pin15_noise,
             vcf_per_sample,
+            record_probes,
             ..Cursor::default()
+        }
+    }
+
+    /// Computes the zero-delay 2-stage Picard self-PM phase offset (cycles) for sample `i`,
+    /// falling back to `beta * self_fb` when no TZFM core is configured.
+    #[inline]
+    fn compute_self_pm_phase(
+        &mut self,
+        i: usize,
+        inputs: &VoiceInputs<'_>,
+        tz: &TzfmInputs<'_>,
+        beta: f64,
+        self_fb: f64,
+    ) -> f64 {
+        if beta != 0.0 && self.tz.is_some() {
+            let (ea, _) = self.select(inputs.cv.wave_select.at(i));
+            let pa = self.conv_a.params();
+            let v_pw = inputs.cv.pulse_width_a.at(i) + pa.pw_offset;
+            let v_peak = pa.v_peak;
+            let v_zero = pa.v_zero;
+            let drive = TzDrive {
+                i0: self.conv_a.charge_current(),
+                i_os: pa.i_offset,
+                v_a: pa.mirror_va,
+                c_t: pa.ct + pa.c_stray,
+                v_ref: self.conv_a.ct_voltage(),
+                resetting: self.conv_a.resetting(),
+                v_pw,
+            };
+            let f0 = tz.f0.map(|f| f.at(i));
+            let tz_core = self.tz.as_deref().expect("tz checked above");
+            let v_pk = tz_core.v_pk(&drive, f0);
+            let v_eq = tz_core.current_v_eq(&drive, v_pk);
+            self_pm_offset(
+                v_eq,
+                v_pk,
+                beta,
+                &self.shaper_a,
+                ea,
+                v_pw,
+                v_peak,
+                v_zero,
+            )
+        } else {
+            beta * self_fb
         }
     }
 
@@ -1959,10 +2078,10 @@ impl Voice {
         inputs: &VoiceInputs<'_>,
         cur: &mut Cursor,
         tz: Option<(&TzfmInputs<'_>, f64, f64)>,
+        osc_a_out: &mut Vec<f64>,
     ) -> f64 {
         let h = self.h;
         let cv = &inputs.cv;
-        let mx = self.comp.mixer;
         let noise = cur.noise;
         let t0 = (self.sample + i as u64) as f64 * h;
         let t1 = t0 + h;
@@ -1999,9 +2118,7 @@ impl Voice {
         }
         let v_ws_a = cv.wave_shape_a.at(i);
         let v_pw_a = cv.pulse_width_a.at(i);
-        let v_pw_b = cv.pulse_width_b.at(i);
         let v_wsel = cv.wave_select.at(i);
-        let v_bal = cv.balance.at(i);
 
         // Converter A over the sample, converter B with its CT pin grounded.
         let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
@@ -2049,57 +2166,9 @@ impl Voice {
             ma = mt;
             ct = self.tz.as_deref().map_or(ct, Tzfm::v_eq);
         }
-        let b = &self.comp.converter_b;
-        let s_b = b.shaper(0.0);
-        let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
         let (ea, eb) = self.select(v_wsel);
-        let ga = self.balance_gain(v_bal);
-        let gb = 1.0 - ga;
-        let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
-        let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
-        let ka = ga * ea;
-        let kp = ga * mx.pulse_gain[0];
-        let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
-        let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-        let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-        let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
-        let fast = self.params.precision == Precision::Fast;
-        let mix = self.step_kernel(b0, b1, b2, b3, fast);
-        let i_n15 = if cur.pin15_noise {
-            self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
-        } else {
-            0.0
-        };
-        let bl = self.band_limit.step(mix);
-        let v15 = if fast {
-            self.filter.pin15_fast(bl, inputs.dac2.at(i), i_n15)
-        } else {
-            self.filter.pin15(bl, inputs.dac2.at(i), i_n15)
-        };
-        let fm = if fast {
-            (ma.slope[0] * self.inv_h).mul_add(2.0, -1.0)
-        } else {
-            (ma.slope[0] / h).mul_add(2.0, -1.0)
-        };
-        let v_pw = cv.pulse_width_a.at(i) + self.conv_a.params().pw_offset;
-        let (mod_out, osc_a) = self.compute_mod_and_osc_a(&ma, ea, v_pw, fm, fast);
-        let control = self.filter.control(
-            cv.frequency.at(i),
-            cv.resonance.at(i),
-            cv.filter_mod.at(i),
-            fm,
-        );
-        self.stage.push(Staged {
-            v15,
-            control,
-            four_pole: self.four_pole,
-            ct,
-            mix,
-            slope: fm,
-            osc_a,
-            vcf: 0.0,
-        });
-        mod_out
+        let v_pw = v_pw_a + self.conv_a.params().pw_offset;
+        self.finish_converter_sample(i, inputs, cur, ma, ct, ea, eb, v_pw, osc_a_out)
     }
 
     /// The add-on's part of sample `i`: its moments when engaged.
@@ -2277,9 +2346,14 @@ impl Voice {
         }
     }
 
-    /// Completes mixer B-spline reconstruction, band-limiting, pin-15 summing, and
-    /// filter-control staging for sample `i` after coupled TZFM sub-stepping.
-    #[allow(clippy::too_many_arguments)]
+    /// Completes mixer anti-aliasing projection, band-limiting, pin-15 summing, and
+    /// filter-control staging for sample `i` (shared by both single-voice and coupled paths).
+    #[inline(always)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::inline_always
+    )]
     fn finish_converter_sample(
         &mut self,
         i: usize,
@@ -2290,6 +2364,7 @@ impl Voice {
         ea: f64,
         eb: f64,
         v_pw: f64,
+        osc_a_out: &mut Vec<f64>,
     ) -> f64 {
         let h = self.h;
         let cv = &inputs.cv;
@@ -2298,7 +2373,7 @@ impl Voice {
         let v_bal = cv.balance.at(i);
 
         let b = &self.comp.converter_b;
-        let s_b = b.shaper(0.0);
+        let s_b = self.s_b;
         let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
         let ga = self.balance_gain(v_bal);
         let gb = 1.0 - ga;
@@ -2306,12 +2381,52 @@ impl Voice {
         let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
         let ka = ga * ea;
         let kp = ga * mx.pulse_gain[0];
-        let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
-        let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-        let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-        let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
         let fast = self.params.precision == Precision::Fast;
-        let mix = self.step_kernel(b0, b1, b2, b3, fast);
+        let v_zero = self.conv_a.params().v_zero;
+        let pulse_mode = ea < 0.5 && v_pw > 0.01 && v_pw < v_zero;
+        let src = if pulse_mode { &ma.pulse } else { &ma.slope };
+
+        let (mix, aa) = if self.params.kernel == AntiAliasKernel::CubicSf3 {
+            let (q0_m, q1_m, q2_m, q3_m) = if fast {
+                (
+                    ka.mul_add(ma.slope[0], kp * ma.pulse[0])
+                        .mul_add(self.inv_h, level_b),
+                    ka.mul_add(ma.slope[1], kp * ma.pulse[1])
+                        .mul_add(self.inv_h2, 0.5 * level_b),
+                    ka.mul_add(ma.slope[2], kp * ma.pulse[2])
+                        .mul_add(self.inv_h3, (1.0 / 3.0) * level_b),
+                    ka.mul_add(ma.slope[3], kp * ma.pulse[3])
+                        .mul_add(self.inv_h4, 0.25 * level_b),
+                )
+            } else {
+                let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
+                let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
+                let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
+                let b3 =
+                    ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
+                (
+                    b0 * self.inv_h,
+                    b1 * self.inv_h2,
+                    b2 * self.inv_h3,
+                    b3 * self.inv_h4,
+                )
+            };
+            self.step_cubic_sf3_pair(
+                [q0_m, src[0] * self.inv_h],
+                [q1_m, src[1] * self.inv_h2],
+                [q2_m, src[2] * self.inv_h3],
+                [q3_m, src[3] * self.inv_h4],
+            )
+        } else {
+            let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
+            let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
+            let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
+            let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
+            let mix = self.step_kernel_legacy(b0, b1, b2, b3, fast);
+            let aa = self.step_osc_a_sf3(src);
+            (mix, aa)
+        };
+
         let i_n15 = if cur.pin15_noise {
             self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
         } else {
@@ -2328,7 +2443,19 @@ impl Voice {
         } else {
             (ma.slope[0] / h).mul_add(2.0, -1.0)
         };
-        let (mod_out, osc_a) = self.compute_mod_and_osc_a(&ma, ea, v_pw, fm, fast);
+        let (mod_out, osc_a) = if pulse_mode {
+            let duty = (v_pw / v_zero).clamp(0.01, 0.99);
+            let inv_dev = 1.0 / duty.max(1.0 - duty);
+            let p_frac = if fast {
+                ma.pulse[0] * self.inv_h
+            } else {
+                ma.pulse[0] / h
+            };
+            ((p_frac - duty) * inv_dev, ((aa - duty) * inv_dev).clamp(-1.0, 1.0))
+        } else {
+            (fm, aa.mul_add(2.0, -1.0).clamp(-1.0, 1.0))
+        };
+        osc_a_out.push(osc_a);
         let control = self.filter.control(
             cv.frequency.at(i),
             cv.resonance.at(i),
@@ -2339,19 +2466,94 @@ impl Voice {
             v15,
             control,
             four_pole: self.four_pole,
-            ct,
-            mix,
-            slope: fm,
-            osc_a,
-            vcf: 0.0,
         });
+        if cur.record_probes {
+            self.stage_probes.push(ProbeStage { ct, mix, slope: fm });
+        }
         mod_out
     }
 
-    /// Projects per-sample continuous-time moments `(b0, b1, b2, b3)` through the
-    /// configured anti-aliasing kernel and advances its overlap-add delay line.
+    /// Fused 2-lane `CubicSf3` projection for `[mix, osc_a]`, executing both 6-tap
+    /// Strang–Fix cubic filters in one `float64x2_t` NEON pass on `aarch64`.
     #[inline]
-    fn step_kernel(&mut self, b0: f64, b1: f64, b2: f64, b3: f64, fast: bool) -> f64 {
+    fn step_cubic_sf3_pair(
+        &mut self,
+        q0: [f64; 2],
+        q1: [f64; 2],
+        q2: [f64; 2],
+        q3: [f64; 2],
+    ) -> (f64, f64) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_n_f64,
+                vnegq_f64, vst1q_f64, vsubq_f64,
+            };
+            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `q0..q3` and each row
+            // of `self.kernel_buf` are `[f64; 2]`.
+            unsafe {
+                let vq0 = vld1q_f64(q0.as_ptr());
+                let vq1 = vld1q_f64(q1.as_ptr());
+                let vq2 = vld1q_f64(q2.as_ptr());
+                let vq3 = vld1q_f64(q3.as_ptr());
+                let a0 = vmulq_n_f64(vq0, -25.0);
+                let a1 = vmulq_n_f64(vq0, 84.0);
+                let p1 = vmulq_n_f64(vq1, 51.0);
+                let p2 = vmulq_n_f64(vq1, 358.0);
+                let r1 = vmulq_n_f64(vq3, 89.0);
+                let r2 = vmulq_n_f64(vq3, 262.0);
+                let c0 = vaddq_f64(vfmaq_f64(vaddq_f64(a0, p1), vdupq_n_f64(-27.0), vq2), vq3);
+                let c1 = vsubq_f64(vfmaq_f64(vsubq_f64(a1, p2), vdupq_n_f64(338.0), vq2), r1);
+                let c2 = vfmaq_f64(vfmaq_f64(r2, vdupq_n_f64(-572.0), vq2), vdupq_n_f64(394.0), vq0);
+                let c3 = vsubq_f64(vfmaq_f64(vaddq_f64(a1, p2), vdupq_n_f64(214.0), vq2), r2);
+                let c4 = vaddq_f64(vfmaq_f64(vsubq_f64(a0, p1), vdupq_n_f64(71.0), vq2), r1);
+                let c5 = vfmaq_f64(vnegq_f64(vq3), vdupq_n_f64(-24.0), vq2);
+                let b0 = vld1q_f64(self.kernel_buf[0].as_ptr());
+                let b1 = vld1q_f64(self.kernel_buf[1].as_ptr());
+                let b2 = vld1q_f64(self.kernel_buf[2].as_ptr());
+                let b3 = vld1q_f64(self.kernel_buf[3].as_ptr());
+                let b4 = vld1q_f64(self.kernel_buf[4].as_ptr());
+                let out = vmulq_n_f64(vaddq_f64(b0, c0), 1.0 / 512.0);
+                vst1q_f64(self.kernel_buf[0].as_mut_ptr(), vaddq_f64(b1, c1));
+                vst1q_f64(self.kernel_buf[1].as_mut_ptr(), vaddq_f64(b2, c2));
+                vst1q_f64(self.kernel_buf[2].as_mut_ptr(), vaddq_f64(b3, c3));
+                vst1q_f64(self.kernel_buf[3].as_mut_ptr(), vaddq_f64(b4, c4));
+                vst1q_f64(self.kernel_buf[4].as_mut_ptr(), c5);
+                (vgetq_lane_f64::<0>(out), vgetq_lane_f64::<1>(out))
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = [0.0; 2];
+            for lane in 0..2 {
+                let (q0, q1, q2, q3) = (q0[lane], q1[lane], q2[lane], q3[lane]);
+                let a0 = -25.0 * q0;
+                let a1 = 84.0 * q0;
+                let p1 = 51.0 * q1;
+                let p2 = 358.0 * q1;
+                let r1 = 89.0 * q3;
+                let r2 = 262.0 * q3;
+                let c0 = (-27.0f64).mul_add(q2, a0 + p1) + q3;
+                let c1 = 338.0f64.mul_add(q2, a1 - p2) - r1;
+                let c2 = 394.0f64.mul_add(q0, (-572.0f64).mul_add(q2, r2));
+                let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
+                let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
+                let c5 = (-24.0f64).mul_add(q2, -q3);
+                out[lane] = (self.kernel_buf[0][lane] + c0) * (1.0 / 512.0);
+                self.kernel_buf[0][lane] = self.kernel_buf[1][lane] + c1;
+                self.kernel_buf[1][lane] = self.kernel_buf[2][lane] + c2;
+                self.kernel_buf[2][lane] = self.kernel_buf[3][lane] + c3;
+                self.kernel_buf[3][lane] = self.kernel_buf[4][lane] + c4;
+                self.kernel_buf[4][lane] = c5;
+            }
+            (out[0], out[1])
+        }
+    }
+
+    /// Projects per-sample continuous-time moments through the non-default B-spline
+    /// anti-aliasing kernels (lane 0 of `kernel_buf`).
+    #[inline]
+    fn step_kernel_legacy(&mut self, b0: f64, b1: f64, b2: f64, b3: f64, fast: bool) -> f64 {
         match self.params.kernel {
             AntiAliasKernel::QuadraticBSpline => {
                 let h = self.h;
@@ -2364,9 +2566,9 @@ impl Voice {
                 } else {
                     0.5 / (h * h * h)
                 };
-                let mix = (self.kernel_buf[0] + here) * norm;
-                self.kernel_buf[0] = self.kernel_buf[1] + next;
-                self.kernel_buf[1] = b2;
+                let mix = (self.kernel_buf[0][0] + here) * norm;
+                self.kernel_buf[0][0] = self.kernel_buf[1][0] + next;
+                self.kernel_buf[1][0] = b2;
                 mix
             }
             AntiAliasKernel::CubicBSpline => {
@@ -2380,54 +2582,20 @@ impl Voice {
                 let c0 = (q0 - t1) + (t2 - q3);
                 let c1 = 4.0f64.mul_add(q0, (-2.0f64).mul_add(t2, t3));
                 let c2 = (q0 + t1) + (t2 - t3);
-                let mix = (self.kernel_buf[0] + c0) * (1.0 / 6.0);
-                self.kernel_buf[0] = self.kernel_buf[1] + c1;
-                self.kernel_buf[1] = self.kernel_buf[2] + c2;
-                self.kernel_buf[2] = q3;
+                let mix = (self.kernel_buf[0][0] + c0) * (1.0 / 6.0);
+                self.kernel_buf[0][0] = self.kernel_buf[1][0] + c1;
+                self.kernel_buf[1][0] = self.kernel_buf[2][0] + c2;
+                self.kernel_buf[2][0] = q3;
                 mix
             }
-            AntiAliasKernel::CubicSf3 => {
-                let q0 = b0 * self.inv_h;
-                let q1 = b1 * self.inv_h2;
-                let q2 = b2 * self.inv_h3;
-                let q3 = b3 * self.inv_h4;
-                let a0 = -25.0 * q0;
-                let a1 = 84.0 * q0;
-                let p1 = 51.0 * q1;
-                let p2 = 358.0 * q1;
-                let r1 = 89.0 * q3;
-                let r2 = 262.0 * q3;
-                let c0 = (-27.0f64).mul_add(q2, a0 + p1) + q3;
-                let c1 = 338.0f64.mul_add(q2, a1 - p2) - r1;
-                let c2 = 394.0f64.mul_add(q0, (-572.0f64).mul_add(q2, r2));
-                let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
-                let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
-                let c5 = (-24.0f64).mul_add(q2, -q3);
-                let mix = (self.kernel_buf[0] + c0) * (1.0 / 512.0);
-                self.kernel_buf[0] = self.kernel_buf[1] + c1;
-                self.kernel_buf[1] = self.kernel_buf[2] + c2;
-                self.kernel_buf[2] = self.kernel_buf[3] + c3;
-                self.kernel_buf[3] = self.kernel_buf[4] + c4;
-                self.kernel_buf[4] = c5;
-                mix
-            }
+            AntiAliasKernel::CubicSf3 => unreachable!("handled by step_cubic_sf3_pair"),
         }
     }
 
-    /// Computes the instant cross-voice modulator value `mod_out` and the `CubicSf3`
-    /// anti-aliased `osc_a` mod-matrix tap from converter A's per-sample moments.
+    /// Projects converter A's moments through `CubicSf3` for the `osc_a` tap (lane 1 of
+    /// `kernel_buf`) when a legacy mix kernel is selected.
     #[inline]
-    fn compute_mod_and_osc_a(
-        &mut self,
-        ma: &Moments,
-        ea: f64,
-        v_pw: f64,
-        fm: f64,
-        fast: bool,
-    ) -> (f64, f64) {
-        let v_zero = self.conv_a.params().v_zero;
-        let pulse_mode = ea < 0.5 && v_pw > 0.01 && v_pw < v_zero;
-        let src = if pulse_mode { &ma.pulse } else { &ma.slope };
+    fn step_osc_a_sf3(&mut self, src: &[f64; 4]) -> f64 {
         let q0 = src[0] * self.inv_h;
         let q1 = src[1] * self.inv_h2;
         let q2 = src[2] * self.inv_h3;
@@ -2444,28 +2612,13 @@ impl Voice {
         let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
         let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
         let c5 = (-24.0f64).mul_add(q2, -q3);
-        let aa = (self.osc_a_buf[0] + c0) * (1.0 / 512.0);
-        self.osc_a_buf[0] = self.osc_a_buf[1] + c1;
-        self.osc_a_buf[1] = self.osc_a_buf[2] + c2;
-        self.osc_a_buf[2] = self.osc_a_buf[3] + c3;
-        self.osc_a_buf[3] = self.osc_a_buf[4] + c4;
-        self.osc_a_buf[4] = c5;
-
-        if pulse_mode {
-            let duty = (v_pw / v_zero).clamp(0.01, 0.99);
-            let inv_dev = 1.0 / duty.max(1.0 - duty);
-            let p_frac = if fast {
-                ma.pulse[0] * self.inv_h
-            } else {
-                ma.pulse[0] / self.h
-            };
-            let mod_out = (p_frac - duty) * inv_dev;
-            let osc_a = ((aa - duty) * inv_dev).clamp(-1.0, 1.0);
-            (mod_out, osc_a)
-        } else {
-            let osc_a = aa.mul_add(2.0, -1.0).clamp(-1.0, 1.0);
-            (fm, osc_a)
-        }
+        let aa = (self.kernel_buf[0][1] + c0) * (1.0 / 512.0);
+        self.kernel_buf[0][1] = self.kernel_buf[1][1] + c1;
+        self.kernel_buf[1][1] = self.kernel_buf[2][1] + c2;
+        self.kernel_buf[2][1] = self.kernel_buf[3][1] + c3;
+        self.kernel_buf[3][1] = self.kernel_buf[4][1] + c4;
+        self.kernel_buf[4][1] = c5;
+        aa
     }
 
     /// Applies the 2×-OS 3-tap post-VCF HF tilt trim `[-a, 1+2a, -a]` (`a = 30/512`) to
@@ -2533,36 +2686,37 @@ impl Voice {
         // Filter for the block (its Newton chain is the long one), then VCA and return
         // path, whose short chains then run at throughput.
         let first_z = usize::from(cur.pin15_noise);
-        for (i, st) in self.stage.iter_mut().enumerate() {
+        self.stage_vcf.clear();
+        self.stage_vcf.reserve(n);
+        for (i, st) in self.stage.iter().enumerate() {
             let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
             let z = if noise {
                 std::array::from_fn(|k| zs[first_z + k])
             } else {
                 [0.0; 4]
             };
-            st.vcf = self
-                .filter
-                .step_controlled(st.v15, st.control, st.four_pole, z);
+            self.stage_vcf.push(
+                self.filter
+                    .step_controlled(st.v15, st.control, st.four_pole, z),
+            );
         }
         out.adc1.reserve(n);
         out.iv_out.reserve(n);
-        out.osc_a.reserve(n);
         if probes.is_none() && self.gate.is_none() {
-            for (i, st) in self.stage.iter().enumerate() {
+            for (i, &vcf) in self.stage_vcf.iter().enumerate() {
                 let zv = if noise {
                     self.noise_vcf[i * vcf_per_sample + first_z + 4]
                 } else {
                     0.0
                 };
-                let vo = self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv);
+                let vo = self.vca.step(vcf, cv.gain.at(i), cv.pan.at(i), zv);
                 let o = self.out.step(-vo.left);
                 let adc = Self::apply_hf_trim(self.hf_trim_en, &mut self.hf_trim_z, o.adc_diff);
                 out.adc1.push(adc);
                 out.iv_out.push(o.v_iv);
-                out.osc_a.push(st.osc_a);
             }
         } else {
-            for (i, st) in self.stage.iter().enumerate() {
+            for (i, &vcf) in self.stage_vcf.iter().enumerate() {
                 let zs = &self.noise_vcf[i * vcf_per_sample..(i + 1) * vcf_per_sample];
                 let zv = if noise { zs[first_z + 4] } else { 0.0 };
                 let vo = if let Some(g) = &mut self.gate {
@@ -2570,12 +2724,11 @@ impl Voice {
                     while restarts.next_if(|&k| k <= i as f64).is_some() {
                         g.restart();
                     }
-                    let i_in = self.vca.input_current(st.vcf);
+                    let i_in = self.vca.input_current(vcf);
                     let o = g.step(cv.gain.at(i), i_in, self.vca.closed_below());
-                    self.vca
-                        .step_scaled(st.vcf, o.cv, o.scale, cv.pan.at(i), zv)
+                    self.vca.step_scaled(vcf, o.cv, o.scale, cv.pan.at(i), zv)
                 } else {
-                    self.vca.step(st.vcf, cv.gain.at(i), cv.pan.at(i), zv)
+                    self.vca.step(vcf, cv.gain.at(i), cv.pan.at(i), zv)
                 };
                 // ASSUMPTION (firmware factory calibration): pin 26 sinks the VCA's signal
                 // current (an NPN collector output, compliance −0.2 V … Vcc − 1.2 V), so the
@@ -2589,13 +2742,17 @@ impl Voice {
                 let adc = Self::apply_hf_trim(self.hf_trim_en, &mut self.hf_trim_z, o.adc_diff);
                 out.adc1.push(adc);
                 out.iv_out.push(o.v_iv);
-                out.osc_a.push(st.osc_a);
                 if let Some(p) = probes.as_deref_mut() {
-                    p.ct.push(st.ct);
-                    p.mix.push(st.mix);
-                    p.slope_a.push(st.slope);
-                    p.pin15.push(st.v15);
-                    p.vcf_out.push(st.vcf);
+                    let ps = self.stage_probes.get(i).copied().unwrap_or(ProbeStage {
+                        ct: 0.0,
+                        mix: 0.0,
+                        slope: 0.0,
+                    });
+                    p.ct.push(ps.ct);
+                    p.mix.push(ps.mix);
+                    p.slope_a.push(ps.slope);
+                    p.pin15.push(self.stage[i].v15);
+                    p.vcf_out.push(vcf);
                     p.vca_out.push(vo.left);
                     p.dac2.push(inputs.dac2.at(i));
                     p.vca_in.push(vo.input);

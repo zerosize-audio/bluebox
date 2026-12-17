@@ -234,6 +234,8 @@ pub(super) struct FastDsp {
     spi0_irq: u8,
     /// Batched `take_slot` SPORT0 TDM state (lean mode).
     batch: SportBatch,
+    /// Optional high-quality 48 kHz DSP FX state (`BoardParams::hq_dsp_fx`).
+    hq_fx: Option<crate::dsp_kernels::HqFxState>,
     pub(super) stats: FastStats,
 }
 
@@ -1273,16 +1275,30 @@ fn catch_up_sport_with(
                                 crate::dsp_kernels::run_audio_0200_direct(
                                     &mut f.audio_0200_state,
                                     c,
-                                    m,
+                                    Some(m),
+                                    tz_tap,
+                                    f.hq_fx.as_mut(),
+                                )
+                                .is_some()
+                            } else if let Some(m_arc) = board.codec.math_osc.as_ref() {
+                                let mut m = m_arc.lock().expect("math osc");
+                                crate::dsp_kernels::run_audio_0200_direct(
+                                    &mut f.audio_0200_state,
+                                    c,
+                                    Some(&mut m),
+                                    tz_tap,
+                                    f.hq_fx.as_mut(),
                                 )
                                 .is_some()
                             } else {
-                                // Keep `0x0E03` on the PC stack while calling `0x0200` (which pops `0x0E08`).
-                                c.push_pc_stack(0x0E08);
-                                matches!(
-                                    c.run_hook(0x0200),
-                                    adsp219x::core::HookAction::Jump { pc: 0x0E08, .. }
+                                crate::dsp_kernels::run_audio_0200_direct(
+                                    &mut f.audio_0200_state,
+                                    c,
+                                    None,
+                                    tz_tap,
+                                    f.hq_fx.as_mut(),
                                 )
+                                .is_some()
                             }
                         } else {
                             c.regs_mut().ar = f7ac;
@@ -1340,12 +1356,7 @@ fn catch_up_sport_with(
                                 }
                             }
                         } else {
-                            if math.is_some() {
-                                let _ = c.pop_pc_stack();
-                            } else {
-                                let _ = c.pop_pc_stack();
-                                let _ = c.pop_pc_stack();
-                            }
+                            let _ = c.pop_pc_stack();
                             c.push_pc_stack(0x0E08);
                             c.set_pc_fast(0x0200);
                         }
@@ -1942,6 +1953,10 @@ impl DspRunner {
             spi0_isr_state: 0,
             spi0_irq: 0,
             batch: SportBatch::default(),
+            hq_fx: self
+                .params
+                .hq_dsp_fx
+                .then(crate::dsp_kernels::HqFxState::new),
             stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;

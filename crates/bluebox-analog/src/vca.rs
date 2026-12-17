@@ -93,7 +93,9 @@ pub const HEADROOM_ONSET: f64 = std::f64::consts::FRAC_1_SQRT_2;
 pub struct SoftLimit {
     onset: f64,
     h: f64,
+    inv_h: f64,
     prev: f64,
+    prev_f1: f64,
 }
 
 /// Below this step (relative to the knee width) the residual's average is taken at the
@@ -109,10 +111,13 @@ impl SoftLimit {
     #[must_use]
     pub fn new(onset: f64, ceiling: f64) -> Self {
         assert!(0.0 < onset && onset < ceiling, "{onset} {ceiling}");
+        let h = ceiling - onset;
         Self {
             onset,
-            h: ceiling - onset,
+            h,
+            inv_h: 1.0 / h,
             prev: 0.0,
+            prev_f1: 0.0,
         }
     }
 
@@ -158,38 +163,55 @@ impl SoftLimit {
 
     /// Fast `L(x) − x` using [`fast_exp_m1`].
     #[inline]
-    fn residual_fast(&self, x: f64, inv_h: f64) -> f64 {
+    fn residual_fast(&self, x: f64) -> f64 {
         let e = x.abs() - self.onset;
         if e <= 0.0 {
             return 0.0;
         }
-        let u = e * inv_h;
+        let u = e * self.inv_h;
         -(self.h * (u + fast_exp_m1(-u))).copysign(x)
     }
 
     /// Fast antiderivative of the residual using [`fast_exp_m1`].
     #[inline]
-    fn residual_integral_fast(&self, x: f64, inv_h: f64) -> f64 {
+    fn residual_integral_fast(&self, x: f64) -> f64 {
         let e = x.abs() - self.onset;
         if e <= 0.0 {
             return 0.0;
         }
-        let u = e * inv_h;
+        let u = e * self.inv_h;
         -self.h * self.h * (u.mul_add(0.5 * u, -u) - fast_exp_m1(-u))
+    }
+
+    /// Resets the previous sample and primes its cached antiderivative (reference path).
+    #[inline]
+    fn set_prev(&mut self, x: f64) {
+        self.prev = x;
+        self.prev_f1 = self.residual_integral(x);
+    }
+
+    /// Resets the previous sample and primes its cached antiderivative (fast path).
+    #[inline]
+    fn set_prev_fast(&mut self, x: f64) {
+        self.prev = x;
+        self.prev_f1 = self.residual_integral_fast(x);
     }
 
     /// Fast ADAA residual `L_adaa(x) − x` (used in [`Precision::Fast`]).
     #[inline]
-    fn process_residual_fast(&mut self, x: f64, inv_h: f64) -> f64 {
+    fn process_residual_fast(&mut self, x: f64) -> f64 {
         let x0 = std::mem::replace(&mut self.prev, x);
         if x.abs() <= self.onset && x0.abs() <= self.onset {
+            self.prev_f1 = 0.0;
             return 0.0;
         }
+        let f1 = self.residual_integral_fast(x);
+        let f0 = std::mem::replace(&mut self.prev_f1, f1);
         let dx = x - x0;
         if dx.abs() < ADAA_MIN_STEP * self.h {
-            self.residual_fast(0.5 * (x + x0), inv_h)
+            self.residual_fast(0.5 * (x + x0))
         } else {
-            (self.residual_integral_fast(x, inv_h) - self.residual_integral_fast(x0, inv_h)) / dx
+            (f1 - f0) / dx
         }
     }
 
@@ -199,13 +221,16 @@ impl SoftLimit {
     pub fn process(&mut self, x: f64) -> f64 {
         let x0 = std::mem::replace(&mut self.prev, x);
         if x.abs() <= self.onset && x0.abs() <= self.onset {
+            self.prev_f1 = 0.0;
             return x;
         }
+        let f1 = self.residual_integral(x);
+        let f0 = std::mem::replace(&mut self.prev_f1, f1);
         let dx = x - x0;
         let r = if dx.abs() < ADAA_MIN_STEP * self.h {
             self.residual(0.5 * (x + x0))
         } else {
-            (self.residual_integral(x) - self.residual_integral(x0)) / dx
+            (f1 - f0) / dx
         };
         x + r
     }
@@ -312,6 +337,18 @@ impl OversampledLimit {
         let phase: [[f64; LIMIT_SPAN]; LIMIT_OVERSAMPLING] = std::array::from_fn(|p| {
             std::array::from_fn(|q| h.get(p + q * LIMIT_OVERSAMPLING).map_or(0.0, |c| os * c))
         });
+        for (q, &c) in phase[0].iter().enumerate() {
+            debug_assert!(
+                q == 7 || c.abs() < 1e-14,
+                "expected halfband zero at phase[0][{q}], got {c}",
+            );
+        }
+        #[allow(clippy::float_cmp)]
+        {
+            debug_assert_eq!(phase[1][LIMIT_SPAN - 1], 0.0);
+            debug_assert_eq!(phase[2][LIMIT_SPAN - 1], 0.0);
+            debug_assert_eq!(phase[3][LIMIT_SPAN - 1], 0.0);
+        }
         let bound = phase
             .iter()
             .map(|c| c.iter().map(|v| v.abs()).sum::<f64>())
@@ -371,54 +408,47 @@ impl OversampledLimit {
     }
 
     /// Fast 4-phase simultaneous interpolation at `back == 0` using 2-wide NEON FMA on
-    /// aarch64 (loads `x` once for all 4 phases instead of 4 times).
+    /// aarch64 (loads `x` once for phases 1..=3 and uses the single non-zero tap for
+    /// phase 0).
     #[inline]
     fn interp4_fast(&self) -> [f64; LIMIT_OVERSAMPLING] {
+        #[allow(clippy::items_after_statements)]
+        const _: () = assert!(LIMIT_SPAN == 15 && LIMIT_OVERSAMPLING == 4);
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::{vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
             let xp = self.hist.as_ptr().wrapping_add(self.hist_pos);
-            let p0 = self.phase[0].as_ptr();
             let p1 = self.phase[1].as_ptr();
             let p2 = self.phase[2].as_ptr();
             let p3 = self.phase[3].as_ptr();
             // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `LIMIT_SPAN == 15`
-            // and `self.hist` has length `2 * (LIMIT_SPAN + 1)`, so `xp..xp+15` is in-bounds.
+            // and `self.hist` has length `2 * (LIMIT_SPAN + 1)`, so `xp..xp+14` is in-bounds.
+            // Phase 0 is an exact Nyquist-M halfband phase (sole non-zero tap at `q == 7`),
+            // and `phase[1..=3][14]` are exact `0.0` (indices 57..=59 beyond `LIMIT_TAPS`).
             unsafe {
-                let mut a0 = vdupq_n_f64(0.0);
                 let mut a1 = vdupq_n_f64(0.0);
                 let mut a2 = vdupq_n_f64(0.0);
                 let mut a3 = vdupq_n_f64(0.0);
                 let mut k = 0usize;
-                while k + 2 <= LIMIT_SPAN {
+                while k < LIMIT_SPAN - 1 {
                     let xv = vld1q_f64(xp.add(k));
-                    a0 = vfmaq_f64(a0, vld1q_f64(p0.add(k)), xv);
                     a1 = vfmaq_f64(a1, vld1q_f64(p1.add(k)), xv);
                     a2 = vfmaq_f64(a2, vld1q_f64(p2.add(k)), xv);
                     a3 = vfmaq_f64(a3, vld1q_f64(p3.add(k)), xv);
                     k += 2;
                 }
-                let mut out = [
-                    vaddvq_f64(a0),
+                [
+                    self.phase[0][7] * *xp.add(7),
                     vaddvq_f64(a1),
                     vaddvq_f64(a2),
                     vaddvq_f64(a3),
-                ];
-                while k < LIMIT_SPAN {
-                    let x = *xp.add(k);
-                    out[0] = (*p0.add(k)).mul_add(x, out[0]);
-                    out[1] = (*p1.add(k)).mul_add(x, out[1]);
-                    out[2] = (*p2.add(k)).mul_add(x, out[2]);
-                    out[3] = (*p3.add(k)).mul_add(x, out[3]);
-                    k += 1;
-                }
-                out
+                ]
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
             [
-                self.interp_fast(0, 0),
+                self.phase[0][7] * self.hist[self.hist_pos + 7],
                 self.interp_fast(1, 0),
                 self.interp_fast(2, 0),
                 self.interp_fast(3, 0),
@@ -441,7 +471,8 @@ impl OversampledLimit {
         self.hist[pos + HIST_RING] = x;
         if x.abs() > self.quiet {
             if self.interp_left == 0 {
-                self.knee.prev = self.interp_fast(LIMIT_OVERSAMPLING - 1, 1);
+                let u0 = self.interp_fast(LIMIT_OVERSAMPLING - 1, 1);
+                self.knee.set_prev_fast(u0);
             }
             self.interp_left = LIMIT_SPAN;
         }
@@ -457,10 +488,9 @@ impl OversampledLimit {
         self.rho_pos = rpos;
         if self.interp_left > 0 {
             self.interp_left -= 1;
-            let inv_h = 1.0 / self.knee.h;
             let us = self.interp4_fast();
             for (p, &u) in us.iter().enumerate() {
-                let r = self.knee.process_residual_fast(u, inv_h);
+                let r = self.knee.process_residual_fast(u);
                 let idx = rpos + (LIMIT_OVERSAMPLING - 1 - p);
                 self.rho[idx] = r;
                 self.rho[idx + RHO_RING] = r;
@@ -552,7 +582,8 @@ impl OversampledLimit {
         if x.abs() > self.quiet {
             if self.interp_left == 0 {
                 // Resuming: the ADAA's previous point is the last oversampled input.
-                self.knee.prev = self.interp(LIMIT_OVERSAMPLING - 1, 1);
+                let u0 = self.interp(LIMIT_OVERSAMPLING - 1, 1);
+                self.knee.set_prev(u0);
             }
             self.interp_left = LIMIT_SPAN;
         }
