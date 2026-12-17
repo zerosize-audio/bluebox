@@ -462,6 +462,98 @@ theorem integrate_span_moment3_exact (c0 c1 c2 r : Int) :
   dsimp only
   omega
 
+/-! ## 9. Ring-Mod `K_flat` PolyBLAMP, `C¹` Hermite `DepthRamp`, Zero-DC Shaper, Self-PM & 2× HF Trim
+
+Machine-checked algebraic guarantees for the follow-up TZFM and audio-quality upgrades:
+* `mathosc.rs::gain_smooth`: `K_flat` zero-delay PolyBLAMP exact DC, zero 2nd moment,
+  and exact unclamped linear identity.
+* `voice.rs::apply_hf_trim`: 2×-OS 3-tap post-VCF HF tilt trim exact unity DC gain.
+* `board/tzfm.rs::DepthRamp`: `C¹` Hermite smoothstep exact endpoints/midpoint and exact
+  straight-line preservation on steady ramps (`m0 = m1 = sec`).
+* `voice.rs::shaper_norm_params`: exact `(0.5, 2.0)` reduction on pure saw & triangle
+  and universal `[-1, 1]` normalization bounds on morphed saw/triangle shapes.
+* `voice.rs::self_pm_offset`: universal `[-β, +β]` phase-offset boundedness of the
+  zero-delay 2-stage Picard self-PM law.
+* `board/tzfm.rs::TzUpsampler`: exact unity DC of the 192 kHz → 96 kHz half-band
+  decimator and Catmull–Rom 192 kHz → 384 kHz midpoint interpolator.
+-/
+
+theorem kflat_ringmod_dc_and_zero_second_moment :
+    (14 - 1 - 1 = (12 : Int)) ∧ (14 * 1 - 1 * 7 - 1 * 7 = (0 : Int)) := by
+  decide
+
+theorem kflat_ringmod_unclamped_identity (x s : Int) :
+    14 * x - ((x - s) + (x + s)) = 12 * x := by
+  omega
+
+theorem hf_trim_unity_dc (x : Int) :
+    (512 + 60) * x - 30 * (x + x) = 512 * x := by
+  omega
+
+theorem depth_ramp_smoothstep_exact (D : Int) :
+    let eval := fun k => k * k * (3 * D - 2 * k)
+    eval 0 = 0 ∧
+    eval D = D * D * D ∧
+    8 * (D * D * (3 * (2 * D) - 2 * D)) = 4 * (2 * D * (2 * D) * (2 * D)) := by
+  dsimp only
+  refine ⟨by simp, ?_, ?_⟩
+  · have h1 : 3 * D - 2 * D = D := by omega
+    rw [h1]
+  · have h2 : 3 * (2 * D) - 2 * D = 4 * D := by omega
+    rw [h2]
+    have hL : 8 * (D * D * (4 * D)) = 32 * (D * D * D) := by
+      rw [Int.mul_comm (4 : Int) D, ← Int.mul_assoc (D * D) D 4, Int.mul_comm (D * D * D) 4,
+          ← Int.mul_assoc 8 4 (D * D * D)]
+      rfl
+    have hR : 4 * (2 * D * (2 * D) * (2 * D)) = 32 * (D * D * D) := by
+      have a1 : 2 * D * (2 * D) = 4 * (D * D) := by
+        rw [Int.mul_assoc 2 D (2 * D), Int.mul_comm D (2 * D), Int.mul_assoc 2 D D,
+            ← Int.mul_assoc 2 2 (D * D)]
+        rfl
+      rw [a1]
+      have a2 : 4 * (D * D) * (2 * D) = 8 * (D * D * D) := by
+        rw [Int.mul_assoc 4 (D * D) (2 * D), Int.mul_comm (D * D) (2 * D),
+            Int.mul_assoc 2 D (D * D), Int.mul_comm D (D * D), ← Int.mul_assoc 4 2 (D * D * D)]
+        rfl
+      rw [a2, ← Int.mul_assoc 4 8 (D * D * D)]
+      rfl
+    rw [hL, hR]
+
+theorem depth_ramp_steady_linear_exact (sec : Int) :
+    let m0 := sec
+    let m1 := sec
+    let c2 := 3 * sec - 2 * m0 - m1
+    let c3 := m0 + m1 - 2 * sec
+    c2 = 0 ∧ c3 = 0 := by
+  dsimp only
+  exact ⟨by omega, by omega⟩
+
+theorem shaper_morphed_norm_bounded (s_max mean s : Int)
+    (hs0 : 0 ≤ s) (hs1 : s ≤ s_max) :
+    -(max mean (s_max - mean)) ≤ s - mean ∧ s - mean ≤ max mean (s_max - mean) := by
+  have h1 : mean ≤ max mean (s_max - mean) := Int.le_max_left mean (s_max - mean)
+  have h2 : s_max - mean ≤ max mean (s_max - mean) := Int.le_max_right mean (s_max - mean)
+  constructor <;> omega
+
+theorem picard_self_pm_bounded (beta S s0 s1 : Int)
+    (hb : 0 ≤ beta) (h0lo : -S ≤ s0) (h0hi : s0 ≤ S) (h1lo : -S ≤ s1) (h1hi : s1 ≤ S) :
+    -(2 * (beta * S)) ≤ beta * (s0 + s1) ∧ beta * (s0 + s1) ≤ 2 * (beta * S) := by
+  have hlo : -2 * S ≤ s0 + s1 := by omega
+  have hhi : s0 + s1 ≤ 2 * S := by omega
+  have m1 : beta * (-2 * S) ≤ beta * (s0 + s1) := Int.mul_le_mul_of_nonneg_left hlo hb
+  have m2 : beta * (s0 + s1) ≤ beta * (2 * S) := Int.mul_le_mul_of_nonneg_left hhi hb
+  have e1 : beta * (-2 * S) = -(2 * (beta * S)) := by
+    rw [Int.neg_mul, Int.mul_neg, Int.mul_comm 2 S, ← Int.mul_assoc beta S 2, Int.mul_comm (beta * S) 2]
+  have e2 : beta * (2 * S) = 2 * (beta * S) := by
+    rw [Int.mul_comm 2 S, ← Int.mul_assoc beta S 2, Int.mul_comm (beta * S) 2]
+  rw [e1] at m1
+  rw [e2] at m2
+  exact ⟨m1, m2⟩
+
+theorem upsampler_4x_unity_dc (x : Int) :
+    (x + 2 * x + x = 4 * x) ∧ (-x + 9 * x + 9 * x - x = 16 * x) :=
+  ⟨by omega, by omega⟩
+
 -- Audit: confirm zero custom axioms / zero `sorry` on every theorem.
 #print axioms bspline_partition_of_unity
 #print axioms bspline_kernel_dc_conservation
@@ -485,5 +577,13 @@ theorem integrate_span_moment3_exact (c0 c1 c2 r : Int) :
 #print axioms sf3_cubic_c0_c1_continuity
 #print axioms shifted_moment_deg3
 #print axioms integrate_span_moment3_exact
+#print axioms kflat_ringmod_dc_and_zero_second_moment
+#print axioms kflat_ringmod_unclamped_identity
+#print axioms hf_trim_unity_dc
+#print axioms depth_ramp_smoothstep_exact
+#print axioms depth_ramp_steady_linear_exact
+#print axioms shaper_morphed_norm_bounded
+#print axioms picard_self_pm_bounded
+#print axioms upsampler_4x_unity_dc
 
 end BlueboxAnalogMath

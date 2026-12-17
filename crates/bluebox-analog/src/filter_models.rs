@@ -17,9 +17,52 @@
 //!    - [`FilterType::Comb`]: Pitch-tracked fractional-delay ZDF waveguide comb resonator (Neg / Pos)
 //!    - [`FilterType::Formant`]: 3-band parallel ZDF vocal formant filter morphing A→E→I→O→U
 
-use std::f64::consts::{PI, SQRT_2, TAU};
+use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
 
 use crate::filter::fast_tanh;
+
+/// Exact overflow-safe first antiderivative of `tanh(x)`: `F₁(x) = ln(cosh(x))`.
+#[inline]
+fn ln_cosh(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax >= 18.0 {
+        ax - LN_2
+    } else {
+        ax + (-2.0 * ax).exp().ln_1p() - LN_2
+    }
+}
+
+/// First-order Antiderivative Anti-Aliasing (ADAA1) state for `tanh(x)`.
+///
+/// Strictly bounded in `(-1, 1)` by the Mean Value Theorem (`|tanh| < 1`), smooth at
+/// small `Δx` via midpoint `fast_tanh`, and unconditionally stable inside feedback loops.
+#[derive(Debug, Clone, Copy, Default)]
+struct TanhAdaa {
+    prev_x: f64,
+    prev_f1: f64,
+}
+
+impl TanhAdaa {
+    #[inline]
+    fn reset(&mut self) {
+        self.prev_x = 0.0;
+        self.prev_f1 = 0.0;
+    }
+
+    #[inline]
+    fn step(&mut self, x: f64) -> f64 {
+        let f1 = ln_cosh(x);
+        let dx = x - self.prev_x;
+        let y = if dx.abs() > 1e-5 {
+            (f1 - self.prev_f1) / dx
+        } else {
+            fast_tanh(0.5 * (x + self.prev_x))
+        };
+        self.prev_x = x;
+        self.prev_f1 = f1;
+        y
+    }
+}
 
 /// Reference AC cell voltage corresponding to unit (±1.0) normalized drive at the filter
 /// input (~19 mV, matching one full-scale analog oscillator at pin 15 after `in_div`).
@@ -287,25 +330,30 @@ pub(crate) struct AltFilterState {
     /// Moog transistor ladder integrator states (`s[0..4]`) and previous feedback iterate.
     ladder_s: [f64; 4],
     ladder_u: f64,
+    ladder_in_adaa: TanhAdaa,
     /// Oberheim SEM SVF integrator states (`ic1eq, ic2eq`).
     svf_ic1: f64,
     svf_ic2: f64,
     /// MS-20 Sallen-Key integrator states (`s1, s2`) and mode tracker.
     ms20_s: [f64; 2],
     ms20_last_fp: bool,
+    ms20_in_adaa: TanhAdaa,
     /// Acid Diode Ladder (303) 4-stage states + 1-pole HP feedback state.
     diode_s: [f64; 4],
     diode_hp_s: f64,
     diode_u: f64,
     diode_hp_g: f64,
+    diode_in_adaa: TanhAdaa,
     /// Pitch-tracked Comb resonator power-of-two ring buffer (allocated once in `new`).
     comb_buf: Vec<f64>,
     comb_mask: usize,
     comb_write: usize,
     comb_lp: f64,
     comb_dc: f64,
+    comb_adaa: TanhAdaa,
     /// Vocal Formant 3 parallel ZDF SVF bandpass resonators (`[band][ic1, ic2]`).
     formant_ic: [[f64; 2]; 3],
+    formant_adaa: TanhAdaa,
 }
 
 impl AltFilterState {
@@ -329,20 +377,25 @@ impl AltFilterState {
             last_out: 0.0,
             ladder_s: [0.0; 4],
             ladder_u: 0.0,
+            ladder_in_adaa: TanhAdaa::default(),
             svf_ic1: 0.0,
             svf_ic2: 0.0,
             ms20_s: [0.0; 2],
             ms20_last_fp: true,
+            ms20_in_adaa: TanhAdaa::default(),
             diode_s: [0.0; 4],
             diode_hp_s: 0.0,
             diode_u: 0.0,
             diode_hp_g,
+            diode_in_adaa: TanhAdaa::default(),
             comb_buf: vec![0.0; comb_len],
             comb_mask: comb_len - 1,
             comb_write: 0,
             comb_lp: 0.0,
             comb_dc: 0.0,
+            comb_adaa: TanhAdaa::default(),
             formant_ic: [[0.0; 2]; 3],
+            formant_adaa: TanhAdaa::default(),
         }
     }
 
@@ -381,6 +434,7 @@ impl AltFilterState {
             FilterType::Ladder => {
                 self.ladder_s = [0.0; 4];
                 self.ladder_u = 0.0;
+                self.ladder_in_adaa.reset();
             }
             FilterType::SemLpHp | FilterType::SemBpNotch => {
                 self.svf_ic1 = 0.0;
@@ -388,20 +442,24 @@ impl AltFilterState {
             }
             FilterType::Ms20 => {
                 self.ms20_s = [0.0; 2];
+                self.ms20_in_adaa.reset();
             }
             FilterType::Diode303 => {
                 self.diode_s = [0.0; 4];
                 self.diode_hp_s = 0.0;
                 self.diode_u = 0.0;
+                self.diode_in_adaa.reset();
             }
             FilterType::Comb => {
                 self.comb_buf.fill(0.0);
                 self.comb_write = 0;
                 self.comb_lp = 0.0;
                 self.comb_dc = 0.0;
+                self.comb_adaa.reset();
             }
             FilterType::Formant => {
                 self.formant_ic = [[0.0; 2]; 3];
+                self.formant_adaa.reset();
             }
             FilterType::Cem3396
             | FilterType::CemHighPass
@@ -488,8 +546,9 @@ impl AltFilterState {
     #[inline]
     fn step_ladder(&mut self, x: f64, fc: f64, r: f64, four_pole: bool) -> f64 {
         let g = (PI * fc / self.fs).tan().min(10.0);
-        // Mild input drive so full-scale oscillators gently kiss the ladder saturation.
-        let x_drive = 0.75 * x;
+        // Mild ADAA1 pre-shaped input drive so hot oscillators kiss ladder saturation
+        // cleanly without extreme ultrasonic folding at 2× OS.
+        let x_drive = (0.75 * 2.5) * self.ladder_in_adaa.step(x * (1.0 / 2.5));
         // Exact analytical 4-pole ladder threshold is k = 4.0; allow up to 4.5 for
         // sustained self-oscillation without harsh clipping.
         let k_lad = (4.0 * r).min(4.5);
@@ -627,6 +686,7 @@ impl AltFilterState {
         let s1 = self.ms20_s[0];
         let s2 = self.ms20_s[1];
 
+        let x = 2.5 * self.ms20_in_adaa.step(x * (1.0 / 2.5));
         let bias_t = fast_tanh(BIAS);
         let rhs = if low_pass {
             one_m_g * (cap_g.mul_add(x, one_m_g * s1) - s2)
@@ -699,7 +759,7 @@ impl AltFilterState {
         // Analytical self-oscillation threshold of the coupled diode ladder is k = 17.0.
         let k_diode = (17.0 * r).min(18.8);
         let g_hp = 1.0 / (1.0 + self.diode_hp_g);
-        let x_drive = 0.85 * x;
+        let x_drive = (0.85 * 2.5) * self.diode_in_adaa.step(x * (1.0 / 2.5));
 
         // 1D monotone Newton on `u = tanh(x_drive - k_diode * tanh(hp(y4(u))))`.
         let mut u = self.diode_u.clamp(-1.0, 1.0);
@@ -786,7 +846,7 @@ impl AltFilterState {
         let fb_mag = (0.975 * (1.0 - (-2.8 * r).exp())).min(0.988);
         let fb = if positive { fb_mag } else { -fb_mag };
         let drive = fb.mul_add(fb_sig, 0.55 * x);
-        let loop_val = 2.2 * fast_tanh(drive * (1.0 / 2.2));
+        let loop_val = 2.2 * self.comb_adaa.step(drive * (1.0 / 2.2));
         self.comb_buf[w] = loop_val;
         self.comb_write = (w + 1) & mask;
         loop_val
@@ -807,7 +867,7 @@ impl AltFilterState {
         let q_base = if deep { 9.0 } else { 4.5 };
         let q = (q_base + (if deep { 18.0 } else { 11.0 }) * r.min(1.1)).clamp(3.0, 28.0);
         let inv_q = 1.0 / q;
-        let x_sat = 1.6 * fast_tanh(x * (1.0 / 1.6));
+        let x_sat = 1.6 * self.formant_adaa.step(x * (1.0 / 1.6));
         let mut sum = 0.0;
         for b in 0..3 {
             // Log-frequency interpolation between adjacent vowels keeps pitch sweeps smooth.
