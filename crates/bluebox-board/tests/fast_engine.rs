@@ -278,3 +278,84 @@ fn fast_engine_is_deterministic() {
     assert_eq!(a.cv, b.cv);
     assert_eq!(a.timers, b.timers);
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "about 10 seconds of wall time in release: run with --release"
+)]
+fn hq_dsp_fx_has_no_fallback_glitches() {
+    let Some(progs_raw) = bluebox_os::locate::read_private(files::PROGRAMS_SYX) else {
+        eprintln!("factory programs not available; skipped");
+        return;
+    };
+    let dumps: Vec<&[u8]> = progs_raw.split_inclusive(|&x| x == 0xF7).collect();
+    let d4 = |v: &[f64]| -> f64 {
+        let mut s = 0.0;
+        for w in v.windows(5) {
+            let x = w[4] - 4.0 * w[3] + 6.0 * w[2] - 4.0 * w[1] + w[0];
+            s += x * x;
+        }
+        (s / v.len().max(1) as f64).sqrt() / 16.0
+    };
+    let peak_d2 = |v: &[f64]| -> f64 {
+        v.windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0, f64::max)
+    };
+
+    // Presets 1-06 (3-tap stereo delay + dist=1), 1-10 (stereo delay, previously 71x d4
+    // explosion with -0.87 single-sample spikes on fallback frames), and 1-13 (dist=3 +
+    // 3-tap delay), covering both MathOsc and Stock Osc 3/4 paths.
+    for (idx, math_osc) in [(5usize, true), (9, true), (9, false), (12, true)] {
+        let dump = dumps[idx];
+        let mut pair = Vec::with_capacity(2);
+        for hq in [false, true] {
+            let mut bp = BoardParams {
+                engine: Engine::Fast,
+                hq_dsp_fx: hq,
+                dac1_passthrough: true,
+                log_limit: 0,
+                ..BoardParams::default()
+            };
+            bp.extensions.math_osc = math_osc;
+            bp.codec.oversampling = ad1836::Oversampling::X2;
+            bp.dsp.lean_jit = true;
+            let Some(mut m) = Machine::from_private(bp).expect("firmware parses") else {
+                eprintln!("firmware not available; skipped");
+                return;
+            };
+            if let Some(mo) = &m.codec().math_osc {
+                mo.lock().expect("math osc").fast = true;
+            }
+            let mut link = VoiceLinkParams::default();
+            link.analog.precision = bluebox_analog::precision::Precision::Fast;
+            m.connect_voices(link);
+            m.run_until(Time::from_ms(1200.0));
+            let mut edit = vec![0xF0, 0x01, 0x20, 0x01, 0x03];
+            edit.extend_from_slice(&dump[7..]);
+            let end = m.midi_send(&edit);
+            m.run_until(end + Time::from_ms(100.0));
+            let _ = m.take_audio();
+            let t0 = m.now();
+            m.midi_send(&[0x90, 48, 100]);
+            m.run_until(t0 + Time::from_ms(300.0));
+            let audio: Vec<f64> = m.take_audio().iter().map(|f| f.main[0]).collect();
+            pair.push(audio);
+        }
+        let d4_stock = d4(&pair[0]);
+        let d4_hq = d4(&pair[1]);
+        let pk_stock = peak_d2(&pair[0]);
+        let pk_hq = peak_d2(&pair[1]);
+        assert!(
+            d4_hq <= d4_stock * 1.4 + 1e-4,
+            "1-{:02} (math_osc={math_osc}) HQ d4 spike: stock={d4_stock:.5} vs hq={d4_hq:.5}",
+            idx + 1,
+        );
+        assert!(
+            pk_hq <= pk_stock * 2.0 + 0.05,
+            "1-{:02} (math_osc={math_osc}) HQ peak_d2 impulse spike: stock={pk_stock:.4} vs hq={pk_hq:.4}",
+            idx + 1,
+        );
+    }
+}

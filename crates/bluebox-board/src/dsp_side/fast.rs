@@ -234,8 +234,8 @@ pub(super) struct FastDsp {
     spi0_irq: u8,
     /// Batched `take_slot` SPORT0 TDM state (lean mode).
     batch: SportBatch,
-    /// Optional high-quality 48 kHz DSP FX state (`BoardParams::hq_dsp_fx`).
-    hq_fx: Option<crate::dsp_kernels::HqFxState>,
+    /// Shared optional high-quality 48 kHz DSP FX state (`BoardParams::hq_dsp_fx`).
+    hq_fx: Option<std::sync::Arc<std::sync::Mutex<crate::dsp_kernels::HqFxState>>>,
     pub(super) stats: FastStats,
 }
 
@@ -1130,10 +1130,14 @@ fn catch_up_sport(
     t: Time,
 ) {
     let tz = board.codec.tz_tap.clone();
-    catch_up_sport_with(f, periph, board, core, None, tz.as_deref(), t);
+    catch_up_sport_with(f, periph, board, core, None, tz.as_deref(), None, t);
 }
 
-#[allow(clippy::many_single_char_names, clippy::too_many_lines)] // f(ast state), g(rid), i(ndex), t(ime), …
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)] // f(ast state), g(rid), i(ndex), t(ime), …
 fn catch_up_sport_with(
     f: &mut FastDsp,
     periph: &mut Peripherals,
@@ -1141,6 +1145,7 @@ fn catch_up_sport_with(
     mut core: Option<&mut adsp219x::core::Core>,
     mut math: Option<&mut crate::mathosc::MathOsc>,
     tz_tap: Option<&crate::tzfm::TzTap>,
+    mut hq: Option<&mut crate::dsp_kernels::HqFxState>,
     t: Time,
 ) {
     if board.codec.epochs == f.epoch && t < f.sport_due {
@@ -1271,13 +1276,19 @@ fn catch_up_sport_with(
                         c.write_dm16_fast(0xF78C, 0);
                         let f7ac = c.read_dm16_fast(0xF7AC);
                         let run_phase = if f7ac == 0 {
+                            let mut hq_fallback = if hq.is_none() {
+                                f.hq_fx.as_ref().map(|h| h.lock().expect("hq fx"))
+                            } else {
+                                None
+                            };
+                            let hq_ref = hq.as_deref_mut().or(hq_fallback.as_deref_mut());
                             if let Some(m) = math.as_deref_mut() {
                                 crate::dsp_kernels::run_audio_0200_direct(
                                     &mut f.audio_0200_state,
                                     c,
                                     Some(m),
                                     tz_tap,
-                                    f.hq_fx.as_mut(),
+                                    hq_ref,
                                 )
                                 .is_some()
                             } else if let Some(m_arc) = board.codec.math_osc.as_ref() {
@@ -1287,7 +1298,7 @@ fn catch_up_sport_with(
                                     c,
                                     Some(&mut m),
                                     tz_tap,
-                                    f.hq_fx.as_mut(),
+                                    hq_ref,
                                 )
                                 .is_some()
                             } else {
@@ -1296,7 +1307,7 @@ fn catch_up_sport_with(
                                     c,
                                     None,
                                     tz_tap,
-                                    f.hq_fx.as_mut(),
+                                    hq_ref,
                                 )
                                 .is_some()
                             }
@@ -1953,10 +1964,7 @@ impl DspRunner {
             spi0_isr_state: 0,
             spi0_irq: 0,
             batch: SportBatch::default(),
-            hq_fx: self
-                .params
-                .hq_dsp_fx
-                .then(crate::dsp_kernels::HqFxState::new),
+            hq_fx: self.hq_fx.clone(),
             stats: FastStats::default(),
         }));
         let side = &mut self.chip.io.board;
@@ -2145,6 +2153,8 @@ impl DspRunner {
                 let mut advanced = false;
                 let math_arc = chip.io.board.codec.math_osc.clone();
                 let mut math_guard = math_arc.as_ref().map(|m| m.lock().expect("math osc"));
+                let hq_arc = f.hq_fx.clone();
+                let mut hq_guard = hq_arc.as_ref().map(|h| h.lock().expect("hq fx"));
                 let tz_arc = chip.io.board.codec.tz_tap.clone();
                 let tz_ref = tz_arc.as_deref();
                 while let Some(te12) = f.deferred_swap_due() {
@@ -2174,6 +2184,7 @@ impl DspRunner {
                         Some(&mut chip.core),
                         math_guard.as_deref_mut(),
                         tz_ref,
+                        hq_guard.as_deref_mut(),
                         te12,
                     );
                     advanced = true;
@@ -2189,6 +2200,7 @@ impl DspRunner {
                         break;
                     }
                 }
+                drop(hq_guard);
                 drop(math_guard);
                 if deferred_tail {
                     break;

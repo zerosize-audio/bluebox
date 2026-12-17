@@ -814,9 +814,18 @@ impl HqFxState {
     }
 
     /// Reads stereo delay tap at `int_delay + frac` samples using 4-point Catmull–Rom
-    /// cubic interpolation.
+    /// cubic interpolation (and continuous linear interpolation on `[0, 1)`).
     #[inline]
     fn delay_read_cubic(&self, int_delay: usize, frac: f32) -> [f32; 2] {
+        if int_delay == 0 {
+            let i0 = self.delay_wr;
+            let i1 = if i0 == 0 { HQ_DELAY_LEN - 1 } else { i0 - 1 };
+            let a = 1.0 - frac;
+            return [
+                a * self.delay_buf[0][i0] + frac * self.delay_buf[0][i1],
+                a * self.delay_buf[1][i0] + frac * self.delay_buf[1][i1],
+            ];
+        }
         let d = int_delay.clamp(1, HQ_DELAY_LEN - 3);
         let idx = |off: usize| -> usize {
             if self.delay_wr >= off {
@@ -1184,8 +1193,8 @@ fn run_delay_hq(c: &mut Core, hq: &mut HqFxState) {
     } else {
         hq.delay_wr + 1
     };
-    let w_l = (0.5 * in_l + fb_g * hq.delay_prev_fb[0]).tanh();
-    let w_r = (0.5 * in_r + fb_g * hq.delay_prev_fb[1]).tanh();
+    let w_l = (in_l + fb_g * hq.delay_prev_fb[0]).tanh();
+    let w_r = (in_r + fb_g * hq.delay_prev_fb[1]).tanh();
     hq.delay_buf[0][wr_next] = w_l;
     hq.delay_buf[1][wr_next] = w_r;
     hq.delay_wr = wr_next;
@@ -3266,15 +3275,27 @@ where
 }
 
 /// Installs lean-mode clean-room FNV-1a verified DSP fast kernels on `core`.
-pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
-    if !core.jit_lean() {
+///
+/// When `hq_fx` is `Some`, the `0x0200` audio-frame hook is always installed so fallback
+/// frames that execute outside `FastDsp`'s inline idle loop still advance the shared
+/// [`HqFxState`] instead of dropping back to stock mono/hard-clipping FX for one sample.
+pub fn install(
+    core: &mut Core,
+    math_osc: Option<&Arc<Mutex<MathOsc>>>,
+    tz_tap: Option<&Arc<crate::tzfm::TzTap>>,
+    hq_fx: Option<&Arc<Mutex<HqFxState>>>,
+) {
+    let lean = core.jit_lean();
+    if !lean && hq_fx.is_none() {
         return;
     }
 
-    // 0. Unified 48 kHz audio frame (`0x0200..=0x03AD`) when `MathOsc` is enabled
-    if let Some(math) = math_osc {
+    // 0. Unified 48 kHz audio frame (`0x0200..=0x03AD`) when `MathOsc` or `HqFxState` is enabled
+    if (lean && math_osc.is_some()) || hq_fx.is_some() {
         let st = AtomicU8::new(0);
-        let math = Arc::clone(math);
+        let math = math_osc.cloned();
+        let tz = tz_tap.cloned();
+        let hq = hq_fx.cloned();
         core.add_hook(
             AUDIO_0200_PC,
             Box::new(move |c: &mut Core| {
@@ -3285,8 +3306,14 @@ pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
                 if !check_cached(&st, c, &AUDIO_0200_CHECKS) {
                     return HookAction::Continue;
                 }
-                let mut s = math.lock().expect("math osc");
-                if let Some(cyc) = run_audio_0200_with(c, Some(&mut s), None, None) {
+                let mut m_guard = math.as_ref().map(|m| m.lock().expect("math osc"));
+                let mut hq_guard = hq.as_ref().map(|h| h.lock().expect("hq fx"));
+                if let Some(cyc) = run_audio_0200_with(
+                    c,
+                    m_guard.as_deref_mut(),
+                    tz.as_deref(),
+                    hq_guard.as_deref_mut(),
+                ) {
                     let ret = c.pop_pc_stack();
                     HookAction::Jump {
                         pc: ret,
@@ -3297,6 +3324,10 @@ pub fn install(core: &mut Core, math_osc: Option<&Arc<Mutex<MathOsc>>>) {
                 }
             }),
         );
+    }
+
+    if !lean {
+        return;
     }
 
     // 1. Stereo high-pass filter (`0x0886..=0x08FE`)
@@ -3597,7 +3628,7 @@ mod tests {
         let mut chip_fast = adsp2191::Chip::new(Rom(image), adsp2191::ChipConfig::default());
         chip_fast.boot().unwrap();
         chip_fast.core.set_jit_lean(true);
-        install(&mut chip_fast.core, None);
+        install(&mut chip_fast.core, None, None, None);
 
         for ch in [&mut chip_ref, &mut chip_fast] {
             ch.core.write_dm16_fast(0xF749, 0xF74A);
