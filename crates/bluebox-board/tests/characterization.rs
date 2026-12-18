@@ -162,19 +162,10 @@ fn energy(b: &Machine) -> [f64; 2] {
     b.codec().main_energy
 }
 
-/// The fast engine's audio digest. The analog voices' samples differ in the last bits
-/// between architectures (aarch64 runs NEON paths with their own operation order), so it
-/// is kept per architecture. The maths functions come from `bluebox-math`, the same bits
-/// on every CPU and OS, so the x86-64 value holds on Linux and Windows alike; the digital
-/// digests (SPI, timers, MIDI, panel) and CV are the same everywhere.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-const FAST_ENGINE_AUDIO: Option<u64> = Some(0xe104_fe3d_1eee_ed65);
-/// As above, x86-64.
-#[cfg(target_arch = "x86_64")]
+/// The fast engine's audio digest: the same on every platform, now that the maths
+/// functions come from `bluebox-math` (the same bits on every CPU and OS), as are the
+/// digital digests (SPI, timers, MIDI, panel) and CV.
 const FAST_ENGINE_AUDIO: Option<u64> = Some(0xd8b0_3428_ebb3_a6bc);
-/// As above: none recorded for this architecture yet; the test prints it.
-#[cfg(not(any(all(target_arch = "aarch64", target_os = "macos"), target_arch = "x86_64")))]
-const FAST_ENGINE_AUDIO: Option<u64> = None;
 /// The CV digest.
 const FAST_ENGINE_CV: u64 = 0xfa0d_6201_84ac_4a75;
 

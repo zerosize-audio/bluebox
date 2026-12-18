@@ -252,23 +252,12 @@ fn stock_headroom_run_is_bit_exact() {
 /// (2× OS 7.9 kHz saw −62.7 → −88.4 dBc; 2× OS hard TZFM −61.5 → −86.2 dBc; 8× OS 997 Hz
 /// saw −121 → −148 dBc) with flatter 20 kHz passband (−1.89 → −0.56 dB at 2× OS).
 ///
-/// These are the Apple Silicon values; [`GOLDENS`] has them per platform.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0xa036_ca84_aeed_9d94,
-    stock_quiet: 0xad29_b0f4_6d96_d91d,
-    analog: 0xa5d2_c2ef_3288_f7f2,
-    analog_quiet: 0x5ae3_0094_a8ee_122b,
-});
-
-/// The same numerics on x86-64, Linux and Windows alike (the non-NEON paths).
-///
 /// Re-recorded when the maths functions moved to `bluebox-math` (the pure-Rust libm):
 /// glibc picks its `exp`, `log`, `sin` and the rest by CPU at load time, and the FMA and
 /// plain variants round differently, so these hashes used to differ between two x86-64
-/// Linux machines. They now hold with glibc's CPU features switched off
-/// (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F,-AVX512DQ,-AVX`).
-#[cfg(target_arch = "x86_64")]
+/// Linux machines, and each OS's libm gave its own. They are now the same on x86-64
+/// Linux and Windows and on Apple Silicon, and hold with glibc's CPU features switched
+/// off (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F,-AVX512DQ,-AVX`).
 const GOLDENS: Option<Golden> = Some(Golden {
     stock: 0x2f81_1f93_eea3_6a16,
     stock_quiet: 0x2cc2_6b76_92d4_1ffe,
@@ -276,12 +265,7 @@ const GOLDENS: Option<Golden> = Some(Golden {
     analog_quiet: 0xe40e_19a4_4b32_f2b0,
 });
 
-/// No hashes recorded for this platform yet: the tests print them instead.
-#[cfg(not(any(all(target_arch = "aarch64", target_os = "macos"), target_arch = "x86_64")))]
-const GOLDENS: Option<Golden> = None;
-
-/// The golden hashes of one architecture. They differ between architectures: aarch64 runs
-/// NEON paths with their own operation order.
+/// The golden hashes.
 #[allow(dead_code)]
 struct Golden {
     /// The stock output staging ([`Headroom::Stock`]).
