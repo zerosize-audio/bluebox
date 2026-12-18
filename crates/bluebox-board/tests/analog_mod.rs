@@ -1399,17 +1399,20 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
         wins.sort_by(f64::total_cmp);
         let p2f_db = wins[wins.len() / 2];
         // Floors from the analog reference of the pair (bluebox-analog `tests/tzfm.rs`,
-        // `mutual_cross_tzfm_sounds_like_the_analog_reference`) at these pitches: a full-depth
-        // saw pair is only moderately tonal in the circuit too (35–39 dB), triangle and pulse
-        // much more (90+ and 55–65 dB). Less depth or a decaying one stays cleaner.
+        // `circuit_wave` and `analog_reference_pair`) at these pitches: a full-depth saw
+        // pair is only moderately tonal in the circuit too (the board's two units, their
+        // drawn parts and the firmware's 2.59 V and 2.54 V spans: 25–27 dB at the
+        // converters; detuned 3 cents at d=0.55, 28 dB), the triangle pair more (42 dB, and
+        // up to 56 with a few mV more or less DC on either unit), pulse more again. A
+        // decaying depth stays cleaner.
         let floor = if sus == 0 {
             50.0
         } else if o2_off == 24 {
-            35.0
+            26.0
         } else {
             match shape {
-                0 => 32.0,
-                1 => 60.0,
+                0 => 28.0,
+                1 => 38.0,
                 _ => 45.0,
             }
         };
@@ -1694,9 +1697,13 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
                 sub_frac < 0.35,
                 "{label} mod3=+{mod3}: sub-50 Hz motorboating dominated spectrum (sub_frac={sub_frac:.2})"
             );
+            // Chatter is bright and noisy. A bright orbit that stays near-periodic is the
+            // circuit's own: the pulse → saw-tri pair has one from about +78 to +90 (bluebox-analog
+            // `tests/tzfm.rs`, `board_pulse_saw_tri_pair_picks_the_circuit_orbit`).
+            let bright = peak_hz >= 2500.0 || hi_frac >= 0.50 || centroid >= 3000.0;
             assert!(
-                peak_hz < 2500.0 && hi_frac < 0.50 && centroid < 3000.0,
-                "{label} mod3=+{mod3}: cliff-chatter screech (peak={peak_hz:.0} Hz, cent={centroid:.0} Hz, hi2k={hi_frac:.2})"
+                !bright || p2f8 > 50.0,
+                "{label} mod3=+{mod3}: cliff-chatter screech (peak={peak_hz:.0} Hz, cent={centroid:.0} Hz, hi2k={hi_frac:.2}, p2f8={p2f8:.1} dB)"
             );
             let min_p2f = if w1 == 1 && w2 == 1 { 40.0 } else { 25.0 };
             assert!(

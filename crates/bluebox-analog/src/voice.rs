@@ -8,12 +8,15 @@ use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter
 use crate::filter::{Control, Filter, FilterParams, fast_exp_hi, fast_tanh};
 use crate::output::{OutputParams, OutputStage};
 use crate::phase_reset::PhaseReset;
-use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
+use crate::physics::{T_REF_CURTIS, exprel, kelvin, logistic, sample_sigma, thermal_voltage};
 use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
-use crate::tzfm::{Drive as TzDrive, Modulator, SELF_PM_CYCLES, Tzfm, TzfmConfig, TzfmInputs};
+use crate::tzfm::{
+    Drive as TzDrive, Modulator, SELF_PM_CYCLES, Track, TzCore, Tzfm, TzfmConfig, TzfmInputs,
+    ln_1p_small,
+};
 use crate::vca::{Headroom, Vca, VcaParams};
 use crate::vca_gate::{VcaGate, ZeroCrossGate};
 
@@ -440,10 +443,10 @@ pub struct Voice {
     /// Converter A's normalised slope over the last sample (cross-voice modulator).
     last_mod: f64,
     /// Output of this voice's cross-modulation path (one pole, [`CROSS_PATH_TAU`]) as the
-    /// other voice of a mutual thru-zero pair sees it.
+    /// other voice's TZFM input sees it.
     cross_y: f64,
     /// Whether `cross_y` was being integrated on the last coupled sub-step; otherwise it
-    /// restarts from the waveform's instantaneous value when the mutual pair engages.
+    /// restarts from the waveform's instantaneous value when the other voice reads it again.
     cross_live: bool,
     /// One-pole (~6 kHz) low-passed `last_mod` for stable, sample-rate-invariant self-PM.
     last_self_fb: f64,
@@ -662,7 +665,8 @@ pub fn stage_pair_split(
     ];
     let idle_tz = TzfmInputs::default();
     let self_pm = tz.map(|t| t.is_some_and(|t| modulator_uses_self(&t.modulator)));
-    let one_way_sub = (cross[0] || cross[1]) && vl.fs < COUPLED_BASE_HZ;
+    // Every voice that reads the other does so through the coupled solver's cross path.
+    let one_way_sub = cross[0] || cross[1];
     if ((cross[0] && cross[1]) || one_way_sub || self_pm[0] || self_pm[1])
         && vl.tz.is_some()
         && vr.tz.is_some()
@@ -769,24 +773,25 @@ const COUPLED_BASE_HZ: f64 = 384_000.0;
 /// up from [`COUPLED_BASE_HZ`] to [`COUPLED_TARGET_HZ`].
 const COUPLED_HIGH_FREQ_HZ: f64 = 6_000.0;
 /// Memoryless continuous flyback/comparator transition width (fraction of one cycle) for
-/// the instantaneous modulator of one-way and self modulation. A mutual thru-zero pair does
-/// not use it to read each other: see [`CROSS_PATH_TAU`].
+/// the instantaneous modulator of self modulation. A voice reading the other voice does
+/// not use it: see [`CROSS_PATH_TAU`].
 const FLYBACK_EPS: f64 = 0.10;
 /// Time constant (s) of the analog path from one voice's converter output to the other
-/// voice's TZFM input in a mutual pair (output buffer and the add-on's V/I stage).
+/// voice's TZFM input (output buffer and the add-on's V/I stage), one-way or mutual.
 ///
-/// The pair sees each other's waveform with its hard edges (the saw's reset, the pulse
+/// A voice sees the other's waveform with its hard edges (the saw's reset, the pulse
 /// comparator) slewed by this pole in time, as the circuit does. Edges smoothed in
 /// *phase* instead (a ramp over a fraction of the cycle) give the waveform steep
 /// segments that the coupled pair can freeze on (the frequency through zero on both
-/// sides): stalls and kHz chatter that the circuit does not have.
+/// sides): stalls and kHz chatter that the circuit does not have. One-way, the sampled
+/// modulator puts each edge on the sample grid instead; the path keeps it where it is.
 ///
 /// ASSUMPTION: ~80 kHz bandwidth; a brute-force reference of the pair behaves the same
 /// for 0.2–2 µs (`tests/tzfm.rs`). The path is DC-coupled, as drawn in [`crate::tzfm`].
 const CROSS_PATH_TAU: f64 = 2e-6;
-/// Points per coupled sub-step at which [`CROSS_PATH_TAU`]'s pole is integrated along
-/// the oscillator's phase path, so each edge lands within a fraction of a microsecond
-/// (the sub-step itself is 1.3–2.6 µs).
+/// Points per coupled sub-step (1.3–2.6 µs) at which the two cross paths are integrated
+/// jointly ([`cross_path_pair_step`]): each point a predictor-corrector step of the two
+/// cores' rates, a waveform edge inside a point placed where it falls.
 const CROSS_PATH_POINTS: usize = 8;
 
 /// Exact piecewise-linear mean and peak-deviation reciprocal `(mean, inv_peak_dev)` of
@@ -813,54 +818,247 @@ fn shaper_norm_params(v_pk: f64, v_peak: f64, v_zero: f64) -> (f64, f64) {
     (mean, 1.0 / peak_dev)
 }
 
-/// Phase rate (cycles/s) of a TZFM core driven by the modulator weights `w`
-/// (`depth, samples, other weight, own weight, f0`) with the other voice at `m_other`:
-/// `f0 (1 + k·depth·m)` (self modulation and the circuit core's small non-idealities are
-/// left out: the rate only places the edges inside one sub-step). `0` without an `f0`.
-#[inline]
-fn phase_rate(w: (f64, f64, f64, f64, Option<f64>), m_other: f64, f0_fallback: Option<f64>) -> f64 {
-    let f0 = w.4.filter(|f| f.is_finite() && *f > 0.0).or(f0_fallback).unwrap_or(0.0);
-    let x = w.0 * w.2.mul_add(m_other, w.1);
-    f0 * crate::tzfm::DEPTH_LAW.mul_add(x, 1.0)
+/// Where a voice's ramp is over one coupled sub-step, for the cross path.
+#[derive(Clone, Copy)]
+enum SubRamp<'a> {
+    /// A running thru-zero core, followed by its own walker ([`Track`]) at the rate the
+    /// other voice's path gives it as [`cross_path_pair_step`] goes.
+    Core(Track),
+    /// A plain converter: its own ramp inside the sample (timer resets included),
+    /// from `t_s` on, the sample being `h` long; `span` is the ramp's top.
+    Converter { prep: &'a PreparedConverter, h: f64, t_s: f64, span: f64 },
 }
 
-/// Advances the cross path's pole `y` over one coupled sub-step of `dt` seconds while the
-/// voice's phase moves linearly from `u0` by `du` cycles, driving it with the hard-edged
-/// waveform at [`CROSS_PATH_POINTS`] points (exact for a held input between points).
-/// Returns `y` at the sub-step's midpoint, the value the RK2 corrector uses.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn cross_path_step(
-    y: &mut f64,
-    u0: f64,
-    du: f64,
-    dt: f64,
-    v_pk: f64,
-    shaper: &Shaper,
+/// One side of [`cross_path_pair_step`]: the voice's ramp and the converter that turns
+/// it into the wire's waveform ([`wire_value`]).
+#[derive(Clone, Copy)]
+struct PathSide<'a> {
+    ramp: SubRamp<'a>,
+    shaper: &'a Shaper,
     ea: f64,
     v_pw: f64,
-    v_peak: f64,
     v_zero: f64,
-) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let inv_n = 1.0 / CROSS_PATH_POINTS as f64;
-    // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
-    let a = 1.0 - fast_exp_hi(-dt * inv_n / CROSS_PATH_TAU);
-    let mut mid = *y;
-    for j in 0..CROSS_PATH_POINTS {
-        #[allow(clippy::cast_precision_loss)]
-        let u = du.mul_add((j as f64 + 0.5) * inv_n, u0);
-        let m = mod_out_edges(u * v_pk, v_pk, shaper, ea, v_pw, v_peak, v_zero, 0.0);
-        *y += a * (m - *y);
-        if 2 * (j + 1) == CROSS_PATH_POINTS {
-            mid = *y;
+    span: Ramp,
+}
+
+/// A running core's rate law over a coupled sub-step, as the core itself steps
+/// ([`Tzfm::rate_scale`]): its FM input is `depth·(other_w·m + samples)`, `m` the other
+/// voice's path.
+#[derive(Clone, Copy)]
+struct CoreLaw<'a> {
+    core: &'a Tzfm,
+    depth: f64,
+    samples: f64,
+    other_w: f64,
+    self_rate: f64,
+    period: f64,
+}
+
+impl CoreLaw<'_> {
+    #[inline]
+    fn scale(&self, m_other: f64) -> f64 {
+        let x = self.depth * self.other_w.mul_add(m_other, self.samples);
+        self.core.rate_scale(x, self.self_rate, self.period)
+    }
+}
+
+/// Drives a pole at `y` with the held value `m` for `x` time constants, `a = 1 − e^−x`
+/// its step; returns its exact mean over that time.
+#[inline]
+fn pole_hold(y: &mut f64, m: f64, x: f64, a: f64) -> f64 {
+    let y0 = *y;
+    *y = a.mul_add(m - y0, y0);
+    if x > 1e-12 { (y0 - m).mul_add(a / x, m) } else { y0 }
+}
+
+impl PathSide<'_> {
+    /// The pulse comparator's level while in pulse mode, as [`wire_value`] tests it.
+    fn pulse_level(&self) -> Option<f64> {
+        (self.ea < 0.5 && self.v_pw > 0.01 && self.v_pw < self.v_zero).then_some(self.v_pw)
+    }
+
+    /// A converter's ramp voltage a fraction `f` into point `j` (each `hp` long).
+    #[inline]
+    fn v_in_point(&self, j: usize, f: f64, hp: f64) -> f64 {
+        match self.ramp {
+            SubRamp::Core(_) => unreachable!("a core's ramp is followed by its track"),
+            SubRamp::Converter { prep, h, t_s, span } => {
+                #[allow(clippy::cast_precision_loss)]
+                let t = (j as f64 + f).mul_add(hp, t_s);
+                unmodulated_v_eq(prep, span, h, t)
+            }
         }
     }
-    mid
+
+    /// Where, as fractions of point `j`, a converter's hard edges fall (its timer reset,
+    /// the pulse comparator), in order; `n` of them.
+    fn edges_in_point(&self, j: usize, hp: f64) -> ([f64; 4], usize) {
+        let mut e = [0.0; 4];
+        let mut n = 0;
+        let push = |f: f64, e: &mut [f64; 4], n: &mut usize| {
+            if f > 0.0 && f < 1.0 && *n < e.len() {
+                e[*n] = f;
+                *n += 1;
+            }
+        };
+        let SubRamp::Converter { prep, t_s, .. } = self.ramp else {
+            return (e, 0);
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let t0 = (j as f64).mul_add(hp, t_s);
+        if prep.n_rises != 0 {
+            push((prep.rises[0] - t0) / hp, &mut e, &mut n);
+        }
+        if let Some(l) = self.pulse_level() {
+            // Between resets the ramp is straight in time: the crossing of the
+            // comparator's level by interpolation inside each piece.
+            let cuts = [0.0, if n == 1 { e[0] } else { 1.0 }, 1.0];
+            for w in cuts.windows(2) {
+                let (fa, fb) = (w[0], w[1]);
+                if fb - fa < 1e-9 {
+                    continue;
+                }
+                let inset = 1e-6 * (fb - fa);
+                let va = self.v_in_point(j, fa + inset, hp);
+                let vb = self.v_in_point(j, fb - inset, hp);
+                if (va - l) * (vb - l) < 0.0 {
+                    push(((l - va) / (vb - va)).mul_add(fb - fa, fa), &mut e, &mut n);
+                }
+            }
+        }
+        e[..n].sort_by(f64::total_cmp);
+        (e, n)
+    }
+}
+
+/// Advances both cross paths' poles `y` jointly over one coupled sub-step of `dt` seconds
+/// at [`CROSS_PATH_POINTS`] points. A running core's ramp is followed by its own walker
+/// ([`Track`]) at its own rate law (`laws`) under the other path at each point, and the
+/// converter's hard-edged output drives the voice's own pole, held between the
+/// waveform's edges, which are placed where they fall inside the point (the pole's
+/// response is then exact: an edge on the point grid instead jitters by up to half a
+/// point, enough to throw the pair off an orbit the circuit keeps). An idle side (`None`)
+/// has no path and reads as `0`.
+///
+/// Returns each core's mean rate scale over the sub-step, under the other path's mean
+/// over each point, which the core then steps at: the core's trajectory depends only on
+/// the integral of its rate, so it lands where the path followed it.
+#[inline]
+fn cross_path_pair_step(
+    y: &mut [f64; 2],
+    sides: [Option<PathSide<'_>>; 2],
+    laws: [Option<CoreLaw<'_>>; 2],
+    dt: f64,
+) -> [f64; 2] {
+    #[allow(clippy::cast_precision_loss)]
+    let inv_n = 1.0 / CROSS_PATH_POINTS as f64;
+    let hp = dt * inv_n;
+    let x = hp / CROSS_PATH_TAU;
+    // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
+    let a = 1.0 - fast_exp_hi(-x);
+    let mut tracks = sides.map(|s| match s {
+        Some(PathSide { ramp: SubRamp::Core(t), .. }) => Some(t),
+        _ => None,
+    });
+    let read = |y: [f64; 2], k: usize| if sides[k].is_some() { y[k] } else { 0.0 };
+    // One point of side `k` at the rate scale `sc`: the pole moved, its mean returned.
+    let point = |k: usize, j: usize, sc: f64, yk: &mut f64, track: &mut Option<Track>| -> f64 {
+        let Some(side) = sides[k] else { return 0.0 };
+        let wire = |v: f64| wire_value(v, side.shaper, side.ea, side.v_pw, side.v_zero, side.span);
+        if let Some(track) = track.as_mut() {
+            let mut acc = 0.0;
+            track.run(hp, sc, side.pulse_level(), |ta, tb, v| {
+                let xp = x * (tb - ta) / hp;
+                let ap = if tb - ta >= hp { a } else { 1.0 - fast_exp_hi(-xp) };
+                acc += (tb - ta) / hp * pole_hold(yk, wire(v), xp, ap);
+            });
+            acc
+        } else {
+            let (edges, n) = side.edges_in_point(j, hp);
+            let mut acc = 0.0;
+            let mut fa = 0.0;
+            for &fb in edges[..n].iter().chain(std::iter::once(&1.0)) {
+                let v = side.v_in_point(j, 0.5 * (fa + fb), hp);
+                let (xp, ap) = if n == 0 { (x, a) } else { (x * (fb - fa), 1.0 - fast_exp_hi(-x * (fb - fa))) };
+                acc += (fb - fa) * pole_hold(yk, wire(v), xp, ap);
+                fa = fb;
+            }
+            acc
+        }
+    };
+    let scale = |k: usize, m: [f64; 2]| laws[k].map_or(1.0, |l| l.scale(read(m, 1 - k)));
+    let mut scale_sum = [0.0; 2];
+    for j in 0..CROSS_PATH_POINTS {
+        // Predictor: each core at the rate the other path gives it at the point's start.
+        let mut y_mean = [0.0; 2];
+        for k in 0..2 {
+            let (mut yk, mut tk) = (y[k], tracks[k]);
+            y_mean[k] = point(k, j, scale(k, *y), &mut yk, &mut tk);
+        }
+        // Corrector: at the rate of the other path's mean over the point, which is also the
+        // rate the core steps at.
+        let sc = [scale(0, y_mean), scale(1, y_mean)];
+        for k in 0..2 {
+            point(k, j, sc[k], &mut y[k], &mut tracks[k]);
+            scale_sum[k] += sc[k];
+        }
+    }
+    scale_sum.map(|s| s * inv_n)
+}
+
+/// A converter's ramp over one cycle: its top, V, and the curvature `g = β/α`, 1/V, that
+/// the mirror's Early effect gives it. The capacitor charges as `dV/dt ∝ α + β·V`, so at
+/// phase `u` it stands at `V(u) = ((1 + g·top)^u − 1)/g`: linear for `g = 0`.
+#[derive(Clone, Copy, Debug)]
+struct Ramp {
+    top: f64,
+    g: f64,
+}
+
+impl Ramp {
+    /// No period known yet.
+    const UNKNOWN: Self = Self { top: f64::NAN, g: 0.0 };
+
+    fn known(self) -> bool {
+        self.top.is_finite() && self.top > 0.0
+    }
+
+    /// The phase in `[0, 1)` at which the ramp passes `v`.
+    #[inline]
+    fn phase_at(self, v: f64) -> f64 {
+        if self.g > 0.0 {
+            ln_1p_small(self.g * v) / ln_1p_small(self.g * self.top)
+        } else {
+            v / self.top
+        }
+    }
+}
+
+/// Duty of the pulse comparator (high while the ramp is below `v_pw`): the fraction of
+/// the cycle the ramp spends below it (`v_pw / v_zero`, the triangle's end, while the
+/// ramp is unknown).
+#[inline]
+fn pulse_duty(v_pw: f64, ramp: Ramp, v_zero: f64) -> f64 {
+    let duty = if ramp.known() { ramp.phase_at(v_pw) } else { v_pw / v_zero };
+    duty.clamp(0.01, 0.99)
+}
+
+/// The converter output a voice sends to the other voice's TZFM input, at ramp voltage
+/// `v`: the sloped waveform as `2·slope − 1`, the pulse about its own duty (zero mean),
+/// as the voice's output (`osc_a`) and its per-sample modulator compute it.
+#[inline]
+fn wire_value(v: f64, shaper: &Shaper, ea: f64, v_pw: f64, v_zero: f64, ramp: Ramp) -> f64 {
+    if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
+        let duty = pulse_duty(v_pw, ramp, v_zero);
+        (f64::from(u8::from(v < v_pw)) - duty) / duty.max(1.0 - duty)
+    } else {
+        shaper.eval_fast(v).mul_add(2.0, -1.0).clamp(-1.0, 1.0)
+    }
 }
 
 /// Evaluates a converter's instantaneous, memoryless continuous zero-DC bipolar modulator
-/// output from its equivalent ramp voltage `v_eq` in `[0, v_pk)`. Exact identity on
+/// output from its equivalent ramp voltage `v_eq` in `[0, v_pk)`, for self modulation.
+/// (Another voice reads this one through the cross path instead: [`wire_value`].) Exact identity on
 /// triangle waves (already continuous at the wrap); smoothly bridges sawtooth reset
 /// flyback and pulse comparator edges over [`FLYBACK_EPS`] cycles; removes DC bias on
 /// both pulse waves (all widths) and morphed saw/triangle shapes.
@@ -1019,10 +1217,13 @@ fn accumulate_shifted_moments(tot: &mut Moments, sub: &Moments, t_s: f64) {
     );
 }
 
-/// Solves a mutually cross-modulated pair of analog thru-zero oscillators jointly at
-/// ~768 kHz (`COUPLED_TARGET_HZ`) with a 2nd-order midpoint (RK2) predictor-corrector on
-/// the strictly 2D memoryless continuous oscillator ODE and exact shifted B-spline moment
-/// accumulation.
+/// Solves a cross-modulated pair of analog thru-zero oscillators (one-way, mutual or
+/// self-modulated) jointly in sub-steps of ~1.3–2.6 µs (`COUPLED_TARGET_HZ`,
+/// `COUPLED_BASE_HZ`) with exact shifted B-spline moment accumulation. Inside each
+/// sub-step the two cross paths are integrated jointly ([`cross_path_pair_step`]), each
+/// running core followed by its own walker; each core then steps at the mean of the rate
+/// the path gave it. The result does not depend on the sub-step or the oversampling:
+/// both only sample a trajectory that is integrated where its edges fall.
 #[allow(clippy::too_many_lines)]
 fn process_pair_coupled(
     voices: [&mut Voice; 2],
@@ -1054,8 +1255,6 @@ fn process_pair_coupled(
     let mut live = [vl.cross_live, vr.cross_live];
     let v_peak = [vl.conv_a.params().v_peak, vr.conv_a.params().v_peak];
     let v_zero = [vl.conv_a.params().v_zero, vr.conv_a.params().v_zero];
-    let tz_coupling = vl.tz.as_deref().is_some_and(|t| t.config().thru_zero)
-        && vr.tz.as_deref().is_some_and(|t| t.config().thru_zero);
 
     let sample_mod_weights = |t: &TzfmInputs<'_>, i: usize| -> (f64, f64, f64, f64, Option<f64>) {
         let depth = t.depth.at(i);
@@ -1155,7 +1354,6 @@ fn process_pair_coupled(
         let self_active = (v_active[0] && (prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0))
             || (v_active[1] && (prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0));
         let one_way_active = !coupling_active
-            && vl.fs < COUPLED_BASE_HZ
             && ((v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0))
                 || (v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0)));
         let need_mod_from = [
@@ -1238,15 +1436,18 @@ fn process_pair_coupled(
 
         let mut ma_tot = [Moments::default(), Moments::default()];
         let mut used_tz = [false; 2];
-        // A mutual thru-zero pair reads each other through the cross path's pole (`cy`, see
-        // [`CROSS_PATH_TAU`]). While the pair is not mutual the pole is idle; when it
-        // engages again it starts from the waveform.
-        let cross_path = coupling_active && tz_coupling;
+        // Each voice reads the other through the cross path's pole (`cy`, see
+        // [`CROSS_PATH_TAU`]), one-way or mutual alike. While a voice's output drives
+        // nothing its pole is idle; when it is read again it starts from the waveform.
         for k in 0..2 {
-            if !(cross_path && need_mod_from[k]) {
+            if !need_mod_from[k] {
                 live[k] = false;
             }
         }
+        // The ramp each modulating voice runs on: a running core's own span, or the
+        // converter's.
+        let conv_ramp = [vl.converter_ramp(None), vr.converter_ramp(None)];
+        let core_g = [vl.core_curvature(), vr.core_curvature()];
 
         for s in 0..sub {
             #[allow(clippy::cast_precision_loss)]
@@ -1267,8 +1468,7 @@ fn process_pair_coupled(
                 lerp_w(prev_w[1], cur_w[1], frac_mid),
             ];
 
-            // Stage 1 (RK2 predictor): read instantaneous memoryless modulator outputs at
-            // t_s and predict both cores' equivalent ramp voltages at the midpoint t_s+dt/2.
+            // Where each ramp stands at t_s (the self modulation reads it there).
             if v_pk_dirty[0] || !const_f0[0] {
                 cached_v_pk[0] = vl
                     .tz
@@ -1288,7 +1488,7 @@ fn process_pair_coupled(
             let v_pk = cached_v_pk;
             let mut self_rate = [0.0_f64; 2];
             let v_now = [
-                if coupling_active || cross_path && need_mod_from[0] || has_self && wm[0].3 != 0.0 {
+                if need_mod_from[0] || has_self && wm[0].3 != 0.0 {
                     if v_active[0] {
                         vl.tz
                             .as_deref()
@@ -1300,7 +1500,7 @@ fn process_pair_coupled(
                 } else {
                     0.0
                 },
-                if coupling_active || cross_path && need_mod_from[1] || has_self && wm[1].3 != 0.0 {
+                if need_mod_from[1] || has_self && wm[1].3 != 0.0 {
                     if v_active[1] {
                         vr.tz
                             .as_deref()
@@ -1349,146 +1549,75 @@ fn process_pair_coupled(
             } else {
                 self_ph = [0.0; 2];
             }
-            if cross_path {
-                // The path follows the waveform within microseconds: start it there.
-                for k in 0..2 {
-                    if need_mod_from[k] && !live[k] {
-                        let (v, p) = if k == 0 { (&*vl, &prep[0]) } else { (&*vr, &prep[1]) };
-                        cy[k] = mod_out_edges(
-                            v_now[k],
-                            v_pk[k],
-                            &v.shaper_a,
-                            p.ea,
-                            p.v_pw,
-                            v_peak[k],
-                            v_zero[k],
-                            0.0,
-                        );
-                        live[k] = true;
+            let span = [0, 1].map(|k| {
+                if v_active[k] {
+                    Ramp {
+                        top: v_pk[k],
+                        g: core_g[k],
                     }
+                } else {
+                    conv_ramp[k]
+                }
+            });
+            for k in 0..2 {
+                if need_mod_from[k] && !live[k] {
+                    // The path follows the waveform within microseconds: start it there.
+                    let (v, p) = if k == 0 { (&*vl, &prep[0]) } else { (&*vr, &prep[1]) };
+                    cy[k] = wire_value(v_now[k], &v.shaper_a, p.ea, p.v_pw, v_zero[k], span[k]);
+                    live[k] = true;
                 }
             }
-            let m_now = if cross_path {
-                cy
-            } else if coupling_active {
-                [
-                    instant_mod_out(
-                        v_now[0],
-                        v_pk[0],
-                        &vl.shaper_a,
-                        prep[0].ea,
-                        prep[0].v_pw,
-                        v_peak[0],
-                        v_zero[0],
-                    ),
-                    instant_mod_out(
-                        v_now[1],
-                        v_pk[1],
-                        &vr.shaper_a,
-                        prep[1].ea,
-                        prep[1].v_pw,
-                        v_peak[1],
-                        v_zero[1],
-                    ),
-                ]
-            } else {
-                [0.0; 2]
-            };
-            let t_mid = t_s + 0.5 * dt;
-            // Only evaluate the midpoint modulator for voices whose output actually
-            // modulates the other voice (skips the unmodulated carrier side during one-way
-            // FM and both sides during standalone self-PM).
-            let m_mid = [
-                if !need_mod_from[0] {
-                    0.0
-                } else if cross_path {
-                    // The phase path over the sub-step at the predictor's rate.
-                    let du = phase_rate(ws[0], m_now[1], f0_fallback[0]) * dt;
-                    cross_path_step(
-                        &mut cy[0],
-                        v_now[0] / v_pk[0],
-                        du,
-                        dt,
-                        v_pk[0],
-                        &vl.shaper_a,
-                        prep[0].ea,
-                        prep[0].v_pw,
-                        v_peak[0],
-                        v_zero[0],
-                    )
-                } else {
-                    let vm = if v_active[0] {
-                        vl.tz.as_deref().expect("tz checked above").predict_v_eq(
-                            0.5 * dt,
-                            &prep[0].drive,
-                            v_pk[0],
-                            ws[0].0 * ws[0].2.mul_add(m_now[1], ws[0].1),
-                            self_rate[0],
-                            ws[0].4,
-                        )
-                    } else {
-                        unmodulated_v_eq(&prep[0], v_pk[0], h, t_mid)
-                    };
-                    instant_mod_out(
-                        vm,
-                        v_pk[0],
-                        &vl.shaper_a,
-                        prep[0].ea,
-                        prep[0].v_pw,
-                        v_peak[0],
-                        v_zero[0],
-                    )
-                },
-                if !need_mod_from[1] {
-                    0.0
-                } else if cross_path {
-                    let du = phase_rate(ws[1], m_now[0], f0_fallback[1]) * dt;
-                    cross_path_step(
-                        &mut cy[1],
-                        v_now[1] / v_pk[1],
-                        du,
-                        dt,
-                        v_pk[1],
-                        &vr.shaper_a,
-                        prep[1].ea,
-                        prep[1].v_pw,
-                        v_peak[1],
-                        v_zero[1],
-                    )
-                } else {
-                    let vm = if v_active[1] {
-                        vr.tz.as_deref().expect("tz checked above").predict_v_eq(
-                            0.5 * dt,
-                            &prep[1].drive,
-                            v_pk[1],
-                            ws[1].0 * ws[1].2.mul_add(m_now[0], ws[1].1),
-                            self_rate[1],
-                            ws[1].4,
-                        )
-                    } else {
-                        unmodulated_v_eq(&prep[1], v_pk[1], h, t_mid)
-                    };
-                    instant_mod_out(
-                        vm,
-                        v_pk[1],
-                        &vr.shaper_a,
-                        prep[1].ea,
-                        prep[1].v_pw,
-                        v_peak[1],
-                        v_zero[1],
-                    )
-                },
-            ];
+            let track = [0, 1].map(|k| {
+                let v = if k == 0 { &*vl } else { &*vr };
+                let period = wm[k].4.or(f0_fallback[k]).map_or(f64::NAN, |f| 1.0 / f);
+                v.tz.as_deref().and_then(|c| c.track(&prep[k].drive, v_pk[k], period))
+            });
+            // Only voices whose output modulates the other voice run their path (skips the
+            // unmodulated carrier side during one-way FM and both sides during standalone
+            // self-PM).
+            let sides = [0, 1].map(|k| {
+                if !need_mod_from[k] {
+                    return None;
+                }
+                let (v, p) = if k == 0 { (&*vl, &prep[0]) } else { (&*vr, &prep[1]) };
+                Some(PathSide {
+                    ramp: match (v_active[k], track[k]) {
+                        (true, Some(t)) => SubRamp::Core(t),
+                        _ => SubRamp::Converter { prep: p, h, t_s, span: span[k].top },
+                    },
+                    shaper: &v.shaper_a,
+                    ea: p.ea,
+                    v_pw: p.v_pw,
+                    v_zero: v_zero[k],
+                    span: span[k],
+                })
+            });
+            let laws = [0, 1].map(|k| {
+                if !v_active[k] {
+                    return None;
+                }
+                let v = if k == 0 { &*vl } else { &*vr };
+                let core = v.tz.as_deref().expect("tz checked above");
+                let period = wm[k].4.or(f0_fallback[k]).map_or(f64::NAN, |f| 1.0 / f);
+                Some(CoreLaw {
+                    core,
+                    depth: wm[k].0,
+                    samples: wm[k].1,
+                    other_w: if need_mod_from[1 - k] { wm[k].2 } else { 0.0 },
+                    self_rate: self_rate[k],
+                    period,
+                })
+            });
+            let rate_scale = cross_path_pair_step(&mut cy, sides, laws, dt);
 
-            // Stage 2 (RK2 corrector): advance active TZFM cores over [t_s, t_s + dt] at the
-            // constant midpoint rate (`a₁ = 0`, zero `a_prev` lag) with exact analytical
-            // moment accumulation; unmodulated one-way modulators reuse exact `ma_dco`.
+            // Advance active TZFM cores over [t_s, t_s + dt] at the mean rate the paths
+            // gave them (`a₁ = 0`, zero `a_prev` lag) with exact analytical moment
+            // accumulation; unmodulated one-way modulators reuse exact `ma_dco`.
             for k in 0..2 {
                 if !v_active[k] {
                     continue;
                 }
-                let (depth, samp, other_w, _, f0) = wm[k];
-                let m_in = other_w.mul_add(m_mid[1 - k], samp);
+                let (depth, samp, _, _, f0) = wm[k];
 
                 let mut sr = [0.0_f64; 4];
                 let mut nsr = 0;
@@ -1526,10 +1655,11 @@ fn process_pair_coupled(
                     &sr[..nsr],
                     &ss[..nss],
                     depth,
-                    depth * m_in,
+                    depth * samp,
                     self_rate[k],
                     f0,
                     known_v_pk,
+                    Some(rate_scale[k]),
                     s == 0,
                     s + 1 == sub,
                 ) {
@@ -1589,6 +1719,14 @@ fn process_pair_coupled(
                 prep[k].ea,
                 prep[k].eb,
                 prep[k].v_pw,
+                if used_tz[k] {
+                    Ramp {
+                        top: cached_v_pk[k],
+                        g: core_g[k],
+                    }
+                } else {
+                    conv_ramp[k]
+                },
                 osc_a_vec,
             );
             if !(has_self && v_active[k]) {
@@ -2354,7 +2492,8 @@ impl Voice {
         }
         let (ea, eb) = self.select(v_wsel);
         let v_pw = v_pw_a + self.conv_a.params().pw_offset;
-        self.finish_converter_sample(i, inputs, cur, ma, ct, ea, eb, v_pw, osc_a_out)
+        let ramp = self.converter_ramp(tz.and_then(|(tzi, _, _)| tzi.f0.map(|f| f.at(i))));
+        self.finish_converter_sample(i, inputs, cur, ma, ct, ea, eb, v_pw, ramp, osc_a_out)
     }
 
     /// The add-on's part of sample `i`: its moments when engaged.
@@ -2532,6 +2671,54 @@ impl Voice {
         }
     }
 
+    /// Converter A's own ramp ([`Ramp`]): what the chip's mirror charges `C_T` to in one
+    /// timer period (`α·T/C_T` raised by its Early effect), or the running TZFM core's
+    /// span at `f0` (its measured period without one). Unknown until a period is.
+    fn converter_ramp(&self, f0: Option<f64>) -> Ramp {
+        let pa = self.conv_a.params();
+        let i0 = self.conv_a.charge_current();
+        let (alpha, c_t) = (i0 + pa.i_offset, pa.ct + pa.c_stray);
+        if let Some(core) = self.tz.as_deref().filter(|t| t.engaged()) {
+            let drive = TzDrive {
+                i0,
+                i_os: pa.i_offset,
+                v_a: pa.mirror_va,
+                c_t,
+                v_ref: 0.0,
+                resetting: false,
+                v_pw: 0.0,
+            };
+            return Ramp {
+                top: core.v_pk(&drive, f0),
+                g: self.core_curvature(),
+            };
+        }
+        let t = self.measured_period;
+        if !(t.is_finite() && t > 0.0) {
+            return Ramp::UNKNOWN;
+        }
+        let beta = i0 / pa.mirror_va;
+        Ramp {
+            top: alpha * t / c_t * exprel(beta * t / c_t),
+            g: beta / alpha,
+        }
+    }
+
+    /// The curvature `g` ([`Ramp`]) of the TZFM core's ramp: the converter's, where the
+    /// circuit core's current has the mirror's Early effect; 0 (linear) otherwise.
+    fn core_curvature(&self) -> f64 {
+        let Some(core) = self.tz.as_deref() else {
+            return 0.0;
+        };
+        let cfg = core.config();
+        if cfg.core != TzCore::Circuit || !cfg.params.early {
+            return 0.0;
+        }
+        let pa = self.conv_a.params();
+        let i0 = self.conv_a.charge_current();
+        i0 / pa.mirror_va / (i0 + pa.i_offset)
+    }
+
     /// Completes mixer anti-aliasing projection, band-limiting, pin-15 summing, and
     /// filter-control staging for sample `i` (shared by both single-voice and coupled paths).
     #[inline(always)]
@@ -2550,6 +2737,7 @@ impl Voice {
         ea: f64,
         eb: f64,
         v_pw: f64,
+        ramp: Ramp,
         osc_a_out: &mut Vec<f64>,
     ) -> f64 {
         let h = self.h;
@@ -2630,7 +2818,7 @@ impl Voice {
             (ma.slope[0] / h).mul_add(2.0, -1.0)
         };
         let (mod_out, osc_a) = if pulse_mode {
-            let duty = (v_pw / v_zero).clamp(0.01, 0.99);
+            let duty = pulse_duty(v_pw, ramp, v_zero);
             let inv_dev = 1.0 / duty.max(1.0 - duty);
             let p_frac = if fast {
                 ma.pulse[0] * self.inv_h
