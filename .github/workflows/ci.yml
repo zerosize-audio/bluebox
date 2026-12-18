@@ -1,7 +1,10 @@
 # Tests, formal proofs and plugin builds for macOS, Windows and Linux.
 #
 # The plugins are only built once every test (on all three platforms) and both proof
-# layers pass. Warnings are errors throughout.
+# layers pass. Warnings are errors throughout. On main, when the plugin's version (in
+# crates/bluebox/Cargo.toml) has no release yet, the built plugins are published as that
+# release, which creates the `v<version>` tag; pushes without a version bump release
+# nothing. The release notes come from .github/release-notes/v<version>.md.
 #
 # The tests that need the instrument's OS files get them from Sequential at run time
 # (.github/scripts/fetch-os-files.sh). They stay in the runner's temp folder: they are never
@@ -165,3 +168,76 @@ jobs:
         with:
           name: bluebox-${{ matrix.name }}
           path: target/bundled/
+
+      # Zipped here, on the runner, so the bundles keep their file modes (artifacts drop
+      # them). The names are what the Zerosize Audio manager matches a system by.
+      - name: Zip for release
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/bluebox/Cargo.toml | head -1)
+          dir="Bluebox-${version}-${{ matrix.name }}"
+          mkdir -p "dist/$dir"
+          cp -R target/bundled/. "dist/$dir/"
+          cd dist
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a "$dir.zip" "$dir" > /dev/null
+          else
+            zip -qry "$dir.zip" "$dir"
+          fi
+          rm -rf "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*.zip
+
+  # Whether this commit should be released: on main, with a version not yet tagged.
+  plan:
+    needs: package
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/bluebox/Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" > /dev/null 2>&1; then
+            echo "v$version is already released"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing v$version"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ needs.plan.outputs.version }}"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          notes=".github/release-notes/v$version.md"
+          if [[ -f "$notes" ]]; then
+            set -- --notes-file "$notes"
+          else
+            set -- --generate-notes
+          fi
+          gh release create "v$version" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Bluebox $version" "$@"
