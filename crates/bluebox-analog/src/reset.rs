@@ -16,6 +16,7 @@
 //! run at tight tolerances it gives the converged trajectory from which the reset tables
 //! of [`crate::reset_table`] are built and against which they are checked.
 
+use bluebox_math::Det as _;
 use crate::bjt::{BjtCharge, BjtModel, BjtOp, Junctions};
 use crate::physics::logistic;
 
@@ -416,7 +417,7 @@ impl ResetNetwork {
             let eb = ((b[2].vb - big[2].vb) / 31.0).abs() / tol.vb;
             let err = ev.max(eb);
             if err > 1.0 && h > 1e-15 {
-                *dt = h * (0.9 * err.powf(-1.0 / 6.0)).clamp(0.2, 0.7);
+                *dt = h * (0.9 * err.det_powf(-1.0 / 6.0)).clamp(0.2, 0.7);
                 continue;
             }
             for (s0, st) in [(x0, a), (a[2], b)] {
@@ -440,7 +441,7 @@ impl ResetNetwork {
             if (t1 - t).abs() < 1e-18 {
                 t = t1;
             }
-            *dt = h * (0.9 * err.max(1e-12).powf(-1.0 / 6.0)).min(3.0);
+            *dt = h * (0.9 * err.max(1e-12).det_powf(-1.0 / 6.0)).min(3.0);
         }
         t
     }

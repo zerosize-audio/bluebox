@@ -20,6 +20,7 @@
     clippy::too_many_lines
 )]
 
+use bluebox_math::Det as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -941,14 +942,14 @@ fn catmull_rom_f32(y_m1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
 #[inline]
 fn ln_cosh(u: f64) -> f64 {
     let a = u.abs();
-    a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2
+    a + (-2.0 * a).det_exp().det_ln_1p() - std::f64::consts::LN_2
 }
 
 #[inline]
 fn adaa1_tanh(u0: f64, u1: f64) -> f64 {
     let d = u1 - u0;
     if d.abs() < 1e-4 {
-        (0.5 * (u0 + u1)).tanh()
+        (0.5 * (u0 + u1)).det_tanh()
     } else {
         (ln_cosh(u1) - ln_cosh(u0)) / d
     }
@@ -1193,8 +1194,8 @@ fn run_delay_hq(c: &mut Core, hq: &mut HqFxState) {
     } else {
         hq.delay_wr + 1
     };
-    let w_l = (in_l + fb_g * hq.delay_prev_fb[0]).tanh();
-    let w_r = (in_r + fb_g * hq.delay_prev_fb[1]).tanh();
+    let w_l = (in_l + fb_g * hq.delay_prev_fb[0]).det_tanh();
+    let w_r = (in_r + fb_g * hq.delay_prev_fb[1]).det_tanh();
     hq.delay_buf[0][wr_next] = w_l;
     hq.delay_buf[1][wr_next] = w_r;
     hq.delay_wr = wr_next;
@@ -1769,7 +1770,7 @@ fn run_audio_0200_with(
             // Exact exponential delay curve matching PM(0x19C0..=0x19F0) / 256.0
             // (1467.747 * 2^(-semi/12) - 79.2 samples) with < 0.05 cent fractional accuracy.
             let semi = f64::from(fb_ax1) * (1.0 / 256.0);
-            let delay = 1467.747_f64.mul_add((-semi / 12.0).exp2(), -79.2);
+            let delay = 1467.747_f64.mul_add((-semi / 12.0).det_exp2(), -79.2);
             fb_hq_sample = hq.fb_read_frac(delay);
         } else {
             let fb_tab = 0x19C0u16.wrapping_add(fb_ax1 >> 8);
@@ -3913,12 +3914,12 @@ mod tests {
         let f0 = 1000.0f64;
         let fs = 48_000.0f64;
         for n in 0..256 {
-            let v = (std::f64::consts::TAU * f0 * f64::from(n) / fs).sin() as f32;
+            let v = (std::f64::consts::TAU * f0 * f64::from(n) / fs).det_sin() as f32;
             hq.fb_push(v, -v);
         }
         let target_delay = 37.35f64;
         let [gl, gr] = hq.fb_read_frac(target_delay);
-        let want = (std::f64::consts::TAU * f0 * (256.0 - target_delay) / fs).sin() as f32;
+        let want = (std::f64::consts::TAU * f0 * (256.0 - target_delay) / fs).det_sin() as f32;
         assert!(
             (gl - want).abs() < 2e-3 && (gr + want).abs() < 2e-3,
             "fractional fb mismatch: got ({gl}, {gr}) vs ({want}, {})",
@@ -3932,7 +3933,7 @@ mod tests {
         let mut stock_sig = Vec::with_capacity(n);
         let mut hq_sig = Vec::with_capacity(n);
         for i in 0..n + 64 {
-            let x = 0.8 * (std::f64::consts::TAU * f_test * (i as f64) / fs).sin();
+            let x = 0.8 * (std::f64::consts::TAU * f_test * (i as f64) / fs).det_sin();
             let y_hq = hq.process_dist(0, x, drive);
             if i >= 64 {
                 stock_sig.push((drive * x).clamp(-1.0, 1.0));
@@ -3946,14 +3947,14 @@ mod tests {
             let (mut re, mut im) = (0.0, 0.0);
             for (k, &v) in sig.iter().enumerate() {
                 let win = 0.35875
-                    - 0.48829 * (std::f64::consts::TAU * k as f64 / n as f64).cos()
-                    + 0.14128 * (2.0 * std::f64::consts::TAU * k as f64 / n as f64).cos()
-                    - 0.01168 * (3.0 * std::f64::consts::TAU * k as f64 / n as f64).cos();
-                let (s, c) = (w * k as f64).sin_cos();
+                    - 0.48829 * (std::f64::consts::TAU * k as f64 / n as f64).det_cos()
+                    + 0.14128 * (2.0 * std::f64::consts::TAU * k as f64 / n as f64).det_cos()
+                    - 0.01168 * (3.0 * std::f64::consts::TAU * k as f64 / n as f64).det_cos();
+                let (s, c) = (w * k as f64).det_sin_cos();
                 re += v * win * c;
                 im -= v * win * s;
             }
-            20.0 * (re.hypot(im) / n as f64).max(1e-12).log10()
+            20.0 * (re.det_hypot(im) / n as f64).max(1e-12).det_log10()
         };
         // 39*1237 = 48243 -> aliases to 243 Hz; 41*1237 = 50717 -> aliases to 2717 Hz!
         let alias_f = 41.0 * f_test - fs;

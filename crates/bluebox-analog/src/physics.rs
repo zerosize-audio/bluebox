@@ -1,5 +1,6 @@
 //! Physical constants and temperature-dependent device quantities.
 
+use bluebox_math::Det as _;
 /// Boltzmann constant, J/K (exact, SI 2019).
 pub const BOLTZMANN: f64 = 1.380_649e-23;
 /// Elementary charge, C (exact, SI 2019).
@@ -57,9 +58,9 @@ pub fn softplus(x: f64) -> f64 {
     if x > 35.0 {
         x
     } else if x < -35.0 {
-        x.exp()
+        x.det_exp()
     } else {
-        x.exp().ln_1p()
+        x.det_exp().det_ln_1p()
     }
 }
 
@@ -70,9 +71,9 @@ pub fn logistic(x: f64) -> f64 {
         // e^−40 is below half an ulp of 1, so the formula below returns exactly 1.
         1.0
     } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + (-x).det_exp())
     } else {
-        let e = x.exp();
+        let e = x.det_exp();
         e / (1.0 + e)
     }
 }
@@ -138,9 +139,9 @@ pub(crate) fn fast_softplus(x: f64) -> f64 {
     } else if x < -26.0 {
         0.0
     } else if x > 0.0 {
-        x + fast_exp(-x).ln_1p()
+        x + fast_exp(-x).det_ln_1p()
     } else {
-        fast_exp(x).ln_1p()
+        fast_exp(x).det_ln_1p()
     }
 }
 
@@ -176,7 +177,7 @@ pub fn exprel(x: f64) -> f64 {
         let q2 = x2.mul_add(1.0 / 39_916_800.0, p4);
         x4.mul_add(x4.mul_add(q2, q1), q0)
     } else {
-        x.exp_m1() / x
+        x.det_exp_m1() / x
     }
 }
 
@@ -234,13 +235,13 @@ mod tests {
         for x in [-50.0_f64, -35.1, -34.9, -1.0, 0.0, 1.0, 34.9, 35.1, 50.0] {
             let sp = softplus(x);
             let exact = if x > 0.0 {
-                x + (-x).exp().ln_1p()
+                x + (-x).det_exp().det_ln_1p()
             } else {
-                x.exp().ln_1p()
+                x.det_exp().det_ln_1p()
             };
             assert!((sp - exact).abs() <= 1e-15 * exact.abs().max(1e-300), "{x}");
             let lg = logistic(x);
-            assert!((lg - 1.0 / (1.0 + (-x).exp())).abs() < 1e-15, "{x}");
+            assert!((lg - 1.0 / (1.0 + (-x).det_exp())).abs() < 1e-15, "{x}");
             // logistic is the derivative of softplus.
             let h = 1e-6;
             let d = (softplus(x + h) - softplus(x - h)) / (2.0 * h);
@@ -259,7 +260,7 @@ mod tests {
             -3.0_f64, -0.251, -0.249_999, -0.1, -1e-4, -9e-6, -1e-12, 0.0, 1e-12, 9e-6, 1e-4, 0.1,
             0.249_999, 0.251, 2.0,
         ] {
-            let want = if x == 0.0 { 1.0 } else { x.exp_m1() / x };
+            let want = if x == 0.0 { 1.0 } else { x.det_exp_m1() / x };
             assert!((exprel(x) - want).abs() < 1e-15, "{x}");
         }
     }

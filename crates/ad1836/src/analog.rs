@@ -2,6 +2,7 @@
 //! interpolation, full scale, offset, distortion, noise) and ADC (input selection, PGA,
 //! full scale, overload, decimation, high-pass filter, peak detectors, mute).
 
+use bluebox_math::Det as _;
 use std::f64::consts::SQRT_2;
 
 use crate::dsp::iir::{deemphasis_filter, high_pass};
@@ -90,7 +91,7 @@ impl AnalogParams {
         if dbfs == f64::NEG_INFINITY {
             return 0.0;
         }
-        let band = fs_vrms * 10f64.powf(dbfs / 20.0);
+        let band = fs_vrms * 10f64.det_powf(dbfs / 20.0);
         band * (0.5 * rate_hz / self.noise_bandwidth_hz).max(1.0).sqrt()
     }
 }
@@ -107,7 +108,7 @@ fn cubic(dbc: f64) -> f64 {
     if dbc == f64::NEG_INFINITY {
         0.0
     } else {
-        4.0 * 10f64.powf(dbc / 20.0)
+        4.0 * 10f64.det_powf(dbc / 20.0)
     }
 }
 
@@ -393,7 +394,7 @@ pub fn peak_code(mag: f64) -> u16 {
     if mag <= 0.0 {
         return 60;
     }
-    let att = -20.0 * mag.min(1.0).log10();
+    let att = -20.0 * mag.min(1.0).det_log10();
     (att.floor() as u16).min(60)
 }
 
@@ -486,7 +487,7 @@ impl AdcPath {
             let db = regs.pga_gain_db(side == 1);
             if db != self.cached_pga_db[side] {
                 self.cached_pga_db[side] = db;
-                self.cached_pga_lin[side] = 10f64.powf(f64::from(db) / 20.0);
+                self.cached_pga_lin[side] = 10f64.det_powf(f64::from(db) / 20.0);
             }
         }
     }
@@ -594,6 +595,7 @@ impl AdcPath {
 #[cfg(test)]
 mod tests {
     use crate::{Ad1836, AnalogIn, AnalogParams, Config, Oversampling, Reg};
+    use bluebox_math::Det as _;
 
     fn ideal_codec(os: Oversampling) -> Ad1836 {
         let mut c = Ad1836::new(Config {
@@ -723,14 +725,14 @@ mod tests {
         c.write_register(Reg::AdcCtrl1, 0b001_010); // L 3 dB, R 6 dB
         c.adc_in(std::iter::repeat_n(sample, 2 * 160));
         let w1 = (0..160).map(|_| c.adc_frame()).last().expect("frames");
-        assert!((super::word_to_unit(w1[2]) - 0.25 * 10f64.powf(3.0 / 20.0)).abs() < 1e-4);
-        assert!((super::word_to_unit(w1[3]) - 0.25 * 10f64.powf(6.0 / 20.0)).abs() < 1e-4);
+        assert!((super::word_to_unit(w1[2]) - 0.25 * 10f64.det_powf(3.0 / 20.0)).abs() < 1e-4);
+        assert!((super::word_to_unit(w1[3]) - 0.25 * 10f64.det_powf(6.0 / 20.0)).abs() < 1e-4);
 
         // Change PGA gain on L to 9 dB and R to 0 dB: cache must update.
         c.write_register(Reg::AdcCtrl1, 0b011_000);
         c.adc_in(std::iter::repeat_n(sample, 2 * 160));
         let w2 = (0..160).map(|_| c.adc_frame()).last().expect("frames");
-        assert!((super::word_to_unit(w2[2]) - 0.25 * 10f64.powf(9.0 / 20.0)).abs() < 1e-4);
+        assert!((super::word_to_unit(w2[2]) - 0.25 * 10f64.det_powf(9.0 / 20.0)).abs() < 1e-4);
         assert!((super::word_to_unit(w2[3]) - 0.25).abs() < 1e-4);
     }
 }

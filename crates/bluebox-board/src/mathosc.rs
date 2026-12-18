@@ -61,6 +61,7 @@
 //! 28–96 kHz. Group delay is 20.86 sub-steps (5.22 samples, 109 µs) at low frequencies,
 //! rising to 22.54 at 10 kHz and 35.05 at 20 kHz.
 
+use bluebox_math::Det as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -195,7 +196,7 @@ impl WavetableBank {
 
     fn build_mip(wave: u8, mip: usize) -> Box<[f32; WT_LEN + 4]> {
         #[allow(clippy::cast_precision_loss)]
-        let inc_m = WT_BASE_INC * 2.0_f64.powf(mip as f64 / WT_PER_OCT);
+        let inc_m = WT_BASE_INC * 2.0_f64.det_powf(mip as f64 / WT_PER_OCT);
         let sp = spectrum(wave);
         let mut re = vec![0.0f64; WT_LEN];
         let mut im = vec![0.0f64; WT_LEN];
@@ -323,7 +324,7 @@ fn wt_fft_twiddles() -> &'static [(f64, f64)] {
         while len <= WT_LEN {
             let w = std::f64::consts::TAU / len as f64;
             for k in 0..len / 2 {
-                let (s, c) = (w * k as f64).sin_cos();
+                let (s, c) = (w * k as f64).det_sin_cos();
                 out.push((c, s));
             }
             len *= 2;
@@ -341,7 +342,7 @@ fn big_fft_twiddles() -> &'static [(f64, f64)] {
         let w = std::f64::consts::TAU / MAX_N as f64;
         (0..MAX_N / 2)
             .map(|k| {
-                let (s, c) = (w * k as f64).sin_cos();
+                let (s, c) = (w * k as f64).det_sin_cos();
                 (c, s)
             })
             .collect::<Vec<_>>()
@@ -409,7 +410,7 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
             let w = sign * std::f64::consts::TAU / len as f64;
             for start in (0..n).step_by(len) {
                 for k in 0..len / 2 {
-                    let (s, c) = (w * k as f64).sin_cos();
+                    let (s, c) = (w * k as f64).det_sin_cos();
                     let (a, b) = (start + k, start + k + len / 2);
                     let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
                     re[b] = re[a] - tr;
@@ -433,7 +434,7 @@ fn minimum_phase(h: &[f64]) -> Vec<f64> {
     re[..h.len()].copy_from_slice(h);
     fft(&mut re, &mut im, false);
     for (r, i) in re.iter_mut().zip(&mut im) {
-        *r = r.hypot(*i).max(1e-10).ln();
+        *r = r.det_hypot(*i).max(1e-10).det_ln();
         *i = 0.0;
     }
     // The real cepstrum, folded onto positive quefrencies.
@@ -450,8 +451,8 @@ fn minimum_phase(h: &[f64]) -> Vec<f64> {
     }
     fft(&mut re, &mut im, false);
     for (r, i) in re.iter_mut().zip(&mut im) {
-        let (s, c) = i.sin_cos();
-        let m = r.exp();
+        let (s, c) = i.det_sin_cos();
+        let m = r.det_exp();
         (*r, *i) = (m * c, m * s);
     }
     fft(&mut re, &mut im, true);
@@ -477,7 +478,7 @@ fn stage2_taps() -> &'static [f64] {
                 let sinc = if t == 0.0 {
                     2.0 * fc
                 } else {
-                    (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+                    (std::f64::consts::TAU * fc * t).det_sin() / (std::f64::consts::PI * t)
                 };
                 let r = t / m;
                 sinc * bessel_i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(BETA)
@@ -1417,7 +1418,7 @@ mod tests {
     fn mem(waves: [u8; 2]) -> Vec<u32> {
         let mut m = vec![0u32; 0x10000];
         for s in 0..128 {
-            let f = 440.0 * 2f64.powf((f64::from(s) - 69.0) / 12.0);
+            let f = 440.0 * 2f64.det_powf((f64::from(s) - 69.0) / 12.0);
             m[addr::PITCH_TABLE + s as usize] =
                 (f / 48_000.0 * f64::from(1u32 << 23)).round() as u32;
         }
@@ -1458,7 +1459,7 @@ mod tests {
                 let sinc = if t == 0.0 {
                     2.0 * fc
                 } else {
-                    (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+                    (std::f64::consts::TAU * fc * t).det_sin() / (std::f64::consts::PI * t)
                 };
                 let r = t / mid;
                 sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
@@ -1550,7 +1551,7 @@ mod tests {
                 let sinc = if t == 0.0 {
                     2.0 * fc
                 } else {
-                    (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+                    (std::f64::consts::TAU * fc * t).det_sin() / (std::f64::consts::PI * t)
                 };
                 let r = t / mid;
                 sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
@@ -1651,7 +1652,7 @@ mod tests {
             let w = std::f64::consts::TAU * f / 192_000.0;
             let (mut re, mut im) = (0.0, 0.0);
             for (k, c) in h.iter().enumerate() {
-                let (s, co) = (w * k as f64).sin_cos();
+                let (s, co) = (w * k as f64).det_sin_cos();
                 re += c * co;
                 im -= c * s;
             }
@@ -1659,7 +1660,7 @@ mod tests {
         };
         let db = |f: f64| {
             let (re, im) = resp(f);
-            20.0 * re.hypot(im).log10()
+            20.0 * re.det_hypot(im).det_log10()
         };
         let pass = (0..=2000)
             .map(|i| db(f64::from(i) * 10.0).abs())
@@ -1669,7 +1670,7 @@ mod tests {
             .fold(f64::MIN, f64::max);
         let gd = |f: f64| {
             let (df, a, b) = (1.0, resp(f), resp(f + 1.0));
-            let ph = |(re, im): (f64, f64)| im.atan2(re);
+            let ph = |(re, im): (f64, f64)| im.det_atan2(re);
             let mut d = ph(b) - ph(a);
             d -= std::f64::consts::TAU * (d / std::f64::consts::TAU).round();
             -d / (std::f64::consts::TAU * df / 192_000.0)
@@ -1699,7 +1700,7 @@ mod tests {
                 let sinc = if t == 0.0 {
                     2.0 * fc
                 } else {
-                    (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+                    (std::f64::consts::TAU * fc * t).det_sin() / (std::f64::consts::PI * t)
                 };
                 let q = t / mid;
                 sinc * bessel_i0(12.0 * (1.0 - q * q).max(0.0).sqrt()) / bessel_i0(12.0)
@@ -1716,7 +1717,7 @@ mod tests {
         if s == 0.0 {
             return f64::NEG_INFINITY;
         }
-        10.0 * (e / s).log10()
+        10.0 * (e / s).det_log10()
     }
 
     /// |X(b)|² for b < N/2 (radix-2 FFT).
@@ -1733,7 +1734,7 @@ mod tests {
             let w = -std::f64::consts::TAU / len as f64;
             for start in (0..n).step_by(len) {
                 for k in 0..len / 2 {
-                    let (s, c) = (w * k as f64).sin_cos();
+                    let (s, c) = (w * k as f64).det_sin_cos();
                     let (a, b) = (start + k, start + k + len / 2);
                     let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
                     re[b] = re[a] - tr;
@@ -2001,7 +2002,7 @@ mod tests {
         }
         // The lower sideband fc − fm folds to |kc − km|·g.
         let lower = p[3 * (km - kc) as usize];
-        let alias = 10.0 * (off / on).log10();
+        let alias = 10.0 * (off / on).det_log10();
         println!("TZFM 71 (depth 0.5): alias {alias:.1} dBc, grid {g:.3} Hz");
         assert!(lower > 1e-3 * on, "sidebands present");
         assert!(alias < -85.0, "{alias:.1} dBc");
@@ -2031,10 +2032,10 @@ mod tests {
             for sub in 0..OS {
                 let idx = (n * OS + sub) as f64;
                 let x = [
-                    (0.11 * idx).sin(),
-                    (0.23 * idx).cos(),
-                    if n < 40 { (0.07 * idx).sin() } else { 0.0 },
-                    if n < 40 { (0.17 * idx).cos() } else { 0.0 },
+                    (0.11 * idx).det_sin(),
+                    (0.23 * idx).det_cos(),
+                    if n < 40 { (0.07 * idx).det_sin() } else { 0.0 },
+                    if n < 40 { (0.17 * idx).det_cos() } else { 0.0 },
                 ];
                 dec.push(x);
                 hist.rotate_right(1);

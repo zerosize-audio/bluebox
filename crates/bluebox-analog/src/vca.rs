@@ -60,6 +60,7 @@
 //!   Euler (see [`crate::output::OutputStage::set_theta`]); the stock staging keeps
 //!   backward Euler.
 
+use bluebox_math::Det as _;
 use crate::physics::{
     ELEMENTARY_CHARGE, T_REF_CURTIS, fast_exp_m1, fast_logistic, fast_softplus, logistic,
     sample_sigma, softplus, thermal_voltage,
@@ -147,7 +148,7 @@ impl SoftLimit {
         }
         // h·(1 − e^{−e/h}) − e = −h·g(e/h), g(u) = u − 1 + e^{−u} ≥ 0.
         let u = e / self.h;
-        -(self.h * (u + (-u).exp_m1())).copysign(x)
+        -(self.h * (u + (-u).det_exp_m1())).copysign(x)
     }
 
     /// Antiderivative of the residual, zero inside the onset (even in `x`).
@@ -158,7 +159,7 @@ impl SoftLimit {
         }
         // ∫₀ᵉ −h·g(s/h) ds = −h²·(u²/2 − u + 1 − e^{−u}).
         let u = e / self.h;
-        -self.h * self.h * (u.mul_add(0.5 * u, -u) - (-u).exp_m1())
+        -self.h * self.h * (u.mul_add(0.5 * u, -u) - (-u).det_exp_m1())
     }
 
     /// Fast `L(x) − x` using [`fast_exp_m1`].
@@ -271,7 +272,7 @@ fn kaiser_lowpass<const N: usize>() -> [f64; N] {
         let sinc = if t == 0.0 {
             2.0 * fc
         } else {
-            (std::f64::consts::TAU * fc * t).sin() / (std::f64::consts::PI * t)
+            (std::f64::consts::TAU * fc * t).det_sin() / (std::f64::consts::PI * t)
         };
         let r = (k as f64 - half) / (half + 0.5);
         sinc * bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / bessel_i0(beta)
@@ -759,7 +760,7 @@ impl Vca {
         let mut v = Self {
             p,
             vt: thermal_voltage(t_k),
-            decay: (-1.0 / (fs * tau)).exp(),
+            decay: (-1.0 / (fs * tau)).det_exp(),
             // Start with the coupling capacitor charged to the quiescent difference.
             v_c: 2.6 - p.v_pin,
             gain_key: u64::MAX,
@@ -776,7 +777,7 @@ impl Vca {
             } else {
                 0.0
             },
-            core_zero: p.mismatch.tanh(),
+            core_zero: p.mismatch.det_tanh(),
             precision: Precision::Reference,
             limit: Some(Box::new(OversampledLimit::new(
                 p.limit_ceiling * p.limit_onset,
@@ -882,7 +883,7 @@ impl Vca {
             self.norm * x / den
         } else {
             let x = self.vt * softplus((v - p.v_onset) / self.vt) / (p.v_full - p.v_onset);
-            self.norm * x / x.powi(16).ln_1p().mul_add(1.0 / 16.0, 0.0).exp()
+            self.norm * x / x.powi(16).det_ln_1p().mul_add(1.0 / 16.0, 0.0).det_exp()
         }
     }
 
@@ -959,16 +960,16 @@ impl Vca {
             } else {
                 let x2 = ax * ax;
                 let x6 = x2 * x2 * x2;
-                x / (1.0 + x6).cbrt().sqrt()
+                x / (1.0 + x6).det_cbrt().sqrt()
             };
             let a = xs * 0.999_999;
             // tanh(atanh(a) + m) = (a + tanh m)/(1 + a·tanh m), without the two
             // transcendental calls.
             (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
         } else {
-            let xs = x / x.abs().powi(6).ln_1p().mul_add(1.0 / 6.0, 0.0).exp();
+            let xs = x / x.abs().powi(6).det_ln_1p().mul_add(1.0 / 6.0, 0.0).det_exp();
             let a = xs * 0.999_999;
-            (a.atanh() + p.mismatch).tanh() - self.core_zero
+            (a.det_atanh() + p.mismatch).det_tanh() - self.core_zero
         };
         let gain = self.gain * scale;
         let mut i_out = (p.i_lin * p.g_max).mul_add(core, p.feedthrough) * gain;
@@ -1013,7 +1014,7 @@ mod tests {
     fn gain_law() {
         let v = vca();
         assert!((v.gain(5.0) - 1.0).abs() < 1e-4);
-        assert!(20.0 * v.gain(0.15).log10() < -88.0, "{}", v.gain(0.15));
+        assert!(20.0 * v.gain(0.15).det_log10() < -88.0, "{}", v.gain(0.15));
         let mid = v.gain(2.4) / v.gain(4.0);
         let lin = (2.4 - 0.3) / (4.0 - 0.3);
         assert!((mid / lin - 1.0).abs() < 0.02, "{mid} vs {lin}");

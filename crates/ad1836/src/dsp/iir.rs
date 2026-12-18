@@ -1,5 +1,6 @@
 //! First-order recursive filters at fs: DAC de-emphasis and the ADC high-pass filter.
 
+use bluebox_math::Det as _;
 use std::f64::consts::PI;
 
 use crate::regs::Deemphasis;
@@ -45,10 +46,10 @@ impl FirstOrder {
     #[must_use]
     pub fn magnitude(&self, f: f64) -> f64 {
         let w = 2.0 * PI * f;
-        let (c, s) = (w.cos(), w.sin());
+        let (c, s) = (w.det_cos(), w.det_sin());
         // |1 − a·e^{−jw}| = sqrt((1 − a cos w)² + (a sin w)²)
-        let num = (1.0 - self.q * c).hypot(self.q * s);
-        let den = (1.0 - self.p * c).hypot(self.p * s);
+        let num = (1.0 - self.q * c).det_hypot(self.q * s);
+        let den = (1.0 - self.p * c).det_hypot(self.p * s);
         self.g * num / den
     }
 }
@@ -57,7 +58,7 @@ impl FirstOrder {
 #[must_use]
 pub fn deemphasis_ideal(hz: f64) -> f64 {
     let w = 2.0 * PI * hz;
-    (1.0f64).hypot(w * 15e-6) / (1.0f64).hypot(w * 50e-6)
+    (1.0f64).det_hypot(w * 15e-6) / (1.0f64).det_hypot(w * 50e-6)
 }
 
 /// The de-emphasis filter for a curve selection, designed for its nominal rate.
@@ -100,7 +101,7 @@ pub const HPF_CORNER: f64 = 1.3 / 44_100.0;
 /// (unity gain at fs/2, −3 dB at fc).
 #[must_use]
 pub fn high_pass() -> FirstOrder {
-    let a = (-2.0 * PI * HPF_CORNER).exp();
+    let a = (-2.0 * PI * HPF_CORNER).det_exp();
     FirstOrder::new(0.5 * (1.0 + a), 1.0, a)
 }
 
@@ -117,7 +118,7 @@ mod tests {
             let worst = (0..=400)
                 .map(|i| {
                     let hz = top * f64::from(i) / 400.0;
-                    let d = 20.0 * (f.magnitude(hz / fs) / deemphasis_ideal(hz)).log10();
+                    let d = 20.0 * (f.magnitude(hz / fs) / deemphasis_ideal(hz)).det_log10();
                     d.abs()
                 })
                 .fold(0.0, f64::max);
@@ -128,7 +129,7 @@ mod tests {
     #[test]
     fn high_pass_corner() {
         let h = high_pass();
-        let db = 20.0 * h.magnitude(HPF_CORNER).log10();
+        let db = 20.0 * h.magnitude(HPF_CORNER).det_log10();
         assert!((db + 3.01).abs() < 0.02, "{db}");
         assert!((h.magnitude(0.25) - 1.0).abs() < 1e-3);
         assert!(h.magnitude(0.0) < 1e-12);

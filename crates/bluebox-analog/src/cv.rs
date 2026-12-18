@@ -10,6 +10,7 @@
 //! linear gain −0.5 / 3 nA; modulation amount −0.07 / −0.4 nA per volt. Negative means
 //! the current leaves the pin (PNP-input buffers).
 
+use bluebox_math::Det as _;
 use crate::physics::thermal_voltage;
 use crate::tolerance::Draw;
 
@@ -193,11 +194,11 @@ impl CvPins {
     }
 }
 
-/// `eˣ − 1` as `x.exp() - 1.0` rounds it, without the exponential where that is
+/// `eˣ − 1` as `x.det_exp() - 1.0` rounds it, without the exponential where that is
 /// exactly −1: below x = −40, `eˣ` < 2⁻⁵⁴ (half an ulp of 1), so the difference rounds
 /// to −1. (Reverse-biased clamp diodes, the normal case, sit far below that.)
 fn exp_minus_one(x: f64) -> f64 {
-    if x < -40.0 { -1.0 } else { x.exp() - 1.0 }
+    if x < -40.0 { -1.0 } else { x.det_exp() - 1.0 }
 }
 
 #[cfg(test)]
@@ -223,7 +224,7 @@ mod tests {
     fn exp_minus_one_matches_the_plain_expression() {
         for k in -2000..400 {
             let x = f64::from(k) * 0.0625;
-            assert_eq!(exp_minus_one(x).to_bits(), (x.exp() - 1.0).to_bits(), "{x}");
+            assert_eq!(exp_minus_one(x).to_bits(), (x.det_exp() - 1.0).to_bits(), "{x}");
         }
         for x in [
             -40.0,
@@ -233,7 +234,7 @@ mod tests {
             -1e300,
             f64::NEG_INFINITY,
         ] {
-            assert_eq!(exp_minus_one(x).to_bits(), (x.exp() - 1.0).to_bits(), "{x}");
+            assert_eq!(exp_minus_one(x).to_bits(), (x.det_exp() - 1.0).to_bits(), "{x}");
         }
     }
 }

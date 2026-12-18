@@ -60,6 +60,7 @@
 //! they park, as chunks follow each other closely. The results are those of running
 //! everything on one thread.
 
+use bluebox_math::Det as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -161,7 +162,7 @@ pub fn pin_load(current: impl Fn(f64) -> f64) -> CvLoad {
 
 /// `(eˣ, eˣ − 1)` for the few exponents a channel meets sample after sample (the
 /// sample length over its time constants), remembered: the values are exactly those of
-/// `x.exp()` and `x.exp_m1()`.
+/// `x.det_exp()` and `x.det_exp_m1()`.
 #[derive(Debug, Clone, Default)]
 struct ExpMemo {
     keys: [u64; MEMO],
@@ -184,7 +185,7 @@ impl ExpMemo {
         if let Some(i) = self.keys[..self.len].iter().position(|&k| k == key) {
             return self.vals[i];
         }
-        let v = (x.exp(), x.exp_m1());
+        let v = (x.det_exp(), x.det_exp_m1());
         let i = if self.len < MEMO {
             self.len += 1;
             self.len - 1
@@ -2732,7 +2733,7 @@ mod tests {
             let mut peak: f64 = 0.0;
             for i in 0..20_000 {
                 let t = f64::from(i) * h;
-                let y = f.step((std::f64::consts::TAU * hz * t).sin());
+                let y = f.step((std::f64::consts::TAU * hz * t).det_sin());
                 if i > 15_000 {
                     peak = peak.max(y.abs());
                 }
@@ -2864,7 +2865,7 @@ mod tests {
                 next.next();
             }
             #[allow(clippy::cast_precision_loss)]
-            let s = (k as f64 * 1e3 / fs * std::f64::consts::TAU).sin();
+            let s = (k as f64 * 1e3 / fs * std::f64::consts::TAU).det_sin();
             link.push_dac2([0.5 * s, -0.5 * s]);
             link.instant(t);
             if link.pending() >= block {
@@ -2955,7 +2956,7 @@ mod tests {
                 }
                 let t = Time(period.0 * k);
                 #[allow(clippy::cast_precision_loss)]
-                let s = (k as f64 * 1e3 / fs * std::f64::consts::TAU).sin();
+                let s = (k as f64 * 1e3 / fs * std::f64::consts::TAU).det_sin();
                 link.push_dac2([0.4 * s, -0.4 * s]);
                 link.instant(t);
                 if link.pending() >= 128 {

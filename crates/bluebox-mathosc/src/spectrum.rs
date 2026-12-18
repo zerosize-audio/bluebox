@@ -25,6 +25,7 @@
 //! Each is evaluated to [`MAX_HARMONIC`] and checked against numerical integration of the
 //! naive waveform in the tests.
 
+use bluebox_math::Det as _;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{Family, MAX_FOLD_DRIVE, MAX_SYNC_RATIO, MIN_PULSE_WIDTH, Shape, harmonic_partials};
@@ -52,7 +53,7 @@ fn sin_tau(x: f64) -> f64 {
     } else {
         r
     };
-    (TAU * q).sin()
+    (TAU * q).det_sin()
 }
 
 /// sin(πx), reduced in half-cycles first.
@@ -182,18 +183,18 @@ fn sync(morph: f64) -> Dense {
 /// ∫ₐᵇ sin x · sin nx dx.
 fn int_sin_sin(n: f64, a: f64, b: f64) -> f64 {
     if n < 1.5 {
-        let g = |x: f64| 0.5 * x - 0.25 * (2.0 * x).sin();
+        let g = |x: f64| 0.5 * x - 0.25 * (2.0 * x).det_sin();
         g(b) - g(a)
     } else {
         let g =
-            |x: f64| 0.5 * (((n - 1.0) * x).sin() / (n - 1.0) - ((n + 1.0) * x).sin() / (n + 1.0));
+            |x: f64| 0.5 * (((n - 1.0) * x).det_sin() / (n - 1.0) - ((n + 1.0) * x).det_sin() / (n + 1.0));
         g(b) - g(a)
     }
 }
 
 /// ∫ₐᵇ sin nx dx.
 fn int_sin(n: f64, a: f64, b: f64) -> f64 {
-    ((n * a).cos() - (n * b).cos()) / n
+    ((n * a).det_cos() - (n * b).det_cos()) / n
 }
 
 fn fold(morph: f64) -> Dense {
@@ -204,7 +205,7 @@ fn fold(morph: f64) -> Dense {
     let mut edges = vec![0.0];
     let mut odd = 1.0;
     while odd < d {
-        edges.push((odd / d).asin());
+        edges.push((odd / d).det_asin());
         odd += 2.0;
     }
     edges.push(FRAC_PI_2);

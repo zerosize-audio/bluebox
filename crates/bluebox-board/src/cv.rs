@@ -21,6 +21,7 @@
 //! [`CvBank::voltage_at`] evaluates any channel at any time at or after its last event,
 //! and [`CvBank::take_events`] hands out the new segments as they start.
 
+use bluebox_math::Det as _;
 use std::collections::VecDeque;
 
 use crate::dac8531::{DacFrame, PowerMode};
@@ -150,7 +151,7 @@ impl Segment {
             if c != 0.0 {
                 let x = dt / tau;
                 if x < 750.0 {
-                    v += c * (-x).exp();
+                    v += c * (-x).det_exp();
                 }
             }
         }
@@ -171,7 +172,7 @@ impl Segment {
                     (0.0, tau)
                 } else {
                     let x = d / tau;
-                    (if x < 750.0 { c * (-x).exp() } else { 0.0 }, tau)
+                    (if x < 750.0 { c * (-x).det_exp() } else { 0.0 }, tau)
                 }
             }),
         }

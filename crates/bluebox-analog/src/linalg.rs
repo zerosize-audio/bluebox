@@ -1,6 +1,7 @@
 //! Small dense linear algebra for the set-up of the linear network models: LU solves and
 //! the matrix exponential used for their exact discretisation.
 
+use bluebox_math::Det as _;
 use std::ops::{Index, IndexMut};
 
 /// Row-major dense square or rectangular matrix.
@@ -162,7 +163,7 @@ impl Matrix {
         let n = self.rows;
         let norm = self.norm_inf();
         let s = if norm > 0.5 {
-            (norm / 0.5).log2().ceil() as i32
+            (norm / 0.5).det_log2().ceil() as i32
         } else {
             0
         };
@@ -246,8 +247,8 @@ mod tests {
         a[(0, 1)] = -3.0;
         a[(1, 0)] = 3.0;
         let e = a.expm();
-        assert!((e[(0, 0)] - 3.0f64.cos()).abs() < 1e-13);
-        assert!((e[(1, 0)] - 3.0f64.sin()).abs() < 1e-13);
+        assert!((e[(0, 0)] - 3.0f64.det_cos()).abs() < 1e-13);
+        assert!((e[(1, 0)] - 3.0f64.det_sin()).abs() < 1e-13);
     }
 
     #[test]
@@ -262,10 +263,10 @@ mod tests {
         let d = Discretised::new(&a, &b, h);
         // Ramp u(t) = t/h from 0 to 1: exact x(h) with x(0) = 0.
         let ah = a_c * h;
-        let exact = 1.0 - (1.0 - (-ah).exp()) / ah;
+        let exact = 1.0 - (1.0 - (-ah).det_exp()) / ah;
         let got = d.gamma1[(0, 0)];
         assert!((got - exact).abs() < 1e-14, "{got} vs {exact}");
-        assert!((d.phi[(0, 0)] - (-ah).exp()).abs() < 1e-14);
+        assert!((d.phi[(0, 0)] - (-ah).det_exp()).abs() < 1e-14);
     }
 
     #[test]

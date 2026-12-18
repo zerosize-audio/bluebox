@@ -17,6 +17,7 @@
 //!    - [`FilterType::Comb`]: Pitch-tracked fractional-delay ZDF waveguide comb resonator (Neg / Pos)
 //!    - [`FilterType::Formant`]: 3-band parallel ZDF vocal formant filter morphing A→E→I→O→U
 
+use bluebox_math::Det as _;
 use std::f64::consts::{LN_2, LOG2_E, PI, SQRT_2, TAU};
 
 use crate::filter::{fast_exp_hi, fast_tan, fast_tanh, fast_tanh_4, recip_4};
@@ -495,10 +496,10 @@ impl AltFilterState {
         let comb_len = ((fs / 20.0).ceil() as usize)
             .next_power_of_two()
             .clamp(1024, 65536);
-        let dc_alpha = 1.0 - (-TAU * 3.0 / fs).exp();
-        let diode_hp_g = (PI * 120.0 / fs).tan();
-        let diode_hp_g_sub = (PI * 120.0 / (2.0 * fs)).tan();
-        let comb_damp_a = 1.0 - (-TAU * 12_000.0 / fs).exp();
+        let dc_alpha = 1.0 - (-TAU * 3.0 / fs).det_exp();
+        let diode_hp_g = (PI * 120.0 / fs).det_tan();
+        let diode_hp_g_sub = (PI * 120.0 / (2.0 * fs)).det_tan();
+        let comb_damp_a = 1.0 - (-TAU * 12_000.0 / fs).det_exp();
         let comb_lp_delay = (1.0 - comb_damp_a) / comb_damp_a;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let xfade_len = (0.002 * fs).round().clamp(16.0, 2048.0) as u32;
@@ -1255,7 +1256,7 @@ mod tests {
             let exact = if ax >= 18.0 {
                 ax - LN_2
             } else {
-                ax + (-2.0 * ax).exp().ln_1p() - LN_2
+                ax + (-2.0 * ax).det_exp().det_ln_1p() - LN_2
             };
             let got = ln_cosh(x);
             max_err = max_err.max((got - exact).abs());
@@ -1278,7 +1279,7 @@ mod tests {
             let exact = if ax >= 18.0 {
                 ax - LN_2
             } else {
-                ax + (-2.0 * ax).exp().ln_1p() - LN_2
+                ax + (-2.0 * ax).det_exp().det_ln_1p() - LN_2
             };
             let err = (ln_cosh(x) - exact).abs();
             max_err = max_err.max(err);
@@ -1300,7 +1301,7 @@ mod tests {
         for n in 0..2_000 {
             let t = f64::from(n) / fs;
             let fc = 400.0 + 14_000.0 * (f64::from(n) / 2_000.0);
-            let x = 1.6 * (TAU * 330.0 * t).sin();
+            let x = 1.6 * (TAU * 330.0 * t).det_sin();
             let g = st.cached_tan_g(fc, false);
             let k_lad = 4.25;
             let s_before = st.ladder_s;
@@ -1312,12 +1313,12 @@ mod tests {
 
             // Check exact nonlinear residual of the 4-stage ladder equations.
             let y = st.ladder_y;
-            let u_ex = k_lad.mul_add(-y[3], x_drive_ref).tanh();
-            let res = (y[0] + g * y[0].tanh() - (s_before[0] + g * u_ex))
+            let u_ex = k_lad.mul_add(-y[3], x_drive_ref).det_tanh();
+            let res = (y[0] + g * y[0].det_tanh() - (s_before[0] + g * u_ex))
                 .abs()
-                .max((y[1] + g * y[1].tanh() - (s_before[1] + g * y[0].tanh())).abs())
-                .max((y[2] + g * y[2].tanh() - (s_before[2] + g * y[1].tanh())).abs())
-                .max((y[3] + g * y[3].tanh() - (s_before[3] + g * y[2].tanh())).abs());
+                .max((y[1] + g * y[1].det_tanh() - (s_before[1] + g * y[0].det_tanh())).abs())
+                .max((y[2] + g * y[2].det_tanh() - (s_before[2] + g * y[1].det_tanh())).abs())
+                .max((y[3] + g * y[3].det_tanh() - (s_before[3] + g * y[2].det_tanh())).abs());
             max_res = max_res.max(res);
 
             // Reference exact nested Newton solve.
@@ -1330,18 +1331,18 @@ mod tests {
                     let rhs = g.mul_add(prev_t, ref_s[i]);
                     let mut yi = rhs / (1.0 + g);
                     for _ in 0..6 {
-                        let ti = yi.tanh();
+                        let ti = yi.det_tanh();
                         let dti = ti.mul_add(-ti, 1.0);
                         yi -= (g.mul_add(ti, yi) - rhs) / g.mul_add(dti, 1.0);
                     }
-                    let ti = yi.tanh();
+                    let ti = yi.det_tanh();
                     let dti = ti.mul_add(-ti, 1.0);
                     let gain_i = g / g.mul_add(dti, 1.0);
                     dy_du *= if i < 3 { dti * gain_i } else { gain_i };
                     yr[i] = yi;
                     prev_t = ti;
                 }
-                let t_in = k_lad.mul_add(-yr[3], x_drive_ref).tanh();
+                let t_in = k_lad.mul_add(-yr[3], x_drive_ref).det_tanh();
                 let dt_in = t_in.mul_add(-t_in, 1.0);
                 let step = (u - t_in) / (dt_in * k_lad).mul_add(dy_du, 1.0);
                 u = (u - step).clamp(-1.0, 1.0);
@@ -1364,8 +1365,8 @@ mod tests {
         let mut st2 = AltFilterState::new(fs);
         for n in 0..4_000 {
             let t = f64::from(n) / fs;
-            let fc = 8_000.0 + 7_000.0 * (TAU * 220.0 * t).sin();
-            let x = 0.04 * (TAU * 440.0 * t).sin();
+            let fc = 8_000.0 + 7_000.0 * (TAU * 220.0 * t).det_sin();
+            let x = 0.04 * (TAU * 440.0 * t).det_sin();
             let y = st2.step_alt(FilterType::Ladder, x, fc, 5.2, true, 0.0);
             assert!(y.is_finite() && y.abs() < 1.0, "step_alt unstable: {y}");
         }
@@ -1385,7 +1386,7 @@ mod tests {
             let k_svf = -0.35;
             let a = g.mul_add(k_svf + g, 1.0);
             let b = g * 0.16;
-            let x = 2.5 * (TAU * 280.0 * t).sin();
+            let x = 2.5 * (TAU * 280.0 * t).det_sin();
             let rhs = g.mul_add(x - st.svf_ic2, st.svf_ic1);
             let _ = st.step_sem_one(x, g, k_svf, a, b, false, false);
             let v1 = st.svf_v1;
@@ -1427,7 +1428,7 @@ mod tests {
             for n in 0..4000u32 {
                 let t = f64::from(n) / fs;
                 // Harsh square/impulse TZFM burst with same-sign spikes.
-                let x = if n % 17 < 2 { 12.0 } else { 0.001 } * (TAU * 3700.0 * t).sin().signum();
+                let x = if n % 17 < 2 { 12.0 } else { 0.001 } * (TAU * 3700.0 * t).det_sin().signum();
                 let fc = 18_000.0;
                 let yl = lad.step_ladder(0.0, x, fc, 1.05, true, fs < 150_000.0);
                 assert!(

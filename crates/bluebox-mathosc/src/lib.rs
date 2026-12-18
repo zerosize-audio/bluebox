@@ -62,6 +62,8 @@
 // Every usize → f64 conversion here is of a count below 2^14.
 #![allow(clippy::cast_precision_loss)]
 
+use bluebox_math::Det as _;
+
 use std::f64::consts::TAU;
 use std::sync::{LazyLock, OnceLock};
 
@@ -142,7 +144,7 @@ fn wrap(phase: f64) -> f64 {
 }
 
 fn sine(p: f64) -> f64 {
-    (TAU * p).sin()
+    (TAU * p).det_sin()
 }
 
 /// Triangle in phase with the sine: 0 at 0, peak +1 at ¼.
@@ -186,7 +188,7 @@ fn partial_sum(p: f64, n: f64) -> f64 {
     let mut k = 1.0;
     while k <= whole + 1.0 && k <= MAX_PARTIAL as f64 {
         let a = if k > whole { frac } else { 1.0 };
-        sum += a * (TAU * k * p).sin() / k;
+        sum += a * (TAU * k * p).det_sin() / k;
         k += 1.0;
     }
     sum
@@ -215,7 +217,7 @@ static HARMONIC_PEAK: LazyLock<[f64; MAX_PARTIAL + 1]> = LazyLock::new(|| {
             let (mut d1, mut d2) = (0.0, 0.0);
             for k in 1..=n {
                 let kf = k as f64;
-                let (s, c) = (TAU * kf * p).sin_cos();
+                let (s, c) = (TAU * kf * p).det_sin_cos();
                 d1 += c;
                 d2 -= TAU * kf * s;
             }
@@ -254,7 +256,7 @@ fn harmonic(p: f64, morph: f64) -> f64 {
 
 fn sync(p: f64, morph: f64) -> f64 {
     let ratio = morph.mul_add(MAX_SYNC_RATIO - 1.0, 1.0);
-    (TAU * ratio * p).sin()
+    (TAU * ratio * p).det_sin()
 }
 
 /// Triangle folder: identity on `−1..=1`, reflecting beyond.
@@ -480,7 +482,7 @@ mod tests {
     #[test]
     fn sync_and_fold_endpoints() {
         let sync_end = Shape::from_index(95);
-        assert!((value(sync_end, 1.0 / 64.0) - (TAU * 16.0 / 64.0).sin()).abs() < 1e-12);
+        assert!((value(sync_end, 1.0 / 64.0) - (TAU * 16.0 / 64.0).det_sin()).abs() < 1e-12);
         // Drive 8 at the sine peak folds 8 back to 0.
         assert!(value(Shape::from_index(127), 0.25).abs() < 1e-12);
     }

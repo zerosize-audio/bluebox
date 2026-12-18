@@ -2,6 +2,7 @@
 //! mixer, VCF, VCA, pan) with the external parts the instrument hangs on it, and the I/V
 //! return path to the codec.
 
+use bluebox_math::Det as _;
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
@@ -195,7 +196,7 @@ impl MixerParams {
             select_ft: [d.signed_typ(0.03, 0.18), d.signed_typ(0.03, 0.18)],
             bal_offset: d.offset(0.03, None),
             // 80 dB at ±2 V: ln(10⁴)/2 V per volt.
-            bal_slope: 10_000f64.ln() / 2.0 * vt0,
+            bal_slope: 10_000f64.det_ln() / 2.0 * vt0,
             bal_ft: d.signed_typ(0.03, 0.18),
             // ASSUMPTION: pulse and slope full-scale amplitudes equal (not specified).
             pulse_gain: [d.relative(1.0, 0.02, None), d.relative(1.0, 0.02, None)],
@@ -242,14 +243,14 @@ impl MixBandLimit {
     pub fn new(fc: f64, fs: f64) -> Self {
         // Pole-pair quality factors of the fourth-order Butterworth: 1/(2 cos(kπ/8)).
         let q = [
-            0.5 / (std::f64::consts::PI / 8.0).cos(),
-            0.5 / (3.0 * std::f64::consts::PI / 8.0).cos(),
+            0.5 / (std::f64::consts::PI / 8.0).det_cos(),
+            0.5 / (3.0 * std::f64::consts::PI / 8.0).det_cos(),
         ];
         // At 4×/8×/16× OS (`fs >= 192 kHz`), `fc = 60 kHz <= 0.3125 * fs` is unchanged.
         // At 2× OS (`fs = 96 kHz`), `60 kHz` exceeds Nyquist; clamping to `0.3125 * fs`
         // (30 kHz) keeps the 20 kHz passband within −0.17 dB while suppressing 30–48 kHz
         // ultrasonic harmonics before the nonlinear VCF `tanh` cells.
-        let k = (std::f64::consts::PI * (fc / fs).min(0.3125)).tan();
+        let k = (std::f64::consts::PI * (fc / fs).min(0.3125)).det_tan();
         let c = q.map(|q| {
             let n = 1.0 / (1.0 + k / q + k * k);
             let b0 = k * k * n;
@@ -1244,8 +1245,8 @@ fn process_pair_coupled(
     let dt_max = h / sub_max as f64;
     #[allow(clippy::cast_precision_loss)]
     let dt_mid = h / sub_mid as f64;
-    let self_alpha_max = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_max).exp();
-    let self_alpha_mid = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_mid).exp();
+    let self_alpha_max = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_max).det_exp();
+    let self_alpha_mid = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_mid).det_exp();
     let self_alpha_1 = vl.self_fb_alpha;
 
     let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
@@ -1840,7 +1841,7 @@ impl Voice {
             cross_y: 0.0,
             cross_live: false,
             last_self_fb: 0.0,
-            self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).exp(),
+            self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).det_exp(),
             last_self_phase: 0.0,
             coupled_prev_w: None,
             last_rise_t: f64::NAN,
@@ -3157,7 +3158,7 @@ impl Voice {
         }
         let target = self.t_ambient + th.power_w * th.theta_ja;
         let dt = n as f64 * self.h;
-        let new = target + (self.t_chip - target) * (-dt / th.tau_s).exp();
+        let new = target + (self.t_chip - target) * (-dt / th.tau_s).det_exp();
         if (new - self.t_chip).abs() > 1e-4 {
             self.t_chip = new;
             self.apply_chip_temperature();
@@ -3178,18 +3179,18 @@ mod tests {
         let (mut c, mut s) = (0.0, 0.0);
         for i in 0..n {
             let ph = std::f64::consts::TAU * f * f64::from(i) / fs;
-            let y = bl.step(ph.sin());
+            let y = bl.step(ph.det_sin());
             if i >= n / 2 {
-                c += y * ph.cos();
-                s += y * ph.sin();
+                c += y * ph.det_cos();
+                s += y * ph.det_sin();
             }
         }
-        c.hypot(s) / (f64::from(n) / 4.0)
+        c.det_hypot(s) / (f64::from(n) / 4.0)
     }
 
     #[test]
     fn mix_band_limit_is_flat_in_band_and_cuts_the_ultrasonic_range() {
-        let db = |g: f64| 20.0 * g.log10();
+        let db = |g: f64| 20.0 * g.det_log10();
         // Butterworth: −3 dB at the corner, flat in the audio band.
         assert!(db(band_limit_gain(20e3)).abs() < 1e-3);
         assert!((db(band_limit_gain(MIX_BANDWIDTH_HZ)) + 3.01).abs() < 0.05);

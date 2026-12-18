@@ -8,6 +8,7 @@
 //! barycentric weights are computed in the log domain so that filters with several
 //! hundred taps neither overflow nor underflow.
 
+use bluebox_math::Det as _;
 use std::f64::consts::PI;
 
 /// One band of a piecewise-constant specification. Frequencies are fractions of the
@@ -78,7 +79,7 @@ pub fn remez(taps: usize, bands: &[Band]) -> Result<Vec<f64>, RemezError> {
     if g < r + 1 {
         return Err(RemezError::LostAlternation);
     }
-    let x: Vec<f64> = freq.iter().map(|f| (2.0 * PI * f).cos()).collect();
+    let x: Vec<f64> = freq.iter().map(|f| (2.0 * PI * f).det_cos()).collect();
 
     let mut err = vec![0.0; g];
     let mut ext = initial_reference(bands, m, &freq, &want, &wt, &mut err, r + 1)
@@ -108,13 +109,13 @@ pub fn remez(taps: usize, bands: &[Band]) -> Result<Vec<f64>, RemezError> {
 
     // Sample A(ω) at ω_j = πj/M and invert the DCT-I to get the cosine coefficients.
     let samples: Vec<f64> = (0..=m)
-        .map(|j| interp.eval((PI * j as f64 / m as f64).cos()))
+        .map(|j| interp.eval((PI * j as f64 / m as f64).det_cos()))
         .collect();
     let mut a = vec![0.0; m + 1];
     for (k, ak) in a.iter_mut().enumerate() {
         let mut s = 0.0;
         for (j, &aj) in samples.iter().enumerate() {
-            let c = (PI * (j * k % (2 * m)) as f64 / m as f64).cos();
+            let c = (PI * (j * k % (2 * m)) as f64 / m as f64).det_cos();
             let half = if j == 0 || j == m { 0.5 } else { 1.0 };
             s += half * aj * c;
         }
@@ -168,7 +169,7 @@ fn initial_reference(
                         b.gain * (e[1] - e[0])
                     } else {
                         let kf = k as f64;
-                        b.gain * ((kf * e[1]).sin() - (kf * e[0]).sin()) / kf
+                        b.gain * ((kf * e[1]).det_sin() - (kf * e[0]).det_sin()) / kf
                     }
                 })
                 .sum();
@@ -195,7 +196,7 @@ fn initial_reference(
                 let a: f64 = c
                     .iter()
                     .enumerate()
-                    .map(|(k, &ck)| ck * (k as f64 * x).cos())
+                    .map(|(k, &ck)| ck * (k as f64 * x).det_cos())
                     .sum();
                 let v = w * (d - a);
                 peak = peak.max(v.abs());
@@ -247,7 +248,7 @@ impl Interp {
             for (j, &xj) in self.nodes.iter().enumerate() {
                 if j != k {
                     let d = xk - xj;
-                    l -= d.abs().max(1e-300).ln();
+                    l -= d.abs().max(1e-300).det_ln();
                     if d < 0.0 {
                         s = -s;
                     }
@@ -260,7 +261,7 @@ impl Interp {
         self.weights = logs
             .iter()
             .zip(&signs)
-            .map(|(&l, &s)| s * (l - top).exp())
+            .map(|(&l, &s)| s * (l - top).det_exp())
             .collect();
         let (mut num, mut den) = (0.0, 0.0);
         for (k, &i) in ext.iter().enumerate() {
@@ -365,7 +366,7 @@ pub fn amplitude(h: &[f64], f: f64) -> f64 {
     let m = (h.len() - 1) / 2;
     let w = 2.0 * PI * f;
     h[m] + (1..=m)
-        .map(|k| 2.0 * h[m + k] * (w * k as f64).cos())
+        .map(|k| 2.0 * h[m + k] * (w * k as f64).det_cos())
         .sum::<f64>()
 }
 

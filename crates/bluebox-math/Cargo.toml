@@ -1,0 +1,13 @@
+[package]
+name = "bluebox-math"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transcendental functions that give the same bits on every CPU and platform"
+
+[dependencies]
+libm = "0.2.16"
+
+[lints]
+workspace = true
