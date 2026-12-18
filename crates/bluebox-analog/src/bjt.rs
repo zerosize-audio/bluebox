@@ -7,6 +7,7 @@
 //! resistances other than RB are left out; they shift the reset transient by a few
 //! nanoseconds at most.
 
+use bluebox_math::Det as _;
 use crate::tolerance::Draw;
 
 /// Gummel–Poon parameters (SPICE names and units).
@@ -78,10 +79,10 @@ pub const Q2N3904: BjtModel = BjtModel {
 fn exp_lim(x: f64) -> (f64, f64) {
     const XMAX: f64 = 40.0;
     if x > XMAX {
-        let e = XMAX.exp();
+        let e = XMAX.det_exp();
         (e * (1.0 + x - XMAX), e)
     } else {
-        let e = x.exp();
+        let e = x.det_exp();
         (e, e)
     }
 }
@@ -163,7 +164,7 @@ impl Junction {
     #[must_use]
     pub fn new(cj: f64, vj: f64, m: f64, fc: f64) -> Self {
         let vf = fc * vj;
-        let c_f = cj * (1.0 - fc).powf(-m);
+        let c_f = cj * (1.0 - fc).det_powf(-m);
         Self {
             cj,
             vj,
@@ -179,7 +180,7 @@ impl Junction {
     #[inline]
     fn law(&self, v: f64) -> (f64, f64) {
         let a = 1.0 - v / self.vj;
-        let am = a.powf(-self.m);
+        let am = a.det_powf(-self.m);
         (self.q_rev * (1.0 - a * am), self.cj * am)
     }
 
@@ -225,11 +226,11 @@ impl BjtModel {
         let r = t_k / tn;
         let vt = crate::physics::thermal_voltage(t_k);
         let arg = (r - 1.0) * self.eg / vt;
-        let fb = r.powf(self.xtb);
+        let fb = r.det_powf(self.xtb);
         Self {
-            is: self.is * r.powf(self.xti / self.nf) * (arg / self.nf).exp(),
-            ise: self.ise / fb * r.powf(self.xti / self.ne) * (arg / self.ne).exp(),
-            isc: self.isc / fb * r.powf(self.xti / self.nc) * (arg / self.nc).exp(),
+            is: self.is * r.det_powf(self.xti / self.nf) * (arg / self.nf).det_exp(),
+            ise: self.ise / fb * r.det_powf(self.xti / self.ne) * (arg / self.ne).det_exp(),
+            isc: self.isc / fb * r.det_powf(self.xti / self.nc) * (arg / self.nc).det_exp(),
             bf: self.bf * fb,
             br: self.br * fb,
             ..*self
@@ -614,10 +615,10 @@ mod tests {
         // exp_lim is exp up to 40 and its tangent above, so currents stay finite and
         // monotonic even at absurd junction voltages.
         let (e, de) = exp_lim(40.0);
-        assert!((e - 40f64.exp()).abs() < 1e-3 * e && (de - e).abs() < f64::EPSILON * e);
+        assert!((e - 40f64.det_exp()).abs() < 1e-3 * e && (de - e).abs() < f64::EPSILON * e);
         let (e2, de2) = exp_lim(41.0);
-        assert!((e2 - 2.0 * 40f64.exp()).abs() < 1e-3 * e2);
-        assert!((de2 - 40f64.exp()).abs() < f64::EPSILON * de2);
+        assert!((e2 - 2.0 * 40f64.det_exp()).abs() < 1e-3 * e2);
+        assert!((de2 - 40f64.det_exp()).abs() < f64::EPSILON * de2);
         let lo = Q2N3904.eval(1.5, 0.0, vt());
         let hi = Q2N3904.eval(3.0, 0.0, vt());
         assert!(lo.ic.is_finite() && hi.ic.is_finite() && hi.ic > lo.ic);
@@ -635,9 +636,9 @@ mod tests {
         let v = -5.0;
         let (q, c) = j.depletion(v);
         let a: f64 = 1.0 - v / Q2N3904.vjc;
-        assert!((c - Q2N3904.cjc * a.powf(-Q2N3904.mjc)).abs() < 1e-24);
+        assert!((c - Q2N3904.cjc * a.det_powf(-Q2N3904.mjc)).abs() < 1e-24);
         let q_law =
-            Q2N3904.cjc * Q2N3904.vjc / (1.0 - Q2N3904.mjc) * (1.0 - a.powf(1.0 - Q2N3904.mjc));
+            Q2N3904.cjc * Q2N3904.vjc / (1.0 - Q2N3904.mjc) * (1.0 - a.det_powf(1.0 - Q2N3904.mjc));
         assert!((q - q_law).abs() < 1e-24);
         // dQ/dV = C everywhere, through the forward-bias continuation.
         let mut prev_c = 0.0;
@@ -703,7 +704,7 @@ mod tests {
         assert_eq!(draw(5), draw(5));
         assert_ne!(draw(5), draw(6));
         let units: Vec<BjtModel> = (0..200).map(draw).collect();
-        let mean_ln_is = units.iter().map(|u| (u.is / Q2N3904.is).ln()).sum::<f64>() / 200.0;
+        let mean_ln_is = units.iter().map(|u| (u.is / Q2N3904.is).det_ln()).sum::<f64>() / 200.0;
         assert!(mean_ln_is.abs() < 0.15, "{mean_ln_is}");
         for u in &units {
             assert!(

@@ -107,6 +107,7 @@
 //! zero-delay-feedback resolution, but with the exact device Jacobian), typically two
 //! iterations per sample.
 
+use bluebox_math::Det as _;
 use crate::bjt::{BjtModel, Q2N3904};
 use crate::filter_models::AltFilterState;
 pub use crate::filter_models::FilterType;
@@ -432,7 +433,7 @@ impl Cell for BipolarPair {
     #[inline]
     fn current(&self, vd: f64, i_tail: f64, vt: f64) -> (f64, f64) {
         let k = 0.5 / vt;
-        let t = (vd * k).tanh();
+        let t = (vd * k).det_tanh();
         (i_tail * t, i_tail * k * t.mul_add(-t, 1.0))
     }
 
@@ -840,7 +841,7 @@ impl<C: Cell> Filter<C> {
             ln_ref: 0.0,
             res_law_4: 0.0,
             precision: Precision::Reference,
-            ln_i_f: p.i_ref.ln(),
+            ln_i_f: p.i_ref.det_ln(),
             v_prev: [0.0; 4],
             u_prev: 0.0,
             inv_vt: 0.0,
@@ -899,9 +900,9 @@ impl<C: Cell> Filter<C> {
         }
         let p = &self.p;
         self.i_ref_t = p.i_ref * p.i_ref_tc.mul_add(self.t_k - T_REF_CURTIS, 1.0);
-        self.ln_ref = self.i_ref_t.ln();
+        self.ln_ref = self.i_ref_t.det_ln();
         self.res_law_4 = self.res_law(4.0);
-        self.ln_i_f = self.i_f.ln();
+        self.ln_i_f = self.i_f.det_ln();
         self.inv_vt = 1.0 / self.vt;
         self.inv_2vt = 0.5 * self.inv_vt;
         self.rv_vt = p.r_bulk * self.inv_vt;
@@ -996,7 +997,7 @@ impl<C: Cell> Filter<C> {
     /// Selects the numerics (see [`Precision`]); the reference by default.
     pub fn set_precision(&mut self, precision: Precision) {
         self.precision = precision;
-        self.ln_i_f = self.i_f.ln();
+        self.ln_i_f = self.i_f.det_ln();
         self.v_prev = self.v;
         self.u_prev = self.u;
     }
@@ -1128,9 +1129,9 @@ impl<C: Cell> Filter<C> {
         let rv = p.r_bulk / self.vt;
         // Solve ln(I/I_ref) + (I − I_ref)·r/V_T = x in the log domain.
         let ln_ref = self.ln_ref;
-        let mut y = self.i_f.max(1e-15).ln();
+        let mut y = self.i_f.max(1e-15).det_ln();
         for _ in 0..30 {
-            let e = y.exp();
+            let e = y.det_exp();
             let g = y - ln_ref + (e - i_ref) * rv - x;
             let dy = g / e.mul_add(rv, 1.0);
             y -= dy.clamp(-2.0, 2.0);
@@ -1138,7 +1139,7 @@ impl<C: Cell> Filter<C> {
                 break;
             }
         }
-        self.i_f = y.exp();
+        self.i_f = y.det_exp();
     }
 
     /// The expo solve warm-started from the previous solution with its exponential
@@ -1193,7 +1194,7 @@ impl<C: Cell> Filter<C> {
         let e0 = fast_exp_hi(c);
         if !e0.is_finite() {
             // Unphysical overflow guard (`c > 709`): asymptotically `y ≈ ln(c / rv)`.
-            let mut y = (c / rv.max(1e-12)).max(1e-12).ln();
+            let mut y = (c / rv.max(1e-12)).max(1e-12).det_ln();
             let mut e = fast_exp_hi(y);
             for _ in 0..8 {
                 let e_rv = e * rv;
@@ -1313,7 +1314,7 @@ impl<C: Cell> Filter<C> {
             return (0.0, 0.0);
         }
         let g = CELL4_CLAMP * i_tail / CELL4_SOFT;
-        let sig = |a: f64| 1.0 / (1.0 + (-a).exp());
+        let sig = |a: f64| 1.0 / (1.0 + (-a).det_exp());
         (
             g * CELL4_SOFT * (softplus(a_lo) - softplus(a_hi)),
             g * (sig(a_lo) + sig(a_hi)),
@@ -1489,7 +1490,7 @@ impl<C: Cell> Filter<C> {
                 bb[i] = ht * g / den;
             }
             let y = v[3] / k4;
-            let tf = ((y - x_ref) / vl).tanh();
+            let tf = ((y - x_ref) / vl).det_tanh();
             let dfb = tf.mul_add(-tf, 1.0);
             let u0 = x_in - k * vl.mul_add(tf, -(dfb * y));
             let kappa = k * dfb / k4;
@@ -2009,7 +2010,7 @@ mod tests {
         let mut sum = 0.0;
         let mut sum2 = 0.0;
         for i in 0..(settle + measure) {
-            let sig = 0.5 + 0.35 * (std::f64::consts::TAU * freq_hz * f64::from(i) / fs).sin();
+            let sig = 0.5 + 0.35 * (std::f64::consts::TAU * freq_hz * f64::from(i) / fs).det_sin();
             let v15 = f.pin15(sig, 0.0, 0.0);
             let _ = v_dc;
             let y = f.step(v15, 0.0, v_res, 0.0, 0.0, four_pole, [0.0; 4]);
@@ -2149,10 +2150,10 @@ mod tests {
             for fp in [false, true] {
                 for i in 0..1024 {
                     let t = f64::from(i) / fs;
-                    let sig = 0.5 + 0.4 * (std::f64::consts::TAU * 220.0 * t).sin();
-                    let fm = (std::f64::consts::TAU * 330.0 * t).sin();
+                    let sig = 0.5 + 0.4 * (std::f64::consts::TAU * 220.0 * t).det_sin();
+                    let fm = (std::f64::consts::TAU * 330.0 * t).det_sin();
                     let v15 = f.pin15(sig, 0.0, 0.0);
-                    let z = [(f64::from(i) * 0.13).sin(); 4];
+                    let z = [(f64::from(i) * 0.13).det_sin(); 4];
                     let y = f.step(v15, 0.2, 5.0, 4.5, fm, fp, z);
                     assert!(y.is_finite() && y.abs() < 15.0, "{ty:?} fp={fp}: out={y}");
                     if i == 0 && !fp {
@@ -2174,7 +2175,7 @@ mod tests {
         let mut max_rel = 0.0_f64;
         for i in 1..=2000 {
             let x = (0.45 * std::f64::consts::PI) * f64::from(i) / 2000.0;
-            let exact = x.tan() / x;
+            let exact = x.det_tan() / x;
             let approx = fast_tan_ratio(x);
             max_rel = max_rel.max((approx - exact).abs() / exact);
         }
@@ -2194,7 +2195,7 @@ mod tests {
         for c in cases {
             let got = fast_tanh_4(c);
             for i in 0..4 {
-                let exact = c[i].tanh();
+                let exact = c[i].det_tanh();
                 let err = (got[i] - exact).abs();
                 assert!(
                     err < 2e-8,
@@ -2261,10 +2262,10 @@ mod tests {
         for i in 0..(settle + n) {
             #[allow(clippy::cast_precision_loss)]
             let ph = std::f64::consts::TAU * freq * (i as f64) / fs;
-            let y = f.step(amp * ph.sin(), v_freq, 0.0, 0.0, 0.0, true, [0.0; 4]) - p.v_out_q;
+            let y = f.step(amp * ph.det_sin(), v_freq, 0.0, 0.0, 0.0, true, [0.0; 4]) - p.v_out_q;
             if i >= settle {
-                re += y * ph.sin();
-                im += y * ph.cos();
+                re += y * ph.det_sin();
+                im += y * ph.det_cos();
             }
         }
         #[allow(clippy::cast_precision_loss)]
@@ -2311,9 +2312,9 @@ mod tests {
             let fs_ref = 384_000.0;
             let f_ref_disc = find_f180(fs_ref, Precision::Reference);
             let f_cont = (fs_ref / std::f64::consts::PI)
-                * (std::f64::consts::PI * f_ref_disc / fs_ref).tan();
+                * (std::f64::consts::PI * f_ref_disc / fs_ref).det_tan();
             let f_fast = find_f180(96_000.0, Precision::Fast);
-            let cents = 1200.0 * (f_fast / f_cont).log2();
+            let cents = 1200.0 * (f_fast / f_cont).det_log2();
             eprintln!(
                 "fc={fc:.1} Hz (v_freq={v_freq}): 96k Fast={f_fast:.2} Hz vs cont={f_cont:.2} Hz \
                  (384k Ref={f_ref_disc:.2} Hz), err={cents:+.2} cents"
@@ -2419,7 +2420,7 @@ mod tests {
                 acc384 += (s384 * 0.125).powi(2);
             }
         }
-        let ratio_db = 10.0 * (acc96 / acc384).log10();
+        let ratio_db = 10.0 * (acc96 / acc384).det_log10();
         assert!(
             ratio_db.abs() < 1.0,
             "96k vs 384k filter noise power mismatch: {ratio_db:+.2} dB"
@@ -2436,13 +2437,13 @@ mod tests {
             let mut y384 = Vec::with_capacity(2000);
             for i in 0..2000i32 {
                 let v_freq = -1.5 - 2.0 * (f64::from(i) / 2000.0);
-                let x = 0.3 * (std::f64::consts::TAU * 6000.0 * f64::from(i) / 96_000.0).sin();
+                let x = 0.3 * (std::f64::consts::TAU * 6000.0 * f64::from(i) / 96_000.0).det_sin();
                 y96.push(f96.step(x, v_freq, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q);
                 let mut o384 = 0.0;
                 for s in 0..4i32 {
                     let t = f64::from(4 * i + s) / 384_000.0;
                     let vf = -1.5 - 2.0 * ((f64::from(i) + 0.25 * f64::from(s)) / 2000.0);
-                    let x4 = 0.3 * (std::f64::consts::TAU * 6000.0 * t).sin();
+                    let x4 = 0.3 * (std::f64::consts::TAU * 6000.0 * t).det_sin();
                     o384 = f384.step(x4, vf, 0.0, 0.0, 0.0, four_pole, [0.0; 4]) - p.v_out_q;
                 }
                 y384.push(o384);

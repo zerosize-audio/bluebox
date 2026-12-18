@@ -1,6 +1,7 @@
 //! A seeded Gaussian noise source (xoshiro256++ with a Box–Muller transform), so
 //! converter noise is reproducible run to run.
 
+use bluebox_math::Det as _;
 /// Seeded white Gaussian noise with unit variance.
 #[derive(Debug, Clone)]
 pub struct Gaussian {
@@ -55,10 +56,10 @@ impl Gaussian {
         if let Some(z) = self.spare.take() {
             return z;
         }
-        let r = (-2.0 * self.uniform().ln()).sqrt();
+        let r = (-2.0 * self.uniform().det_ln()).sqrt();
         let th = std::f64::consts::TAU * self.uniform();
-        self.spare = Some(r * th.sin());
-        r * th.cos()
+        self.spare = Some(r * th.det_sin());
+        r * th.det_cos()
     }
 
     /// Fast zero-transcendental unit-variance Gaussian approximation (4-uniform

@@ -6,6 +6,7 @@
 //! struct only scales them, so `Tolerances::nominal()` builds the exact typical unit and
 //! `Tolerances::typical()` builds a unit as it leaves the factory.
 
+use bluebox_math::Det as _;
 use crate::rng::Rng;
 
 /// Scale factors for the tolerance bands (1.0 = the parts' stated tolerances).
@@ -89,7 +90,7 @@ impl Draw {
     /// ratios rather than differences).
     pub fn lognormal(&mut self, nominal: f64, sigma_ln: f64) -> f64 {
         let z = self.rng.gaussian_truncated(3.0);
-        nominal * (sigma_ln * self.tol.semiconductor * z).exp()
+        nominal * (sigma_ln * self.tol.semiconductor * z).det_exp()
     }
 
     /// An absolute semiconductor offset with standard deviation `sigma`, truncated at

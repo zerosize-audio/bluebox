@@ -33,6 +33,7 @@
 //! the same draw share them). Resets outside the tabulated domain go to the direct
 //! integrator.
 
+use bluebox_math::Det as _;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -139,7 +140,7 @@ fn breakpoints(ta: f64, tb: f64, tr: f64, w: f64) -> [f64; NB] {
 
 /// Chebyshev–Gauss node `k` of `n` on [−1, 1].
 fn cheb_node(k: usize, n: usize) -> f64 {
-    (PI * (k as f64 + 0.5) / n as f64).cos()
+    (PI * (k as f64 + 0.5) / n as f64).det_cos()
 }
 
 /// Chebyshev coefficients from values at the `n` Chebyshev–Gauss nodes.
@@ -149,7 +150,7 @@ fn cheb_coeffs(vals: &[f64], out: &mut [f64]) {
         let s: f64 = vals
             .iter()
             .enumerate()
-            .map(|(k, v)| v * (PI * j as f64 * (k as f64 + 0.5) / n as f64).cos())
+            .map(|(k, v)| v * (PI * j as f64 * (k as f64 + 0.5) / n as f64).det_cos())
             .sum();
         *o = s * 2.0 / n as f64 * if j == 0 { 0.5 } else { 1.0 };
     }
@@ -1251,7 +1252,7 @@ mod tests {
         for x in [-1.0, -0.3, 0.0, 0.71, 1.0] {
             let t = cheb_t(x);
             for (k, tk) in t.iter().enumerate() {
-                let want = (k as f64 * f64::acos(x)).cos();
+                let want = (k as f64 * f64::acos(x)).det_cos();
                 assert!((tk - want).abs() < 1e-13, "T{k}({x})");
             }
         }
@@ -1321,7 +1322,7 @@ mod tests {
 
     #[test]
     fn contraction_is_a_dot_product() {
-        let full: Vec<f64> = (0..3 * NN).map(|i| (i as f64 * 0.37).sin()).collect();
+        let full: Vec<f64> = (0..3 * NN).map(|i| (i as f64 * 0.37).det_sin()).collect();
         let p: [f64; NN] = std::array::from_fn(|i| 1.0 / (1.0 + i as f64));
         for q in 0..3 {
             let want: f64 = (0..NN).map(|i| full[q * NN + i] * p[i]).sum();

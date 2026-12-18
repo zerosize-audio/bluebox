@@ -7,6 +7,7 @@ license.workspace = true
 description = "AD1836A multichannel audio codec: bit-level SPI control port and serial ports clocked from MCLK, plus the converters' audible behaviour (filters, volume ramp, de-emphasis, noise, full scale)"
 
 [dependencies]
+bluebox-math = { path = "../bluebox-math" }
 
 [dev-dependencies]
 adsp2191 = { path = "../adsp2191" }

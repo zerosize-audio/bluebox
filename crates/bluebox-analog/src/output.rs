@@ -14,6 +14,7 @@
 //! violate those conditions are re-integrated with sub-stepped backward Euler on the
 //! nonlinear equations.
 
+use bluebox_math::Det as _;
 use crate::linalg::{Discretised, Matrix};
 use crate::physics::{logistic, sample_sigma, softplus, thermal_current_psd};
 use crate::precision::Precision;
@@ -863,7 +864,7 @@ impl OutputStage {
 #[inline]
 fn opamp_stage(a: &OpAmp, vd: f64, y: f64) -> (f64, f64, f64) {
     const SOFT: f64 = 0.02;
-    let t = (a.omega_t * vd / a.slew).tanh();
+    let t = (a.omega_t * vd / a.slew).det_tanh();
     let wp = a.omega_t / a.a0;
     let s = a.slew.mul_add(t, -(wp * y));
     let (z, sign) = if s > 0.0 {

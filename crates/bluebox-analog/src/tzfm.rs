@@ -133,6 +133,7 @@
 //! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
 //! see the tests).
 
+use bluebox_math::Det as _;
 use crate::dco::{GAUSS5, Moments, Shaper, cube_span, quartic_span};
 use crate::physics::exprel;
 use crate::rng::Rng;
@@ -239,8 +240,8 @@ impl TzfmParams {
         let u = (self.x_max * x).clamp(-1.0 + 1e-12, 1.0 - 1e-12);
         k / self.x_max
             * (1.0 + self.ota_gain)
-                .mul_add(u.atanh(), self.ota_offset)
-                .tanh()
+                .mul_add(u.det_atanh(), self.ota_offset)
+                .det_tanh()
     }
 }
 
@@ -429,7 +430,7 @@ impl FmGainLut {
             for i in 0..=FM_LUT_N {
                 #[allow(clippy::cast_precision_loss)]
                 let u = (i as f64).mul_add(FM_LUT_STEP, -FM_LUT_MAX_U);
-                let yi = g1.mul_add(u.atanh(), p.ota_offset).tanh();
+                let yi = g1.mul_add(u.det_atanh(), p.ota_offset).det_tanh();
                 let dy_du = g1 * yi.mul_add(-yi, 1.0) / u.mul_add(-u, 1.0);
                 y[i] = yi;
                 m[i] = dy_du * FM_LUT_STEP;
@@ -1089,7 +1090,7 @@ impl Ramp {
                 );
                 p_lin * ratio
             } else {
-                z.ln_1p() / self.beta
+                z.det_ln_1p() / self.beta
             }
         };
         if self.a1 == 0.0 {

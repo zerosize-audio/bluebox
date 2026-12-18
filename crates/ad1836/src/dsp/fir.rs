@@ -28,6 +28,7 @@
 //! against 19.684 (DAC) and 43.668 (ADC) from Table 6, i.e. within +0.32 and ±0.17
 //! input samples ([`FilterKind::group_delay`]).
 //!
+use bluebox_math::Det as _;
 // ASSUMPTION(Table 6): the filter figures are given at 44.1 kHz only; they are used as
 // fractions of fs at every rate, including the 96 kHz modes.
 
@@ -90,13 +91,13 @@ impl FilterSpec {
     /// Peak passband deviation (linear) for the ripple.
     #[must_use]
     pub fn delta_pass(&self) -> f64 {
-        10f64.powf(self.ripple_db / 20.0) - 1.0
+        10f64.det_powf(self.ripple_db / 20.0) - 1.0
     }
 
     /// Peak stopband amplitude (linear) for the attenuation.
     #[must_use]
     pub fn delta_stop(&self) -> f64 {
-        10f64.powf(-self.atten_db / 20.0)
+        10f64.det_powf(-self.atten_db / 20.0)
     }
 }
 
@@ -921,10 +922,10 @@ mod tests {
         let (mut re, mut im) = (0.0, 0.0);
         for (n, &v) in x.iter().enumerate() {
             let ph = 2.0 * PI * f_norm * n as f64;
-            re += v * ph.cos();
-            im -= v * ph.sin();
+            re += v * ph.det_cos();
+            im -= v * ph.det_sin();
         }
-        2.0 * re.hypot(im) / x.len() as f64
+        2.0 * re.det_hypot(im) / x.len() as f64
     }
 
     #[test]
@@ -938,8 +939,8 @@ mod tests {
             let x = if n == 0 {
                 1.0
             } else {
-                0.6 * (2.0 * PI * 0.13 * f64::from(n)).sin()
-                    + 0.35 * (2.0 * PI * 0.41 * f64::from(n)).cos()
+                0.6 * (2.0 * PI * 0.13 * f64::from(n)).det_sin()
+                    + 0.35 * (2.0 * PI * 0.41 * f64::from(n)).det_cos()
             };
             a.push(x, &mut out_a);
             b.push_fast(x, &mut out_b);
@@ -977,7 +978,7 @@ mod tests {
         hb.reset();
         let mut y = Vec::new();
         for n in 0..2100 {
-            let x = (2.0 * PI * 0.20 * f64::from(n)).sin();
+            let x = (2.0 * PI * 0.20 * f64::from(n)).det_sin();
             let o = hb.push(x);
             if n >= 100 {
                 y.extend_from_slice(&o);
@@ -985,7 +986,7 @@ mod tests {
         }
         let fund = tone_amp(&y, 0.10);
         let img = tone_amp(&y, 0.40);
-        let rej_db = 20.0 * (img / fund).log10();
+        let rej_db = 20.0 * (img / fund).det_log10();
         assert!((fund - 1.0).abs() < 1e-5, "passband gain {fund}");
         assert!(rej_db < -115.0, "half-band image rejection {rej_db:.1} dB");
     }
@@ -998,7 +999,7 @@ mod tests {
         let fs = 48_000.0;
         let f0 = 18_000.0;
         for n in 0..2500 {
-            let x = 0.5 * (2.0 * PI * f0 * f64::from(n) / fs).sin();
+            let x = 0.5 * (2.0 * PI * f0 * f64::from(n) / fs).det_sin();
             interp.push_fast(x, &mut buf);
             if n >= 100 {
                 y.extend_from_slice(&buf);
@@ -1007,14 +1008,14 @@ mod tests {
         let rate = fs * 8.0;
         let fund = tone_amp(&y, f0 / rate);
         assert!(
-            (20.0 * (fund / 0.5).log10()).abs() < 0.02,
+            (20.0 * (fund / 0.5).det_log10()).abs() < 0.02,
             "X8 fast passband gain {}",
-            20.0 * (fund / 0.5).log10()
+            20.0 * (fund / 0.5).det_log10()
         );
         for k in 1..=4 {
             for img in [f64::from(k) * fs - f0, f64::from(k) * fs + f0] {
                 if img < rate / 2.0 {
-                    let rej = 20.0 * (tone_amp(&y, img / rate) / fund).log10();
+                    let rej = 20.0 * (tone_amp(&y, img / rate) / fund).det_log10();
                     assert!(rej < -70.0, "X8 fast image at {img} Hz: {rej:.1} dB");
                 }
             }

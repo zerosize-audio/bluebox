@@ -11,6 +11,7 @@
     clippy::many_single_char_names
 )]
 
+use bluebox_math::Det as _;
 use bluebox_analog::board::{AnalogBoard, BoardOutput, BoardParams};
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
@@ -47,7 +48,7 @@ fn inputs(dac2: &[f64]) -> VoiceInputs<'_> {
 
 fn tone(n: usize) -> Vec<f64> {
     (0..n)
-        .map(|i| 0.8 * (std::f64::consts::TAU * 1000.0 * i as f64 / DEFAULT_SAMPLE_RATE).sin())
+        .map(|i| 0.8 * (std::f64::consts::TAU * 1000.0 * i as f64 / DEFAULT_SAMPLE_RATE).det_sin())
         .collect()
 }
 
@@ -214,8 +215,9 @@ fn short_quiet_render_is_reproducible() {
     assert_eq!(a, b);
     let h = fnv(a.adc1.iter().flatten().copied());
     assert_eq!(h, fnv(b.adc1.iter().flatten().copied()));
-    // Pinned: any change to the voice model's numerics shows up here (CubicSf3 kernel).
-    assert_eq!(h, 0x927e_1164_67ff_0771, "render checksum {h:#018x}");
+    // Pinned: any change to the voice model's numerics shows up here (re-recorded when the
+    // maths functions moved to `bluebox-math`).
+    assert_eq!(h, 0xbf4e_a3f3_170e_4b9a, "render checksum {h:#018x}");
     assert!(
         a.adc1
             .iter()

@@ -54,6 +54,8 @@
     clippy::inline_always
 )]
 
+use bluebox_math::Det as _;
+
 use std::f64::consts::TAU;
 use std::mem::MaybeUninit;
 
@@ -200,7 +202,7 @@ impl<const V: usize> State<V> {
     /// `sin(a + φ) − sin a = 2 sin(φ/2) cos(a + φ/2)` and so on.
     #[inline]
     fn new(phase: f64, stride: usize) -> Self {
-        let (si, co) = (TAU * phase).sin_cos();
+        let (si, co) = (TAU * phase).det_sin_cos();
         let zs = if stride == 1 {
             (co, si)
         } else {

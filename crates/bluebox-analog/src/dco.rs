@@ -33,6 +33,7 @@
 //!   Gauss–Legendre. The voice turns the moments into a quadratic B-spline average over
 //!   three samples, which band-limits the reset discontinuity with a sinc³ response.
 
+use bluebox_math::Det as _;
 use std::sync::Arc;
 
 use crate::bjt::{BjtModel, Q2N3904};
@@ -1301,7 +1302,7 @@ impl WaveConverter {
                         let t0 = if x.abs() < 1e-8 {
                             a + (v_pw - v0) / slope0
                         } else {
-                            a + x.ln_1p() / k
+                            a + x.det_ln_1p() / k
                         };
                         let q_pw = self.collector_charge(v_pw).0;
                         let t_pw = (t0 + (q_pw - q_at(t0)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
@@ -1326,7 +1327,7 @@ impl WaveConverter {
                 if x.abs() < 1e-8 {
                     a + (level - v0) / slope0
                 } else {
-                    a + x.ln_1p() / k
+                    a + x.det_ln_1p() / k
                 }
             };
             let mut cuts = [0.0f64; 7];
@@ -1506,7 +1507,7 @@ fn exprel2(x: f64) -> f64 {
         )
         .mul_add(x, 0.5)
     } else {
-        (x.exp_m1() - x) / (x * x)
+        (x.det_exp_m1() - x) / (x * x)
     }
 }
 

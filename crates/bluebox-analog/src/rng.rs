@@ -5,6 +5,7 @@
 //! switching noise off (or changing the block size) never changes a unit's component
 //! values.
 
+use bluebox_math::Det as _;
 /// SplitMix64 step, used for seeding and stream derivation.
 const fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -49,12 +50,12 @@ pub(crate) fn ziggurat() -> &'static Ziggurat {
 
 /// Layer edges `x[i]` and densities `f[i] = exp(−x²/2)`, `x[0] = V/f(R)`, `x[N] = 0`.
 static ZIGGURAT: std::sync::LazyLock<Ziggurat> = std::sync::LazyLock::new(|| {
-    let pdf = |x: f64| (-0.5 * x * x).exp();
+    let pdf = |x: f64| (-0.5 * x * x).det_exp();
     let mut x = [0.0; ZIG_N + 1];
     x[0] = ZIG_V / pdf(ZIG_R);
     x[1] = ZIG_R;
     for i in 1..ZIG_N - 1 {
-        x[i + 1] = (-2.0 * (ZIG_V / x[i] + pdf(x[i])).ln()).sqrt();
+        x[i + 1] = (-2.0 * (ZIG_V / x[i] + pdf(x[i])).det_ln()).sqrt();
     }
     x[ZIG_N] = 0.0;
     (x, x.map(pdf))
@@ -249,15 +250,15 @@ impl Rng {
             if i == 0 {
                 // Tail beyond R (Marsaglia's exponential method).
                 let t = loop {
-                    let t = -self.uniform().ln() / ZIG_R;
-                    let y = -self.uniform().ln();
+                    let t = -self.uniform().det_ln() / ZIG_R;
+                    let y = -self.uniform().det_ln();
                     if y + y >= t * t {
                         break t;
                     }
                 };
                 return (ZIG_R + t).copysign(u);
             }
-            if (ft[i] - ft[i + 1]).mul_add(self.uniform(), ft[i + 1]) < (-0.5 * x * x).exp() {
+            if (ft[i] - ft[i + 1]).mul_add(self.uniform(), ft[i + 1]) < (-0.5 * x * x).det_exp() {
                 return x;
             }
             bits = self.next_u64();

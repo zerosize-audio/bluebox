@@ -163,30 +163,20 @@ fn energy(b: &Machine) -> [f64; 2] {
 }
 
 /// The fast engine's audio digest. The analog voices' samples differ in the last bits
-/// between platforms (aarch64 runs NEON paths with their own operation order, and each
-/// platform's libm rounds some functions differently), so it is kept per platform; the
-/// digital digests (SPI, timers, MIDI, panel) are the same everywhere, and CV on all but
-/// Windows.
+/// between architectures (aarch64 runs NEON paths with their own operation order), so it
+/// is kept per architecture. The maths functions come from `bluebox-math`, the same bits
+/// on every CPU and OS, so the x86-64 value holds on Linux and Windows alike; the digital
+/// digests (SPI, timers, MIDI, panel) and CV are the same everywhere.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const FAST_ENGINE_AUDIO: Option<u64> = Some(0xe104_fe3d_1eee_ed65);
-/// As above, x86-64 Linux.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-const FAST_ENGINE_AUDIO: Option<u64> = Some(0xa45d_3d10_e9e5_52f7);
-/// As above, x86-64 Windows.
-#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-const FAST_ENGINE_AUDIO: Option<u64> = Some(0x9dba_a9fb_9a61_4b3a);
-/// As above: none recorded for this platform yet; the test prints it.
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_os = "macos"),
-    all(target_arch = "x86_64", target_os = "linux"),
-    all(target_arch = "x86_64", target_os = "windows")
-)))]
+/// As above, x86-64.
+#[cfg(target_arch = "x86_64")]
+const FAST_ENGINE_AUDIO: Option<u64> = Some(0xd8b0_3428_ebb3_a6bc);
+/// As above: none recorded for this architecture yet; the test prints it.
+#[cfg(not(any(all(target_arch = "aarch64", target_os = "macos"), target_arch = "x86_64")))]
 const FAST_ENGINE_AUDIO: Option<u64> = None;
-/// The CV digest goes through the C runtime's maths functions, which differ on Windows.
-#[cfg(target_os = "windows")]
-const FAST_ENGINE_CV: u64 = 0x66a1_78d9_344b_74cb;
-#[cfg(not(target_os = "windows"))]
-const FAST_ENGINE_CV: u64 = 0x17d4_abd1_dd49_d52f;
+/// The CV digest.
+const FAST_ENGINE_CV: u64 = 0xfa0d_6201_84ac_4a75;
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]

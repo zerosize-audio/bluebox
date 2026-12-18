@@ -8,6 +8,7 @@
     clippy::cast_sign_loss
 )]
 
+use bluebox_math::Det as _;
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::vca::Headroom;
@@ -111,7 +112,7 @@ fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
                         carry.push(e);
                     }
                 }
-                let vib = 0.004 * (std::f64::consts::TAU * 5.0 * next_reset).sin();
+                let vib = 0.004 * (std::f64::consts::TAU * 5.0 * next_reset).det_sin();
                 next_reset += (1.0 + vib) / seg.pitch;
             }
             let r_t = if high { 18.2e3 } else { 100e3 };
@@ -123,7 +124,7 @@ fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
             for i in 0..BLOCK {
                 let t = t0 + i as f64 / FS;
                 let droop = 1e-3 * (t * 37.0).fract();
-                let lfo = (std::f64::consts::TAU * 0.7 * t).sin();
+                let lfo = (std::f64::consts::TAU * 0.7 * t).det_sin();
                 cv[0].push((2.5 * r_t * 10e-9 * seg.pitch).min(5.0) - droop);
                 cv[1].push(0.4f64.mul_add(lfo, 2.4));
                 cv[2].push(1.8 - droop);
@@ -132,7 +133,7 @@ fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
                 cv[5].push(seg.resonance + droop);
                 cv[6].push(gain - droop);
                 cv[7].push(1.0 + droop);
-                cv[8].push(0.05 * (std::f64::consts::TAU * 330.0 * t).sin());
+                cv[8].push(0.05 * (std::f64::consts::TAU * 330.0 * t).det_sin());
             }
             let inputs = VoiceInputs {
                 cv: CvInputs {
@@ -260,25 +261,27 @@ const GOLDENS: Option<Golden> = Some(Golden {
     analog_quiet: 0x5ae3_0094_a8ee_122b,
 });
 
-/// The same numerics on x86-64 Linux (the non-NEON paths, glibc's libm).
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+/// The same numerics on x86-64, Linux and Windows alike (the non-NEON paths).
+///
+/// Re-recorded when the maths functions moved to `bluebox-math` (the pure-Rust libm):
+/// glibc picks its `exp`, `log`, `sin` and the rest by CPU at load time, and the FMA and
+/// plain variants round differently, so these hashes used to differ between two x86-64
+/// Linux machines. They now hold with glibc's CPU features switched off
+/// (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F,-AVX512DQ,-AVX`).
+#[cfg(target_arch = "x86_64")]
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0x6813_7e06_f6bd_22ee,
-    stock_quiet: 0x3528_e10f_c093_07ac,
-    analog: 0xd6d7_4cfb_8463_cf73,
-    analog_quiet: 0x9318_8c96_0ebc_7be0,
+    stock: 0x2f81_1f93_eea3_6a16,
+    stock_quiet: 0x2cc2_6b76_92d4_1ffe,
+    analog: 0xf5f7_7bef_6d99_8c19,
+    analog_quiet: 0xe40e_19a4_4b32_f2b0,
 });
 
 /// No hashes recorded for this platform yet: the tests print them instead.
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_os = "macos"),
-    all(target_arch = "x86_64", target_os = "linux")
-)))]
+#[cfg(not(any(all(target_arch = "aarch64", target_os = "macos"), target_arch = "x86_64")))]
 const GOLDENS: Option<Golden> = None;
 
-/// The golden hashes of one platform. They differ between platforms: aarch64 runs NEON
-/// paths with their own operation order, and each platform's libm rounds some
-/// transcendental functions differently in the last place.
+/// The golden hashes of one architecture. They differ between architectures: aarch64 runs
+/// NEON paths with their own operation order.
 #[allow(dead_code)]
 struct Golden {
     /// The stock output staging ([`Headroom::Stock`]).
