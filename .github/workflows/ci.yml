@@ -177,6 +177,7 @@ jobs:
           dir="Bluebox-${version}-${{ matrix.name }}"
           mkdir -p "dist/$dir"
           cp -R target/bundled/. "dist/$dir/"
+          cp LICENSE-MIT LICENSE-APACHE crates/bluebox/assets/fonts/OFL.txt "dist/$dir/"
           cd dist
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             7z a "$dir.zip" "$dir" > /dev/null
