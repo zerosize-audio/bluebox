@@ -165,18 +165,28 @@ fn energy(b: &Machine) -> [f64; 2] {
 /// The fast engine's audio digest. The analog voices' samples differ in the last bits
 /// between platforms (aarch64 runs NEON paths with their own operation order, and each
 /// platform's libm rounds some functions differently), so it is kept per platform; the
-/// digital digests (SPI, CV, timers, MIDI, panel) are the same everywhere.
+/// digital digests (SPI, timers, MIDI, panel) are the same everywhere, and CV on all but
+/// Windows.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const FAST_ENGINE_AUDIO: Option<u64> = Some(0xe104_fe3d_1eee_ed65);
 /// As above, x86-64 Linux.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const FAST_ENGINE_AUDIO: Option<u64> = Some(0xa45d_3d10_e9e5_52f7);
+/// As above, x86-64 Windows.
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+const FAST_ENGINE_AUDIO: Option<u64> = Some(0x9dba_a9fb_9a61_4b3a);
 /// As above: none recorded for this platform yet; the test prints it.
 #[cfg(not(any(
     all(target_arch = "aarch64", target_os = "macos"),
-    all(target_arch = "x86_64", target_os = "linux")
+    all(target_arch = "x86_64", target_os = "linux"),
+    all(target_arch = "x86_64", target_os = "windows")
 )))]
 const FAST_ENGINE_AUDIO: Option<u64> = None;
+/// The CV digest goes through the C runtime's maths functions, which differ on Windows.
+#[cfg(target_os = "windows")]
+const FAST_ENGINE_CV: u64 = 0x66a1_78d9_344b_74cb;
+#[cfg(not(target_os = "windows"))]
+const FAST_ENGINE_CV: u64 = 0x17d4_abd1_dd49_d52f;
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
@@ -201,7 +211,7 @@ fn fast_engine_phrase_is_pinned() {
             audio,
             spi_bytes: 0x19c26,
             spi: 0xf38d_a782_dd6d_a28b,
-            cv: 0x17d4_abd1_dd49_d52f,
+            cv: FAST_ENGINE_CV,
             timers: 0x0c14_9872_d772_8143,
             midi_out: NO_MIDI_OUT,
             panel: PANEL.into(),
