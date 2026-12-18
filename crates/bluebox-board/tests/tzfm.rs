@@ -506,13 +506,16 @@ fn hard_sync_with_tzfm_on_osc1() {
 /// cross-FM depths, produce finite click-free audio, and agree in free-running level and
 /// 4th-diff high-frequency smoothness.
 ///
-/// The level compared is the upper quartile of 100 ms block RMS, not the RMS of the whole
-/// capture: this low (33 Hz / 49 Hz) mutual pair is multistable, as the analog circuit is.
+/// The level compared is the median RMS of the free-running 100 ms blocks, not the RMS of
+/// the whole capture: this low (33 Hz / 49 Hz) mutual pair is multistable, as the analog
+/// circuit is.
 /// Both cores can lock into a reversing orbit short of their wraps (Osc 1 near the bottom
 /// of its saw, Osc 2 past its triangle peak) and stay there until the LFO frees them. An
 /// RK4 integration of the circuit ODE enters that orbit from about 15% of start phases,
 /// and over 0.35 s its RMS spreads 0.51..0.86 with the start phase alone. 2× and 8× round
-/// differently, so when they lock is theirs to differ on; how loud they run free is not.
+/// differently, so when they lock is theirs to differ on (each of 2×, 4×, 8× and 16×
+/// locks in none to four of the 10 blocks, by chance); how loud they run free is not. An
+/// upper quartile mixed the two and moved by 10% with the last bit of rounding.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -617,7 +620,12 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
     let free_level = |xs: &[f64]| {
         let mut blocks: Vec<f64> = xs.as_chunks::<4800>().0.iter().map(|b| stats(b).0).collect();
         blocks.sort_by(f64::total_cmp);
-        blocks[blocks.len() * 3 / 4]
+        // Locked blocks run at a quarter of the free level or less: leave out those under
+        // half the median, then take the median of the rest.
+        let half = 0.5 * blocks[blocks.len() / 2];
+        let free: Vec<f64> = blocks.into_iter().filter(|&r| r >= half).collect();
+        let n = free.len();
+        0.5 * (free[(n - 1) / 2] + free[n / 2])
     };
     let (r2, r8) = (free_level(&y2), free_level(&y8));
     let (_, d2) = stats(&y2);
