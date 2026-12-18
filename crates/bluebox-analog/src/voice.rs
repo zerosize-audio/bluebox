@@ -5,7 +5,7 @@
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
-use crate::filter::{Control, Filter, FilterParams, fast_tanh};
+use crate::filter::{Control, Filter, FilterParams, fast_exp_hi, fast_tanh};
 use crate::output::{OutputParams, OutputStage};
 use crate::phase_reset::PhaseReset;
 use crate::physics::{T_REF_CURTIS, kelvin, logistic, sample_sigma, thermal_voltage};
@@ -844,7 +844,8 @@ fn cross_path_step(
 ) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let inv_n = 1.0 / CROSS_PATH_POINTS as f64;
-    let a = 1.0 - (-dt * inv_n / CROSS_PATH_TAU).exp();
+    // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
+    let a = 1.0 - fast_exp_hi(-dt * inv_n / CROSS_PATH_TAU);
     let mut mid = *y;
     for j in 0..CROSS_PATH_POINTS {
         #[allow(clippy::cast_precision_loss)]
