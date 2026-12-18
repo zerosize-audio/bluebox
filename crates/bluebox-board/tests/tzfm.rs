@@ -503,8 +503,16 @@ fn hard_sync_with_tzfm_on_osc1() {
 /// End-to-end firmware + board regression guard for envelope- and LFO-modulated analog
 /// cross-TZFM (`Env 3 -> Mod 1 Amt`, `LFO 1 -> Mod 2 Amt`, `Osc 2 -> Osc 1`, `Osc 1 -> Osc 2`):
 /// verifies both 2× OS (`96 kHz Fast`) and 8× OS (`384 kHz Fast`) dynamically sweep
-/// cross-FM depths, produce finite click-free audio, and agree tightly in RMS and 4th-diff
-/// high-frequency smoothness.
+/// cross-FM depths, produce finite click-free audio, and agree in free-running level and
+/// 4th-diff high-frequency smoothness.
+///
+/// The level compared is the upper quartile of 100 ms block RMS, not the RMS of the whole
+/// capture: this low (33 Hz / 49 Hz) mutual pair is multistable, as the analog circuit is.
+/// Both cores can lock into a reversing orbit short of their wraps (Osc 1 near the bottom
+/// of its saw, Osc 2 past its triangle peak) and stay there until the LFO frees them. An
+/// RK4 integration of the circuit ODE enters that orbit from about 15% of start phases,
+/// and over 0.35 s its RMS spreads 0.51..0.86 with the start phase alone. 2× and 8× round
+/// differently, so when they lock is theirs to differ on; how loud they run free is not.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -576,7 +584,7 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
         link.parallel = false;
         b.connect_voices(link);
 
-        let (_, _, audio) = play(&mut b, &dump, 0.30, 0.35);
+        let (_, _, audio) = play(&mut b, &dump, 0.30, 1.0);
         let tap = b.codec().tz_tap.as_ref().expect("tz tap");
         let (c0, c1) = (tap.depth(4), tap.depth(5));
         let factor = os.factor();
@@ -606,11 +614,17 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
             / 16.0;
         (rms, d4)
     };
-    let (r2, d2) = stats(&y2);
-    let (r8, d8) = stats(&y8);
+    let free_level = |xs: &[f64]| {
+        let mut blocks: Vec<f64> = xs.as_chunks::<4800>().0.iter().map(|b| stats(b).0).collect();
+        blocks.sort_by(f64::total_cmp);
+        blocks[blocks.len() * 3 / 4]
+    };
+    let (r2, r8) = (free_level(&y2), free_level(&y8));
+    let (_, d2) = stats(&y2);
+    let (_, d8) = stats(&y8);
     assert!(
         (r2 / r8 - 1.0).abs() < 0.08,
-        "2x vs 8x board envelope cross-TZFM RMS mismatch: r2={r2:.4} vs r8={r8:.4}"
+        "2x vs 8x board envelope cross-TZFM free-running RMS mismatch: r2={r2:.4} vs r8={r8:.4}"
     );
     assert!(
         d2 < d8 * 1.15,
