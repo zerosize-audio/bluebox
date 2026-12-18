@@ -69,6 +69,22 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 real editor code while the engine runs. On Linux it draws them with egui's OpenGL painter on
 an offscreen EGL surface, so the 3D background is included.
 
+## Install
+
+The easiest way is the [Zerosize Audio manager](https://github.com/zerosize-audio/manager),
+which installs and updates Bluebox (VST3 and CLAP, plus the Audio Unit on macOS) on macOS,
+Windows and Linux. Download it from its
+[latest release](https://github.com/zerosize-audio/manager/releases/latest), open it and
+press **INSTALL** on Bluebox. It puts the plugins in your per-user plugin folders, so it
+needs no administrator rights, and it shows when an update is out. Its
+[README](https://github.com/zerosize-audio/manager#install) explains the one-time
+unsigned-app warning on first launch.
+
+To install by hand, copy `Bluebox.vst3` and `Bluebox.clap` (and `Bluebox.component` on
+macOS) from a build (see [Building](#building)) into your plugin folders.
+
+Either way, Bluebox needs the OS files before it makes a sound: see below.
+
 ## Getting the OS files
 
 Bluebox runs the instrument's 3.x operating system. Sequential (formerly Dave Smith
