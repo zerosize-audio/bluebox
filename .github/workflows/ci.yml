@@ -33,7 +33,7 @@ env:
   LINUX_DEPS: >-
     libasound2-dev libgl-dev libegl-dev libjack-dev libx11-xcb-dev libxcb1-dev
     libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev
-    libxcb-xfixes0-dev
+    libxcb-xfixes0-dev libwayland-dev
 
 jobs:
   test:
@@ -54,6 +54,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
 
+      # Pinned: a new release brings new lints, and warnings are errors. Bump on purpose.
       - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy
