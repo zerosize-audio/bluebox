@@ -1419,13 +1419,20 @@ fn standalone_self_pm_and_ext_mod_2x_matches_8x_regression_guard() {
     }
 }
 
-/// Regression guard for mutual cross-TZFM (`Mod 2: Osc 1 -> +67 -> Osc 2 FREQ`,
-/// `Mod 3: Osc 2 -> d2 -> Osc 1 FREQ`): verifies that neither oscillator ever locks
-/// into a static DC equilibrium fixed point ("almost no mod" / stalled oscillator)
-/// or chatters across a sawtooth reset cliff across frequency ratios, waveforms,
-/// oversampling rates, and both TZFM cores.
-#[test]
-fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
+/// A mutual cross-TZFM pair (`d1`: osc 1 → osc 2 depth, `d2`: osc 2 → osc 1), both
+/// cores with ideal parts, run for `dur` seconds; the two converter outputs at 48 kHz.
+#[allow(clippy::too_many_arguments)]
+fn mutual_pair(
+    os: usize,
+    core: TzCore,
+    s1: Shape,
+    s2: Shape,
+    f1: f64,
+    f2: f64,
+    d1: f64,
+    d2: f64,
+    dur: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let cv_for = |f: f64, shape: Shape, voice: &Voice| {
         let p = &voice.components().converter_a;
         let span = match shape {
@@ -1448,78 +1455,88 @@ fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
         }
     };
 
-    let run_case = |os: usize, core: TzCore, s1: Shape, s2: Shape, f1: f64, f2: f64, d1: f64, d2: f64| -> (f64, f64, f64, f64) {
-        let fs = 48_000.0 * os as f64;
-        let dur = 0.20;
-        let block = 64 * os;
-        let blocks = (dur * fs) as usize / block;
-        let mk = |seed: u64| {
-            let mut v = Voice::new(VoiceParams {
-                sample_rate_hz: fs,
-                seed,
-                noise: false,
-                thermal: Thermal::off(),
-                precision: bluebox_analog::precision::Precision::Fast,
-                ..VoiceParams::default()
-            });
-            v.set_tzfm(Some(TzfmConfig {
-                core,
-                params: TzfmParams::ideal(),
-                thru_zero: true,
-            }));
-            v
+    let fs = 48_000.0 * os as f64;
+    let block = 64 * os;
+    let blocks = (dur * fs) as usize / block;
+    let mk = |seed: u64| {
+        let mut v = Voice::new(VoiceParams {
+            sample_rate_hz: fs,
+            seed,
+            noise: false,
+            thermal: Thermal::off(),
+            precision: bluebox_analog::precision::Precision::Fast,
+            ..VoiceParams::default()
+        });
+        v.set_tzfm(Some(TzfmConfig {
+            core,
+            params: TzfmParams::ideal(),
+            thru_zero: true,
+        }));
+        v
+    };
+    #[allow(clippy::large_stack_arrays)]
+    let mut voices = [mk(31), mk(37)];
+    let r1 = reset_train(0.31 / f1, 1.0 / f1, 2e-6, dur);
+    let r2 = reset_train(0.67 / f2, 1.0 / f2, 2e-6, dur);
+    let cv1 = cv_for(f1, s1, &voices[0]);
+    let cv2 = cv_for(f2, s2, &voices[1]);
+    let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
+    let mut y1 = Vec::with_capacity(blocks * 64);
+    let mut y2 = Vec::with_capacity(blocks * 64);
+    for b in 0..blocks {
+        let t0 = (b * block) as f64 / fs;
+        let t1 = ((b + 1) * block) as f64 / fs;
+        let e1: Vec<_> = r1.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+        let e2: Vec<_> = r2.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+        let i1 = VoiceInputs {
+            cv: cv1,
+            reset: &e1,
+            ..VoiceInputs::default()
         };
-        #[allow(clippy::large_stack_arrays)]
-        let mut voices = [mk(31), mk(37)];
-        let r1 = reset_train(0.31 / f1, 1.0 / f1, 2e-6, dur);
-        let r2 = reset_train(0.67 / f2, 1.0 / f2, 2e-6, dur);
-        let cv1 = cv_for(f1, s1, &voices[0]);
-        let cv2 = cv_for(f2, s2, &voices[1]);
-        let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
-        let mut y1 = Vec::with_capacity(blocks * 64);
-        let mut y2 = Vec::with_capacity(blocks * 64);
-        for b in 0..blocks {
-            let t0 = (b * block) as f64 / fs;
-            let t1 = ((b + 1) * block) as f64 / fs;
-            let e1: Vec<_> = r1.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
-            let e2: Vec<_> = r2.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
-            let i1 = VoiceInputs {
-                cv: cv1,
-                reset: &e1,
-                ..VoiceInputs::default()
-            };
-            let i2 = VoiceInputs {
-                cv: cv2,
-                reset: &e2,
-                ..VoiceInputs::default()
-            };
-            let t1_in = TzfmInputs {
-                depth: Signal::Const(d2),
-                modulator: Modulator::OtherVoice,
-                f0: Some(Signal::Const(f1)),
-                sync: &[],
-            };
-            let t2_in = TzfmInputs {
-                depth: Signal::Const(d1),
-                modulator: Modulator::OtherVoice,
-                f0: Some(Signal::Const(f2)),
-                sync: &[],
-            };
-            process_pair(
-                &mut voices,
-                block,
-                [&i1, &i2],
-                [Some(&t1_in), Some(&t2_in)],
-                &mut outs,
-                None,
-            );
-            for ch in outs[0].adc1.chunks_exact(os) {
-                y1.push(ch.iter().sum::<f64>() / os as f64);
-            }
-            for ch in outs[1].adc1.chunks_exact(os) {
-                y2.push(ch.iter().sum::<f64>() / os as f64);
-            }
+        let i2 = VoiceInputs {
+            cv: cv2,
+            reset: &e2,
+            ..VoiceInputs::default()
+        };
+        let t1_in = TzfmInputs {
+            depth: Signal::Const(d2),
+            modulator: Modulator::OtherVoice,
+            f0: Some(Signal::Const(f1)),
+            sync: &[],
+        };
+        let t2_in = TzfmInputs {
+            depth: Signal::Const(d1),
+            modulator: Modulator::OtherVoice,
+            f0: Some(Signal::Const(f2)),
+            sync: &[],
+        };
+        process_pair(
+            &mut voices,
+            block,
+            [&i1, &i2],
+            [Some(&t1_in), Some(&t2_in)],
+            &mut outs,
+            None,
+        );
+        for ch in outs[0].adc1.chunks_exact(os) {
+            y1.push(ch.iter().sum::<f64>() / os as f64);
         }
+        for ch in outs[1].adc1.chunks_exact(os) {
+            y2.push(ch.iter().sum::<f64>() / os as f64);
+        }
+    }
+    (y1, y2)
+}
+
+/// Regression guard for mutual cross-TZFM (`Mod 2: Osc 1 -> +67 -> Osc 2 FREQ`,
+/// `Mod 3: Osc 2 -> d2 -> Osc 1 FREQ`): verifies that neither oscillator ever locks
+/// into a static DC equilibrium fixed point ("almost no mod" / stalled oscillator)
+/// or chatters across a sawtooth reset cliff across frequency ratios, waveforms,
+/// oversampling rates, and both TZFM cores.
+#[test]
+fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
+    let run_case = |os: usize, core: TzCore, s1: Shape, s2: Shape, f1: f64, f2: f64, d1: f64, d2: f64| -> (f64, f64, f64, f64) {
+        let (y1, y2) = mutual_pair(os, core, s1, s2, f1, f2, d1, d2, 0.20);
         // Analyze steady-state second half (100 ms..200 ms).
         let a = y1.len() / 2;
         let metrics = |xs: &[f64]| -> (f64, f64) {
@@ -1574,6 +1591,128 @@ fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
                         "os={os} {core:?} {sname} {rname} d2={d2:.2}: chaotic buzz! zc1={zc1:.0} Hz, zc2={zc2:.0} Hz (max_f={max_f:.0})"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Brute-force analog reference for a mutual thru-zero pair: two ideal phase cores,
+/// `dφ₁/dt = f₁(1 + 4·d₂·y₂)`, `dφ₂/dt = f₂(1 + 4·d₁·y₁)`, each `y` the other's
+/// hard-edged waveform through a one-pole path of `tau` seconds (the circuit's
+/// DC-coupled output buffer and V/I stage), integrated with RK4 at `tau / 10`. Returns
+/// the two path outputs summed, averaged down to 48 kHz.
+#[allow(clippy::too_many_arguments)]
+fn analog_reference_pair(
+    s1: Shape,
+    s2: Shape,
+    f1: f64,
+    f2: f64,
+    d1: f64,
+    d2: f64,
+    dur: f64,
+    tau: f64,
+) -> Vec<f64> {
+    let wave = |s: Shape, ph: f64| {
+        let u = ph - ph.floor();
+        match s {
+            Shape::Saw => 2.0 * u - 1.0,
+            Shape::Tri => {
+                if u < 0.5 {
+                    4.0 * u - 1.0
+                } else {
+                    3.0 - 4.0 * u
+                }
+            }
+            Shape::Pulse(w) => (f64::from(u8::from(u < w)) - w) / w.max(1.0 - w),
+        }
+    };
+    let rhs = |x: &[f64; 4]| -> [f64; 4] {
+        [
+            f1 * (1.0 + 4.0 * d2 * x[3]),
+            f2 * (1.0 + 4.0 * d1 * x[2]),
+            (wave(s1, x[0]) - x[2]) / tau,
+            (wave(s2, x[1]) - x[3]) / tau,
+        ]
+    };
+    let step = |x: &[f64; 4], k: &[f64; 4], h: f64| -> [f64; 4] {
+        std::array::from_fn(|i| k[i].mul_add(h, x[i]))
+    };
+    let dt = tau / 10.0;
+    let per = (1.0 / 48_000.0 / dt).round() as usize;
+    let mut x = [0.31, 0.67, wave(s1, 0.31), wave(s2, 0.67)];
+    (0..(dur * 48_000.0) as usize)
+        .map(|_| {
+            let mut acc = 0.0;
+            for _ in 0..per {
+                let k1 = rhs(&x);
+                let k2 = rhs(&step(&x, &k1, 0.5 * dt));
+                let k3 = rhs(&step(&x, &k2, 0.5 * dt));
+                let k4 = rhs(&step(&x, &k3, dt));
+                for i in 0..4 {
+                    x[i] += dt / 6.0 * (k1[i] + 2.0 * (k2[i] + k3[i]) + k4[i]);
+                }
+                x[0] -= x[0].floor();
+                x[1] -= x[1].floor();
+                acc += x[2] + x[3];
+            }
+            acc / per as f64
+        })
+        .collect()
+}
+
+/// Peak-to-median power (dB) of a 4096-point spectrum (the lattice's window) up to
+/// 16 kHz at 48 kHz: how far the strongest partial stands above the floor between
+/// partials.
+fn peak_to_floor_db(x: &[f64]) -> f64 {
+    let n = 4096;
+    let p = power_spectrum(&x[..n]);
+    let mut band: Vec<f64> = p[2..=(16_000.0 * n as f64 / 48_000.0) as usize].to_vec();
+    let peak = band.iter().copied().fold(0.0, f64::max);
+    band.sort_by(f64::total_cmp);
+    10.0 * (peak / band[band.len() / 2].max(1e-30)).log10()
+}
+
+/// Median [`peak_to_floor_db`] over 4096-sample windows from 200 ms on, stepped 50 ms.
+fn median_tonality_db(x: &[f64]) -> f64 {
+    let mut v: Vec<f64> = (9600 + 4096..=x.len())
+        .step_by(2400)
+        .map(|end| peak_to_floor_db(&x[end - 4096..end]))
+        .collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Full-depth mutual cross-TZFM (both directions at depth 1, +7 semitones, which never
+/// settles into an exact ratio) must sound like the analog circuit: the emulated pair's
+/// tonality over a full second matches the brute-force reference of the same two cores,
+/// for each waveform, low and high. The reference itself barely depends
+/// on the path's bandwidth (0.2–2 µs), and it neither stalls nor chatters anywhere on the
+/// grid of `mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths`.
+///
+/// The emulation used to read the other voice's edges smoothed over a fraction of a
+/// cycle, then added a 3.4 Hz high-pass inside the loop: the pair went chaotic, 10–40 dB
+/// below the reference.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+fn mutual_cross_tzfm_sounds_like_the_analog_reference() {
+    const TAU: f64 = 2e-6;
+    for f1 in [130.81, 523.25] {
+        let f2 = f1 * 2f64.powf(7.0 / 12.0);
+        for (name, shape) in [("saw", Shape::Saw), ("tri", Shape::Tri), ("pulse", Shape::Pulse(0.5))] {
+            let reference = median_tonality_db(&analog_reference_pair(shape, shape, f1, f2, 1.0, 1.0, 1.2, TAU));
+            for core in [TzCore::Circuit, TzCore::Ideal] {
+                let (y1, y2) = mutual_pair(2, core, shape, shape, f1, f2, 1.0, 1.0, 1.2);
+                let y: Vec<f64> = y1.iter().zip(&y2).map(|(a, b)| a + b).collect();
+                let got = median_tonality_db(&y);
+                eprintln!("{name} {f1} Hz {core:?}: {got:.1} dB, reference {reference:.1} dB");
+                // Near-periodic motion (above ~80 dB) only has to stay near-periodic: the
+                // number is then the numerics' floor. Otherwise the pair is close to chaotic,
+                // where even the two equivalent cores differ by 2–3 dB.
+                let ok = if reference > 80.0 { got > 80.0 } else { (got - reference).abs() < 8.0 };
+                assert!(
+                    ok,
+                    "{name} at {f1} Hz, {core:?}: {got:.1} dB against the analog reference's {reference:.1} dB"
+                );
             }
         }
     }
