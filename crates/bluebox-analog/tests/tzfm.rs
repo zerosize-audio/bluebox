@@ -666,9 +666,12 @@ fn hand_over_is_phase_continuous_and_returns_to_the_reference_ramp() {
 
 #[test]
 fn cross_voice_modulation_matches_the_recorded_modulator() {
-    // Voice 2 (saw, 330 Hz) modulates voice 1 (saw, 220 Hz) through zero. The pair
-    // driven in lock-step gives exactly what voice 1 gives alone with voice 2's
-    // converter output as a sample stream.
+    // Voice 2 (saw, 330 Hz) modulates voice 1 (saw, 220 Hz) through zero. The
+    // modulator is untouched by the pair (bit-exact), and the carrier tracks what
+    // voice 1 gives alone with voice 2's converter output as a sample stream. It is
+    // not bit-exact: in the pair the modulation reaches the carrier through the
+    // continuous cross path (sub-sample edges, like the circuit's wire), not as a
+    // sample-and-hold stream.
     let n = 3840 * 4;
     let mk = |seed: u64| {
         let mut v = Voice::new(VoiceParams {
@@ -776,7 +779,15 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
         alone1.extend_from(&p);
     }
     assert_eq!(pair[1].adc1, alone2.adc1);
-    assert_eq!(pair[0].adc1, alone1.adc1);
+    let rel = |a: &[f64], b: &[f64]| {
+        let d: f64 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+        let e: f64 = b.iter().map(|y| y * y).sum();
+        (d / e).sqrt()
+    };
+    let rises = |x: &[f64]| x.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let r = rel(&pair[0].adc1, &alone1.adc1);
+    assert!(r < 0.01, "carrier adc1 departs from the recorded-modulator run: {r}");
+    assert_eq!(rises(&pair[0].slope_a), rises(&alone1.slope_a));
     // And the modulation is there: voice 1 differs from its unmodulated self.
     assert!(alone1.slope_a.iter().any(|&s| s < -0.9) && alone1.slope_a.iter().any(|&s| s > 0.9));
     // Mutual modulation (each takes the other's previous sample) runs and stays finite.
@@ -1419,6 +1430,67 @@ fn standalone_self_pm_and_ext_mod_2x_matches_8x_regression_guard() {
     }
 }
 
+/// One voice of a cross-TZFM pair: its tolerance seed, whether its TZ core's parts are
+/// drawn from that seed with the voice's tolerances (Early effect included, as the board
+/// builds them) or ideal, its shape, and the ramp's span in volts (`v_pk`: the
+/// firmware's wave-shape setting).
+#[derive(Clone, Copy, Debug)]
+struct Unit {
+    seed: u64,
+    drawn: bool,
+    shape: Shape,
+    span: f64,
+}
+
+impl Unit {
+    /// Ideal parts and the stock spans: 2.5 V for a saw or pulse, 5 V for a triangle.
+    fn ideal(seed: u64, shape: Shape) -> Self {
+        let span = if matches!(shape, Shape::Tri) { 5.0 } else { 2.5 };
+        Self { seed, drawn: false, shape, span }
+    }
+
+    fn voice(&self, fs: f64, core: TzCore) -> Voice {
+        let mut v = Voice::new(VoiceParams {
+            sample_rate_hz: fs,
+            seed: self.seed,
+            noise: false,
+            thermal: Thermal::off(),
+            precision: bluebox_analog::precision::Precision::Fast,
+            ..VoiceParams::default()
+        });
+        let params = if self.drawn {
+            TzfmParams::draw(self.seed, v.params().tolerances)
+        } else {
+            TzfmParams::ideal()
+        };
+        v.set_tzfm(Some(TzfmConfig {
+            core,
+            params,
+            thru_zero: true,
+        }));
+        v
+    }
+
+    /// The panel CVs for `f`: the ramp spans `span`, and a pulse's comparator sits at
+    /// `w·span`.
+    fn cv(self, f: f64, voice: &Voice) -> CvInputs<'static> {
+        let p = &voice.components().converter_a;
+        let (wsel, pw) = match self.shape {
+            Shape::Saw | Shape::Tri => (4.0, -1.0),
+            Shape::Pulse(w) => (2.0, w * self.span),
+        };
+        CvInputs {
+            wave_shape_a: Signal::Const(self.span * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset),
+            pulse_width_a: Signal::Const(pw),
+            wave_select: Signal::Const(wsel),
+            balance: Signal::Const(5.0),
+            frequency: Signal::Const(-5.0),
+            gain: Signal::Const(4.0),
+            ..CvInputs::stock()
+        }
+    }
+}
+
 /// A mutual cross-TZFM pair (`d1`: osc 1 → osc 2 depth, `d2`: osc 2 → osc 1), both
 /// cores with ideal parts, run for `dur` seconds; the two converter outputs at 48 kHz.
 #[allow(clippy::too_many_arguments)]
@@ -1433,53 +1505,27 @@ fn mutual_pair(
     d2: f64,
     dur: f64,
 ) -> (Vec<f64>, Vec<f64>) {
-    let cv_for = |f: f64, shape: Shape, voice: &Voice| {
-        let p = &voice.components().converter_a;
-        let span = match shape {
-            Shape::Saw | Shape::Pulse(_) => 2.5,
-            Shape::Tri => 5.0,
-        };
-        let (wsel, pw) = match shape {
-            Shape::Saw | Shape::Tri => (4.0, -1.0),
-            Shape::Pulse(w) => (2.0, w * 2.5),
-        };
-        let wsa = span * (p.ct + p.c_stray) * f * p.rt / p.mirror_gain + p.vi_offset;
-        CvInputs {
-            wave_shape_a: Signal::Const(wsa),
-            pulse_width_a: Signal::Const(pw),
-            wave_select: Signal::Const(wsel),
-            balance: Signal::Const(5.0),
-            frequency: Signal::Const(-5.0),
-            gain: Signal::Const(4.0),
-            ..CvInputs::stock()
-        }
-    };
+    mutual_pair_of([Unit::ideal(31, s1), Unit::ideal(37, s2)], os, core, [f1, f2], [d1, d2], dur)
+}
 
+/// [`mutual_pair`] for any two [`Unit`]s.
+fn mutual_pair_of(
+    units: [Unit; 2],
+    os: usize,
+    core: TzCore,
+    [f1, f2]: [f64; 2],
+    [d1, d2]: [f64; 2],
+    dur: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let fs = 48_000.0 * os as f64;
     let block = 64 * os;
     let blocks = (dur * fs) as usize / block;
-    let mk = |seed: u64| {
-        let mut v = Voice::new(VoiceParams {
-            sample_rate_hz: fs,
-            seed,
-            noise: false,
-            thermal: Thermal::off(),
-            precision: bluebox_analog::precision::Precision::Fast,
-            ..VoiceParams::default()
-        });
-        v.set_tzfm(Some(TzfmConfig {
-            core,
-            params: TzfmParams::ideal(),
-            thru_zero: true,
-        }));
-        v
-    };
     #[allow(clippy::large_stack_arrays)]
-    let mut voices = [mk(31), mk(37)];
+    let mut voices = [units[0].voice(fs, core), units[1].voice(fs, core)];
     let r1 = reset_train(0.31 / f1, 1.0 / f1, 2e-6, dur);
     let r2 = reset_train(0.67 / f2, 1.0 / f2, 2e-6, dur);
-    let cv1 = cv_for(f1, s1, &voices[0]);
-    let cv2 = cv_for(f2, s2, &voices[1]);
+    let cv1 = units[0].cv(f1, &voices[0]);
+    let cv2 = units[1].cv(f2, &voices[1]);
     let mut outs = [VoiceOutput::default(), VoiceOutput::default()];
     let mut y1 = Vec::with_capacity(blocks * 64);
     let mut y2 = Vec::with_capacity(blocks * 64);
@@ -1598,13 +1644,13 @@ fn mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths() {
 
 /// Brute-force analog reference for a mutual thru-zero pair: two ideal phase cores,
 /// `dφ₁/dt = f₁(1 + 4·d₂·y₂)`, `dφ₂/dt = f₂(1 + 4·d₁·y₁)`, each `y` the other's
-/// hard-edged waveform through a one-pole path of `tau` seconds (the circuit's
-/// DC-coupled output buffer and V/I stage), integrated with RK4 at `tau / 10`. Returns
-/// the two path outputs summed, averaged down to 48 kHz.
+/// hard-edged waveform (`w(phase)`, phase in `[0, 1)`) through a one-pole path of `tau`
+/// seconds (the circuit's DC-coupled output buffer and V/I stage), integrated with RK4 at
+/// `tau / 10`. Returns the two path outputs summed, averaged down to 48 kHz.
 #[allow(clippy::too_many_arguments)]
 fn analog_reference_pair(
-    s1: Shape,
-    s2: Shape,
+    w1: &dyn Fn(f64) -> f64,
+    w2: &dyn Fn(f64) -> f64,
     f1: f64,
     f2: f64,
     d1: f64,
@@ -1612,26 +1658,12 @@ fn analog_reference_pair(
     dur: f64,
     tau: f64,
 ) -> Vec<f64> {
-    let wave = |s: Shape, ph: f64| {
-        let u = ph - ph.floor();
-        match s {
-            Shape::Saw => 2.0 * u - 1.0,
-            Shape::Tri => {
-                if u < 0.5 {
-                    4.0 * u - 1.0
-                } else {
-                    3.0 - 4.0 * u
-                }
-            }
-            Shape::Pulse(w) => (f64::from(u8::from(u < w)) - w) / w.max(1.0 - w),
-        }
-    };
     let rhs = |x: &[f64; 4]| -> [f64; 4] {
         [
             f1 * (1.0 + 4.0 * d2 * x[3]),
             f2 * (1.0 + 4.0 * d1 * x[2]),
-            (wave(s1, x[0]) - x[2]) / tau,
-            (wave(s2, x[1]) - x[3]) / tau,
+            (w1(x[0] - x[0].floor()) - x[2]) / tau,
+            (w2(x[1] - x[1].floor()) - x[3]) / tau,
         ]
     };
     let step = |x: &[f64; 4], k: &[f64; 4], h: f64| -> [f64; 4] {
@@ -1639,7 +1671,7 @@ fn analog_reference_pair(
     };
     let dt = tau / 10.0;
     let per = (1.0 / 48_000.0 / dt).round() as usize;
-    let mut x = [0.31, 0.67, wave(s1, 0.31), wave(s2, 0.67)];
+    let mut x = [0.31, 0.67, w1(0.31), w2(0.67)];
     (0..(dur * 48_000.0) as usize)
         .map(|_| {
             let mut acc = 0.0;
@@ -1658,6 +1690,92 @@ fn analog_reference_pair(
             acc / per as f64
         })
         .collect()
+}
+
+/// The waveform a voice's converter hands the cross path, `2·s − 1` against the ramp's
+/// phase, and the frequency the unit really runs at for `f`: the unit alone with its TZ
+/// core engaged and unmodulated at 3 MHz for 0.25 s (fine enough that the table's own
+/// mean is the unit's DC: correcting it to the probe's time average, which counts the
+/// samples that straddle a wrap, moves the DC by up to 0.005, and at full depth 0.003 of
+/// DC moves the other voice's pitch by 1 %, enough to change the orbit). Each cycle runs from one wrap of the
+/// ramp to the next (a wrap placed where the fresh ramp extrapolates back to zero), and
+/// the sloped output is binned by the phase within its own cycle (4096 bins: the saw's
+/// edge stays well under the path's 2 µs) and averaged; binned by `f·t` instead, a unit
+/// a little off `f` smears its edge across the table. The table keeps the shaper's real
+/// shape and DC (the path is DC-coupled, so the DC moves the other voice's pitch on the
+/// bench too) and is not interpolated across the wrap. A pulse is the comparator's
+/// zero-mean pulse about its duty, and the duty is the fraction of the time the ramp
+/// spends below the comparator: with the Early effect the ramp curves, so that is not
+/// `v_pw / v_pk`.
+fn circuit_wave(unit: Unit, core: TzCore, f: f64) -> (Box<dyn Fn(f64) -> f64>, f64) {
+    const BINS: usize = 4096;
+    let fs = 3_072_000.0;
+    let mut v = unit.voice(fs, core);
+    let cv = unit.cv(f, &v);
+    let block = 4096;
+    let n = (0.3 * fs) as usize / block * block;
+    let mut out = VoiceOutput::default();
+    let mut pr = Probes::default();
+    let (mut slope, mut ramp) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let resets = reset_train(0.31 / f, 1.0 / f, 2e-6, n as f64 / fs);
+    for b in 0..n / block {
+        let (t0, t1) = ((b * block) as f64 / fs, ((b + 1) * block) as f64 / fs);
+        let e: Vec<_> = resets.iter().copied().filter(|e| e.time >= t0 && e.time < t1).collect();
+        let i = VoiceInputs {
+            cv,
+            reset: &e,
+            ..VoiceInputs::default()
+        };
+        // A depth too small to move the pitch keeps the TZ core engaged, as in the pair.
+        let t = TzfmInputs {
+            depth: Signal::Const(1e-9),
+            modulator: Modulator::Samples(Signal::Const(0.0)),
+            f0: Some(Signal::Const(f)),
+            sync: &[],
+        };
+        v.process_tzfm(block, &i, &t, &mut out, Some(&mut pr));
+        slope.extend_from_slice(&pr.slope_a);
+        ramp.extend_from_slice(&pr.ct);
+    }
+    let skip = (0.05 * fs) as usize;
+    // Wraps (in samples): the ramp falls by more than half its span; the fresh ramp,
+    // extrapolated back, crosses zero there.
+    let wraps: Vec<f64> = (skip.max(1)..n - 1)
+        .filter(|&i| ramp[i - 1] - ramp[i] > 0.5 * unit.span)
+        .map(|i| {
+            let rise = ramp[i + 1] - ramp[i];
+            i as f64 - if rise > 0.0 { (ramp[i] / rise).clamp(0.0, 1.0) } else { 0.0 }
+        })
+        .collect();
+    assert!(wraps.len() > 20, "the unit's ramp does not run ({} wraps)", wraps.len());
+    let f_true = (wraps.len() - 1) as f64 * fs / (wraps[wraps.len() - 1] - wraps[0]);
+    if let Shape::Pulse(w) = unit.shape {
+        let tail = &ramp[skip..];
+        let below = tail.iter().filter(|&&v| v < w * unit.span).count();
+        let w = (below as f64 / tail.len() as f64).clamp(0.01, 0.99);
+        return (Box::new(move |u: f64| (f64::from(u8::from(u < w)) - w) / w.max(1.0 - w)), f_true);
+    }
+    let (mut sum, mut cnt) = (vec![0.0; BINS], vec![0usize; BINS]);
+    for c in wraps.windows(2) {
+        let (a, b) = (c[0], c[1]);
+        // Leave out the samples that straddle a wrap (their output averages both sides).
+        for i in (a.ceil() as usize + 1)..(b.floor() as usize) {
+            let ph = (i as f64 - a) / (b - a);
+            let k = ((ph * BINS as f64) as usize).min(BINS - 1);
+            sum[k] += slope[i];
+            cnt[k] += 1;
+        }
+    }
+    let table: Vec<f64> = sum.iter().zip(&cnt).map(|(s, &c)| s / c.max(1) as f64).collect();
+    // Linear between bin centres (a staircase would add its own floor to the reference),
+    // held flat past the first and last centres: the wrap stays a hard edge.
+    let wave = move |u: f64| {
+        let x = u.mul_add(BINS as f64, -0.5).clamp(0.0, (BINS - 1) as f64);
+        let i = (x as usize).min(BINS - 2);
+        let a = x - i as f64;
+        a.mul_add(table[i + 1] - table[i], table[i])
+    };
+    (Box::new(wave), f_true)
 }
 
 /// Peak-to-median power (dB) of a 4096-point spectrum (the lattice's window) up to
@@ -1685,13 +1803,21 @@ fn median_tonality_db(x: &[f64]) -> f64 {
 /// Full-depth mutual cross-TZFM (both directions at depth 1, +7 semitones, which never
 /// settles into an exact ratio) must sound like the analog circuit: the emulated pair's
 /// tonality over a full second matches the brute-force reference of the same two cores,
-/// for each waveform, low and high. The reference itself barely depends
-/// on the path's bandwidth (0.2–2 µs), and it neither stalls nor chatters anywhere on the
-/// grid of `mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths`.
+/// each driven by the other voice's own measured waveform ([`circuit_wave`]: the
+/// shaper's real shape, peak and DC for that unit), for each waveform, low and high. The
+/// reference barely depends on the path's bandwidth (0.2–2 µs) or the start phases (about
+/// 2.5 dB), and it neither stalls nor chatters anywhere on the grid of
+/// `mutual_cross_tzfm_never_locks_or_buzzes_across_ratios_and_depths`.
+///
+/// The emulation runs at x8, where its output's anti-aliasing no longer lifts the
+/// tonality of hard edges (the pair's motion is the same at every oversampling).
 ///
 /// The emulation used to read the other voice's edges smoothed over a fraction of a
 /// cycle, then added a 3.4 Hz high-pass inside the loop: the pair went chaotic, 10–40 dB
-/// below the reference.
+/// below the reference. Later it normalised each voice's wave to its own ideal swing
+/// instead of sending the circuit's `2·slope − 1`: 14 dB too tonal on the saw at 523 Hz.
+/// Then it stepped each core at a rate read once per sub-step, with the other voice's
+/// edges placed at sub-step bounds: not converged in the step, 5–20 dB off.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 fn mutual_cross_tzfm_sounds_like_the_analog_reference() {
@@ -1699,21 +1825,80 @@ fn mutual_cross_tzfm_sounds_like_the_analog_reference() {
     for f1 in [130.81, 523.25] {
         let f2 = f1 * 2f64.powf(7.0 / 12.0);
         for (name, shape) in [("saw", Shape::Saw), ("tri", Shape::Tri), ("pulse", Shape::Pulse(0.5))] {
-            let reference = median_tonality_db(&analog_reference_pair(shape, shape, f1, f2, 1.0, 1.0, 1.2, TAU));
             for core in [TzCore::Circuit, TzCore::Ideal] {
-                let (y1, y2) = mutual_pair(2, core, shape, shape, f1, f2, 1.0, 1.0, 1.2);
+                let (u1, u2) = (Unit::ideal(31, shape), Unit::ideal(37, shape));
+                let ((w1, g1), (w2, g2)) = (circuit_wave(u1, core, f1), circuit_wave(u2, core, f2));
+                let reference = median_tonality_db(&analog_reference_pair(&*w1, &*w2, g1, g2, 1.0, 1.0, 1.2, TAU));
+                let (y1, y2) = mutual_pair(8, core, shape, shape, f1, f2, 1.0, 1.0, 1.2);
                 let y: Vec<f64> = y1.iter().zip(&y2).map(|(a, b)| a + b).collect();
                 let got = median_tonality_db(&y);
                 eprintln!("{name} {f1} Hz {core:?}: {got:.1} dB, reference {reference:.1} dB");
-                // Near-periodic motion (above ~80 dB) only has to stay near-periodic: the
-                // number is then the numerics' floor. Otherwise the pair is close to chaotic,
-                // where even the two equivalent cores differ by 2–3 dB.
-                let ok = if reference > 80.0 { got > 80.0 } else { (got - reference).abs() < 8.0 };
+                // Near-periodic motion (above ~60 dB) only has to stay near-periodic: the
+                // number is then the renderings' floor. Otherwise the pair is close to
+                // chaotic, where the reference itself moves by about 2.5 dB with the start
+                // phases.
+                let ok = if reference > 60.0 { got > 60.0 } else { (got - reference).abs() < 4.0 };
                 assert!(
                     ok,
                     "{name} at {f1} Hz, {core:?}: {got:.1} dB against the analog reference's {reference:.1} dB"
                 );
             }
         }
+    }
+}
+
+/// Spectral shape of the last 8192 samples at 48 kHz (DC and the first two bins left
+/// out): the centroid (Hz) and the fraction of the power at or above 2 kHz.
+fn centroid_and_high_fraction(x: &[f64]) -> (f64, f64) {
+    let n = 8192;
+    let p = power_spectrum(&x[x.len() - n..]);
+    let bin = 48_000.0 / n as f64;
+    let (mut tot, mut cen, mut hi) = (1e-30, 0.0, 0.0);
+    for (k, &pk) in p.iter().enumerate().take((16_000.0 / bin) as usize + 1).skip(3) {
+        let hz = k as f64 * bin;
+        tot += pk;
+        cen += pk * hz;
+        if hz >= 2000.0 {
+            hi += pk;
+        }
+    }
+    (cen / tot, hi / tot)
+}
+
+/// The board's pulse → saw-tri pair (`Mod 2: Osc 1 → +67 → Osc 2`, `Mod 3: Osc 2 → d2 →
+/// Osc 1`, note C5 on a 31/24 pitch split: 523 and 784 Hz), with the board's two units
+/// (their seeds, so their drawn parts, Early effect included) and the firmware's spans,
+/// must pick the same orbit as the circuit reference driven by those units' measured
+/// waveforms, and sound like it there. Measured on a finer grid, both stay in the low
+/// orbit up to 0.76, move to a bright one (most of the power above 2 kHz, near-periodic)
+/// from 0.78 to 0.9, and are back in the low one from 0.94 (the board's +99). The
+/// emulation used to place the pulse edge and the ramp phase as if the ramp were
+/// straight: that moved the bright window to other depths.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+fn board_pulse_saw_tri_pair_picks_the_circuit_orbit() {
+    let units = [
+        Unit { seed: 713_792_733_460_222_712, drawn: true, shape: Shape::Pulse(0.4804), span: 5.26 },
+        Unit { seed: 13_490_754_851_609_372_416, drawn: true, shape: Shape::Tri, span: 3.866 },
+    ];
+    let (f1, f2) = (523.25, 783.99);
+    let (w1, g1) = circuit_wave(units[0], TzCore::Circuit, f1);
+    let (w2, g2) = circuit_wave(units[1], TzCore::Circuit, f2);
+    for d2 in [0.7, 0.8, 0.85, 0.94, 0.999_97] {
+        let reference = analog_reference_pair(&*w1, &*w2, g1, g2, 0.5234, d2, 0.6, 2e-6);
+        let (y1, y2) = mutual_pair_of(units, 2, TzCore::Circuit, [f1, f2], [0.5234, d2], 0.6);
+        let got: Vec<f64> = y1.iter().zip(&y2).map(|(a, b)| a + b).collect();
+        let (rc, rh) = centroid_and_high_fraction(&reference);
+        let (gc, gh) = centroid_and_high_fraction(&got);
+        let (rt, gt) = (median_tonality_db(&reference), median_tonality_db(&got));
+        eprintln!("d2 {d2}: centroid {gc:.0} Hz (reference {rc:.0}), above 2 kHz {gh:.2} ({rh:.2}), tonality {gt:.1} dB ({rt:.1})");
+        assert_eq!(gh > 0.5, rh > 0.5, "d2 {d2}: {gh:.2} of the power above 2 kHz, the circuit's {rh:.2}");
+        assert!(
+            (gh - rh).abs() < 0.15 && (gc / rc - 1.0).abs() < 0.1,
+            "d2 {d2}: centroid {gc:.0} Hz and {gh:.2} above 2 kHz, the circuit's {rc:.0} Hz and {rh:.2}"
+        );
+        // The bright orbit only has to stay near-periodic (see the reference test).
+        let ok = if rt > 50.0 { gt > 50.0 } else { (gt - rt).abs() < 4.0 };
+        assert!(ok, "d2 {d2}: tonality {gt:.1} dB, the circuit's {rt:.1} dB");
     }
 }

@@ -589,15 +589,19 @@ impl Tzfm {
             self_phase_rate,
             f0,
             None,
+            None,
             false,
             true,
             true,
         )
     }
 
-    /// Like [`Self::step`], but integrates over `h` at the constant midpoint rate `a_end`
-    /// (`a₁ = 0`) instead of ramping from `a_prev`. Used by the coupled 2nd-order RK2
-    /// oscillator solver so closed feedback loops have zero `a_prev` integration lag.
+    /// Like [`Self::step`], but integrates over `h` at the constant rate `a_end`
+    /// (`a₁ = 0`) instead of ramping from `a_prev`: at the rate scale `scale` when given
+    /// (the mean of [`Self::rate_scale`] over `h` that a caller following the core worked
+    /// out; the trajectory only depends on the rate's integral), else at the one `x` and
+    /// `self_phase_rate` give. Used by the coupled solver so closed feedback loops have zero
+    /// `a_prev` integration lag.
     ///
     /// `known_v_pk`, when `Some` and `timer_rises` is empty, reuses the caller's already
     /// computed reference span `V_pk` without recomputing `exprel(beta * period / c_t)`.
@@ -619,6 +623,7 @@ impl Tzfm {
         self_phase_rate: f64,
         f0: Option<f64>,
         known_v_pk: Option<f64>,
+        scale: Option<f64>,
         allow_engage: bool,
         allow_disengage: bool,
     ) -> Option<Moments> {
@@ -634,10 +639,79 @@ impl Tzfm {
             self_phase_rate,
             f0,
             known_v_pk,
+            scale,
             true,
             allow_engage,
             allow_disengage,
         )
+    }
+
+    /// The rate's scale, `a/a(0)`, for the FM input `x` (`depth·m`) and the self
+    /// modulation's phase rate: `1 + k·x` for the phase cores, the OTA's curve for the
+    /// circuit; bent to the diode clamp's floor without thru-zero. The one law both
+    /// [`Self::step`] and a caller tracking the core's phase between steps use.
+    #[inline]
+    pub(crate) fn rate_scale(&self, x: f64, self_phase_rate: f64, period: f64) -> f64 {
+        let mut scale = if self.cfg.core == TzCore::Circuit {
+            1.0 + self.fm_lut.eval(&self.cfg.params, x)
+        } else {
+            TzfmParams::ideal().k.mul_add(x, 1.0)
+        };
+        if self_phase_rate != 0.0 && period.is_finite() && period > 0.0 {
+            scale += self_phase_rate * period;
+        }
+        if !self.cfg.thru_zero {
+            scale = unipolar_scale(scale);
+        }
+        scale
+    }
+
+    /// The core's walker as its next step would start it at the span `v_pk`, for a caller
+    /// that follows the core's ramp between steps ([`Track`]); `None` while disengaged,
+    /// for an unknown span, or for the naive core.
+    pub(crate) fn track(&self, drive: &Drive, v_pk: f64, period: f64) -> Option<Track> {
+        if !self.engaged || !v_pk.is_finite() || v_pk <= 0.0 {
+            return None;
+        }
+        let w = match (self.cfg.core, self.state) {
+            (TzCore::Ideal, State::Phase { phi }) => {
+                if !period.is_finite() || period <= 0.0 {
+                    return None;
+                }
+                let w = Walker {
+                    x: phi,
+                    d: 1.0,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    scale: v_pk,
+                    reflect: 1.0,
+                    mode: Mode::Phase,
+                };
+                return Some(Track { w, a_per_scale: 1.0 / period });
+            }
+            (TzCore::Circuit, State::Circuit { mut v, d }) => {
+                let p = &self.cfg.params;
+                let v_hi = 0.5 * v_pk;
+                if d < 0.0 {
+                    v += 2.0 * (v_hi - self.v_hi_prev);
+                }
+                let (lo, hi) = (p.thr_lo, v_hi + p.thr_hi);
+                Walker {
+                    x: v,
+                    d,
+                    alpha: drive.i0 + drive.i_os,
+                    beta: if p.early { drive.i0 / drive.v_a } else { 0.0 },
+                    scale: 1.0,
+                    reflect: 2.0 * v_hi,
+                    mode: if hi > lo + 1e-9 { Mode::Window(lo, hi) } else { Mode::Stopped },
+                }
+            }
+            _ => return None,
+        };
+        Some(Track {
+            w,
+            a_per_scale: 1.0 / (drive.c_t * self.cfg.params.c_ratio),
+        })
     }
 
     /// Reference ramp span `V_pk` for `drive` and period `f0` (or the last measured timer
@@ -682,68 +756,6 @@ impl Tzfm {
         v - v_pk * (v / v_pk).floor()
     }
 
-    /// Lightweight half-step predictor of `V_eq(t + dt)` for 2nd-order midpoint (RK2)
-    /// coupled oscillator integration. Does not mutate `self`.
-    #[inline]
-    pub(crate) fn predict_v_eq(
-        &self,
-        dt: f64,
-        drive: &Drive,
-        v_pk: f64,
-        x: f64,
-        self_phase_rate: f64,
-        f0: Option<f64>,
-    ) -> f64 {
-        if !v_pk.is_finite() || v_pk <= 0.0 {
-            return drive.v_ref;
-        }
-        let period = match f0 {
-            Some(f) if f.is_finite() && f > 0.0 => 1.0 / f,
-            _ => self.period,
-        };
-        if !period.is_finite() || period <= 0.0 {
-            return drive.v_ref;
-        }
-        let circuit = self.cfg.core == TzCore::Circuit;
-        let p = if circuit {
-            self.cfg.params
-        } else {
-            TzfmParams::ideal()
-        };
-        let mut scale = if circuit {
-            1.0 + self.fm_lut.eval(&p, x)
-        } else {
-            1.0 + p.k * x
-        };
-        if self_phase_rate != 0.0 {
-            scale += self_phase_rate * period;
-        }
-        if !self.cfg.thru_zero {
-            scale = unipolar_scale(scale);
-        }
-        let a = if circuit {
-            scale / (drive.c_t * p.c_ratio)
-        } else {
-            scale / period
-        };
-        let v0 = self.current_v_eq(drive, v_pk);
-        let v1 = if circuit {
-            let alpha = drive.i0 + drive.i_os;
-            let beta = if p.early { drive.i0 / drive.v_a } else { 0.0 };
-            let g = beta.mul_add(v0, alpha);
-            let q = a * dt;
-            if beta == 0.0 {
-                g.mul_add(q, v0)
-            } else {
-                (g * q).mul_add(exprel(beta * q), v0)
-            }
-        } else {
-            let phi = v0 / v_pk + a * dt;
-            (phi - phi.floor()) * v_pk
-        };
-        v1 - v_pk * (v1 / v_pk).floor()
-    }
-
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn step_impl(
         &mut self,
@@ -758,6 +770,7 @@ impl Tzfm {
         self_phase_rate: f64,
         f0: Option<f64>,
         known_v_pk: Option<f64>,
+        scale: Option<f64>,
         constant_rate: bool,
         allow_engage: bool,
         allow_disengage: bool,
@@ -800,17 +813,7 @@ impl Tzfm {
         // integral telescopes to zero — zero pitch drift and no DC fixed-point stall.
         // When thru-zero is disabled, bend smoothly to a positive diode-clamp floor
         // (`unipolar_scale`) so mutual non-thru-zero cross-FM never deadlocks at 0 Hz.
-        let mut scale = if circuit {
-            1.0 + self.fm_lut.eval(&p, x)
-        } else {
-            1.0 + p.k * x
-        };
-        if self_phase_rate != 0.0 && period.is_finite() && period > 0.0 {
-            scale += self_phase_rate * period;
-        }
-        if !self.cfg.thru_zero {
-            scale = unipolar_scale(scale);
-        }
+        let scale = scale.unwrap_or_else(|| self.rate_scale(x, self_phase_rate, period));
         let a_end = if circuit {
             scale / (drive.c_t * p.c_ratio)
         } else {
@@ -940,6 +943,95 @@ impl Tzfm {
     }
 }
 
+/// A copy of a core's walker run ahead of the core at a held rate, piece by piece: what
+/// the core's ramp does between two of its steps, by the same closed form and the same
+/// window (comparator offsets, the Early effect's curve), without the output's moments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Track {
+    w: Walker,
+    a_per_scale: f64,
+}
+
+impl Track {
+    /// Runs `h` seconds at the rate scale `sc` ([`Tzfm::rate_scale`]) and hands `f` each
+    /// smooth piece `(t_a, t_b, V_eq at its midpoint)` in order. Pieces end where the
+    /// ramp reflects or wraps (its hard edges) and where `V_eq` crosses `level`.
+    pub(crate) fn run(&mut self, h: f64, sc: f64, level: Option<f64>, mut f: impl FnMut(f64, f64, f64)) {
+        let a = sc * self.a_per_scale;
+        let w = &mut self.w;
+        if !a.is_finite() || a == 0.0 || w.mode == Mode::Stopped {
+            f(0.0, h, w.scale * w.x);
+            return;
+        }
+        let s = a.signum();
+        let mut t = 0.0;
+        for _ in 0..64 {
+            if t >= h {
+                return;
+            }
+            let target = w.target(s);
+            if if s > 0.0 { w.x > target } else { w.x < target } {
+                w.x = w.reflect - w.x;
+                w.d = -w.d;
+                continue;
+            }
+            let ramp = Ramp {
+                t0: t,
+                x0: w.x,
+                g: w.beta.mul_add(w.x, w.alpha),
+                beta: w.beta,
+                a0: a,
+                a1: 0.0,
+            };
+            let xc = ramp.x(h);
+            let crossed = if s > 0.0 { xc >= target } else { xc <= target };
+            let (tb, xb) = if crossed { (ramp.t_at(target, t, h), target) } else { (h, xc) };
+            // The level's crossing inside the piece splits it.
+            let mut ta = t;
+            if let Some(l) = level.map(|l| l / w.scale)
+                && (w.x - l) * (xb - l) < 0.0
+            {
+                let tl = ramp.t_at(l, t, tb);
+                f(ta, tl, w.scale * ramp.x(0.5 * (ta + tl)));
+                ta = tl;
+            }
+            f(ta, tb, w.scale * ramp.x(0.5 * (ta + tb)));
+            if crossed {
+                w.x = w.reflect - target;
+                w.d = -w.d;
+            } else {
+                w.x = xc;
+            }
+            t = tb;
+        }
+    }
+}
+
+/// `ln(1 + z)` without the C runtime's `ln` (which can differ by an ulp between CPUs),
+/// for the small `z` of a ramp's curvature (`|z| < 0.5`): `2·artanh(z / (2 + z))`.
+#[inline]
+pub(crate) fn ln_1p_small(z: f64) -> f64 {
+    let s = z / (2.0 + z);
+    let s2 = s * s;
+    let p = s2.mul_add(
+        s2.mul_add(
+            s2.mul_add(
+                s2.mul_add(
+                    s2.mul_add(
+                        s2.mul_add(s2.mul_add(1.0 / 15.0, 1.0 / 13.0), 1.0 / 11.0),
+                        1.0 / 9.0,
+                    ),
+                    1.0 / 7.0,
+                ),
+                1.0 / 5.0,
+            ),
+            1.0 / 3.0,
+        ),
+        1.0,
+    );
+    2.0 * s * p
+}
+
 /// One closed-form piece of the core's trajectory from `t0`:
 /// `x(t) = x₀ + (α + βx₀)·P·exprel(βP)` with `P(t) = ∫a = a₀(t − t₀) + a₁(t − t₀)²/2`.
 #[derive(Debug, Clone, Copy)]
@@ -1015,6 +1107,7 @@ impl Ramp {
 }
 
 /// The event loop of a core over one sample.
+#[derive(Debug, Clone, Copy)]
 struct Walker {
     /// State in ramp units (`V_eq` for the circuit, φ for the ideal core).
     x: f64,
