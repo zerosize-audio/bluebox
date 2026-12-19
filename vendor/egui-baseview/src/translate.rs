@@ -29,48 +29,28 @@ pub(crate) fn translate_virtual_key(key: &keyboard_types::Key) -> Option<egui::K
         K::PageUp => Key::PageUp,
         K::PageDown => Key::PageDown,
 
-        K::Character(s) => match s.chars().next()? {
-            ' ' => Key::Space,
-            '0' => Key::Num0,
-            '1' => Key::Num1,
-            '2' => Key::Num2,
-            '3' => Key::Num3,
-            '4' => Key::Num4,
-            '5' => Key::Num5,
-            '6' => Key::Num6,
-            '7' => Key::Num7,
-            '8' => Key::Num8,
-            '9' => Key::Num9,
-            'a' => Key::A,
-            'b' => Key::B,
-            'c' => Key::C,
-            'd' => Key::D,
-            'e' => Key::E,
-            'f' => Key::F,
-            'g' => Key::G,
-            'h' => Key::H,
-            'i' => Key::I,
-            'j' => Key::J,
-            'k' => Key::K,
-            'l' => Key::L,
-            'm' => Key::M,
-            'n' => Key::N,
-            'o' => Key::O,
-            'p' => Key::P,
-            'q' => Key::Q,
-            'r' => Key::R,
-            's' => Key::S,
-            't' => Key::T,
-            'u' => Key::U,
-            'v' => Key::V,
-            'w' => Key::W,
-            'x' => Key::X,
-            'y' => Key::Y,
-            'z' => Key::Z,
-            _ => {
+        // One printed character: letters in either case, digits and punctuation. egui names
+        // keys by their unshifted letter, so "A" and "a" are both `Key::A`.
+        K::Character(s) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
                 return None;
             }
-        },
+            return Key::from_name(c.encode_utf8(&mut [0; 4]));
+        }
+        K::F1 => Key::F1,
+        K::F2 => Key::F2,
+        K::F3 => Key::F3,
+        K::F4 => Key::F4,
+        K::F5 => Key::F5,
+        K::F6 => Key::F6,
+        K::F7 => Key::F7,
+        K::F8 => Key::F8,
+        K::F9 => Key::F9,
+        K::F10 => Key::F10,
+        K::F11 => Key::F11,
+        K::F12 => Key::F12,
         _ => {
             return None;
         }
@@ -114,5 +94,35 @@ pub(crate) fn translate_cursor_icon(cursor: egui::CursorIcon) -> baseview::Mouse
         egui::CursorIcon::ResizeRow => baseview::MouseCursor::RowResize,
         egui::CursorIcon::ZoomIn => baseview::MouseCursor::ZoomIn,
         egui::CursorIcon::ZoomOut => baseview::MouseCursor::ZoomOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::translate_virtual_key;
+    use keyboard_types::Key as K;
+
+    fn key(s: &str) -> Option<egui::Key> {
+        translate_virtual_key(&K::Character(s.into()))
+    }
+
+    #[test]
+    fn letters_read_the_same_in_either_case() {
+        assert_eq!(key("a"), Some(egui::Key::A));
+        assert_eq!(key("A"), Some(egui::Key::A));
+        assert_eq!(key("Z"), Some(egui::Key::Z));
+    }
+
+    #[test]
+    fn digits_and_punctuation_have_keys() {
+        assert_eq!(key("7"), Some(egui::Key::Num7));
+        assert_eq!(key("-"), Some(egui::Key::Minus));
+        assert_eq!(key("."), Some(egui::Key::Period));
+        assert_eq!(key("+"), Some(egui::Key::Plus));
+        assert_eq!(key(","), Some(egui::Key::Comma));
+        assert_eq!(key("/"), Some(egui::Key::Slash));
+        assert_eq!(key(" "), Some(egui::Key::Space));
+        assert_eq!(key("é"), None);
+        assert_eq!(key("ab"), None);
     }
 }
