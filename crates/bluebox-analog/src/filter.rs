@@ -107,7 +107,6 @@
 //! zero-delay-feedback resolution, but with the exact device Jacobian), typically two
 //! iterations per sample.
 
-use bluebox_math::Det as _;
 use crate::bjt::{BjtModel, Q2N3904};
 use crate::filter_models::AltFilterState;
 pub use crate::filter_models::FilterType;
@@ -117,6 +116,7 @@ use crate::physics::{
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
+use bluebox_math::Det as _;
 
 /// Chebyshev degree-11 odd minimax polynomial coefficients for `tanh(x)` on `[-0.65, 0.65]`
 /// (max error `< 3.5e-9`, zero divisions).
@@ -197,7 +197,10 @@ pub(crate) fn fast_exp_hi(x: f64) -> f64 {
                     r.mul_add(
                         r.mul_add(
                             r.mul_add(
-                                r.mul_add(r.mul_add(1.0 / 362_880.0, 1.0 / 40_320.0), 1.0 / 5_040.0),
+                                r.mul_add(
+                                    r.mul_add(1.0 / 362_880.0, 1.0 / 40_320.0),
+                                    1.0 / 5_040.0,
+                                ),
                                 1.0 / 720.0,
                             ),
                             1.0 / 120.0,
@@ -952,18 +955,16 @@ impl<C: Cell> Filter<C> {
         // above the audible band) without ever risking trapezoidal Nyquist ringing.
         // Reserve a small margin (`1.0 / 1.10`) at 2× OS so prewarped `h_w <= 1.093 * h_sub`
         // keeps effective `a_eff <= 1.0` throughout the fast branch.
-        let half_a_max = if self.fs < 150_000.0 {
-            1.0 / 1.10
-        } else {
-            1.0
-        };
+        let half_a_max = if self.fs < 150_000.0 { 1.0 / 1.10 } else { 1.0 };
         for fp in 0..2 {
             self.e_half[fp][2] = self.e_23[0];
             self.e_half[fp][3] = self.e_23[1];
             self.e_half_sub[fp][2] = self.e_23[0];
             self.e_half_sub[fp][3] = self.e_23[1];
-            let m0 = half_a_max / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
-            let m1 = half_a_max / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
+            let m0 =
+                half_a_max / (self.h * p.gm_ratio[0] * self.inv_2vt * self.inv_e_est_01[fp][0]);
+            let m1 =
+                half_a_max / (self.h * p.gm_ratio[1] * self.inv_2vt * self.inv_e_est_01[fp][1]);
             let m2 = half_a_max / (self.h * p.gm_ratio[2] * self.inv_2vt * self.inv_e_23[0]);
             let m3 = half_a_max
                 / (self.h * p.gm_ratio[3] * self.inv_2vt * self.inv_k4 * self.inv_e_23[1]);
@@ -1886,8 +1887,10 @@ impl<C: Cell> Filter<C> {
             let bb1 = ht_g1 * inv_den[1];
             let aa2 = ht_g2.mul_add(-vd[2], ht_arr[2].mul_add(ic[2], r[2])) * inv_den[2];
             let bb2 = ht_g2 * inv_den[2];
-            let aa3 = ht_g3.mul_add(-vd[3], ht_arr[3].mul_add(ic[3] + gcl.mul_add(v[3], icl), r[3]))
-                * inv_den[3];
+            let aa3 = ht_g3.mul_add(
+                -vd[3],
+                ht_arr[3].mul_add(ic[3] + gcl.mul_add(v[3], icl), r[3]),
+            ) * inv_den[3];
             let bb3 = ht_g3 * inv_den[3];
 
             let y = v[3] * inv_k4;

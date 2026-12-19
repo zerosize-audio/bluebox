@@ -8,11 +8,11 @@
     clippy::cast_sign_loss
 )]
 
-use bluebox_math::Det as _;
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams};
+use bluebox_math::Det as _;
 
 const FS: f64 = 384_000.0;
 const BLOCK: usize = 384;

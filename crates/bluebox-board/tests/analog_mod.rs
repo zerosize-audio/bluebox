@@ -1684,7 +1684,9 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
 
             #[allow(clippy::cast_precision_loss)]
             let d48: Vec<f64> = audio
-                .as_chunks::<2>().0.iter()
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| 0.5 * (c[0] + c[1]))
                 .collect();
             let (rms, _per, _) = tonality_and_periodicity(&d48, 48_000.0);

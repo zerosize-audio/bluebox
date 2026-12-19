@@ -7,8 +7,8 @@
 //! resistances other than RB are left out; they shift the reset transient by a few
 //! nanoseconds at most.
 
-use bluebox_math::Det as _;
 use crate::tolerance::Draw;
+use bluebox_math::Det as _;
 
 /// Gummel–Poon parameters (SPICE names and units).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -704,7 +704,11 @@ mod tests {
         assert_eq!(draw(5), draw(5));
         assert_ne!(draw(5), draw(6));
         let units: Vec<BjtModel> = (0..200).map(draw).collect();
-        let mean_ln_is = units.iter().map(|u| (u.is / Q2N3904.is).det_ln()).sum::<f64>() / 200.0;
+        let mean_ln_is = units
+            .iter()
+            .map(|u| (u.is / Q2N3904.is).det_ln())
+            .sum::<f64>()
+            / 200.0;
         assert!(mean_ln_is.abs() < 0.15, "{mean_ln_is}");
         for u in &units {
             assert!(

@@ -6,8 +6,8 @@
 //! struct only scales them, so `Tolerances::nominal()` builds the exact typical unit and
 //! `Tolerances::typical()` builds a unit as it leaves the factory.
 
-use bluebox_math::Det as _;
 use crate::rng::Rng;
+use bluebox_math::Det as _;
 
 /// Scale factors for the tolerance bands (1.0 = the parts' stated tolerances).
 #[derive(Debug, Clone, Copy, PartialEq)]

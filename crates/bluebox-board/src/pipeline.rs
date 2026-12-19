@@ -877,7 +877,14 @@ impl Pipeline {
         opts: PipelineOptions,
     ) -> Self {
         if opts.inline {
-            Self::start_inline_impl(clock, codec, source, comparator, voices, opts.dac1_passthrough)
+            Self::start_inline_impl(
+                clock,
+                codec,
+                source,
+                comparator,
+                voices,
+                opts.dac1_passthrough,
+            )
         } else {
             Self::start_threaded_impl(
                 clock,
@@ -1588,9 +1595,12 @@ impl Pipeline {
                         &mut self.source_covered,
                     );
                 }
-                let dac = std::mem::replace(&mut inline.dac, Ad1836::new(ad1836::Config::default()));
-                let adc = std::mem::replace(&mut inline.adc, Ad1836::new(ad1836::Config::default()));
-                let source = std::mem::replace(&mut inline.source, Box::new(crate::analog::Silence));
+                let dac =
+                    std::mem::replace(&mut inline.dac, Ad1836::new(ad1836::Config::default()));
+                let adc =
+                    std::mem::replace(&mut inline.adc, Ad1836::new(ad1836::Config::default()));
+                let source =
+                    std::mem::replace(&mut inline.source, Box::new(crate::analog::Silence));
                 let comparator = inline.comparator;
                 let voices = inline.voice.take().map(|v| v.link);
                 Finished {

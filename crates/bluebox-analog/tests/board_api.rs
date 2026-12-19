@@ -11,7 +11,6 @@
     clippy::many_single_char_names
 )]
 
-use bluebox_math::Det as _;
 use bluebox_analog::board::{AnalogBoard, BoardOutput, BoardParams};
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
@@ -19,6 +18,7 @@ use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_analog::voice::{DEFAULT_SAMPLE_RATE, Probes, Supplies, Thermal};
+use bluebox_math::Det as _;
 
 fn quiet(seed: u64) -> BoardParams {
     BoardParams {

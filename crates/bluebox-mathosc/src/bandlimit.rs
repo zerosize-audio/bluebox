@@ -314,7 +314,11 @@ fn weigh<const COS: bool, const PASS: bool, const CAP: bool>(
     let mut k = F2::new(k0, k0 + stride);
     // Pairs as whole chunks, so that no access needs a bounds check.
     let src = b.as_chunks::<2>().0.iter().zip(a.as_chunks::<2>().0);
-    let dst = wb.as_chunks_mut::<2>().0.iter_mut().zip(wa.as_chunks_mut::<2>().0);
+    let dst = wb
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(wa.as_chunks_mut::<2>().0);
     for ((b, a), (wb, wa)) in src.zip(dst) {
         let g = match (PASS, CAP) {
             (true, true) => taper2(k, kp, p0).mul(taper2(k, kc, c0)),

@@ -485,7 +485,10 @@ mod tests {
         // Default (automation_stamp == 0): immediate unstamped controls.
         dispatch_param_change(&shared, 16, 42);
         dispatch_filter_type_change(&shared, FilterType::CemBandPass as i32);
-        assert!(matches!(shared.controls.pop(), Some(Control::Param(16, 42))));
+        assert!(matches!(
+            shared.controls.pop(),
+            Some(Control::Param(16, 42))
+        ));
         assert!(matches!(
             shared.controls.pop(),
             Some(Control::FilterType(FilterType::CemBandPass))

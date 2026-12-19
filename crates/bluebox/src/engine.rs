@@ -2116,13 +2116,7 @@ impl Worker {
                         s.spawn(move || {
                             bluebox_board::pipeline::promote_thread();
                             Self::boot_one(
-                                shared,
-                                fw_ref,
-                                dsp_ref,
-                                settings,
-                                program,
-                                os_mode,
-                                n_voices,
+                                shared, fw_ref, dsp_ref, settings, program, os_mode, n_voices,
                             )
                         })
                     })
@@ -2962,7 +2956,10 @@ mod tests {
         let t1_before = lock_slot(&pool.helpers[0].shared.slot).board.now();
         pool.step_all(10_000, false);
         assert_eq!(pool.primary.board.now(), t0_before);
-        assert_eq!(lock_slot(&pool.helpers[0].shared.slot).board.now(), t1_before);
+        assert_eq!(
+            lock_slot(&pool.helpers[0].shared.slot).board.now(),
+            t1_before
+        );
         pool.drain_mixed(&mut audio_tx, &mut rms_scratch, 0.5, false);
         assert_eq!(rms_scratch, [0.0, 0.0]);
         let mut drained = 0usize;
@@ -3035,6 +3032,9 @@ mod tests {
             (elapsed_secs - want_secs).abs() < 1e-5,
             "woken voice must advance by 128 samples ({want_secs:.6} s), got {elapsed_secs:.6} s"
         );
-        assert_eq!(lock_slot(&pool.helpers[0].shared.slot).board.now(), t1_before);
+        assert_eq!(
+            lock_slot(&pool.helpers[0].shared.slot).board.now(),
+            t1_before
+        );
     }
 }

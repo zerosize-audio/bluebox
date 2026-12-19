@@ -60,13 +60,13 @@
 //!   Euler (see [`crate::output::OutputStage::set_theta`]); the stock staging keeps
 //!   backward Euler.
 
-use bluebox_math::Det as _;
 use crate::physics::{
     ELEMENTARY_CHARGE, T_REF_CURTIS, fast_exp_m1, fast_logistic, fast_softplus, logistic,
     sample_sigma, softplus, thermal_voltage,
 };
 use crate::precision::Precision;
 use crate::tolerance::Draw;
+use bluebox_math::Det as _;
 
 /// How the voice's output reaches the codec's range: see the module docs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -967,7 +967,12 @@ impl Vca {
             // transcendental calls.
             (a + self.core_zero) / a.mul_add(self.core_zero, 1.0) - self.core_zero
         } else {
-            let xs = x / x.abs().powi(6).det_ln_1p().mul_add(1.0 / 6.0, 0.0).det_exp();
+            let xs = x / x
+                .abs()
+                .powi(6)
+                .det_ln_1p()
+                .mul_add(1.0 / 6.0, 0.0)
+                .det_exp();
             let a = xs * 0.999_999;
             (a.det_atanh() + p.mismatch).det_tanh() - self.core_zero
         };

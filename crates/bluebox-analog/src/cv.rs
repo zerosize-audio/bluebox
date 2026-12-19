@@ -10,9 +10,9 @@
 //! linear gain −0.5 / 3 nA; modulation amount −0.07 / −0.4 nA per volt. Negative means
 //! the current leaves the pin (PNP-input buffers).
 
-use bluebox_math::Det as _;
 use crate::physics::thermal_voltage;
 use crate::tolerance::Draw;
+use bluebox_math::Det as _;
 
 /// A control input of the voice chip (AS3397/CEM3397 pin numbering).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -224,7 +224,11 @@ mod tests {
     fn exp_minus_one_matches_the_plain_expression() {
         for k in -2000..400 {
             let x = f64::from(k) * 0.0625;
-            assert_eq!(exp_minus_one(x).to_bits(), (x.det_exp() - 1.0).to_bits(), "{x}");
+            assert_eq!(
+                exp_minus_one(x).to_bits(),
+                (x.det_exp() - 1.0).to_bits(),
+                "{x}"
+            );
         }
         for x in [
             -40.0,
@@ -234,7 +238,11 @@ mod tests {
             -1e300,
             f64::NEG_INFINITY,
         ] {
-            assert_eq!(exp_minus_one(x).to_bits(), (x.det_exp() - 1.0).to_bits(), "{x}");
+            assert_eq!(
+                exp_minus_one(x).to_bits(),
+                (x.det_exp() - 1.0).to_bits(),
+                "{x}"
+            );
         }
     }
 }

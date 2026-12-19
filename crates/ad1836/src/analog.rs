@@ -246,7 +246,8 @@ impl DacPath {
             self.cached_key = Some(key);
             self.cached_fs_peak = p.dac_full_scale_peak();
             self.cached_k3 = cubic(p.dac_h3_dbc);
-            self.cached_sigma = p.sigma(p.dac_noise_dbfs, p.dac_full_scale_vrms, rate_hz * l as f64);
+            self.cached_sigma =
+                p.sigma(p.dac_noise_dbfs, p.dac_full_scale_vrms, rate_hz * l as f64);
             self.cached_sigma_1x = p.sigma(p.dac_noise_dbfs, p.dac_full_scale_vrms, rate_hz);
         }
     }
@@ -622,7 +623,9 @@ mod tests {
         let mut full = ideal_codec(Oversampling::X4);
         let mut masked = ideal_codec(Oversampling::X4);
         masked.set_dac_mask(0b00_1100); // DAC2 L/R only
-        let frame = [0x20_0000, -0x30_0000, 0x40_0000, -0x10_0000, 0x50_0000, -0x20_0000];
+        let frame = [
+            0x20_0000, -0x30_0000, 0x40_0000, -0x10_0000, 0x50_0000, -0x20_0000,
+        ];
         for _ in 0..64 {
             full.dac_frame(frame);
             masked.dac_frame(frame);

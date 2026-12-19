@@ -16,9 +16,9 @@
 //! run at tight tolerances it gives the converged trajectory from which the reset tables
 //! of [`crate::reset_table`] are built and against which they are checked.
 
-use bluebox_math::Det as _;
 use crate::bjt::{BjtCharge, BjtModel, BjtOp, Junctions};
 use crate::physics::logistic;
+use bluebox_math::Det as _;
 
 /// The reset network of one converter at one temperature.
 #[derive(Debug, Clone, Copy)]
