@@ -1263,16 +1263,7 @@ mod tests {
         }
         // Check exact boundary transitions around ±0.6 and ±18.0.
         for x in [
-            0.0_f64,
-            1e-9,
-            -1e-9,
-            0.599_999,
-            0.6,
-            0.600_001,
-            -0.6,
-            17.999_999,
-            18.0,
-            18.000_001,
+            0.0_f64, 1e-9, -1e-9, 0.599_999, 0.6, 0.600_001, -0.6, 17.999_999, 18.0, 18.000_001,
             50.0,
         ] {
             let ax = x.abs();
@@ -1359,7 +1350,10 @@ mod tests {
         }
 
         assert!(max_res < 1e-6, "ladder residual too large: {max_res:.3e}");
-        assert!(max_diff < 1e-4, "ladder parity drift too large: {max_diff:.3e}");
+        assert!(
+            max_diff < 1e-4,
+            "ladder parity drift too large: {max_diff:.3e}"
+        );
 
         // Also stress-test full `step_alt` (with 2× sub-stepping) at max resonance + FM.
         let mut st2 = AltFilterState::new(fs);
@@ -1428,7 +1422,8 @@ mod tests {
             for n in 0..4000u32 {
                 let t = f64::from(n) / fs;
                 // Harsh square/impulse TZFM burst with same-sign spikes.
-                let x = if n % 17 < 2 { 12.0 } else { 0.001 } * (TAU * 3700.0 * t).det_sin().signum();
+                let x =
+                    if n % 17 < 2 { 12.0 } else { 0.001 } * (TAU * 3700.0 * t).det_sin().signum();
                 let fc = 18_000.0;
                 let yl = lad.step_ladder(0.0, x, fc, 1.05, true, fs < 150_000.0);
                 assert!(

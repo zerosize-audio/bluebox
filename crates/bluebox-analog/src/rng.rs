@@ -132,8 +132,8 @@ impl Rng {
             use std::arch::aarch64::{
                 vaddq_u64, vcvtq_f64_s64, vdupq_n_f64, vdupq_n_s64, veorq_u64, vget_low_u32,
                 vgetq_lane_u64, vld1q_u64, vmovl_high_u32, vmovl_u32, vmulq_f64, vpaddlq_u8,
-                vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64, vshlq_n_u64,
-                vsriq_n_u64, vst1q_f64, vsubq_s64,
+                vpaddlq_u16, vreinterpretq_s64_u64, vreinterpretq_u8_u64, vshlq_n_u64, vsriq_n_u64,
+                vst1q_f64, vsubq_s64,
             };
             let (quads, rest) = dst.as_chunks_mut::<4>();
             if !quads.is_empty() {

@@ -979,12 +979,7 @@ fn f64_to_i16_sat(v: f64) -> u16 {
 
 /// Computes one delay tap's `(int_delay, frac_u16)` (`0x05D8..=0x063E`).
 #[inline]
-fn calc_delay_tap_pos_05d8(
-    c: &Core,
-    time_param: u16,
-    mod_idx: u16,
-    mod_base: u16,
-) -> (u16, u16) {
+fn calc_delay_tap_pos_05d8(c: &Core, time_param: u16, mod_idx: u16, mod_base: u16) -> (u16, u16) {
     if (time_param as i16) < 0x97 {
         // Tempo-unsynced delay time (0..=150)
         let my1 = time_param;
@@ -1251,12 +1246,9 @@ fn run_delay_hq(c: &mut Core, hq: &mut HqFxState) {
     c.write_dm16_fast(0xF783, mono_sum);
 
     // Add stereo wet sum into L (`0xF610:0xF611`) and R (`0xF614:0xF615`) in Q1.31.
-    for (hi_a, lo_a, wet) in [
-        (0xF610u16, 0xF611u16, sum_l),
-        (0xF614u16, 0xF615u16, sum_r),
-    ] {
-        let cur = (i64::from(c.read_dm16_fast(hi_a) as i16) << 16)
-            | i64::from(c.read_dm16_fast(lo_a));
+    for (hi_a, lo_a, wet) in [(0xF610u16, 0xF611u16, sum_l), (0xF614u16, 0xF615u16, sum_r)] {
+        let cur =
+            (i64::from(c.read_dm16_fast(hi_a) as i16) << 16) | i64::from(c.read_dm16_fast(lo_a));
         let add = (f64::from(wet) * 2_147_483_648.0).round() as i64;
         let tot = (cur + add).clamp(-0x8000_0000, 0x7FFF_FFFF);
         c.write_dm16_fast(hi_a, ((tot >> 16) & 0xFFFF) as u16);
@@ -1285,7 +1277,10 @@ fn run_dist_shape_06c7(x: u16, gain: u16) -> u16 {
     let mr0_sat = sat_mr(mul_ss(x, gain));
     let m1 = mr1(mr0_sat);
     let m0 = mr0(mr0_sat);
-    let mut sr = or40(shift40(i64::from(m1 as i16), 11), shift40(i64::from(m0), -5));
+    let mut sr = or40(
+        shift40(i64::from(m1 as i16), 11),
+        shift40(i64::from(m0), -5),
+    );
     let sr1_cur = mr1(sr);
     let abs_sr1 = i32::from((sr1_cur as i16).wrapping_abs());
     if abs_sr1 >= 0x80 {
@@ -1938,9 +1933,8 @@ fn run_audio_0200_with(
             .into_iter()
             .enumerate()
             {
-                let x = 2.0 * f64::from(fb_hq_sample[ch]) * fb_g
-                    + common
-                    + (osc_add as f64) * INV_Q31;
+                let x =
+                    2.0 * f64::from(fb_hq_sample[ch]) * fb_g + common + (osc_add as f64) * INV_Q31;
                 let y = hq.process_grunge(ch, x);
                 let q = (y * 2_147_483_648.0)
                     .round()
@@ -2023,8 +2017,16 @@ fn run_audio_0200_with(
 const AUDIO_0200_CHECKS: [(usize, usize, u64); 11] = [
     (AUDIO_0200_PC as usize, AUDIO_0200_LEN, AUDIO_0200_HASH),
     (OSC34_1024_PC as usize, OSC34_1024_LEN, OSC34_1024_HASH),
-    (OSC3_WT_1061_PC as usize, OSC3_WT_1061_LEN, OSC3_WT_1061_HASH),
-    (OSC4_WT_10DB_PC as usize, OSC4_WT_10DB_LEN, OSC4_WT_10DB_HASH),
+    (
+        OSC3_WT_1061_PC as usize,
+        OSC3_WT_1061_LEN,
+        OSC3_WT_1061_HASH,
+    ),
+    (
+        OSC4_WT_10DB_PC as usize,
+        OSC4_WT_10DB_LEN,
+        OSC4_WT_10DB_HASH,
+    ),
     (PITCH_1220_PC as usize, PITCH_1220_LEN, PITCH_1220_HASH),
     (HPF_0886_PC as usize, HPF_0886_LEN, HPF_0886_HASH),
     (BIQUAD_093F_PC as usize, BIQUAD_093F_LEN, BIQUAD_093F_HASH),
@@ -3799,7 +3801,13 @@ mod tests {
             ("dist_gate_only_1", 1, 0, [0, 0, 0, 0], 50),
             ("dist_35_and_single_tap_delay", 35, 0, [0, 60, 0, 40], 45),
             ("dist_99_and_full_delay", 99, 0, [70, 50, 40, 65], 80),
-            ("grunge_on_with_feedback_and_delay", 0, 1, [60, 40, 30, 50], 90),
+            (
+                "grunge_on_with_feedback_and_delay",
+                0,
+                1,
+                [60, 40, 30, 50],
+                90,
+            ),
             ("dist_50_and_grunge_on", 50, 1, [50, 0, 50, 40], 75),
         ];
 
@@ -3886,8 +3894,7 @@ mod tests {
                 while chip_ref.core.pc() != 0x0E08 {
                     chip_ref.step();
                 }
-                let cyc =
-                    run_audio_0200_direct(&mut state, &mut chip_fast.core, None, None, None);
+                let cyc = run_audio_0200_direct(&mut state, &mut chip_fast.core, None, None, None);
                 assert!(cyc.is_some(), "{label}: direct kernel returned None");
                 for a in 0xF610..=0xF617u16 {
                     assert_eq!(

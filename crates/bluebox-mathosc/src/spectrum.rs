@@ -186,8 +186,9 @@ fn int_sin_sin(n: f64, a: f64, b: f64) -> f64 {
         let g = |x: f64| 0.5 * x - 0.25 * (2.0 * x).det_sin();
         g(b) - g(a)
     } else {
-        let g =
-            |x: f64| 0.5 * (((n - 1.0) * x).det_sin() / (n - 1.0) - ((n + 1.0) * x).det_sin() / (n + 1.0));
+        let g = |x: f64| {
+            0.5 * (((n - 1.0) * x).det_sin() / (n - 1.0) - ((n + 1.0) * x).det_sin() / (n + 1.0))
+        };
         g(b) - g(a)
     }
 }

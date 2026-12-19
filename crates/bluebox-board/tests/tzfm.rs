@@ -600,8 +600,14 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
 
     let (y2, c0_2, c1_2) = run_os(ad1836::Oversampling::X2);
     let (y8, c0_8, c1_8) = run_os(ad1836::Oversampling::X8);
-    assert!(c0_2 != 0 && c1_2 != 0, "2x cross depths stayed zero: ({c0_2},{c1_2})");
-    assert!(c0_8 != 0 && c1_8 != 0, "8x cross depths stayed zero: ({c0_8},{c1_8})");
+    assert!(
+        c0_2 != 0 && c1_2 != 0,
+        "2x cross depths stayed zero: ({c0_2},{c1_2})"
+    );
+    assert!(
+        c0_8 != 0 && c1_8 != 0,
+        "8x cross depths stayed zero: ({c0_8},{c1_8})"
+    );
     assert!(y2.iter().all(|v| v.is_finite()));
     assert!(y8.iter().all(|v| v.is_finite()));
 
@@ -618,7 +624,12 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
         (rms, d4)
     };
     let free_level = |xs: &[f64]| {
-        let mut blocks: Vec<f64> = xs.as_chunks::<4800>().0.iter().map(|b| stats(b).0).collect();
+        let mut blocks: Vec<f64> = xs
+            .as_chunks::<4800>()
+            .0
+            .iter()
+            .map(|b| stats(b).0)
+            .collect();
         blocks.sort_by(f64::total_cmp);
         // Locked blocks run at a quarter of the free level or less: leave out those under
         // half the median, then take the median of the rest.

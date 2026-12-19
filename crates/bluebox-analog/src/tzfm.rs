@@ -133,12 +133,12 @@
 //! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
 //! see the tests).
 
-use bluebox_math::Det as _;
 use crate::dco::{GAUSS5, Moments, Shaper, cube_span, quartic_span};
 use crate::physics::exprel;
 use crate::rng::Rng;
 use crate::signal::Signal;
 use crate::tolerance::{Draw, Tolerances};
+use bluebox_math::Det as _;
 
 /// Deviation per unit `depth·m`: full depth swings the frequency by ±4·f₀.
 pub const DEPTH_LAW: f64 = 4.0;
@@ -688,7 +688,10 @@ impl Tzfm {
                     reflect: 1.0,
                     mode: Mode::Phase,
                 };
-                return Some(Track { w, a_per_scale: 1.0 / period });
+                return Some(Track {
+                    w,
+                    a_per_scale: 1.0 / period,
+                });
             }
             (TzCore::Circuit, State::Circuit { mut v, d }) => {
                 let p = &self.cfg.params;
@@ -704,7 +707,11 @@ impl Tzfm {
                     beta: if p.early { drive.i0 / drive.v_a } else { 0.0 },
                     scale: 1.0,
                     reflect: 2.0 * v_hi,
-                    mode: if hi > lo + 1e-9 { Mode::Window(lo, hi) } else { Mode::Stopped },
+                    mode: if hi > lo + 1e-9 {
+                        Mode::Window(lo, hi)
+                    } else {
+                        Mode::Stopped
+                    },
                 }
             }
             _ => return None,
@@ -957,7 +964,13 @@ impl Track {
     /// Runs `h` seconds at the rate scale `sc` ([`Tzfm::rate_scale`]) and hands `f` each
     /// smooth piece `(t_a, t_b, V_eq at its midpoint)` in order. Pieces end where the
     /// ramp reflects or wraps (its hard edges) and where `V_eq` crosses `level`.
-    pub(crate) fn run(&mut self, h: f64, sc: f64, level: Option<f64>, mut f: impl FnMut(f64, f64, f64)) {
+    pub(crate) fn run(
+        &mut self,
+        h: f64,
+        sc: f64,
+        level: Option<f64>,
+        mut f: impl FnMut(f64, f64, f64),
+    ) {
         let a = sc * self.a_per_scale;
         let w = &mut self.w;
         if !a.is_finite() || a == 0.0 || w.mode == Mode::Stopped {
@@ -986,7 +999,11 @@ impl Track {
             };
             let xc = ramp.x(h);
             let crossed = if s > 0.0 { xc >= target } else { xc <= target };
-            let (tb, xb) = if crossed { (ramp.t_at(target, t, h), target) } else { (h, xc) };
+            let (tb, xb) = if crossed {
+                (ramp.t_at(target, t, h), target)
+            } else {
+                (h, xc)
+            };
             // The level's crossing inside the piece splits it.
             let mut ta = t;
             if let Some(l) = level.map(|l| l / w.scale)

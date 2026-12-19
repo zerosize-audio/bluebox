@@ -2,7 +2,6 @@
 //! mixer, VCF, VCA, pan) with the external parts the instrument hangs on it, and the I/V
 //! return path to the codec.
 
-use bluebox_math::Det as _;
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
 use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
@@ -20,6 +19,7 @@ use crate::tzfm::{
 };
 use crate::vca::{Headroom, Vca, VcaParams};
 use crate::vca_gate::{VcaGate, ZeroCrossGate};
+use bluebox_math::Det as _;
 
 /// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
 pub const DEFAULT_SAMPLE_RATE: f64 = 384_000.0;
@@ -710,8 +710,7 @@ pub fn stage_pair_split(
                             own: w_own,
                         } => {
                             let beta = SELF_PM_CYCLES * w_own.at(i);
-                            let ph =
-                                v.compute_self_pm_phase(i, inputs[k], t, beta, self_fb[k]);
+                            let ph = v.compute_self_pm_phase(i, inputs[k], t, beta, self_fb[k]);
                             (w_other.at(i).mul_add(other, samples.at(i)), ph)
                         }
                     };
@@ -827,7 +826,12 @@ enum SubRamp<'a> {
     Core(Track),
     /// A plain converter: its own ramp inside the sample (timer resets included),
     /// from `t_s` on, the sample being `h` long; `span` is the ramp's top.
-    Converter { prep: &'a PreparedConverter, h: f64, t_s: f64, span: f64 },
+    Converter {
+        prep: &'a PreparedConverter,
+        h: f64,
+        t_s: f64,
+        span: f64,
+    },
 }
 
 /// One side of [`cross_path_pair_step`]: the voice's ramp and the converter that turns
@@ -869,7 +873,11 @@ impl CoreLaw<'_> {
 fn pole_hold(y: &mut f64, m: f64, x: f64, a: f64) -> f64 {
     let y0 = *y;
     *y = a.mul_add(m - y0, y0);
-    if x > 1e-12 { (y0 - m).mul_add(a / x, m) } else { y0 }
+    if x > 1e-12 {
+        (y0 - m).mul_add(a / x, m)
+    } else {
+        y0
+    }
 }
 
 impl PathSide<'_> {
@@ -958,7 +966,10 @@ fn cross_path_pair_step(
     // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
     let a = 1.0 - fast_exp_hi(-x);
     let mut tracks = sides.map(|s| match s {
-        Some(PathSide { ramp: SubRamp::Core(t), .. }) => Some(t),
+        Some(PathSide {
+            ramp: SubRamp::Core(t),
+            ..
+        }) => Some(t),
         _ => None,
     });
     let read = |y: [f64; 2], k: usize| if sides[k].is_some() { y[k] } else { 0.0 };
@@ -970,7 +981,11 @@ fn cross_path_pair_step(
             let mut acc = 0.0;
             track.run(hp, sc, side.pulse_level(), |ta, tb, v| {
                 let xp = x * (tb - ta) / hp;
-                let ap = if tb - ta >= hp { a } else { 1.0 - fast_exp_hi(-xp) };
+                let ap = if tb - ta >= hp {
+                    a
+                } else {
+                    1.0 - fast_exp_hi(-xp)
+                };
                 acc += (tb - ta) / hp * pole_hold(yk, wire(v), xp, ap);
             });
             acc
@@ -980,7 +995,11 @@ fn cross_path_pair_step(
             let mut fa = 0.0;
             for &fb in edges[..n].iter().chain(std::iter::once(&1.0)) {
                 let v = side.v_in_point(j, 0.5 * (fa + fb), hp);
-                let (xp, ap) = if n == 0 { (x, a) } else { (x * (fb - fa), 1.0 - fast_exp_hi(-x * (fb - fa))) };
+                let (xp, ap) = if n == 0 {
+                    (x, a)
+                } else {
+                    (x * (fb - fa), 1.0 - fast_exp_hi(-x * (fb - fa)))
+                };
                 acc += (fb - fa) * pole_hold(yk, wire(v), xp, ap);
                 fa = fb;
             }
@@ -1018,7 +1037,10 @@ struct Ramp {
 
 impl Ramp {
     /// No period known yet.
-    const UNKNOWN: Self = Self { top: f64::NAN, g: 0.0 };
+    const UNKNOWN: Self = Self {
+        top: f64::NAN,
+        g: 0.0,
+    };
 
     fn known(self) -> bool {
         self.top.is_finite() && self.top > 0.0
@@ -1040,7 +1062,11 @@ impl Ramp {
 /// ramp is unknown).
 #[inline]
 fn pulse_duty(v_pw: f64, ramp: Ramp, v_zero: f64) -> f64 {
-    let duty = if ramp.known() { ramp.phase_at(v_pw) } else { v_pw / v_zero };
+    let duty = if ramp.known() {
+        ramp.phase_at(v_pw)
+    } else {
+        v_pw / v_zero
+    };
     duty.clamp(0.01, 0.99)
 }
 
@@ -1563,7 +1589,11 @@ fn process_pair_coupled(
             for k in 0..2 {
                 if need_mod_from[k] && !live[k] {
                     // The path follows the waveform within microseconds: start it there.
-                    let (v, p) = if k == 0 { (&*vl, &prep[0]) } else { (&*vr, &prep[1]) };
+                    let (v, p) = if k == 0 {
+                        (&*vl, &prep[0])
+                    } else {
+                        (&*vr, &prep[1])
+                    };
                     cy[k] = wire_value(v_now[k], &v.shaper_a, p.ea, p.v_pw, v_zero[k], span[k]);
                     live[k] = true;
                 }
@@ -1571,7 +1601,8 @@ fn process_pair_coupled(
             let track = [0, 1].map(|k| {
                 let v = if k == 0 { &*vl } else { &*vr };
                 let period = wm[k].4.or(f0_fallback[k]).map_or(f64::NAN, |f| 1.0 / f);
-                v.tz.as_deref().and_then(|c| c.track(&prep[k].drive, v_pk[k], period))
+                v.tz.as_deref()
+                    .and_then(|c| c.track(&prep[k].drive, v_pk[k], period))
             });
             // Only voices whose output modulates the other voice run their path (skips the
             // unmodulated carrier side during one-way FM and both sides during standalone
@@ -1580,11 +1611,20 @@ fn process_pair_coupled(
                 if !need_mod_from[k] {
                     return None;
                 }
-                let (v, p) = if k == 0 { (&*vl, &prep[0]) } else { (&*vr, &prep[1]) };
+                let (v, p) = if k == 0 {
+                    (&*vl, &prep[0])
+                } else {
+                    (&*vr, &prep[1])
+                };
                 Some(PathSide {
                     ramp: match (v_active[k], track[k]) {
                         (true, Some(t)) => SubRamp::Core(t),
-                        _ => SubRamp::Converter { prep: p, h, t_s, span: span[k].top },
+                        _ => SubRamp::Converter {
+                            prep: p,
+                            h,
+                            t_s,
+                            span: span[k].top,
+                        },
                     },
                     shaper: &v.shaper_a,
                     ea: p.ea,
@@ -1667,8 +1707,7 @@ fn process_pair_coupled(
                     used_tz[k] = true;
                     accumulate_shifted_moments(&mut ma_tot[k], &mt, t_s);
                     if has_self {
-                        let sm =
-                            moments_mod_out(&mt, inv_dt, prep[k].ea, prep[k].v_pw, v_zero[k]);
+                        let sm = moments_mod_out(&mt, inv_dt, prep[k].ea, prep[k].v_pw, v_zero[k]);
                         self_fb[k] += self_alpha * (sm - self_fb[k]);
                     }
                 } else {
@@ -2377,16 +2416,7 @@ impl Voice {
             let tz_core = self.tz.as_deref().expect("tz checked above");
             let v_pk = tz_core.v_pk(&drive, f0);
             let v_eq = tz_core.current_v_eq(&drive, v_pk);
-            self_pm_offset(
-                v_eq,
-                v_pk,
-                beta,
-                &self.shaper_a,
-                ea,
-                v_pw,
-                v_peak,
-                v_zero,
-            )
+            self_pm_offset(v_eq, v_pk, beta, &self.shaper_a, ea, v_pw, v_peak, v_zero)
         } else {
             beta * self_fb
         }
@@ -2826,7 +2856,10 @@ impl Voice {
             } else {
                 ma.pulse[0] / h
             };
-            ((p_frac - duty) * inv_dev, ((aa - duty) * inv_dev).clamp(-1.0, 1.0))
+            (
+                (p_frac - duty) * inv_dev,
+                ((aa - duty) * inv_dev).clamp(-1.0, 1.0),
+            )
         } else {
             (fm, aa.mul_add(2.0, -1.0).clamp(-1.0, 1.0))
         };
@@ -2879,7 +2912,11 @@ impl Voice {
                 let r2 = vmulq_n_f64(vq3, 262.0);
                 let c0 = vaddq_f64(vfmaq_f64(vaddq_f64(a0, p1), vdupq_n_f64(-27.0), vq2), vq3);
                 let c1 = vsubq_f64(vfmaq_f64(vsubq_f64(a1, p2), vdupq_n_f64(338.0), vq2), r1);
-                let c2 = vfmaq_f64(vfmaq_f64(r2, vdupq_n_f64(-572.0), vq2), vdupq_n_f64(394.0), vq0);
+                let c2 = vfmaq_f64(
+                    vfmaq_f64(r2, vdupq_n_f64(-572.0), vq2),
+                    vdupq_n_f64(394.0),
+                    vq0,
+                );
                 let c3 = vsubq_f64(vfmaq_f64(vaddq_f64(a1, p2), vdupq_n_f64(214.0), vq2), r2);
                 let c4 = vaddq_f64(vfmaq_f64(vsubq_f64(a0, p1), vdupq_n_f64(71.0), vq2), r1);
                 let c5 = vfmaq_f64(vnegq_f64(vq3), vdupq_n_f64(-24.0), vq2);

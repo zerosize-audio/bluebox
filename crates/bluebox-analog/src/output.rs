@@ -14,12 +14,12 @@
 //! violate those conditions are re-integrated with sub-stepped backward Euler on the
 //! nonlinear equations.
 
-use bluebox_math::Det as _;
 use crate::linalg::{Discretised, Matrix};
 use crate::physics::{logistic, sample_sigma, softplus, thermal_current_psd};
 use crate::precision::Precision;
 use crate::rng::{FlickerNoise, Rng, Ziggurat};
 use crate::tolerance::Draw;
+use bluebox_math::Det as _;
 
 /// Default θ of the nonlinear fallback (see [`OutputStage::set_theta`]).
 pub const THETA_DEFAULT: f64 = 0.55;
@@ -674,7 +674,10 @@ impl OutputStage {
         (
             [m00.mul_add(f_n1, m01 * s1), s1],
             [
-                [m00.mul_add(jf_n1_n1, -(m01 * g1)), m00.mul_add(jf_n1_o1, m01 * w1)],
+                [
+                    m00.mul_add(jf_n1_n1, -(m01 * g1)),
+                    m00.mul_add(jf_n1_o1, m01 * w1),
+                ],
                 [-g1, w1],
             ],
             y1,
@@ -848,10 +851,8 @@ impl OutputStage {
             x[O2] = b1[1];
 
             // (c) Closed-form linear 2×2 solve on (P, NN) given converged (y1, y2).
-            let rhs_p =
-                b_th.mul_add(f0_b2[0], x0[P]) + a * (m44 * g0).mul_add(y2, m45 * g1 * y1);
-            let rhs_nn =
-                b_th.mul_add(f0_b2[1], x0[NN]) + a * (m54 * g0).mul_add(y2, m55 * g1 * y1);
+            let rhs_p = b_th.mul_add(f0_b2[0], x0[P]) + a * (m44 * g0).mul_add(y2, m45 * g1 * y1);
+            let rhs_nn = b_th.mul_add(f0_b2[1], x0[NN]) + a * (m54 * g0).mul_add(y2, m55 * g1 * y1);
             x[P] = j2_11.mul_add(rhs_p, -(j2_01 * rhs_nn)) * inv_det2;
             x[NN] = j2_00.mul_add(rhs_nn, -(j2_10 * rhs_p)) * inv_det2;
         }

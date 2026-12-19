@@ -3019,10 +3019,14 @@ mod tests {
         link.flush();
         for ch in [0, 2, 5, 6] {
             assert_eq!(link.left.cv_const[ch], Some(volts[ch]), "multi ch {ch}");
-            assert!(link.left.cv_buf[ch].is_empty(), "multi ch {ch} skipped fill");
+            assert!(
+                link.left.cv_buf[ch].is_empty(),
+                "multi ch {ch} skipped fill"
+            );
         }
         assert!(
-            link.take_adc1().all(|s| s[0].is_finite() && s[1].is_finite()),
+            link.take_adc1()
+                .all(|s| s[0].is_finite() && s[1].is_finite()),
             "outputs finite"
         );
     }
@@ -3066,7 +3070,10 @@ mod tests {
             }
         }
         link.flush();
-        assert!(link.right_tz_engaged, "right voice TZFM engaged after chunk");
+        assert!(
+            link.right_tz_engaged,
+            "right voice TZFM engaged after chunk"
+        );
         // Verify subsequent f0 change with idle depth sees right_tz_engaged == true and does not stay idle.
         let rec = TzFrame {
             f0: [440.0, 880.0],
@@ -3074,6 +3081,9 @@ mod tests {
         };
         link.queue_tz(rec);
         link.next_tz_frame();
-        assert!(!link.tz_frame_idle, "f0 change while right engaged must upsample");
+        assert!(
+            !link.tz_frame_idle,
+            "f0 change while right engaged must upsample"
+        );
     }
 }

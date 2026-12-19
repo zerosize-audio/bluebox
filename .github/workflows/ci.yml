@@ -60,7 +60,11 @@ jobs:
       # Pinned: a new release brings new lints, and warnings are errors. Bump on purpose.
       - uses: dtolnay/rust-toolchain@1.100
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
 
       - uses: Swatinem/rust-cache@v2
         with:

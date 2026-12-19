@@ -84,7 +84,9 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     if !b.len().is_multiple_of(2) {
         return None;
     }
-    b.as_chunks::<2>().0.iter()
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| {
             let hi = char::from(p[0]).to_digit(16)?;
             let lo = char::from(p[1]).to_digit(16)?;
