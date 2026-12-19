@@ -1,7 +1,7 @@
 # Tests, formal proofs and plugin builds for macOS, Windows and Linux.
 #
-# The plugins are only built once every test (on all three platforms) and both proof
-# layers pass. Warnings are errors throughout. On main, when the plugin's version (in
+# The plugins are only built once every test (on all three platforms) and every proof
+# layer passes. Warnings are errors throughout. On main, when the plugin's version (in
 # crates/bluebox/Cargo.toml) has no release yet, the built plugins are published as that
 # release, which creates the `v<version>` tag; pushes without a version bump release
 # nothing. The release notes come from .github/release-notes/v<version>.md.
@@ -122,9 +122,41 @@ jobs:
               || { echo "::error::$k differs from the committed receipt: run proofs/verify.sh and commit proofs/anneal/receipt.json"; exit 1; }
           done
 
+  # Mathlib layer: machine-checked aliasing bounds for the shipped anti-aliasing kernels
+  # (proofs/alias). The pinned Lean release is checked against its SHA-256 (the same as the
+  # Anneal image's); Mathlib's prebuilt oleans come from its cache, kept between runs.
+  alias-proofs:
+    name: formal proofs (Lean 4 + Mathlib alias bounds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lean 4.35.0
+        run: |
+          curl -sSfL https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst \
+            -o "$RUNNER_TEMP/lean.tar.zst"
+          echo "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d  $RUNNER_TEMP/lean.tar.zst" \
+            | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --zstd --strip-components=1 -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean"
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Mathlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mathlib
+            proofs/alias/.lake/packages
+            !proofs/alias/.lake/packages/*/.lake
+          key: mathlib-v4.35.0-${{ hashFiles('proofs/alias/lake-manifest.json', 'proofs/alias/lean-toolchain') }}
+
+      - name: Check the alias proofs
+        run: proofs/alias/check.sh
+
   package:
     name: package (${{ matrix.name }})
-    needs: [test, proofs]
+    needs: [test, proofs, alias-proofs]
     strategy:
       fail-fast: false
       matrix:
