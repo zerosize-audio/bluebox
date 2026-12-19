@@ -1883,7 +1883,8 @@ mod tests {
     fn pwm_run(
         core: TzCore,
         params: TzfmParams,
-        (x0, x1): (f64, f64),
+        fm: impl Fn(f64) -> f64,
+        samples: u32,
         split: usize,
         hold: bool,
     ) -> Vec<[f64; 2]> {
@@ -1897,11 +1898,9 @@ mod tests {
         });
         // V_pk = I·T/C = 0.37 V at 6.75 kHz; the level sweeps 10–90 % of it at 757 Hz.
         let pw = |t: f64| 0.37 * 0.4f64.mul_add((std::f64::consts::TAU * 757.0 * t).sin(), 0.5);
-        let fm = |t: f64| x1.mul_add((std::f64::consts::TAU * 2900.0 * t).sin(), x0);
         let mut out = Vec::new();
-        for k in 0..20_000 {
+        for k in 0..samples {
             let (p0, p1) = (pw(f64::from(k) * h), pw(f64::from(k + 1) * h));
-            let (m0, m1) = (fm(f64::from(k) * h), fm(f64::from(k + 1) * h));
             let sync = (k % 37 == 5).then_some(0.4 * h);
             let hs = h / split as f64;
             let mut acc = [0.0; 2];
@@ -1937,7 +1936,7 @@ mod tests {
                         &[],
                         &syncs,
                         1.0,
-                        (m1 - m0).mul_add((t_s + hs) / h, m0),
+                        fm(t0 + hs),
                         0.0,
                         Some(6750.0),
                     )
@@ -1952,7 +1951,9 @@ mod tests {
 
     /// The core's pulse edge meets the moving level exactly (splitting the sample
     /// changes nothing), forwards, backwards and through zero (where the level can be
-    /// met twice in a piece), for the phase and circuit cores.
+    /// met twice in a piece), for the phase and circuit cores. The core follows its FM
+    /// input inside a sample as the cubic through its last four values, so a moving
+    /// input is a cubic in time here: the same curve at any step, the turns included.
     #[test]
     fn moving_pulse_width_level_is_met_exactly() {
         let h = 1.0 / 96_000.0;
@@ -1960,16 +1961,30 @@ mod tests {
             early: true,
             ..TzfmParams::ideal()
         };
+        // Rate 1 + 4x: forwards, backwards, and cubics through x = −1/4 (rate zero) at
+        // three times each, so the frequency turns round inside samples.
+        let cubic = |a: f64, b: f64, c: f64, g: f64| {
+            move |t: f64| {
+                let s = t / (600.0 * h);
+                (g * (s - a) * (s - b)).mul_add(s - c, -0.25)
+            }
+        };
+        let inputs: [(&dyn Fn(f64) -> f64, u32); 5] = [
+            (&|_| 0.6, 20_000),
+            (&|_| -0.7, 20_000),
+            (&cubic(0.2, 0.5, 0.8, 6.0), 600),
+            (&cubic(0.15, 0.45, 0.9, -5.0), 600),
+            (&cubic(0.3, 0.55, 0.7, 12.0), 600),
+        ];
         for (core, params) in [
             (TzCore::Ideal, TzfmParams::ideal()),
             (TzCore::Circuit, TzfmParams::ideal()),
             (TzCore::Circuit, early),
         ] {
-            // Forwards, backwards, and through zero with turns (rate 1 + 4x).
-            for x in [(0.6, 0.0), (-0.7, 0.0), (0.0, 1.0)] {
-                let one = pwm_run(core, params, x, 1, false);
-                let fine = pwm_run(core, params, x, 16, false);
-                let held = pwm_run(core, params, x, 1, true);
+            for (x, n) in inputs {
+                let one = pwm_run(core, params, x, n, 1, false);
+                let fine = pwm_run(core, params, x, n, 16, false);
+                let held = pwm_run(core, params, x, n, 1, true);
                 // From the first sync on (engaging takes the rate of its first step).
                 let err = |a: &[[f64; 2]], b: &[[f64; 2]]| {
                     a.iter()
@@ -1980,7 +1995,7 @@ mod tests {
                 };
                 let (e_split, e_held) = (err(&one, &fine), err(&held, &fine));
                 println!(
-                    "{core:?} early {} x {x:?}: split {e_split:.2e} held {e_held:.2e}",
+                    "{core:?} early {} n {n}: split {e_split:.2e} held {e_held:.2e}",
                     params.early
                 );
                 assert!(e_split < 1e-9, "{e_split}");
