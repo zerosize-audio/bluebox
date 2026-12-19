@@ -121,17 +121,27 @@
 //!
 //! # Numerics
 //!
-//! The modulator is presented once per sample (`x[i]`, at the voice rate, latency one
-//! sample): the core's frequency (current) is linear in time between `x[i−1]` at the
-//! sample start and `x[i]` at its end, so the phase is quadratic within a sample. Every
-//! event — window reflections, wraps, sync, zero frequency, the shaper's corners and the
-//! pulse comparator's crossings — is located in closed form (quadratic roots; with the
-//! Early effect `V_eq` is the exponential of a quadratic phase, inverted with `ln_1p`),
-//! and the per-sample moments `∫w, ∫t·w, ∫t²·w` of the exact piecewise waveform go to
-//! the voice's quadratic B-spline kernel like the converter's. The band-limiting of every
+//! The modulator is presented once per sample (`x[i]`, the value at the sample's end; no
+//! look-ahead, so no latency beyond the sample it is presented for). Within a sample it
+//! is the cubic through `x` at the ends of the last four samples, the rate law (the OTA's
+//! curve for the circuit) is applied along that curve at `t = 0, h/3, 2h/3, h`, and the
+//! core's frequency (current) is the cubic through those four values, so the phase is a
+//! quartic. A first-order hold (a linear rate between sample ends) puts images of the
+//! modulator at `k·f_s ± f_m` that fall only as `(f_m/f_s)²` and droops the in-band index
+//! as `sinc²`; the cubic makes both fourth order. Every event — window reflections,
+//! wraps, sync, zero frequency, the shaper's corners and the pulse comparator's
+//! crossings — is located on that trajectory by one algorithm whatever the input does:
+//! safeguarded Newton started from the closed-form root of the rate's linear part,
+//! bracketed by the piece, which stops at once when that start already solves it to
+//! rounding (a constant or linearly moving input). The rate's zeros are found the same
+//! way between its derivative's roots, so no thru-zero turn is missed. A constant input
+//! is not a separate case: its history makes the cubic's higher coefficients exactly 0,
+//! and every step above reduces to the closed form. The per-sample moments
+//! `∫w, ∫t·w, ∫t²·w, ∫t³·w` of the exact piecewise waveform go to the voice's kernel like
+//! the converter's, by 5-point Gauss–Legendre on every span (exact to degree 9: `V·t³`
+//! on the shaper's linear pieces without the Early effect). The band-limiting of every
 //! discontinuity (steps and kinks, at any sub-sample time, in either direction) comes
-//! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
-//! see the tests).
+//! from that projection; no separate BLEP is needed (see the tests).
 
 use crate::dco::{GAUSS5, Moments, Shaper, cube_span, quartic_span};
 use crate::physics::exprel;
@@ -486,8 +496,9 @@ pub struct Tzfm {
     /// continuous B-spline trajectory.
     disengaging: bool,
     state: State,
-    /// Rate knot at the end of the previous sample (core units).
-    a_prev: f64,
+    /// The FM input `x = depth·m` at the ends of the last three samples, oldest first
+    /// (the history [`Tzfm::rate_poly`] interpolates).
+    x_hist: [f64; 3],
     /// Last rising timer edge (absolute), s.
     last_rise: f64,
     /// Measured timer period, s.
@@ -510,7 +521,7 @@ impl Tzfm {
             pending_off: false,
             disengaging: false,
             state: State::Phase { phi: 0.0 },
-            a_prev: 0.0,
+            x_hist: [0.0; 3],
             last_rise: f64::NAN,
             period: f64::NAN,
             v_hi_prev: 0.0,
@@ -598,11 +609,11 @@ impl Tzfm {
     }
 
     /// Like [`Self::step`], but integrates over `h` at the constant rate `a_end`
-    /// (`a₁ = 0`) instead of ramping from `a_prev`: at the rate scale `scale` when given
+    /// instead of following the FM input's in-sample curve: at the rate scale `scale` when given
     /// (the mean of [`Self::rate_scale`] over `h` that a caller following the core worked
     /// out; the trajectory only depends on the rate's integral), else at the one `x` and
-    /// `self_phase_rate` give. Used by the coupled solver so closed feedback loops have zero
-    /// `a_prev` integration lag.
+    /// `self_phase_rate` give. Used by the coupled solver so closed feedback loops have no
+    /// integration lag.
     ///
     /// `known_v_pk`, when `Some` and `timer_rises` is empty, reuses the caller's already
     /// computed reference span `V_pk` without recomputing `exprel(beta * period / c_t)`.
@@ -822,17 +833,18 @@ impl Tzfm {
         // When thru-zero is disabled, bend smoothly to a positive diode-clamp floor
         // (`unipolar_scale`) so mutual non-thru-zero cross-FM never deadlocks at 0 Hz.
         let scale = scale.unwrap_or_else(|| self.rate_scale(x, self_phase_rate, period));
-        let a_end = if circuit {
-            scale / (drive.c_t * p.c_ratio)
+        let unit = if circuit {
+            1.0 / (drive.c_t * p.c_ratio)
         } else {
-            scale / period
+            1.0 / period
         };
+        let a_end = scale * unit;
         if !self.engaged {
             if !allow_engage || depth == 0.0 || !v_pk.is_finite() || v_pk <= 0.0 || drive.resetting
             {
                 return None;
             }
-            self.engage(drive.v_ref, v_pk, circuit, a_end);
+            self.engage(drive.v_ref, v_pk, circuit, x);
         } else if !v_pk.is_finite() || v_pk <= 0.0 {
             return None;
         }
@@ -847,10 +859,13 @@ impl Tzfm {
             None
         };
         let mut m = Moments::default();
-        let (a0, a1) = if constant_rate {
-            (a_end, 0.0)
+        let rate = if constant_rate {
+            self.x_hist = [x; 3];
+            RatePoly::constant(a_end)
         } else {
-            (self.a_prev, (a_end - self.a_prev) / h)
+            let rate = self.rate_poly(x, scale, unit, self_phase_rate, period, h);
+            self.x_hist = [self.x_hist[1], self.x_hist[2], x];
+            rate
         };
         match self.cfg.core {
             TzCore::Naive => {
@@ -860,7 +875,7 @@ impl Tzfm {
                 if !syncs.is_empty() || off_at.is_some() {
                     *phi = 0.0;
                 }
-                *phi += 0.5 * (a0 + a_end) * h;
+                *phi += 0.5 * (rate.at(0.0) + a_end) * h;
                 *phi -= phi.floor();
                 let v = *phi * v_pk;
                 let s = shaper.eval(v);
@@ -885,7 +900,7 @@ impl Tzfm {
                     reflect: 1.0,
                     mode: Mode::Phase,
                 };
-                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                w.run(h, &rate, syncs, off_at, shaper, drive.v_pw, &mut m);
                 self.state = State::Phase { phi: w.x };
                 self.v_eq = w.x * v_pk;
             }
@@ -915,13 +930,12 @@ impl Tzfm {
                         Mode::Stopped
                     },
                 };
-                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                w.run(h, &rate, syncs, off_at, shaper, drive.v_pw, &mut m);
                 (v, d) = (w.x, w.d);
                 self.state = State::Circuit { v, d };
                 self.v_eq = v;
             }
         }
-        self.a_prev = a_end;
         if off_at.is_some() {
             self.disengaging = true;
         }
@@ -933,7 +947,36 @@ impl Tzfm {
         Some(m)
     }
 
-    fn engage(&mut self, v_ref: f64, v_pk: f64, circuit: bool, a: f64) {
+    /// The rate over the coming sample from the FM input's history: `x(t)` is the cubic
+    /// through `x` at the ends of the last three samples and of this one (causal: no
+    /// look-ahead, no latency beyond the sample the input is presented for), the rate law
+    /// ([`Self::rate_scale`], the OTA's curve for the circuit) is applied along it at
+    /// `t = 0, h/3, 2h/3, h`, and the rate is the cubic through those four values. Exact
+    /// for the ideal core (its law is linear in `x`); for the circuit the composition with
+    /// the OTA's smooth curve is interpolated to fourth order, like `x` itself. Both make
+    /// the hold's images at `k·f_s ± f` fall as `(f/f_s)⁴` instead of `(f/f_s)²`, and keep
+    /// the modulation index in band (no `sinc²` droop).
+    #[inline]
+    fn rate_poly(
+        &self,
+        x: f64,
+        scale_end: f64,
+        unit: f64,
+        self_phase_rate: f64,
+        period: f64,
+        h: f64,
+    ) -> RatePoly {
+        let [x3, x2, x1] = self.x_hist;
+        // Lagrange weights of the nodes −3, −2, −1, 0 (sample ends, in samples) at
+        // −2/3 and −1/3, written about `x1` so that a constant history stays exact.
+        let (e3, e2, e0) = (x3 - x1, x2 - x1, x - x1);
+        let xa = x1 + 14.0f64.mul_add(e0, 4.0f64.mul_add(e3, -21.0 * e2)) / 81.0;
+        let xb = x1 + 40.0f64.mul_add(e0, 5.0f64.mul_add(e3, -24.0 * e2)) / 81.0;
+        let sc = |x: f64| self.rate_scale(x, self_phase_rate, period) * unit;
+        RatePoly::through([sc(x1), sc(xa), sc(xb), scale_end * unit], h)
+    }
+
+    fn engage(&mut self, v_ref: f64, v_pk: f64, circuit: bool, x: f64) {
         let v = v_ref.clamp(0.0, v_pk * (1.0 - 1e-12));
         self.state = if circuit {
             State::Circuit {
@@ -944,7 +987,7 @@ impl Tzfm {
             State::Phase { phi: v / v_pk }
         };
         self.v_hi_prev = 0.5 * v_pk;
-        self.a_prev = a;
+        self.x_hist = [x; 3];
         self.engaged = true;
         self.pending_off = false;
         self.disengaging = false;
@@ -994,8 +1037,7 @@ impl Track {
                 x0: w.x,
                 g: w.beta.mul_add(w.x, w.alpha),
                 beta: w.beta,
-                a0: a,
-                a1: 0.0,
+                b: [a, 0.0, 0.0, 0.0],
             };
             let xc = ramp.x(h);
             let crossed = if s > 0.0 { xc >= target } else { xc <= target };
@@ -1050,23 +1092,161 @@ pub(crate) fn ln_1p_small(z: f64) -> f64 {
     2.0 * s * p
 }
 
+/// The core's rate over one step as a polynomial in the time `t` from the step's start:
+/// `a(t) = c₀ + c₁t + c₂t² + c₃t³` (core units: `dV_eq/dt = a·(α + βV_eq)` or `dφ/dt = a`).
+///
+/// [`Tzfm::step`] builds it from the FM input's history ([`Tzfm::rate_poly`]); the
+/// coupled solver and [`Track`] hold the rate constant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RatePoly {
+    c: [f64; 4],
+}
+
+impl RatePoly {
+    /// The constant rate `a`.
+    #[inline]
+    pub(crate) const fn constant(a: f64) -> Self {
+        Self {
+            c: [a, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// The cubic through the rates `r` at `t = 0, h/3, 2h/3, h` (Newton's forward
+    /// differences on the equispaced nodes, then the power basis in `t`).
+    #[inline]
+    pub(crate) fn through(r: [f64; 4], h: f64) -> Self {
+        let d1 = r[1] - r[0];
+        let d2 = (r[2] - r[1]) - d1;
+        let d3 = 3.0f64.mul_add(r[1] - r[2], r[3] - r[0]);
+        let s = 3.0 / h;
+        let u1 = (d3 / 3.0) + d1 - 0.5 * d2;
+        let u2 = 0.5 * (d2 - d3);
+        let u3 = d3 / 6.0;
+        Self {
+            c: [r[0], u1 * s, u2 * s * s, u3 * s * s * s],
+        }
+    }
+
+    /// The rate at `t`.
+    #[inline]
+    pub(crate) fn at(&self, t: f64) -> f64 {
+        let c = &self.c;
+        t.mul_add(t.mul_add(t.mul_add(c[3], c[2]), c[1]), c[0])
+    }
+
+    /// The same polynomial in `d = t − t₀` (Taylor shift).
+    #[inline]
+    fn shifted(&self, t0: f64) -> [f64; 4] {
+        let c = &self.c;
+        [
+            self.at(t0),
+            t0.mul_add((3.0 * c[3]).mul_add(t0, 2.0 * c[2]), c[1]),
+            (3.0 * c[3]).mul_add(t0, c[2]),
+            c[3],
+        ]
+    }
+
+    /// The rate's sign changes in `(0, h)`, ascending; `n` of them.
+    fn zeros(&self, h: f64) -> ([f64; 3], usize) {
+        let mut z = [0.0; 3];
+        let mut n = 0;
+        let c = &self.c;
+        // Monotone stretches between the derivative's zeros, each with at most one root.
+        // (The stable quadratic formula needs no case for a lower degree: a missing
+        // leading term puts that root at ±∞ or NaN, outside `(0, h)`.)
+        let mut cuts = [0.0, h, h, h];
+        let mut nc = 1;
+        let (qa, qb, qc) = (3.0 * c[3], 2.0 * c[2], c[1]);
+        let push = |t: f64, cuts: &mut [f64; 4], nc: &mut usize| {
+            if t > 0.0 && t < h {
+                cuts[*nc] = t;
+                *nc += 1;
+            }
+        };
+        let disc = qb.mul_add(qb, -4.0 * qa * qc);
+        if disc > 0.0 {
+            let q = -0.5 * (qb + disc.sqrt().copysign(qb));
+            let (r1, r2) = (q / qa, qc / q);
+            let (r1, r2) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+            push(r1, &mut cuts, &mut nc);
+            push(r2, &mut cuts, &mut nc);
+        }
+        cuts[nc] = h;
+        for w in 0..nc {
+            let (mut lo, mut hi) = (cuts[w], cuts[w + 1]);
+            let (flo, fhi) = (self.at(lo), self.at(hi));
+            if flo * fhi >= 0.0 || flo.is_nan() || fhi.is_nan() {
+                continue;
+            }
+            // Safeguarded Newton on the monotone stretch, from the tangent at its start
+            // (for a linear rate that is the root itself, `−c₀/c₁`, and the first
+            // correction is below the tolerance).
+            let rising = fhi > 0.0;
+            let fp = |t: f64| t.mul_add(t.mul_add(3.0 * c[3], 2.0 * c[2]), c[1]);
+            let mut t = lo - flo / fp(lo);
+            if !(t > lo && t < hi) {
+                t = 0.5 * (lo + hi);
+            }
+            for _ in 0..60 {
+                let f = self.at(t);
+                if (f > 0.0) == rising {
+                    hi = t;
+                } else {
+                    lo = t;
+                }
+                let step = f / fp(t);
+                if step.abs() <= 1e-15 * h || hi - lo <= 1e-15 * h {
+                    break;
+                }
+                let mut tn = t - step;
+                if !(tn > lo && tn < hi) {
+                    tn = 0.5 * (lo + hi);
+                }
+                t = tn;
+            }
+            if t > 0.0 && t < h && n < z.len() {
+                z[n] = t;
+                n += 1;
+            }
+        }
+        (z, n)
+    }
+}
+
 /// One closed-form piece of the core's trajectory from `t0`:
-/// `x(t) = x₀ + (α + βx₀)·P·exprel(βP)` with `P(t) = ∫a = a₀(t − t₀) + a₁(t − t₀)²/2`.
+/// `x(t) = x₀ + (α + βx₀)·P·exprel(βP)` with `P(t) = ∫_{t₀}^t a`, the rate `a` a cubic
+/// in `d = t − t₀` with coefficients `b` (`P = b₀d + b₁d²/2 + b₂d³/3 + b₃d⁴/4`). With
+/// the Early effect (`β ≠ 0`) this is still exact: `dx/dt = a(t)·(α + βx)` separates.
 #[derive(Debug, Clone, Copy)]
 struct Ramp {
     t0: f64,
     x0: f64,
     g: f64,
     beta: f64,
-    a0: f64,
-    a1: f64,
+    b: [f64; 4],
 }
 
 impl Ramp {
+    /// `P(t₀ + d)`.
+    #[inline]
+    fn p_of(&self, d: f64) -> f64 {
+        let b = &self.b;
+        d * d.mul_add(
+            d.mul_add(d.mul_add(0.25 * b[3], b[2] / 3.0), 0.5 * b[1]),
+            b[0],
+        )
+    }
+
+    /// The rate at `t₀ + d`.
+    #[inline]
+    fn rate_of(&self, d: f64) -> f64 {
+        let b = &self.b;
+        d.mul_add(d.mul_add(d.mul_add(b[3], b[2]), b[1]), b[0])
+    }
+
     #[inline]
     fn x(&self, t: f64) -> f64 {
-        let d = t - self.t0;
-        let p = d * (0.5 * self.a1).mul_add(d, self.a0);
+        let p = self.p_of(t - self.t0);
         if self.beta == 0.0 {
             self.g.mul_add(p, self.x0)
         } else {
@@ -1110,16 +1290,46 @@ impl Ramp {
                 z.det_ln_1p() / self.beta
             }
         };
-        if self.a1 == 0.0 {
-            let d = if self.a0 == 0.0 { 0.0 } else { p / self.a0 };
+        // Start from the root of a₀d + a₁d²/2 = p (the rate's linear part; exact when
+        // that is all of it), d ≥ 0. The piece moves in the direction of `p` (a₀ itself
+        // may carry the wrong sign by rounding when the piece starts at the rate's
+        // zero), and the form 2p/(a₀ ± √·) avoids cancellation (it is p/a₀ for a₁ = 0).
+        let (a0, a1) = (self.b[0], self.b[1]);
+        let disc = (2.0 * a1).mul_add(p, a0 * a0).max(0.0);
+        let q = a0 + disc.sqrt().copysign(p);
+        let d = if q == 0.0 { 0.0 } else { 2.0 * p / q };
+        // Then safeguarded Newton on P(d) = p: P is monotone over the piece (the rate
+        // keeps its sign between its zeros, where pieces are cut), so it converges to the
+        // one solution in the bracket; it stops at once when the start already solves it
+        // to rounding.
+        let (mut lo, mut hi) = (ta - self.t0, tb - self.t0);
+        if p == 0.0 || hi <= lo {
             return (self.t0 + d).clamp(ta, tb);
         }
-        // Root of a₁d²/2 + a₀d = p with d ≥ 0. The piece moves in the direction of `p`
-        // (a₀ itself may carry the wrong sign by rounding when the piece starts at the
-        // rate's zero), and the form 2p/(a₀ ± √·) avoids cancellation.
-        let disc = (2.0 * self.a1).mul_add(p, self.a0 * self.a0).max(0.0);
-        let q = self.a0 + disc.sqrt().copysign(p);
-        let d = if q == 0.0 { 0.0 } else { 2.0 * p / q };
+        let up = p > 0.0;
+        let tol = 1e-15 * (hi - lo).abs().max(hi.abs());
+        let mut d = if d.is_finite() && d >= lo && d <= hi {
+            d
+        } else {
+            0.5 * (lo + hi)
+        };
+        for _ in 0..60 {
+            let f = self.p_of(d) - p;
+            if (f > 0.0) == up {
+                hi = d;
+            } else {
+                lo = d;
+            }
+            let step = f / self.rate_of(d);
+            if step.abs() <= tol || hi - lo <= tol {
+                break;
+            }
+            let mut dn = d - step;
+            if !(dn > lo && dn < hi) {
+                dn = 0.5 * (lo + hi);
+            }
+            d = dn;
+        }
         (self.t0 + d).clamp(ta, tb)
     }
 }
@@ -1178,18 +1388,13 @@ impl Walker {
     fn run(
         &mut self,
         h: f64,
-        a0: f64,
-        a1: f64,
+        rate: &RatePoly,
         syncs: &[f64],
         off_at: Option<f64>,
         sh: &Shaper,
         v_pw: f64,
         m: &mut Moments,
     ) {
-        if syncs.is_empty() && off_at.is_none() && a1 == 0.0 {
-            self.piece(0.0, h, a0, 0.0, sh, v_pw, m);
-            return;
-        }
         let mut ev = [0.0f64; 8];
         let mut ne = 0;
         for &s in syncs.iter().chain(off_at.iter()) {
@@ -1202,8 +1407,9 @@ impl Walker {
         if ne > 1 {
             ev.sort_unstable_by(f64::total_cmp);
         }
-        // The rate's zero (the frequency passes through zero there).
-        let tz = if a1 == 0.0 { f64::NAN } else { -a0 / a1 };
+        // The rate's zeros (the frequency passes through zero there).
+        let (tz, nz) = rate.zeros(h);
+        let tz = &tz[..nz];
         let mut t = 0.0;
         let mut k = 0;
         loop {
@@ -1215,10 +1421,12 @@ impl Walker {
                 break;
             }
             let mut c = if k < ev.len() { ev[k] } else { h };
-            if tz > t && tz < c {
-                c = tz;
+            if let Some(&z) = tz.iter().find(|&&z| z > t)
+                && z < c
+            {
+                c = z;
             }
-            self.piece(t, c, a0, a1, sh, v_pw, m);
+            self.piece(t, c, rate, sh, v_pw, m);
             t = c;
         }
     }
@@ -1229,14 +1437,12 @@ impl Walker {
         &mut self,
         mut t: f64,
         c: f64,
-        a0: f64,
-        a1: f64,
+        rate: &RatePoly,
         sh: &Shaper,
         v_pw: f64,
         m: &mut Moments,
     ) {
-        let rate = |t: f64| a1.mul_add(t, a0);
-        let r_mid = rate(0.5 * (t + c));
+        let r_mid = rate.at(0.5 * (t + c));
         if !r_mid.is_finite() || r_mid == 0.0 || self.mode == Mode::Stopped {
             self.flat(t, c, sh, v_pw, m);
             return;
@@ -1253,8 +1459,7 @@ impl Walker {
                 x0: self.x,
                 g: self.beta.mul_add(self.x, self.alpha),
                 beta: self.beta,
-                a0: rate(t),
-                a1,
+                b: rate.shifted(t),
             };
             let target = self.target(s);
             let beyond = if s > 0.0 {
@@ -1315,64 +1520,30 @@ impl Walker {
     }
 }
 
-/// Accumulates exact moments of one uncut monotone sub-segment `[a, b]` with known
-/// endpoint voltages `va = scale * r.x(a)` and `vb = scale * r.x(b)`.
+/// Accumulates the moments of one uncut monotone sub-segment `[a, b]`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn integrate_span(
-    r: &Ramp,
-    scale: f64,
-    a: f64,
-    b: f64,
-    va: f64,
-    vb: f64,
-    sh: &Shaper,
-    v_pw: f64,
-    m: &mut Moments,
-) {
+fn integrate_span(r: &Ramp, scale: f64, a: f64, b: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
     let c = 0.5 * (a + b);
     let w = 0.5 * (b - a);
-    let vm = if r.a1 == 0.0 && r.beta == 0.0 {
-        0.5 * (va + vb)
-    } else {
-        scale * r.x(c)
-    };
-    if let Some((k0, k1)) = sh.linear(sh.region(vm)) {
-        // Exact closed-form quadratic moments from `(va, vm, vb)` — mathematically
-        // identical to 3-point Gauss-Legendre for quadratic ramps on linear shaper
-        // segments, with zero additional `r.x()` / `exprel()` calls.
-        let ya = k1.mul_add(va, k0);
-        let ym = k1.mul_add(vm, k0);
-        let yb = k1.mul_add(vb, k0);
-        let d1 = 0.5 * (yb - ya);
-        let d2 = 0.5f64.mul_add(ya + yb, -ym);
-        let two_w = 2.0 * w;
-        let w2 = w * w;
-        let i0 = two_w * (d2 * (1.0 / 3.0) + ym);
-        let i_u = (2.0 / 3.0) * w2 * d1;
-        let i_u2 = two_w * w2 * (ym * (1.0 / 3.0) + d2 * 0.2);
-        let i_u3 = 0.6 * w2 * i_u;
-        m.slope[0] += i0;
-        m.slope[1] += c.mul_add(i0, i_u);
-        m.slope[2] += (c * c).mul_add(i0, (2.0 * c).mul_add(i_u, i_u2));
-        m.slope[3] += c.mul_add(c.mul_add(c.mul_add(i0, 3.0 * i_u), 3.0 * i_u2), i_u3);
-    } else {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-        for (x, wt) in GAUSS5 {
-            let t = w.mul_add(x, c);
-            let y = wt * sh.eval(scale * r.x(t));
-            let yt = y * t;
-            let yt2 = yt * t;
-            s0 += y;
-            s1 += yt;
-            s2 += yt2;
-            s3 += yt2 * t;
-        }
-        m.slope[0] += w * s0;
-        m.slope[1] += w * s1;
-        m.slope[2] += w * s2;
-        m.slope[3] += w * s3;
+    // 5-point Gauss–Legendre, exact to degree 9: `V(t)` is a polynomial of degree ≤ 4
+    // in time without the Early effect (the rate's integral), so `V·t³` on the shaper's
+    // linear pieces is integrated exactly whatever the rate does inside the sample.
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for (x, wt) in GAUSS5 {
+        let t = w.mul_add(x, c);
+        let y = wt * sh.eval(scale * r.x(t));
+        let yt = y * t;
+        let yt2 = yt * t;
+        s0 += y;
+        s1 += yt;
+        s2 += yt2;
+        s3 += yt2 * t;
     }
+    m.slope[0] += w * s0;
+    m.slope[1] += w * s1;
+    m.slope[2] += w * s2;
+    m.slope[3] += w * s3;
+    let vm = scale * r.x(c);
     if vm < v_pw {
         m.pulse[0] += b - a;
         m.pulse[1] += 0.5 * (b * b - a * a);
@@ -1382,9 +1553,9 @@ fn integrate_span(
 }
 
 /// Moments of the shaper and pulse outputs along a monotone piece on `[ta, tb]`, split at
-/// the shaper's corner edges and the pulse threshold: linear pieces by closed-form
-/// quadratic integration (exact for linear shaper segments and quadratic ramps), the
-/// rounded corners by 5-point Gauss–Legendre, the pulse exactly.
+/// the shaper's corner edges and the pulse threshold: every span by 5-point
+/// Gauss–Legendre (exact on the linear shaper segments for any in-sample rate), the
+/// pulse exactly.
 #[allow(clippy::too_many_arguments)]
 fn integrate(
     r: &Ramp,
@@ -1418,7 +1589,7 @@ fn integrate(
         }
     }
     if n == 0 {
-        integrate_span(r, scale, ta, tb, va, vb, sh, v_pw, m);
+        integrate_span(r, scale, ta, tb, sh, v_pw, m);
         return;
     }
     let cuts = &mut cuts[..n];
@@ -1426,16 +1597,14 @@ fn integrate(
         cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
     let mut a = ta;
-    let mut v_cur = va;
-    for &(b, v_next) in cuts.iter() {
+    for &(b, _) in cuts.iter() {
         if b > a {
-            integrate_span(r, scale, a, b, v_cur, v_next, sh, v_pw, m);
+            integrate_span(r, scale, a, b, sh, v_pw, m);
         }
         a = b;
-        v_cur = v_next;
     }
     if tb > a {
-        integrate_span(r, scale, a, tb, v_cur, vb, sh, v_pw, m);
+        integrate_span(r, scale, a, tb, sh, v_pw, m);
     }
 }
 
@@ -1444,6 +1613,56 @@ fn integrate(
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_poly_passes_its_nodes_and_finds_every_zero() {
+        let h = 1.0 / 96_000.0;
+        // A cubic with three zeros inside the step.
+        let z = [0.2 * h, 0.5 * h, 0.9 * h];
+        let f = |t: f64| 1e3 * (t / h - 0.2) * (t / h - 0.5) * (t / h - 0.9);
+        let r = RatePoly::through([f(0.0), f(h / 3.0), f(2.0 * h / 3.0), f(h)], h);
+        for k in 0..=12 {
+            let t = f64::from(k) * h / 12.0;
+            assert!((r.at(t) - f(t)).abs() <= 1e-9 * f(0.0).abs(), "{k}");
+        }
+        let (found, n) = r.zeros(h);
+        assert_eq!(n, 3);
+        for (a, b) in found.iter().zip(z) {
+            assert!((a - b).abs() < 1e-12 * h, "{a} {b}");
+        }
+        // A constant history stays exactly constant; a linear one has no curvature.
+        assert_eq!(RatePoly::through([2.0; 4], h), RatePoly::constant(2.0));
+        let s = RatePoly::through([1.0, 2.0, 3.0, 4.0], h).shifted(0.4 * h);
+        assert!((s[0] - 2.2).abs() < 1e-12 && s[2] == 0.0 && s[3] == 0.0);
+    }
+
+    #[test]
+    fn cubic_rate_ramp_inverts_exactly() {
+        // P(d) for a rate a(d) = 1 + d + d² + d³ (in units of 1/h), with and without the
+        // Early curvature; t_at must land where x(t) reaches the level.
+        let h = 1e-5;
+        let b = [
+            1.0 / h,
+            1.0 / (h * h),
+            1.0 / (h * h * h),
+            1.0 / (h * h * h * h),
+        ];
+        for beta in [0.0, 0.03] {
+            let r = Ramp {
+                t0: 0.1 * h,
+                x0: 0.2,
+                g: 1.0 + 0.2 * beta,
+                beta,
+                b,
+            };
+            for frac in [0.05, 0.3, 0.77, 0.99] {
+                let t = 0.1f64.mul_add(h, frac * 0.9 * h);
+                let x = r.x(t);
+                let back = r.t_at(x, 0.1 * h, h);
+                assert!((back - t).abs() < 1e-13 * h, "{beta} {frac}: {back} {t}");
+            }
+        }
+    }
 
     #[test]
     fn ideal_parts_give_the_linear_depth_law() {

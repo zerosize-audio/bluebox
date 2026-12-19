@@ -391,7 +391,12 @@ fn baseline_specs() -> Vec<(String, Spec)> {
 #[test]
 #[ignore = "scratch measurement"]
 fn zz_baseline_table() {
-    let specs = baseline_specs();
+    // `ALIAS_BENCH_FILTER=TZFM` runs the cases whose name contains the given text.
+    let filter = std::env::var("ALIAS_BENCH_FILTER").unwrap_or_default();
+    let specs: Vec<_> = baseline_specs()
+        .into_iter()
+        .filter(|(name, _)| name.contains(filter.as_str()))
+        .collect();
     let t = Instant::now();
     let res = par(&specs, |(_, s)| alias_of(s));
     for ((name, _), (a, w)) in specs.iter().zip(&res) {
