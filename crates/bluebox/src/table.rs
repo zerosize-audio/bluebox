@@ -489,6 +489,60 @@ pub fn format(fmt: Fmt, v: i32) -> String {
     }
 }
 
+/// Reads typed text back as a value in `lo..=hi` shown by `fmt`: the inverse of
+/// [`format`], for typing a value in. One rule serves every format, by what the values
+/// read as rather than by kind of parameter:
+///
+/// 1. text that reads exactly as a value's label (case and spacing aside) picks it;
+/// 2. a number picks the value whose label is that number (`+5`, `-12`, `40`), else the
+///    value whose label ends in it (`WAVE 5`, `PULSE 40`, `FING 3`); a number past the
+///    ends picks the nearest such value, and a fraction is rounded;
+/// 3. otherwise text that begins exactly one label picks it (`TRI`, `lfo 2`).
+///
+/// Returns `None` when the text picks nothing.
+#[must_use]
+pub fn parse(fmt: Fmt, lo: i32, hi: i32, text: &str) -> Option<i32> {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase()
+    };
+    let typed = norm(text.trim().trim_end_matches('%'));
+    if typed.is_empty() {
+        return None;
+    }
+    let labels: Vec<(i32, String)> = (lo..=hi).map(|v| (v, norm(&format(fmt, v)))).collect();
+    if let Some((v, _)) = labels.iter().find(|(_, l)| *l == typed) {
+        return Some(*v);
+    }
+    if let Ok(x) = typed.replace(' ', "").parse::<f64>()
+        && x.is_finite()
+    {
+        let n = x.round();
+        let whole = |l: &str| l.parse::<i32>().ok();
+        let tail = |l: &str| {
+            let start = l.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+            l[start..].parse::<i32>().ok()
+        };
+        for read in [whole, tail] {
+            let nearest = labels
+                .iter()
+                .filter_map(|(v, l)| read(l).map(|k| (*v, f64::from(k))))
+                .min_by(|a, b| (a.1 - n).abs().total_cmp(&(b.1 - n).abs()));
+            if let Some((v, _)) = nearest {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    let mut starts = labels.iter().filter(|(_, l)| l.starts_with(&typed));
+    match (starts.next(), starts.next()) {
+        (Some((v, _)), None) => Some(*v),
+        _ => None,
+    }
+}
+
 fn signed(v: i32) -> String {
     if v > 0 {
         format!("+{v}")
@@ -532,6 +586,65 @@ pub fn init_program() -> [u8; 192] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every label of every parameter reads back as its own value.
+    #[test]
+    fn every_label_parses_back_to_its_value() {
+        for (n, spec) in PROGRAM.iter().enumerate() {
+            let (lo, hi) = (i32::from(spec.min), i32::from(spec.max));
+            for v in lo..=hi {
+                let label = format(spec.fmt, v);
+                let first = (lo..=hi).find(|&w| format(spec.fmt, w) == label);
+                assert_eq!(
+                    parse(spec.fmt, lo, hi, &label),
+                    first,
+                    "parameter {n} label {label:?}"
+                );
+                assert_eq!(
+                    parse(spec.fmt, lo, hi, &label.to_lowercase()),
+                    first,
+                    "parameter {n} label {label:?} in lower case"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_read_as_the_value_shown() {
+        // Bipolar −99…+99 over 0..=198.
+        assert_eq!(parse(Fmt::Bipolar, 0, 198, "0"), Some(99));
+        assert_eq!(parse(Fmt::Bipolar, 0, 198, "-20"), Some(79));
+        assert_eq!(parse(Fmt::Bipolar, 0, 198, " +20 "), Some(119));
+        assert_eq!(parse(Fmt::Bipolar, 0, 198, "500"), Some(198));
+        assert_eq!(parse(Fmt::Bipolar, 0, 198, "-500"), Some(0));
+        // Fine −50…+50, fractions round.
+        assert_eq!(parse(Fmt::Fine, 0, 100, "12.6"), Some(63));
+        // Plain with a percent sign, clamped at the ends.
+        assert_eq!(parse(Fmt::Plain, 0, 100, "42%"), Some(42));
+        assert_eq!(parse(Fmt::Plain, 0, 100, "250"), Some(100));
+        // A number picks the label ending in it.
+        assert_eq!(parse(Fmt::Wave, 0, 127, "5"), Some(4));
+        assert_eq!(parse(Fmt::Wave, 0, 127, "999"), Some(127));
+        assert_eq!(parse(Fmt::AnalogShape, 0, 102, "40"), Some(43));
+        // Transpose: "0" is no transposition, not OFF.
+        assert_eq!(parse(Fmt::Transpose, 0, 73, "0"), Some(37));
+        assert_eq!(parse(Fmt::Transpose, 0, 73, "off"), Some(0));
+        // Glide: a plain number before a fingered one.
+        assert_eq!(parse(Fmt::Glide, 0, 200, "5"), Some(5));
+        assert_eq!(parse(Fmt::Glide, 0, 200, "fing 5"), Some(105));
+    }
+
+    #[test]
+    fn names_read_by_a_unique_beginning() {
+        assert_eq!(parse(Fmt::AnalogShape, 0, 102, "saw/"), Some(2));
+        assert_eq!(parse(Fmt::AnalogShape, 0, 102, "tri"), Some(1));
+        assert_eq!(parse(Fmt::Switch, 0, 1, "on"), Some(1));
+        // "SAW" alone is a label; "S" begins two.
+        assert_eq!(parse(Fmt::AnalogShape, 0, 102, "saw"), Some(0));
+        assert_eq!(parse(Fmt::AnalogShape, 0, 102, "s"), None);
+        assert_eq!(parse(Fmt::Switch, 0, 1, ""), None);
+        assert_eq!(parse(Fmt::Switch, 0, 1, "maybe"), None);
+    }
 
     #[test]
     fn checkpoints_from_the_firmware_trace() {
