@@ -8,3 +8,6 @@ publish = false
 
 [dependencies]
 nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+
+[lints]
+workspace = true
