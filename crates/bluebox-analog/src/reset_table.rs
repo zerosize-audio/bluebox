@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use crate::dco::Shaper;
+use crate::dco::{Shaper, Threshold};
 use crate::reset::{OracleTolerance, ResetNetwork, State, Step};
 
 /// Delay from the falling timer edge to the hand-off to the free-run model, s. The
@@ -884,33 +884,47 @@ impl Plan {
     /// The time in `[a, b]` (a monotonic stretch starting at `v_a`) at which `v`
     /// crosses `level`.
     fn crossing(&mut self, level: f64, a: f64, b: f64, v_a: f64) -> f64 {
-        let below_a = v_a < level;
+        self.crossing_moving(&Threshold::constant(level), a, b, v_a)
+    }
+
+    /// The time in `[a, b]` (a monotonic stretch starting at `v_a`, below or above the
+    /// level throughout up to the crossing) at which `v` meets the moving `level`
+    /// (`τ` from the rising edge).
+    fn crossing_moving(&mut self, level: &Threshold, a: f64, b: f64, v_a: f64) -> f64 {
+        let below_a = v_a < level.at(a);
         let last = self.segment(b);
         let mut seg = self.segment(a);
-        while seg < last && (self.bound(seg + 1) < level) == below_a {
+        while seg < last && (self.bound(seg + 1) < level.at(self.bp[seg + 1])) == below_a {
             seg += 1;
         }
         let c = self.series(seg);
+        let (a0, b0) = (self.bp[seg], self.bp[seg + 1]);
+        // The level in the segment's local coordinate `x ∈ [−1, 1]`.
+        let half = 0.5 * (b0 - a0);
+        let lvl = Threshold {
+            c: level.at(0.5 * (a0 + b0)),
+            s: level.s * half,
+        };
         let (mut lo, mut hi) = (
             self.local(seg, self.bp[seg].max(a)),
             self.local(seg, self.bp[seg + 1].min(b)),
         );
         // Safeguarded Newton from the secant guess: `lo` stays on the side of `v_a`.
         let d = derivative(&c);
-        let (f_lo, f_hi) = (clenshaw(&c, lo) - level, clenshaw(&c, hi) - level);
+        let (f_lo, f_hi) = (clenshaw(&c, lo) - lvl.at(lo), clenshaw(&c, hi) - lvl.at(hi));
         let mut x = if (f_lo < 0.0) ^ (f_hi < 0.0) {
             (lo - f_lo * (hi - lo) / (f_hi - f_lo)).clamp(lo.min(hi), lo.max(hi))
         } else {
             0.5 * (lo + hi)
         };
         for _ in 0..60 {
-            let f = clenshaw(&c, x) - level;
+            let f = clenshaw(&c, x) - lvl.at(x);
             if (f < 0.0) == below_a {
                 lo = x;
             } else {
                 hi = x;
             }
-            let step = f / clenshaw(&d, x);
+            let step = f / (clenshaw(&d, x) - lvl.s);
             if step.abs() < 1e-15 || (hi - lo).abs() < 1e-15 {
                 x -= if step.is_finite() { step } else { 0.0 };
                 break;
@@ -922,8 +936,7 @@ impl Plan {
                 0.5 * (lo + hi)
             };
         }
-        let (a0, b0) = (self.bp[seg], self.bp[seg + 1]);
-        (0.5 * (b0 - a0)).mul_add(x, 0.5 * (a0 + b0))
+        half.mul_add(x, 0.5 * (a0 + b0))
     }
 
     /// The monotonic stretches of `v`: rising to the maximum (before the transistor
@@ -939,8 +952,8 @@ impl Plan {
     }
 
     /// `(∫ p dτ, ∫ τ·p dτ, ∫ τ²·p dτ, ∫ τ³·p dτ)` over `[a, b]` of the pulse output
-    /// `p = [v < level]`.
-    pub(crate) fn pulse(&mut self, level: f64, a: f64, b: f64) -> (f64, f64, f64, f64) {
+    /// `p = [v < level]` (`level` with `τ` from the rising edge).
+    pub(crate) fn pulse(&mut self, level: &Threshold, a: f64, b: f64) -> (f64, f64, f64, f64) {
         let mut m = (0.0, 0.0, 0.0, 0.0);
         let mut add = |lo: f64, hi: f64| {
             let (lo, hi) = (lo.max(a), hi.min(b));
@@ -955,11 +968,11 @@ impl Plan {
             if sb <= a || sa >= b || sb <= sa {
                 continue;
             }
-            match (va < level, vb < level) {
+            match (va < level.at(sa), vb < level.at(sb)) {
                 (true, true) => add(sa, sb),
                 (false, false) => {}
                 (below_a, _) => {
-                    let tc = self.crossing(level, sa, sb, va);
+                    let tc = self.crossing_moving(level, sa, sb, va);
                     if below_a { add(sa, tc) } else { add(tc, sb) }
                 }
             }
@@ -1192,7 +1205,7 @@ mod tests {
                     ev = ev.max((plan.v_at(tau) - tr.at(tau).v).abs());
                 }
                 let level = 0.5 * v0;
-                let (p0, _, _, _) = plan.pulse(level, 0.0, plan.t_handoff());
+                let (p0, _, _, _) = plan.pulse(&Threshold::constant(level), 0.0, plan.t_handoff());
                 let tc = tr.first_crossing(0.0, w, |x| x.v - level).unwrap();
                 let ep = (plan.t_handoff() - p0) - tc;
                 // Current-step response before and after the falling edge, against a
