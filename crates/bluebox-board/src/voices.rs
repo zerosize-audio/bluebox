@@ -75,7 +75,8 @@ use bluebox_analog::physics::{fast_exp, fast_exp_m1};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
 use bluebox_analog::voice::{
-    Probes, StagedBlock, Supplies, Voice, VoiceOutput, process_pair_split, stage_pair_split,
+    OscQuality, Probes, StagedBlock, Supplies, Voice, VoiceOutput, process_pair_split_with,
+    stage_pair_split_with,
 };
 
 use crate::cv::{CvCause, CvEvent, CvLoad, Segment, Side};
@@ -105,6 +106,10 @@ pub struct VoiceLinkParams {
     /// with the left voice. Set `false` when multiple boards already run in parallel
     /// (polyphony) to avoid thread oversubscription.
     pub parallel: bool,
+    /// How finely the analog oscillators and their modulation are stepped inside each
+    /// voice sample ([`OscQuality`]): the realtime stepping (default) or the reference
+    /// stepping at 256 × 48 kHz for offline renders.
+    pub osc_quality: OscQuality,
 }
 
 impl Default for VoiceLinkParams {
@@ -115,6 +120,7 @@ impl Default for VoiceLinkParams {
             tz_core: TzCore::Circuit,
             tz_thru_zero: true,
             parallel: true,
+            osc_quality: OscQuality::Standard,
         }
     }
 }
@@ -1537,7 +1543,7 @@ impl Half {
 }
 
 /// Runs the coupled oscillator staging pass after both halves have been prepared.
-fn stage_pair(l: &mut Half, r: &mut Half) {
+fn stage_pair(l: &mut Half, r: &mut Half, quality: OscQuality) {
     let n = l.window.n;
     let il = voice_inputs(
         &l.cv_buf,
@@ -1560,20 +1566,22 @@ fn stage_pair(l: &mut Half, r: &mut Half) {
         &r.onset_buf,
     );
     let (tl, tr) = (l.tz.inputs(), r.tz.inputs());
-    let [sl, sr] = stage_pair_split(
+    let [sl, sr] = stage_pair_split_with(
         [&mut l.voice, &mut r.voice],
         n,
         [&il, &ir],
         [tl.as_ref(), tr.as_ref()],
         [&mut l.out, &mut r.out],
         [l.probes.as_deref_mut(), r.probes.as_deref_mut()],
+        quality,
     );
     l.staged = Some(sl);
     r.staged = Some(sr);
 }
 
-/// Runs both voices' chunks together (one takes the other's output as its modulator).
-fn run_pair(l: &mut Half, r: &mut Half) {
+/// Runs both voices' chunks together (one takes the other's output as its modulator, or
+/// the oscillators are stepped at the reference quality).
+fn run_pair(l: &mut Half, r: &mut Half, quality: OscQuality) {
     l.prepare();
     r.prepare();
     let n = l.window.n;
@@ -1598,13 +1606,14 @@ fn run_pair(l: &mut Half, r: &mut Half) {
         &r.onset_buf,
     );
     let (tl, tr) = (l.tz.inputs(), r.tz.inputs());
-    process_pair_split(
+    process_pair_split_with(
         [&mut l.voice, &mut r.voice],
         n,
         [&il, &ir],
         [tl.as_ref(), tr.as_ref()],
         [&mut l.out, &mut r.out],
         [l.probes.as_deref_mut(), r.probes.as_deref_mut()],
+        quality,
     );
 }
 
@@ -1938,6 +1947,8 @@ pub struct VoiceLink {
     /// (analog s).
     tz_sync: bool,
     tmr1_rise: f64,
+    /// How finely the oscillators are stepped ([`VoiceLinkParams::osc_quality`]).
+    osc_quality: OscQuality,
     /// Chunks computed with both voices on one thread for cross-voice FM.
     pub tz_pair_chunks: u64,
     /// Comparator edges produced so far.
@@ -2042,6 +2053,7 @@ impl VoiceLink {
             tz_chunk: Vec::new(),
             tz_sync: false,
             tmr1_rise: f64::NAN,
+            osc_quality: p.osc_quality,
             tz_pair_chunks: 0,
             comparator_edges: 0,
             late_edges: 0,
@@ -2080,6 +2092,18 @@ impl VoiceLink {
     pub fn set_vca_gate(&mut self, mode: bluebox_analog::vca_gate::VcaGate) {
         self.left.voice.set_vca_gate(mode);
         self.right.get_mut().voice.set_vca_gate(mode);
+    }
+
+    /// Switches how finely the analog oscillators are stepped ([`OscQuality`]) from the
+    /// next chunk on, without restarting.
+    pub fn set_osc_quality(&mut self, quality: OscQuality) {
+        self.osc_quality = quality;
+    }
+
+    /// How finely the analog oscillators are stepped ([`OscQuality`]).
+    #[must_use]
+    pub const fn osc_quality(&self) -> OscQuality {
+        self.osc_quality
     }
 
     /// Toggles thru-zero frequency reversal on both analog voices without resetting phase.
@@ -2507,6 +2531,9 @@ impl VoiceLink {
         // one voice modulates the other), the left one here.
         let t0 = left.voice.time();
         // Osc 1: dest 69 (osc 3) and 73 (osc 2); osc 2: dest 70 (osc 4) and 74 (osc 1).
+        // The reference stepping integrates every running core in the pair's solver.
+        let quality = self.osc_quality;
+        let reference = quality.substeps(1.0 / h).is_some();
         match &mut self.right {
             RightSlot::Inline(r) => {
                 let pair = if tz_all_idle {
@@ -2529,15 +2556,23 @@ impl VoiceLink {
                             r.set_tz(&self.tz_chunk, 1, 1, 5);
                         }
                     }
-                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
+                    r.tz.cross
+                        || left.tz.cross
+                        || r.tz.has_self
+                        || left.tz.has_self
+                        || (reference && (r.tz.active || left.tz.active))
                 } else {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
                     r.take_inputs(left, &self.dac2_right);
                     r.set_tz(&self.tz_chunk, 1, 1, 5);
-                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
+                    r.tz.cross
+                        || left.tz.cross
+                        || r.tz.has_self
+                        || left.tz.has_self
+                        || (reference && (r.tz.active || left.tz.active))
                 };
                 if pair {
-                    run_pair(left, r);
+                    run_pair(left, r, quality);
                     self.tz_pair_chunks += 1;
                 } else {
                     left.run();
@@ -2566,13 +2601,21 @@ impl VoiceLink {
                             r.set_tz(&self.tz_chunk, 1, 1, 5);
                         }
                     }
-                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
+                    r.tz.cross
+                        || left.tz.cross
+                        || r.tz.has_self
+                        || left.tz.has_self
+                        || (reference && (r.tz.active || left.tz.active))
                 } else {
                     left.set_tz(&self.tz_chunk, 0, 0, 4);
                     let mut r = helper.shared.half();
                     r.take_inputs(left, &self.dac2_right);
                     r.set_tz(&self.tz_chunk, 1, 1, 5);
-                    r.tz.cross || left.tz.cross || r.tz.has_self || left.tz.has_self
+                    r.tz.cross
+                        || left.tz.cross
+                        || r.tz.has_self
+                        || left.tz.has_self
+                        || (reference && (r.tz.active || left.tz.active))
                 };
                 if pair {
                     let parallel = n >= PARALLEL_MIN;
@@ -2580,12 +2623,12 @@ impl VoiceLink {
                         helper.post_job(JOB_PREPARE);
                         left.prepare();
                         helper.wait();
-                        stage_pair(left, &mut helper.shared.half());
+                        stage_pair(left, &mut helper.shared.half(), quality);
                         helper.post_job(JOB_FINISH);
                         left.finish_staged();
                         helper.wait();
                     } else {
-                        run_pair(left, &mut helper.shared.half());
+                        run_pair(left, &mut helper.shared.half(), quality);
                     }
                     self.tz_pair_chunks += 1;
                 } else {

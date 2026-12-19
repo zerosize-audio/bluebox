@@ -115,6 +115,48 @@ pub enum AntiAliasKernel {
     CubicSf3,
 }
 
+/// Rate at which [`OscQuality::Reference`] steps the analog oscillators: 256 × 48 kHz,
+/// Hz (128 sub-steps per voice sample at 2× oversampling, 64 at 4×, 32 at 8×, 16 at 16×).
+pub const REFERENCE_OSC_HZ: f64 = 256.0 * 48_000.0;
+
+/// How finely the analog oscillators and the modulation between them are stepped inside
+/// each voice sample. Only the oscillators change: the anti-aliasing kernel, mixer,
+/// filter, VCA and output stage run at the voice rate in either mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OscQuality {
+    /// The realtime stepping: modulation inside the board (self modulation, the cross
+    /// path between the two oscillators) is integrated in sub-steps of 1.3–2.6 µs only
+    /// while it is in use, and an oscillator driven only from outside the board takes the
+    /// FM input's causal cubic once per sample.
+    #[default]
+    Standard,
+    /// Every running thru-zero core of a voice pair is stepped at [`REFERENCE_OSC_HZ`]:
+    /// each sub-step re-evaluates every modulation computed inside the board (self
+    /// modulation, the cross path, the pulse comparator, sync and timer edges), and reads
+    /// the inputs from outside the board (the FM input stream on its causal cubic, the
+    /// CVs and levels on the lines the standard stepping uses) at the sub-step. Each
+    /// sample's kernel moments are assembled exactly from the sub-steps' moments. Many
+    /// times slower than [`Self::Standard`]: meant for offline rendering.
+    Reference,
+    /// [`Self::Reference`] with exactly this many sub-steps per voice sample (for
+    /// convergence studies and tests).
+    ReferenceSubsteps(u32),
+}
+
+impl OscQuality {
+    /// Sub-steps per voice sample at the voice rate `fs`, Hz; `None` for
+    /// [`Self::Standard`].
+    #[must_use]
+    pub fn substeps(self, fs: f64) -> Option<usize> {
+        match self {
+            Self::Standard => None,
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Self::Reference => Some((REFERENCE_OSC_HZ / fs).round().max(1.0) as usize),
+            Self::ReferenceSubsteps(n) => Some(n.max(1) as usize),
+        }
+    }
+}
+
 /// Construction parameters of a voice.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VoiceParams {
@@ -456,6 +498,9 @@ pub struct Voice {
     last_self_phase: f64,
     /// Previous sample's coupled-TZFM modulation weights across block boundaries.
     coupled_prev_w: Option<(f64, f64, f64, f64, Option<f64>)>,
+    /// The coupled solver's FM input stream (`samples`) at the ends of the last three
+    /// samples, oldest first: the history of its causal cubic in [`OscQuality::Reference`].
+    coupled_samp_hist: [f64; 3],
     /// Timestamp of converter A's last rising timer edge (s) and measured cycle period (s),
     /// always kept fresh even when `tz` is disengaged so one-way cross-voice sub-stepping
     /// knows the unmodulated modulator's exact `v_pk`.
@@ -558,10 +603,27 @@ pub fn process_pair(
     outs: &mut [VoiceOutput; 2],
     probes: Option<&mut [Probes; 2]>,
 ) {
+    process_pair_with(voices, n, inputs, tz, outs, probes, OscQuality::Standard);
+}
+
+/// [`process_pair`] with the oscillators stepped at `quality` ([`OscQuality`]).
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+pub fn process_pair_with(
+    voices: &mut [Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: &mut [VoiceOutput; 2],
+    probes: Option<&mut [Probes; 2]>,
+    quality: OscQuality,
+) {
     let [vl, vr] = voices;
     let [ol, or] = outs;
     let [pl, pr] = probes.map_or([None, None], |[a, b]| [Some(a), Some(b)]);
-    process_pair_split([vl, vr], n, inputs, tz, [ol, or], [pl, pr]);
+    process_pair_split_with([vl, vr], n, inputs, tz, [ol, or], [pl, pr], quality);
 }
 
 /// The zero-cross gate of a voice in gate mode `mode` at sample rate `fs`, if any.
@@ -598,16 +660,34 @@ pub fn process_pair_split(
     outs: [&mut VoiceOutput; 2],
     probes: [Option<&mut Probes>; 2],
 ) {
+    process_pair_split_with(voices, n, inputs, tz, outs, probes, OscQuality::Standard);
+}
+
+/// [`process_pair_split`] with the oscillators stepped at `quality` ([`OscQuality`]).
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+pub fn process_pair_split_with(
+    voices: [&mut Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: [&mut VoiceOutput; 2],
+    probes: [Option<&mut Probes>; 2],
+    quality: OscQuality,
+) {
     let [mut pl, mut pr] = probes;
     let [vl, vr] = voices;
     let [ol, or] = outs;
-    let [sl, sr] = stage_pair_split(
+    let [sl, sr] = stage_pair_split_with(
         [vl, vr],
         n,
         inputs,
         tz,
         [ol, or],
         [pl.as_deref_mut(), pr.as_deref_mut()],
+        quality,
     );
     vl.finish_staged_block(n, inputs[0], sl, ol, pl);
     vr.finish_staged_block(n, inputs[1], sr, or, pr);
@@ -621,7 +701,6 @@ pub fn process_pair_split(
 /// # Panics
 ///
 /// Panics if a stream is shorter than `n`.
-#[allow(clippy::too_many_lines)]
 pub fn stage_pair_split(
     voices: [&mut Voice; 2],
     n: usize,
@@ -629,6 +708,28 @@ pub fn stage_pair_split(
     tz: [Option<&TzfmInputs<'_>>; 2],
     outs: [&mut VoiceOutput; 2],
     probes: [Option<&mut Probes>; 2],
+) -> [StagedBlock; 2] {
+    stage_pair_split_with(voices, n, inputs, tz, outs, probes, OscQuality::Standard)
+}
+
+/// [`stage_pair_split`] with the oscillators stepped at `quality` ([`OscQuality`]).
+///
+/// With [`OscQuality::Reference`], every block in which either voice has thru-zero FM
+/// inputs runs through the pair's coupled solver at the reference sub-step, whatever
+/// modulates the cores: one integration for every modulation path.
+///
+/// # Panics
+///
+/// Panics if a stream is shorter than `n`.
+#[allow(clippy::too_many_lines)]
+pub fn stage_pair_split_with(
+    voices: [&mut Voice; 2],
+    n: usize,
+    inputs: [&VoiceInputs<'_>; 2],
+    tz: [Option<&TzfmInputs<'_>>; 2],
+    outs: [&mut VoiceOutput; 2],
+    probes: [Option<&mut Probes>; 2],
+    quality: OscQuality,
 ) -> [StagedBlock; 2] {
     for t in tz.iter().flatten() {
         assert!(tz_len_ok(t, n), "TZFM streams shorter than the block");
@@ -672,7 +773,10 @@ pub fn stage_pair_split(
     let self_pm = tz.map(|t| t.is_some_and(|t| modulator_uses_self(&t.modulator)));
     // Every voice that reads the other does so through the coupled solver's cross path.
     let one_way_sub = cross[0] || cross[1];
-    if ((cross[0] && cross[1]) || one_way_sub || self_pm[0] || self_pm[1])
+    let ref_sub = quality.substeps(vl.fs);
+    // Reference: every block with thru-zero FM inputs runs through the coupled solver.
+    let reference_tz = ref_sub.is_some() && (tz[0].is_some() || tz[1].is_some());
+    if ((cross[0] && cross[1]) || one_way_sub || self_pm[0] || self_pm[1] || reference_tz)
         && vl.tz.is_some()
         && vr.tz.is_some()
     {
@@ -685,6 +789,7 @@ pub fn stage_pair_split(
             [tz0, tz1],
             &mut cur,
             [&mut ol.osc_a, &mut or.osc_a],
+            ref_sub,
         );
     } else {
         vl.coupled_prev_w = None;
@@ -945,7 +1050,7 @@ impl PathSide<'_> {
 }
 
 /// Advances both cross paths' poles `y` jointly over one coupled sub-step of `dt` seconds
-/// at [`CROSS_PATH_POINTS`] points. A running core's ramp is followed by its own walker
+/// at `points` points ([`CROSS_PATH_POINTS`] in the standard stepping). A running core's ramp is followed by its own walker
 /// ([`Track`]) at its own rate law (`laws`) under the other path at each point, and the
 /// converter's hard-edged output drives the voice's own pole, held between the
 /// waveform's edges, which are placed where they fall inside the point (the pole's
@@ -962,9 +1067,10 @@ fn cross_path_pair_step(
     sides: [Option<PathSide<'_>>; 2],
     laws: [Option<CoreLaw<'_>>; 2],
     dt: f64,
+    points: usize,
 ) -> [f64; 2] {
     #[allow(clippy::cast_precision_loss)]
-    let inv_n = 1.0 / CROSS_PATH_POINTS as f64;
+    let inv_n = 1.0 / points as f64;
     let hp = dt * inv_n;
     let x = hp / CROSS_PATH_TAU;
     // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
@@ -1012,7 +1118,7 @@ fn cross_path_pair_step(
     };
     let scale = |k: usize, m: [f64; 2]| laws[k].map_or(1.0, |l| l.scale(read(m, 1 - k)));
     let mut scale_sum = [0.0; 2];
-    for j in 0..CROSS_PATH_POINTS {
+    for j in 0..points {
         // Predictor: each core at the rate the other path gives it at the point's start.
         let mut y_mean = [0.0; 2];
         for k in 0..2 {
@@ -1220,6 +1326,21 @@ fn moments_mod_out(m: &Moments, inv_dt: f64, ea: f64, v_pw: f64, v_zero: f64) ->
     }
 }
 
+/// The causal cubic of a stream inside a sample, at the fraction `f` of it: through the
+/// stream's values `hist` at the ends of the three previous samples (oldest first) and
+/// `x` at this one's end, as [`crate::tzfm`]'s intra-sample FM rate takes its input
+/// (no look-ahead). Written about the last end so that a held stream stays exact.
+#[inline]
+fn causal_cubic_at(hist: [f64; 3], x: f64, f: f64) -> f64 {
+    let [x3, x2, x1] = hist;
+    // Lagrange weights of the nodes −3, −2, 0 (sample ends, in samples) at `u = f − 1`.
+    let u = f - 1.0;
+    let l3 = -(u + 2.0) * (u + 1.0) * u / 6.0;
+    let l2 = 0.5 * (u + 3.0) * (u + 1.0) * u;
+    let l0 = (u + 3.0) * (u + 2.0) * (u + 1.0) / 6.0;
+    l0.mul_add(x - x1, l3.mul_add(x3 - x1, l2 * (x2 - x1))) + x1
+}
+
 /// Accumulates sub-step moments on `[0, dt]` shifted by `t_s` into full-sample `[0, h]`
 /// moments (`∫ w`, `∫ t·w`, `∫ t²·w`, `∫ t³·w`), preserving exact cubic anti-aliasing.
 #[inline]
@@ -1255,7 +1376,11 @@ fn accumulate_shifted_moments(tot: &mut Moments, sub: &Moments, t_s: f64) {
 /// running core followed by its own walker; each core then steps at the mean of the rate
 /// the path gave it. The result does not depend on the sub-step or the oversampling:
 /// both only sample a trajectory that is integrated where its edges fall.
-#[allow(clippy::too_many_lines)]
+///
+/// `ref_sub` (from [`OscQuality::Reference`]) fixes the sub-steps per sample instead:
+/// every sample is cut into that many, each a single point of the cross paths, and the
+/// FM input stream is read on its causal cubic ([`causal_cubic_at`]) at each sub-step.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn process_pair_coupled(
     voices: [&mut Voice; 2],
     n: usize,
@@ -1263,14 +1388,27 @@ fn process_pair_coupled(
     tz: [&TzfmInputs<'_>; 2],
     cur: &mut [Cursor; 2],
     osc_a_out: [&mut Vec<f64>; 2],
+    ref_sub: Option<usize>,
 ) {
     let [vl, vr] = voices;
     let [osc_a_l, osc_a_r] = osc_a_out;
     let h = vl.h;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let sub_max = (COUPLED_TARGET_HZ / vl.fs).round().clamp(1.0, 8.0) as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let sub_mid = (COUPLED_BASE_HZ / vl.fs).round().clamp(1.0, sub_max as f64) as usize;
+    let (sub_max, sub_mid) = if let Some(m) = ref_sub {
+        (m, m)
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sub_max = (COUPLED_TARGET_HZ / vl.fs).round().clamp(1.0, 8.0) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sub_mid = (COUPLED_BASE_HZ / vl.fs).round().clamp(1.0, sub_max as f64) as usize;
+        (sub_max, sub_mid)
+    };
+    // The cross paths' points per sub-step: a reference sub-step is already shorter than
+    // a standard point.
+    let points = if ref_sub.is_some() {
+        1
+    } else {
+        CROSS_PATH_POINTS
+    };
     #[allow(clippy::cast_precision_loss)]
     let dt_max = h / sub_max as f64;
     #[allow(clippy::cast_precision_loss)]
@@ -1321,6 +1459,7 @@ fn process_pair_coupled(
         (depth, samp, other_w, own_w, f0)
     };
 
+    let fresh = [vl.coupled_prev_w.is_none(), vr.coupled_prev_w.is_none()];
     let mut prev_w = [
         vl.coupled_prev_w.unwrap_or_else(|| {
             if n > 0 {
@@ -1336,6 +1475,20 @@ fn process_pair_coupled(
                 (0.0, 0.0, 0.0, 0.0, None)
             }
         }),
+    ];
+
+    // The FM input stream's history for its causal cubic (held before a fresh start).
+    let mut samp_hist = [
+        if fresh[0] {
+            [prev_w[0].1; 3]
+        } else {
+            vl.coupled_samp_hist
+        },
+        if fresh[1] {
+            [prev_w[1].1; 3]
+        } else {
+            vr.coupled_samp_hist
+        },
     ];
 
     // Block-level peak envelope of external (`samples`) modulators so substep promotion
@@ -1397,7 +1550,9 @@ fn process_pair_coupled(
             (vr.measured_period > 0.0 && vr.measured_period.is_finite())
                 .then_some(1.0 / vr.measured_period),
         ];
-        let (sub, dt, self_alpha) = if coupling_active || one_way_active || self_active {
+        let (sub, dt, self_alpha) = if ref_sub.is_some() {
+            (sub_max, dt_max, self_alpha_max)
+        } else if coupling_active || one_way_active || self_active {
             let est_peak = |active: bool,
                             tz_opt: Option<&Tzfm>,
                             fallback_f0: Option<f64>,
@@ -1494,10 +1649,15 @@ fn process_pair_coupled(
                 lerp_w(prev_w[0], cur_w[0], frac_start),
                 lerp_w(prev_w[1], cur_w[1], frac_start),
             ];
-            let wm = [
+            let mut wm = [
                 lerp_w(prev_w[0], cur_w[0], frac_mid),
                 lerp_w(prev_w[1], cur_w[1], frac_mid),
             ];
+            if ref_sub.is_some() {
+                for k in 0..2 {
+                    wm[k].1 = causal_cubic_at(samp_hist[k], cur_w[k].1, frac_mid);
+                }
+            }
 
             // Where each ramp stands at t_s (the self modulation reads it there).
             if v_pk_dirty[0] || !const_f0[0] {
@@ -1653,7 +1813,7 @@ fn process_pair_coupled(
                     period,
                 })
             });
-            let rate_scale = cross_path_pair_step(&mut cy, sides, laws, dt);
+            let rate_scale = cross_path_pair_step(&mut cy, sides, laws, dt, points);
 
             // Advance active TZFM cores over [t_s, t_s + dt] at the mean rate the paths
             // gave them (constant over the sub-step, no lag) with exact analytical moment
@@ -1748,6 +1908,9 @@ fn process_pair_coupled(
 
         prev_w = cur_w;
         for k in 0..2 {
+            samp_hist[k] = [samp_hist[k][1], samp_hist[k][2], cur_w[k].1];
+        }
+        for k in 0..2 {
             let v = if k == 0 { &mut *vl } else { &mut *vr };
             let osc_a_vec = if k == 0 { &mut *osc_a_l } else { &mut *osc_a_r };
             let (ma, ct) = if used_tz[k] {
@@ -1787,6 +1950,8 @@ fn process_pair_coupled(
     if n > 0 {
         vl.coupled_prev_w = Some(prev_w[0]);
         vr.coupled_prev_w = Some(prev_w[1]);
+        vl.coupled_samp_hist = samp_hist[0];
+        vr.coupled_samp_hist = samp_hist[1];
     }
 
     vl.last_mod = last[0];
@@ -1892,6 +2057,7 @@ impl Voice {
             self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).det_exp(),
             last_self_phase: 0.0,
             coupled_prev_w: None,
+            coupled_samp_hist: [0.0; 3],
             last_rise_t: f64::NAN,
             measured_period: f64::NAN,
             pw_prev: f64::NAN,
@@ -2159,7 +2325,9 @@ impl Voice {
     /// Processes `n` samples with the thru-zero FM add-on (see [`crate::tzfm`]); the
     /// modulator must be a sample stream (cross-voice modulation runs through
     /// [`process_pair`]). Without a configured add-on, or at depth 0, the output is
-    /// bit-identical to [`Voice::process`].
+    /// bit-identical to [`Voice::process`]. It steps the oscillator the standard way
+    /// ([`OscQuality::Standard`]); the reference stepping runs through
+    /// [`process_pair_with`].
     ///
     /// # Panics
     ///

@@ -68,15 +68,48 @@ the phase increment.
   through its last four sample-end values, so the rate bends smoothly instead of moving in
   straight segments. The phase is the exact integral of that rate, and every event is found
   on that trajectory.
-- **Modulating another oscillator** (cross-voice FM, filter FM) uses the waveform's exact
-  mean over each sample, taken before the anti-aliasing kernel so it carries none of the
-  kernel's delay.
+- **Modulating another oscillator** (filter FM, the digital oscillators) uses the
+  waveform's exact mean over each sample, taken before the anti-aliasing kernel so it
+  carries none of the kernel's delay.
+- **Osc 1 and 2 modulating each other or themselves** (cross-FM, self-FM) are solved
+  together in sub-steps of 1.3–2.6 µs while the modulation is in use. Each sub-step
+  re-reads the other oscillator through the analog path between them (a 2 µs pole, with
+  each waveform edge placed where it falls), and the self modulation from the oscillator's
+  own position.
 - **Hard sync** resets the phase at the leader's exact crossing time: to 0, or to 1 when
   the rate is negative. Sync is Bluebox's own design, not a copy of the instrument's sync
   circuit.
 - **PWM:** the pulse-width level is continuous through the sample, and each pulse edge is
   the root of the ramp against it. An extremum test catches a double crossing within one
   sample.
+
+## Reference mode
+
+The SETUP page's **OFFLINE OSC: REFERENCE** setting steps osc 1 and 2 at 256 × 48 kHz
+(12.288 MHz) in offline renders: 128 sub-steps per sample at 2× oversampling, 64 at 4×,
+32 at 8× and 16 at 16×. Realtime playback always uses the standard stepping.
+
+- Every modulation computed inside the voice board is re-evaluated in each sub-step:
+  self-FM, cross-FM between the two oscillators (each sub-step one point of the path
+  between them), the pulse comparator, hard sync and timer resets. The same solver runs
+  whenever a thru-zero core is in use, whatever modulates it.
+- Inputs from outside the board keep their own rate. Within the sample they are read at
+  each sub-step on the same lines the standard stepping uses: the FM input (osc 3/4,
+  LFOs, envelopes) on its causal cubic, the CVs and levels on straight lines.
+- Each sample's four moments are assembled exactly from the sub-steps' moments (each
+  shifted from its own start to the sample's start), so the anti-aliasing kernel, mixer,
+  filter, VCA, codec and firmware run exactly as before.
+
+Why it matters: passing modulation between oscillators at a coarse step delays it, and on
+feedback patches that delay is the main remaining difference from continuously coupled
+oscillators. Running the oscillators faster without coupling them at the fine rate gains
+nothing.
+
+What it costs: with modulation in use, several times to tens of times the realtime CPU.
+Without any modulation inside the board the output is identical to the standard
+stepping (to rounding with a thru-zero core running unmodulated, bit for bit without
+one). The `bluebox-board` `render` example takes `--reference-osc`, and the analog crate's
+`process_pair_with` takes an `OscQuality`.
 
 ## How it differs from the usual methods
 
