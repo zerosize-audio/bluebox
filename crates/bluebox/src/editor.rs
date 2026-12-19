@@ -382,6 +382,24 @@ fn setup(ctx: &egui::Context) {
     });
 }
 
+/// The value being typed in, after a double-click on a value: one at a time, kept in
+/// egui's memory under [`ENTRY`].
+#[derive(Clone)]
+struct Entry {
+    /// The control the value is typed for.
+    key: egui::Id,
+    text: String,
+    /// The last Enter picked nothing: the text shows red until it changes.
+    bad: bool,
+    /// The field has yet to take focus: no loss of focus closes it this frame.
+    fresh: bool,
+}
+
+const ENTRY: &str = "value-entry";
+
+/// Text typed in a value field that picked nothing.
+const BAD: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+
 /// Drawing context for one frame.
 struct Cx<'a> {
     ui: &'a mut egui::Ui,
@@ -465,6 +483,123 @@ impl Cx<'_> {
             self.setter.begin_set_parameter(p);
             self.setter.set_parameter(p, v);
             self.setter.end_set_parameter(p);
+        }
+    }
+
+    /// Whether Alt (Option) is held: Alt-click returns a value to its default.
+    fn alt(&self) -> bool {
+        self.ui.input(|i| i.modifiers.alt)
+    }
+
+    /// The typed-value field every value shares. `open` (the value's text, given on the
+    /// frame of a double-click) opens a field over `at` for the control `key`, with the
+    /// text selected. Enter reads the text with `read` and returns the value it picks; text
+    /// that picks nothing turns red and the field stays. Escape or a click elsewhere
+    /// leaves the value as it was.
+    fn entry(
+        &mut self,
+        key: egui::Id,
+        open: Option<String>,
+        at: Rect,
+        read: impl Fn(&str) -> Option<i32>,
+    ) -> Option<i32> {
+        let slot = egui::Id::new(ENTRY);
+        let mut state = self
+            .ui
+            .memory(|m| m.data.get_temp::<Option<Entry>>(slot))
+            .flatten();
+        if let Some(text) = open {
+            state = Some(Entry {
+                key,
+                text,
+                bad: false,
+                fresh: true,
+            });
+        }
+        let mut e = state.filter(|e| e.key == key)?;
+        let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
+        let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
+        let mut ui = self
+            .ui
+            .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
+        ui.painter()
+            .rect_filled(field.expand(2.0), CornerRadius::same(3), BG);
+        let edit_id = key.with((ENTRY, "edit"));
+        let before = e.text.clone();
+        let resp = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut e.text)
+                .id(edit_id)
+                .font(FontId::monospace(16.0))
+                .text_color(if e.bad { BAD } else { INK })
+                .horizontal_align(egui::Align::Center)
+                .char_limit(16)
+                .frame(true),
+        );
+        if e.text != before {
+            e.bad = false;
+        }
+        let was_fresh = e.fresh;
+        if e.fresh {
+            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(e.text.chars().count()),
+                )));
+                st.store(ui.ctx(), edit_id);
+            }
+            resp.request_focus();
+            e.fresh = false;
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut picked = None;
+        let mut keep = true;
+        if enter {
+            picked = read(&e.text);
+            if picked.is_some() {
+                keep = false;
+            } else {
+                e.bad = true;
+                e.fresh = true;
+            }
+        } else if escape || (!was_fresh && !resp.has_focus()) {
+            keep = false;
+        }
+        self.ui
+            .memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
+        picked
+    }
+
+    /// The typed-value field for parameter `n`, opened when `open` and read as the
+    /// parameter's values read.
+    fn param_entry(&mut self, n: usize, open: bool, at: Rect) {
+        let (lo, hi) = range(n);
+        let open = open.then(|| format_param(n, self.value(n)));
+        let read = |t: &str| table::parse(fmt_of(n), lo.into(), hi.into(), t);
+        if let Some(v) = self.entry(egui::Id::new((ENTRY, n)), open, at, read) {
+            self.set(n, v);
+        }
+    }
+
+    /// For a control a press sets (a slider, a step): on the frame of a double-click, the
+    /// value from before its first press, so the double-click can put it back and type.
+    fn before_press(&self, resp: &egui::Response, v: i32) -> Option<i32> {
+        let id = resp.id.with("before-press");
+        let (pressed, now) = self.ui.input(|i| (i.pointer.primary_pressed(), i.time));
+        if pressed && resp.hovered() {
+            let last = self.ui.memory(|m| m.data.get_temp::<(i32, f64)>(id));
+            // The second press of a double-click keeps the first's value.
+            if last.is_none_or(|(_, t)| now - t > 0.3) {
+                self.ui.memory_mut(|m| m.data.insert_temp(id, (v, now)));
+            }
+        }
+        if resp.double_clicked() {
+            self.ui
+                .memory(|m| m.data.get_temp::<(i32, f64)>(id))
+                .map(|(v, _)| v)
+        } else {
+            None
         }
     }
 
@@ -670,6 +805,14 @@ impl Cx<'_> {
         if clicked || mark_clicked {
             open = !open;
         }
+        if self.ui.memory(|m| {
+            m.data
+                .get_temp::<Option<Entry>>(egui::Id::new(ENTRY))
+                .flatten()
+                .is_some_and(|e| e.key == egui::Id::new((ENTRY, n)))
+        }) {
+            open = false;
+        }
         if open {
             open = self.choice_list(id, label.union(mark), n);
         }
@@ -826,7 +969,7 @@ impl Cx<'_> {
             let next = (cur_idx + 1) % count;
             self.set_filter_type(FilterType::ALL[next]);
         }
-        if mr.double_clicked() {
+        if mr.clicked() && self.alt() {
             self.set_filter_type(FilterType::Cem3396);
         }
         if mr.hovered() {
@@ -855,7 +998,7 @@ impl Cx<'_> {
             .ui
             .memory(|m| m.data.get_temp::<bool>(id))
             .unwrap_or(false);
-        if mr.clicked() || mark_clicked {
+        if (mr.clicked() && !self.alt()) || mark_clicked {
             open = !open;
         }
         if open {
@@ -996,7 +1139,10 @@ impl Cx<'_> {
         if mid_r.hovered() && scroll.abs() > 0.5 {
             self.set(n, v + scroll.signum() as i32);
         }
-        (mid_r.clicked(), mid, left.union(right))
+        let typing = mid_r.double_clicked();
+        self.param_entry(n, typing, mid);
+        // A double-click's two clicks open and close the list; the field takes their place.
+        (mid_r.clicked() && !typing, mid, left.union(right))
     }
 }
 
@@ -1097,8 +1243,8 @@ impl Gui {
                 || i.pointer.any_pressed()
                 || i.pointer.any_released()
                 || i.pointer.delta().length_sq() > 0.0;
-            let scroll_active = i.raw_scroll_delta.length_sq() > 0.0
-                || i.smooth_scroll_delta.length_sq() > 0.0;
+            let scroll_active =
+                i.raw_scroll_delta.length_sq() > 0.0 || i.smooth_scroll_delta.length_sq() > 0.0;
             let key_or_event_active = !i.keys_down.is_empty()
                 || i.events.iter().any(|e| {
                     matches!(
@@ -1272,7 +1418,7 @@ impl Gui {
     }
 
     /// Interactive transpose readout in the header: click for a choice list, drag or scroll
-    /// to adjust, double-click to reset to 0.
+    /// to adjust, double-click to type, Alt-click to reset to 0.
     fn header_transpose(&mut self, cx: &mut Cx, caption: Rect, pos: Pos2) {
         const N: usize = 55;
         let (lo, hi) = range(N);
@@ -1337,20 +1483,25 @@ impl Gui {
             cx.setter.end_set_parameter(param);
             self.drag = None;
         }
-        if resp.clicked() {
+        let alt = cx.alt();
+        if resp.clicked() && !alt {
             open = !open;
         }
-        if resp.double_clicked() {
+        if resp.clicked() && alt {
             cx.set(N, 37);
             open = false;
         }
+        if resp.double_clicked() {
+            open = false;
+        }
+        cx.param_entry(N, resp.double_clicked(), val_rect);
         if resp.hovered() {
             let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.5 {
                 cx.set(N, v + scroll.signum() as i32);
             }
             resp.on_hover_text(
-                "Key Off / Transpose — click to pick, drag or scroll, double-click for 0",
+                "Key Off / Transpose — click to pick, drag or scroll, double-click to type, Alt-click for 0",
             );
         }
         if open {
@@ -1463,9 +1614,11 @@ impl Gui {
             cx.setter.end_set_parameter(param);
             self.drag = None;
         }
-        if resp.double_clicked() {
+        if resp.clicked() && cx.alt() {
             cx.set(n, i32::from(self.reference[n]));
         }
+        let at = Rect::from_center_size(c, vec2(r * 1.7, 30.0));
+        cx.param_entry(n, resp.double_clicked(), at);
         if resp.hovered() {
             let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.5 {
@@ -1531,8 +1684,22 @@ impl Gui {
             egui::Id::new((id, "amt")),
             Sense::click_and_drag(),
         );
-        if let Some(ptr) = resp.interact_pointer_pos() {
+        let readout = Rect::from_min_size(pos2(track.max.x + 12.0, pos.y - 14.0), vec2(60.0, 28.0));
+        let readout_resp =
+            cx.ui
+                .interact(readout, egui::Id::new((id, "amt-value")), Sense::click());
+        let percent = |a: f32| (a * 100.0).round() as i32;
+        let before = cx.before_press(&resp, percent(*amt));
+        if let Some(b) = before {
+            *amt = b as f32 / 100.0;
+        } else if let Some(ptr) = resp.interact_pointer_pos() {
             *amt = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+        }
+        let typing = before.is_some() || readout_resp.double_clicked();
+        let open = typing.then(|| format!("{}%", percent(*amt)));
+        let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
+        if let Some(v) = cx.entry(egui::Id::new((ENTRY, id, "amt")), open, readout, read) {
+            *amt = v as f32 / 100.0;
         }
         let thumb = pos2(track.min.x + track.width() * *amt, pos.y);
         cx.painter()
@@ -2861,7 +3028,7 @@ impl Gui {
         cx.text(
             pos2(48.0, 140.0),
             Align2::LEFT_TOP,
-            "Drag a step to set it. Right-click: rest (track 1) · Alt-click: reset.",
+            "Drag a step to set it. Double-click: type a value · Right-click: rest (track 1) · Alt-click: reset.",
             13.0,
             INK2,
             false,
@@ -2948,7 +3115,10 @@ impl Gui {
                 true,
                 0.0,
             );
-            if let Some(ptr) = resp.interact_pointer_pos()
+            let before = cx.before_press(&resp, v);
+            if let Some(b) = before {
+                cx.set(n, b);
+            } else if let Some(ptr) = resp.interact_pointer_pos()
                 && (resp.dragged() || resp.clicked())
                 && !cx.ui.input(|i| i.modifiers.alt)
             {
@@ -2964,6 +3134,9 @@ impl Gui {
                 let rest = i32::from(table::STEP_REST);
                 cx.set(n, if v == rest { 50 } else { rest });
             }
+            let at =
+                Rect::from_center_size(pos2(rect.center().x, rect.min.y - 14.0), vec2(w, 28.0));
+            cx.param_entry(n, before.is_some(), at);
         }
         // Random.
         let y = 600.0;
@@ -3378,16 +3551,34 @@ impl Gui {
                 egui::Id::new("s-voice-spread"),
                 Sense::click_and_drag(),
             );
-            if let Some(ptr) = resp.interact_pointer_pos()
+            let readout = Rect::from_min_size(pos2(track.max.x + 8.0, y - 14.0), vec2(60.0, 28.0));
+            let readout_resp = cx.ui.interact(
+                readout,
+                egui::Id::new("s-voice-spread-value"),
+                Sense::click(),
+            );
+            let before = cx.before_press(&resp, i32::from(spread));
+            let alt = cx.alt();
+            if let Some(b) = before {
+                spread = u8::try_from(b).unwrap_or(0);
+                self.params.set_voice_spread(spread);
+            } else if resp.clicked() && alt {
+                spread = 0;
+                self.params.set_voice_spread(0);
+            } else if let Some(ptr) = resp.interact_pointer_pos()
                 && (resp.dragged() || resp.clicked())
             {
                 let frac = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
                 spread = (frac * 100.0).round() as u8;
                 self.params.set_voice_spread(spread);
             }
-            if resp.double_clicked() {
-                spread = 0;
-                self.params.set_voice_spread(0);
+            let typing = before.is_some() || readout_resp.double_clicked();
+            let open = typing.then(|| format!("{spread}%"));
+            let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
+            let key = egui::Id::new((ENTRY, "voice-spread"));
+            if let Some(v) = cx.entry(key, open, readout, read) {
+                spread = u8::try_from(v).unwrap_or(0);
+                self.params.set_voice_spread(spread);
             }
             if resp.hovered() {
                 let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
@@ -3547,15 +3738,29 @@ fn mod_row(
         egui::Id::new(("modamt", amount)),
         Sense::click_and_drag(),
     );
-    if let Some(ptr) = resp.interact_pointer_pos()
+    let readout = Rect::from_min_max(pos2(bx + 116.0, y - 14.0), pos2(bx + 174.0, y + 14.0));
+    let readout_resp = cx.ui.interact(
+        readout,
+        egui::Id::new(("modamt-value", amount)),
+        Sense::click(),
+    );
+    let before = cx.before_press(&resp, v);
+    if let Some(b) = before {
+        cx.set(amount, b);
+    } else if resp.clicked() && cx.alt() {
+        cx.set(amount, 99);
+    } else if let Some(ptr) = resp.interact_pointer_pos()
         && (resp.dragged() || resp.clicked())
     {
         let f = ((ptr.x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
         cx.set(amount, (f * 198.0).round() as i32);
     }
-    if resp.double_clicked() {
-        cx.set(amount, 99);
-    }
+    cx.param_entry(
+        amount,
+        before.is_some() || readout_resp.double_clicked(),
+        readout,
+    );
+    let v = cx.value(amount);
     cx.text(
         pos2(bx + 170.0, y),
         Align2::RIGHT_CENTER,
@@ -4032,6 +4237,8 @@ mod tests {
         ctx: egui::Context,
         host: Recorder,
         time: f64,
+        /// The modifier keys held in every frame.
+        mods: egui::Modifiers,
         params: Arc<BlueboxParams>,
         shared: Arc<Shared>,
     }
@@ -4066,6 +4273,7 @@ mod tests {
                 ctx,
                 host: Recorder::default(),
                 time: 0.0,
+                mods: egui::Modifiers::NONE,
                 params,
                 shared,
             }
@@ -4078,6 +4286,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
                 time: Some(self.time),
                 events,
+                modifiers: self.mods,
                 ..egui::RawInput::default()
             };
             let ctx = self.ctx.clone();
@@ -4109,6 +4318,33 @@ mod tests {
             self.frame(vec![press(at, true)]);
             self.frame(vec![press(at, false)]);
             self.frame(vec![egui::Event::PointerGone])
+        }
+
+        /// Double-clicks at `at` (design points) and returns the frame after.
+        fn double_click(&mut self, at: Pos2) -> Vec<Drawn> {
+            // Clear of any earlier click, so egui counts exactly two.
+            self.time += 1.0;
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..2 {
+                self.frame(vec![press(at, true)]);
+                self.frame(vec![press(at, false)]);
+            }
+            self.frame(vec![])
+        }
+
+        /// Clicks at `at` with Alt held.
+        fn alt_click(&mut self, at: Pos2) -> Vec<Drawn> {
+            self.mods = egui::Modifiers::ALT;
+            let t = self.click(at);
+            self.mods = egui::Modifiers::NONE;
+            t
+        }
+
+        /// Types `text` into the focused field and presses Enter; returns the frame after.
+        fn type_enter(&mut self, text: &str) -> Vec<Drawn> {
+            self.frame(vec![egui::Event::Text(text.into())]);
+            self.frame(vec![key(egui::Key::Enter)]);
+            self.frame(vec![])
         }
 
         /// Clicks the centre of the first text that reads `label`.
@@ -4483,6 +4719,127 @@ mod tests {
         }
     }
 
+    /// The centre of the knob labelled `label`: the value drawn just above the label.
+    fn knob_at(texts: &[Drawn], label: &str) -> Pos2 {
+        let l = find(texts, label).rect;
+        texts
+            .iter()
+            .filter(|d| (d.rect.center().x - l.center().x).abs() < 2.0 && d.rect.max.y < l.min.y)
+            .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+            .expect("a value above the label")
+            .rect
+            .center()
+    }
+
+    #[test]
+    fn double_clicking_a_knob_types_its_value() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Filter);
+        let at = knob_at(&t, "RESO");
+        let t = h.double_click(at);
+        // The double-click itself changes nothing; the field shows the value to replace.
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
+        assert!(has(&t, &format_param(22, h.params.values[22].value())));
+        h.type_enter("42");
+        assert_eq!(h.sets(), [(22, 42)]);
+        // Past the end of the range the nearest value is taken.
+        h.host.sets.lock().unwrap().clear();
+        h.double_click(at);
+        h.type_enter("1000");
+        assert_eq!(h.sets(), [(22, 100)]);
+    }
+
+    #[test]
+    fn typed_text_that_picks_nothing_keeps_the_field_and_escape_leaves_the_value() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Filter);
+        let at = knob_at(&t, "RESO");
+        h.double_click(at);
+        let t = h.type_enter("loud");
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
+        assert!(has(&t, "loud"), "the field stays with the text");
+        h.frame(vec![key(egui::Key::Escape)]);
+        let t = h.settle();
+        assert!(!has(&t, "loud"));
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
+    }
+
+    #[test]
+    fn alt_clicking_a_knob_returns_it_to_the_program() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Filter);
+        let at = knob_at(&t, "RESO");
+        h.gui.reference[22] = 10;
+        h.click(at);
+        assert_eq!(
+            h.sets(),
+            [] as [(usize, i32); 0],
+            "a plain click changes nothing"
+        );
+        h.alt_click(at);
+        assert_eq!(h.sets(), [(22, 10)]);
+    }
+
+    #[test]
+    fn double_clicking_a_list_value_types_a_name() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Amp);
+        // The value between the first stepper's arrows.
+        let right = find(&t, "›").rect;
+        let at = t
+            .iter()
+            .filter(|d| {
+                (d.rect.center().y - right.center().y).abs() < 4.0 && d.rect.max.x < right.min.x
+            })
+            .max_by(|a, b| a.rect.max.x.total_cmp(&b.rect.max.x))
+            .expect("the stepper's value")
+            .rect
+            .center();
+        h.double_click(at);
+        // The list a single click opens stays closed under the field.
+        let wanted = table::format(Fmt::ModDest, 5);
+        let t = h.type_enter(&wanted.to_lowercase());
+        let sets = h.sets();
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        assert_eq!(fmt_of(sets[0].0), Fmt::ModDest);
+        assert_eq!(sets[0].1, 5);
+        assert!(!has(&t, &table::format(Fmt::ModDest, 40)), "no list open");
+    }
+
+    #[test]
+    fn double_clicking_a_step_types_its_value() {
+        let mut h = Harness::new();
+        h.show(Page::Seq);
+        let w = (W - 96.0) / 16.0;
+        let at = pos2(48.0 + w / 2.0, 200.0 + 150.0);
+        h.double_click(at);
+        h.host.sets.lock().unwrap().clear();
+        h.type_enter("77");
+        assert_eq!(h.sets(), [(128, 77)]);
+        h.host.sets.lock().unwrap().clear();
+        h.double_click(at);
+        h.host.sets.lock().unwrap().clear();
+        h.type_enter("off");
+        assert_eq!(h.sets(), [(128, i32::from(table::STEP_REST))]);
+    }
+
+    #[test]
+    fn double_clicking_the_voice_spread_types_a_percentage() {
+        let mut h = Harness::new();
+        h.params.set_polyphony(PolyphonyMode::X4);
+        let t = h.show(Page::Setup);
+        let at = find(&t, "VOICE SPREAD").rect.center();
+        let readout = t
+            .iter()
+            .find(|d| d.text.ends_with('%') && (d.rect.center().y - at.y).abs() < 12.0)
+            .expect("the spread readout")
+            .rect
+            .center();
+        h.double_click(readout);
+        h.type_enter("35%");
+        assert_eq!(h.params.voice_spread(), 35);
+    }
+
     #[test]
     fn renaming_a_program_keeps_the_name_on_this_machine() {
         let mut h = Harness::new();
@@ -4607,6 +4964,7 @@ mod tests {
             ctx,
             host: Recorder::default(),
             time: 0.0,
+            mods: egui::Modifiers::NONE,
             params,
             shared,
         };
@@ -4835,7 +5193,7 @@ mod tests {
         ("FILTER", 6_731_861_223_366_587_835),
         ("AMP", 6_329_825_176_745_864_700),
         ("MOD", 9_664_103_519_370_375_716),
-        ("SEQ", 13_514_458_178_341_538_981),
+        ("SEQ", 11_444_170_473_001_153_736),
         ("FX", 1_208_913_721_590_940_383),
         ("SETUP", 1_821_283_962_855_100_796),
     ];
@@ -5341,6 +5699,7 @@ mod tests {
             ctx,
             host: Recorder::default(),
             time: 0.0,
+            mods: egui::Modifiers::NONE,
             params,
             shared,
         };
@@ -5368,9 +5727,7 @@ mod tests {
                 Shape::Rect(r) if r.fill_texture_id() == tex_id => *quads += 1,
                 Shape::Mesh(m) if m.texture_id == tex_id => *quads += 1,
                 Shape::LineSegment { .. } => *segs += 1,
-                Shape::Vec(v) => v
-                    .iter()
-                    .for_each(|s| count_shapes(s, tex_id, quads, segs)),
+                Shape::Vec(v) => v.iter().for_each(|s| count_shapes(s, tex_id, quads, segs)),
                 _ => {}
             }
         }
