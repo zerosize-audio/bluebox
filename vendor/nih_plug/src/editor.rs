@@ -3,7 +3,10 @@
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
 use std::any::Any;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::prelude::GuiContext;
 
@@ -69,6 +72,13 @@ pub trait Editor: Send {
     /// loaded.
     fn param_values_changed(&self);
 
+    /// Keys that the host hands to the editor itself (VST3 `IPlugView::onKeyDown`/`onKeyUp`)
+    /// instead of to its window. Hosts that take keys before the window sees them deliver typing
+    /// through this. `None`, the default, leaves every key to the host.
+    fn keyboard(&self) -> Option<Arc<KeyboardBridge>> {
+        None
+    }
+
     // TODO: Reconsider adding a tick function here for the Linux `IRunLoop`. To keep this platform
     //       and API agnostic, add a way to ask the GuiContext if the wrapper already provides a
     //       tick function. If it does not, then the Editor implementation must handle this by
@@ -109,5 +119,79 @@ unsafe impl HasRawWindowHandle for ParentWindowHandle {
                 RawWindowHandle::Win32(handle)
             }
         }
+    }
+}
+
+/// A key the host delivered to the editor through the plugin API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeKey {
+    /// A printed character, as typed (with Shift already applied).
+    Char(char),
+    Backspace,
+    Tab,
+    Enter,
+    Escape,
+    Space,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Left,
+    Up,
+    Right,
+    Down,
+    Insert,
+    Delete,
+}
+
+/// One key press or release from the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeKeyEvent {
+    pub key: BridgeKey,
+    pub pressed: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// Cmd on macOS, Ctrl elsewhere.
+    pub command: bool,
+    /// The Control key on macOS.
+    pub control: bool,
+}
+
+/// Carries keys from the plugin API to the editor's window. The editor says whether a text field
+/// is taking typing; only then does the wrapper claim the host's keys and queue them here, so
+/// every other key (Spacebar, transport shortcuts) stays with the host.
+#[derive(Debug, Default)]
+pub struct KeyboardBridge {
+    text_active: AtomicBool,
+    queue: Mutex<Vec<BridgeKeyEvent>>,
+}
+
+impl KeyboardBridge {
+    /// Whether a text field in the editor has keyboard focus.
+    pub fn text_active(&self) -> bool {
+        self.text_active.load(Ordering::Acquire)
+    }
+
+    /// Set by the editor at the end of each frame.
+    pub fn set_text_active(&self, active: bool) {
+        self.text_active.store(active, Ordering::Release);
+        if !active {
+            self.queue.lock().clear();
+        }
+    }
+
+    /// Queues a key from the host. Returns whether the editor takes it: `false` leaves it to the
+    /// host.
+    pub fn push(&self, event: BridgeKeyEvent) -> bool {
+        if !self.text_active() {
+            return false;
+        }
+        self.queue.lock().push(event);
+        true
+    }
+
+    /// The keys queued since the last call, oldest first.
+    pub fn drain(&self) -> Vec<BridgeKeyEvent> {
+        std::mem::take(&mut *self.queue.lock())
     }
 }

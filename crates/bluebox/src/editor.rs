@@ -545,6 +545,16 @@ impl Cx<'_> {
                 .font(FontId::monospace(16.0))
                 .text_color(if e.bad { BAD } else { INK })
                 .horizontal_align(egui::Align::Center)
+                // Centred in the field's height. Geist Mono sits high in its line box, so the
+                // top margin is larger than the bottom one.
+                .vertical_align(egui::Align::Center)
+                .min_size(field.size())
+                .margin(egui::Margin {
+                    left: 6,
+                    right: 6,
+                    top: 5,
+                    bottom: 3,
+                })
                 .char_limit(16)
                 .frame(true),
         );
@@ -4488,7 +4498,10 @@ fn export_syx(program: &[u8; 192]) -> String {
 /// (`examples/screenshots.rs`). Not part of the plugin.
 #[doc(hidden)]
 pub mod snapshot {
-    use super::{Arc, BlueboxParams, Gui, PAGES, ParamSetter, Shared, egui, setup};
+    use super::{
+        Arc, BlueboxParams, ENTRY, Entry, Gui, PAGES, ParamSetter, Shared, egui, format_param,
+        setup,
+    };
     use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
 
     /// A host that ignores every request: the screenshots change no parameters.
@@ -4533,6 +4546,18 @@ pub mod snapshot {
         pub fn open_picker(&mut self, n: usize) {
             self.ctx
                 .memory_mut(|m| m.data.insert_temp(egui::Id::new(("picker", n)), true));
+        }
+
+        /// Opens the typed-value field of parameter `n`, as a double-click on it would.
+        pub fn open_entry(&mut self, n: usize) {
+            let entry = Entry {
+                key: egui::Id::new((ENTRY, n)),
+                text: format_param(n, self.gui.params.values[n].value()),
+                bad: false,
+                fresh: true,
+            };
+            self.ctx
+                .memory_mut(|m| m.data.insert_temp(egui::Id::new(ENTRY), Some(entry)));
         }
 
         /// The page names, in tab order.

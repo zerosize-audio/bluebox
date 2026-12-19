@@ -1,5 +1,6 @@
 //! An [`Editor`] implementation for egui.
 
+use crate::egui;
 use crate::egui::Vec2;
 use crate::egui::ViewportCommand;
 use crate::EguiState;
@@ -9,6 +10,7 @@ use baseview::{Size, WindowHandle, WindowOpenOptions, WindowScalePolicy};
 use crossbeam::atomic::AtomicCell;
 use egui_baseview::egui::Context;
 use egui_baseview::EguiWindow;
+use nih_plug::editor::{BridgeKey, BridgeKeyEvent, KeyboardBridge};
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use parking_lot::RwLock;
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
@@ -29,6 +31,9 @@ pub(crate) struct EguiEditor<T> {
     /// The scaling factor reported by the host, if any. On macOS this will never be set and we
     /// should use the system scaling factor instead.
     pub(crate) scaling_factor: AtomicCell<Option<f32>>,
+
+    /// Keys the host hands to the plugin view rather than to its window.
+    pub(crate) keyboard: Arc<KeyboardBridge>,
 }
 
 /// This version of `baseview` uses a different version of `raw_window_handle than NIH-plug, so we
@@ -70,6 +75,7 @@ where
         let update = self.update.clone();
         let state = self.user_state.clone();
         let egui_state = self.egui_state.clone();
+        let keyboard = self.keyboard.clone();
 
         let (unscaled_width, unscaled_height) = self.egui_state.size();
         let scaling_factor = self.scaling_factor.load();
@@ -131,7 +137,9 @@ where
 
                 // Let the editor's own `update` callback schedule repaints (continuous when
                 // 3D animation is active, throttled otherwise).
+                deliver_bridged_keys(egui_ctx, &keyboard.drain());
                 (update)(egui_ctx, &setter, &mut state.write());
+                keyboard.set_text_active(egui_ctx.wants_keyboard_input());
             },
         );
 
@@ -176,6 +184,10 @@ where
     fn param_values_changed(&self) {
         // Same
     }
+
+    fn keyboard(&self) -> Option<Arc<KeyboardBridge>> {
+        Some(self.keyboard.clone())
+    }
 }
 
 /// The window handle used for [`EguiEditor`].
@@ -193,5 +205,139 @@ impl Drop for EguiEditorHandle {
         self.egui_state.open.store(false, Ordering::Release);
         // XXX: This should automatically happen when the handle gets dropped, but apparently not
         self.window.close();
+    }
+}
+
+/// Adds keys from the plugin API to this frame's input, as the window would have. A key that the
+/// window also delivered this frame is not added twice.
+fn deliver_bridged_keys(ctx: &Context, keys: &[BridgeKeyEvent]) {
+    if keys.is_empty() {
+        return;
+    }
+    ctx.input_mut(|input| {
+        let native = input.events.clone();
+        let mut add = |event: egui::Event| {
+            if !native.contains(&event) {
+                input.events.push(event);
+            }
+        };
+        for k in keys {
+            let modifiers = egui::Modifiers {
+                alt: k.alt,
+                shift: k.shift,
+                ctrl: if cfg!(target_os = "macos") { k.control } else { k.command },
+                mac_cmd: cfg!(target_os = "macos") && k.command,
+                command: k.command,
+            };
+            if let Some(key) = egui_key(k.key) {
+                add(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: k.pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            let typed = match k.key {
+                BridgeKey::Char(c) => Some(c),
+                BridgeKey::Space => Some(' '),
+                _ => None,
+            };
+            if let Some(c) = typed.filter(|_| k.pressed && !k.command && !k.control) {
+                add(egui::Event::Text(c.to_string()));
+            }
+        }
+    });
+}
+
+fn egui_key(key: BridgeKey) -> Option<egui::Key> {
+    use egui::Key;
+    Some(match key {
+        BridgeKey::Char(c) => return Key::from_name(c.encode_utf8(&mut [0; 4])),
+        BridgeKey::Backspace => Key::Backspace,
+        BridgeKey::Tab => Key::Tab,
+        BridgeKey::Enter => Key::Enter,
+        BridgeKey::Escape => Key::Escape,
+        BridgeKey::Space => Key::Space,
+        BridgeKey::Home => Key::Home,
+        BridgeKey::End => Key::End,
+        BridgeKey::PageUp => Key::PageUp,
+        BridgeKey::PageDown => Key::PageDown,
+        BridgeKey::Left => Key::ArrowLeft,
+        BridgeKey::Up => Key::ArrowUp,
+        BridgeKey::Right => Key::ArrowRight,
+        BridgeKey::Down => Key::ArrowDown,
+        BridgeKey::Insert => Key::Insert,
+        BridgeKey::Delete => Key::Delete,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: BridgeKey, pressed: bool) -> BridgeKeyEvent {
+        BridgeKeyEvent {
+            key,
+            pressed,
+            shift: false,
+            alt: false,
+            command: false,
+            control: false,
+        }
+    }
+
+    fn frame(ctx: &Context, native: Vec<egui::Event>, bridged: &[BridgeKeyEvent]) -> Vec<egui::Event> {
+        let input = egui::RawInput {
+            events: native,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            deliver_bridged_keys(ctx, bridged);
+            seen = ctx.input(|i| i.events.clone());
+        });
+        seen
+    }
+
+    #[test]
+    fn bridged_typing_reaches_the_frame_once() {
+        let ctx = Context::default();
+        let seen = frame(&ctx, vec![], &[key(BridgeKey::Char('A'), true), key(BridgeKey::Enter, true)]);
+        assert!(seen.contains(&egui::Event::Text("A".into())));
+        assert!(seen.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })));
+
+        // The window delivered the same character itself: no second copy.
+        let seen = frame(&ctx, vec![egui::Event::Text("7".into())], &[key(BridgeKey::Char('7'), true)]);
+        let sevens = seen.iter().filter(|e| **e == egui::Event::Text("7".into())).count();
+        assert_eq!(sevens, 1);
+    }
+
+    #[test]
+    fn keys_go_to_the_host_unless_a_text_field_is_active() {
+        let bridge = KeyboardBridge::default();
+        let press = |c| key(BridgeKey::Char(c), true);
+        assert!(!bridge.push(press(' ')));
+        assert!(bridge.drain().is_empty());
+
+        bridge.set_text_active(true);
+        assert!(bridge.push(press('4')));
+        assert!(bridge.push(press('2')));
+        assert_eq!(bridge.drain(), vec![press('4'), press('2')]);
+        assert!(bridge.drain().is_empty());
+
+        assert!(bridge.push(press('x')));
+        bridge.set_text_active(false);
+        assert!(bridge.drain().is_empty());
+    }
+
+    #[test]
+    fn shortcuts_are_keys_without_text() {
+        let ctx = Context::default();
+        let mut paste = key(BridgeKey::Char('v'), true);
+        paste.command = true;
+        let seen = frame(&ctx, vec![], &[paste]);
+        assert!(!seen.iter().any(|e| matches!(e, egui::Event::Text(_))));
+        assert!(seen.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, modifiers, .. } if modifiers.command)));
     }
 }

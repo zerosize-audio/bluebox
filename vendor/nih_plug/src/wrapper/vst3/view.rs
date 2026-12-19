@@ -16,6 +16,7 @@ use vst3_sys::VST3;
 use super::inner::{Task, WrapperInner};
 use super::util::{ObjectPtr, VstPtr};
 use crate::plugin::vst3::Vst3Plugin;
+use crate::editor::{BridgeKey, BridgeKeyEvent};
 use crate::prelude::{Editor, ParentWindowHandle};
 
 // Alias needed for the VST3 attribute macro
@@ -102,6 +103,36 @@ struct RunLoopEventHandler<P: Vst3Plugin> {
 }
 
 impl<P: Vst3Plugin> WrapperView<P> {
+    /// Hands a key from `onKeyDown`/`onKeyUp` to the editor while it has a text field taking
+    /// typing. Every other key is left to the host (`kResultFalse`).
+    fn bridge_key(
+        &self,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
+        pressed: bool,
+    ) -> tresult {
+        let Some(bridge) = self.editor.lock().keyboard() else {
+            return kResultFalse;
+        };
+        let Some(key) = translate_vst3_key(key, key_code) else {
+            return kResultFalse;
+        };
+        let event = BridgeKeyEvent {
+            key,
+            pressed,
+            shift: modifiers & 1 != 0,
+            alt: modifiers & 2 != 0,
+            command: modifiers & 4 != 0,
+            control: modifiers & 8 != 0,
+        };
+        if bridge.push(event) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+
     pub fn new(inner: Arc<WrapperInner<P>>, editor: Arc<Mutex<Box<dyn Editor>>>) -> Box<Self> {
         Self::allocate(
             inner,
@@ -341,20 +372,20 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
 
     unsafe fn on_key_down(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        self.bridge_key(key, key_code, modifiers, true)
     }
 
     unsafe fn on_key_up(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        self.bridge_key(key, key_code, modifiers, false)
     }
 
     unsafe fn get_size(&self, size: *mut ViewRect) -> tresult {
@@ -534,5 +565,43 @@ impl<P: Vst3Plugin> Drop for RunLoopEventHandler<P> {
         let event_handler: SharedVstPtr<dyn IEventHandler> =
             unsafe { mem::transmute(&self.__ieventhandlervptr as *const _) };
         unsafe { self.run_loop.unregister_event_handler(event_handler) };
+    }
+}
+
+/// Reads a VST3 key: the `VirtualKeyCodes` value for a named key, else the typed character.
+fn translate_vst3_key(key: vst3_sys::base::char16, key_code: i16) -> Option<BridgeKey> {
+    let named = match key_code {
+        1 => Some(BridgeKey::Backspace),
+        2 => Some(BridgeKey::Tab),
+        4 | 19 => Some(BridgeKey::Enter),
+        6 => Some(BridgeKey::Escape),
+        7 => Some(BridgeKey::Space),
+        8 | 16 => Some(BridgeKey::PageDown),
+        9 => Some(BridgeKey::End),
+        10 => Some(BridgeKey::Home),
+        11 => Some(BridgeKey::Left),
+        12 => Some(BridgeKey::Up),
+        13 => Some(BridgeKey::Right),
+        14 => Some(BridgeKey::Down),
+        15 => Some(BridgeKey::PageUp),
+        21 => Some(BridgeKey::Insert),
+        22 => Some(BridgeKey::Delete),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    if let Some(c) = char::from_u32(u32::from(key as u16)).filter(|c| !c.is_control()) {
+        return Some(BridgeKey::Char(c));
+    }
+    // The numeric keypad, when the host sends no character with it.
+    match key_code {
+        24..=33 => char::from_digit((key_code - 24) as u32, 10).map(BridgeKey::Char),
+        34 => Some(BridgeKey::Char('*')),
+        35 => Some(BridgeKey::Char('+')),
+        37 => Some(BridgeKey::Char('-')),
+        38 => Some(BridgeKey::Char('.')),
+        39 => Some(BridgeKey::Char('/')),
+        _ => None,
     }
 }

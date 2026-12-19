@@ -100,6 +100,9 @@ where
     bg_color: Rgba,
     close_requested: bool,
     repaint_after: Option<Instant>,
+    /// Whether a text field had keyboard focus at the end of the last pass. Keys reach egui
+    /// only then; otherwise they go back to the host (REAPER's Spacebar and transport keys).
+    text_active: bool,
 }
 
 impl<State, U> EguiWindow<State, U>
@@ -201,6 +204,7 @@ where
             bg_color,
             close_requested,
             repaint_after: Some(start_time),
+            text_active: false,
         }
     }
 
@@ -282,9 +286,18 @@ where
 
     /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
-        self.egui_input.modifiers.alt = !(*modifiers & Modifiers::ALT).is_empty();
-        self.egui_input.modifiers.shift = !(*modifiers & Modifiers::SHIFT).is_empty();
-        self.egui_input.modifiers.command = !(*modifiers & Modifiers::CONTROL).is_empty();
+        let m = &mut self.egui_input.modifiers;
+        m.alt = modifiers.contains(Modifiers::ALT);
+        m.shift = modifiers.contains(Modifiers::SHIFT);
+        m.ctrl = modifiers.contains(Modifiers::CONTROL);
+        // Command is Cmd (Meta) on macOS and Ctrl elsewhere.
+        if cfg!(target_os = "macos") {
+            m.mac_cmd = modifiers.contains(Modifiers::META);
+            m.command = m.mac_cmd;
+        } else {
+            m.mac_cmd = false;
+            m.command = m.ctrl;
+        }
     }
 }
 
@@ -324,6 +337,14 @@ where
         // Prevent data from being allocated every frame by storing this
         // in a member field.
         let mut full_output = self.egui_ctx.end_pass();
+
+        // A text field that just took focus needs the keyboard. Hosts such as REAPER keep the
+        // first responder on macOS, so take it back for this view.
+        let text_active = self.egui_ctx.wants_keyboard_input();
+        if text_active && !self.text_active {
+            window.focus();
+        }
+        self.text_active = text_active;
 
         let Some(viewport_output) = full_output.viewport_output.get(&self.viewport_id) else {
             // The main window was closed by egui.
@@ -413,7 +434,9 @@ where
         }
     }
 
-    fn on_event(&mut self, _window: &mut Window, event: Event) -> EventStatus {
+    fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
         match &event {
             baseview::Event::Mouse(event) => match event {
                 baseview::MouseEvent::CursorMoved {
@@ -428,6 +451,11 @@ where
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
+
+                    // A click in the editor takes the keyboard back from the host on macOS, so
+                    // a double-click that opens a text field can be typed into at once.
+                    #[cfg(target_os = "macos")]
+                    window.focus();
 
                     if let Some(pos) = self.pointer_pos_in_points {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
@@ -497,26 +525,31 @@ where
 
                 let pressed = event.state == keyboard_types::KeyState::Down;
 
+                // The event's own modifier state, then the modifier key itself: some hosts
+                // report a modifier's press before its flag is set.
+                self.update_modifiers(&event.modifiers);
+                let m = &mut self.egui_input.modifiers;
                 match event.code {
-                    Code::ShiftLeft | Code::ShiftRight => self.egui_input.modifiers.shift = pressed,
+                    Code::ShiftLeft | Code::ShiftRight => m.shift = pressed,
                     Code::ControlLeft | Code::ControlRight => {
-                        self.egui_input.modifiers.ctrl = pressed;
-
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            self.egui_input.modifiers.command = pressed;
+                        m.ctrl = pressed;
+                        if !cfg!(target_os = "macos") {
+                            m.command = pressed;
                         }
                     }
-                    Code::AltLeft | Code::AltRight => self.egui_input.modifiers.alt = pressed,
+                    Code::AltLeft | Code::AltRight => m.alt = pressed,
                     Code::MetaLeft | Code::MetaRight => {
-                        #[cfg(target_os = "macos")]
-                        {
-                            self.egui_input.modifiers.mac_cmd = pressed;
-                            self.egui_input.modifiers.command = pressed;
+                        if cfg!(target_os = "macos") {
+                            m.mac_cmd = pressed;
+                            m.command = pressed;
                         }
-                        // prevent `rustfmt` from breaking this
                     }
                     _ => (),
+                }
+
+                // With no text field to type into, the key belongs to the host.
+                if !self.text_active {
+                    return EventStatus::Ignored;
                 }
 
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
@@ -550,7 +583,11 @@ where
                             }
                         }
                     } else if let keyboard_types::Key::Character(written) = &event.key {
-                        if !self.egui_input.modifiers.ctrl && !self.egui_input.modifiers.command {
+                        let printable = !written.chars().any(char::is_control);
+                        if printable
+                            && !self.egui_input.modifiers.ctrl
+                            && !self.egui_input.modifiers.command
+                        {
                             self.egui_input
                                 .events
                                 .push(egui::Event::Text(written.clone()));
