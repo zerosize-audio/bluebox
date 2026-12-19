@@ -258,11 +258,19 @@ fn stock_headroom_run_is_bit_exact() {
 /// Linux machines, and each OS's libm gave its own. They are now the same on x86-64
 /// Linux and Windows and on Apple Silicon, and hold with glibc's CPU features switched
 /// off (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F,-AVX512DQ,-AVX`).
+///
+/// Re-recorded (both stagings) after the pulse comparator's threshold became continuous
+/// within each sample: the pulse-width CV is a line over the sample (its end value
+/// extrapolated from the last two samples, its start the previous end) and every pulse
+/// edge (free run, reset and sync, thru-zero FM) is solved against that moving level,
+/// where it used to be held per sample. This run's pulse width follows an LFO, so its
+/// edges move; a constant pulse width takes the earlier code path and is bit for bit
+/// unchanged. PWM alias at 2× OS drops by 28–41 dB (5 kHz −32.2 → −65.7 dBc).
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0x2f81_1f93_eea3_6a16,
-    stock_quiet: 0x2cc2_6b76_92d4_1ffe,
-    analog: 0xf5f7_7bef_6d99_8c19,
-    analog_quiet: 0xe40e_19a4_4b32_f2b0,
+    stock: 0xb5cf_f87f_b160_a0fc,
+    stock_quiet: 0x2d34_02df_114e_b3bd,
+    analog: 0x4a1d_43f6_94ef_8807,
+    analog_quiet: 0x5c89_da59_7365_dbae,
 });
 
 /// The golden hashes.

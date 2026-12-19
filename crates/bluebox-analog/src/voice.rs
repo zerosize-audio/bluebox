@@ -4,7 +4,7 @@
 
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
-use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, WaveConverter};
+use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, Threshold, WaveConverter};
 use crate::filter::{Control, Filter, FilterParams, fast_exp_hi, fast_tanh};
 use crate::output::{OutputParams, OutputStage};
 use crate::phase_reset::PhaseReset;
@@ -461,6 +461,10 @@ pub struct Voice {
     /// knows the unmodulated modulator's exact `v_pk`.
     last_rise_t: f64,
     measured_period: f64,
+    /// Converter A's pulse-width pin: its value for the previous sample, and the level
+    /// at that sample's end (NaN before the first sample; see [`Voice::pw_knots`]).
+    pw_prev: f64,
+    pw_end: f64,
     /// Converter A's waveshaper (for the add-on).
     shaper_a: Shaper,
     /// Zero-cross VCA gate add-on.
@@ -1688,10 +1692,15 @@ fn process_pair_coupled(
                 } else {
                     None
                 };
+                // The comparator's level from the sub-step's start.
+                let drive = TzDrive {
+                    v_pw: prep[k].drive.v_pw.shifted(t_s),
+                    ..prep[k].drive
+                };
                 if let Some(mt) = core.step_constant_rate(
                     prep[k].t0 + t_s,
                     dt,
-                    &prep[k].drive,
+                    &drive,
                     &v.shaper_a,
                     &sr[..nsr],
                     &ss[..nss],
@@ -1885,6 +1894,8 @@ impl Voice {
             coupled_prev_w: None,
             last_rise_t: f64::NAN,
             measured_period: f64::NAN,
+            pw_prev: f64::NAN,
+            pw_end: f64::NAN,
             shaper_a: Shaper::new(&converter_a),
             gate: gate_for(params.vca_gate, fs),
             phase: params
@@ -2410,7 +2421,7 @@ impl Voice {
                 c_t: pa.ct + pa.c_stray,
                 v_ref: self.conv_a.ct_voltage(),
                 resetting: self.conv_a.resetting(),
-                v_pw,
+                v_pw: Threshold::constant(v_pw),
             };
             let f0 = tz.f0.map(|f| f.at(i));
             let tz_core = self.tz.as_deref().expect("tz checked above");
@@ -2473,6 +2484,7 @@ impl Voice {
         }
         let v_ws_a = cv.wave_shape_a.at(i);
         let v_pw_a = cv.pulse_width_a.at(i);
+        let pw_knots = self.pw_knots(v_pw_a);
         let v_wsel = cv.wave_select.at(i);
 
         // Converter A over the sample, converter B with its CT pin grounded.
@@ -2487,7 +2499,7 @@ impl Voice {
             self.conv_a.advance_state_only(h, v_ws_a, &self.events);
             Moments::default()
         } else {
-            self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events)
+            self.conv_a.advance_pw(h, v_ws_a, pw_knots, &self.events)
         };
         if noise {
             self.conv_a.add_shot_noise(h, self.noise_dco[i]);
@@ -2509,13 +2521,13 @@ impl Voice {
             && let Some(mt) = self.tz_sample(
                 i,
                 t0,
-                inputs,
                 tzi,
                 m,
                 self_phase_rate,
                 cur,
                 v_ref,
                 resetting,
+                pw_knots,
             )
         {
             ma = mt;
@@ -2534,13 +2546,13 @@ impl Voice {
         &mut self,
         i: usize,
         t0: f64,
-        inputs: &VoiceInputs<'_>,
         tzi: &TzfmInputs<'_>,
         m: f64,
         self_phase_rate: f64,
         cur: &mut Cursor,
         v_ref: f64,
         resetting: bool,
+        pw_knots: [f64; 2],
     ) -> Option<Moments> {
         let h = self.h;
         let t1 = t0 + h;
@@ -2570,7 +2582,7 @@ impl Voice {
             c_t: pa.ct + pa.c_stray,
             v_ref,
             resetting,
-            v_pw: inputs.cv.pulse_width_a.at(i) + pa.pw_offset,
+            v_pw: Threshold::ramp(pw_knots[0] + pa.pw_offset, pw_knots[1] + pa.pw_offset, h),
         };
         let depth = tzi.depth.at(i);
         core.step(
@@ -2589,7 +2601,7 @@ impl Voice {
 
     /// Runs the reference converter A and extracts timer/sync edges for sample `i`
     /// ahead of coupled TZFM sub-stepping in [`process_pair_coupled`].
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn prepare_converter_sample(
         &mut self,
         i: usize,
@@ -2634,6 +2646,7 @@ impl Voice {
         }
         let v_ws_a = cv.wave_shape_a.at(i);
         let v_pw_a = cv.pulse_width_a.at(i);
+        let pw_knots = self.pw_knots(v_pw_a);
         let v_wsel = cv.wave_select.at(i);
 
         let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
@@ -2641,7 +2654,7 @@ impl Voice {
             self.conv_a.advance_state_only(h, v_ws_a, &self.events);
             Moments::default()
         } else {
-            self.conv_a.advance(h, v_ws_a, v_pw_a, &self.events)
+            self.conv_a.advance_pw(h, v_ws_a, pw_knots, &self.events)
         };
         if cur.noise {
             self.conv_a.add_shot_noise(h, self.noise_dco[i]);
@@ -2684,7 +2697,7 @@ impl Voice {
             c_t: pa.ct + pa.c_stray,
             v_ref,
             resetting,
-            v_pw,
+            v_pw: Threshold::ramp(pw_knots[0] + pa.pw_offset, pw_knots[1] + pa.pw_offset, h),
         };
         let (ea, eb) = self.select(v_wsel);
         PreparedConverter {
@@ -2702,6 +2715,29 @@ impl Voice {
         }
     }
 
+    /// The pulse-width pin's level at the start and end of this sample, from its
+    /// value `v_pw` for this sample (the pin's average over it): the end is
+    /// extrapolated from the last two averages (half a sample past this one's centre,
+    /// so the level has no lag), the start is the previous sample's end, so the level
+    /// is continuous like the RC-filtered pin. A held pin gives `v_pw` at both ends;
+    /// the first sample holds it.
+    fn pw_knots(&mut self, v_pw: f64) -> [f64; 2] {
+        let prev = if self.pw_prev.is_nan() {
+            v_pw
+        } else {
+            self.pw_prev
+        };
+        let start = if self.pw_end.is_nan() {
+            v_pw
+        } else {
+            self.pw_end
+        };
+        let end = 0.5f64.mul_add(v_pw - prev, v_pw);
+        self.pw_prev = v_pw;
+        self.pw_end = end;
+        [start, end]
+    }
+
     /// Converter A's own ramp ([`Ramp`]): what the chip's mirror charges `C_T` to in one
     /// timer period (`α·T/C_T` raised by its Early effect), or the running TZFM core's
     /// span at `f0` (its measured period without one). Unknown until a period is.
@@ -2717,7 +2753,7 @@ impl Voice {
                 c_t,
                 v_ref: 0.0,
                 resetting: false,
-                v_pw: 0.0,
+                v_pw: Threshold::constant(0.0),
             };
             return Ramp {
                 top: core.v_pk(&drive, f0),

@@ -68,7 +68,10 @@
 //!   outside the tables fall back to the same integrator. The depletion charges use a
 //!   smooth (analytic) continuation into forward bias instead of SPICE's kinked one.
 //!   Timer edges carry sub-sample time stamps; a reset delayed by 0.37 sample shifts
-//!   the ramp by 0.37 sample.
+//!   the ramp by 0.37 sample. The pulse-width pin's level is continuous (linear in each
+//!   sample between end values extrapolated from its per-sample averages, without lag)
+//!   and the comparator's edge is where the ramp meets that moving level, so
+//!   pulse-width modulation is placed as exactly as a static pulse.
 //! * The converter output is integrated against a quadratic B-spline kernel (three
 //!   samples wide, sinc³ response) from the per-sample moments (∫w, ∫t·w, ∫t²·w) of the
 //!   exact waveform, so discontinuities are band-limited without oversampling inside
