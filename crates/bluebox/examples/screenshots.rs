@@ -290,11 +290,33 @@ fn main() {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let mut played = 0u64;
+            let mut held = false;
+            let tap = &engine.shared.tap;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            tap.rate.store(engine::CODEC_RATE as u32, Ordering::Relaxed);
             while !stop.load(Ordering::Relaxed) {
+                // While the analyzer shows, hold a bass note so it has the plugin's own
+                // output to show; the other pages are drawn with the engine idle.
+                let analyzing = tap.on.load(Ordering::Relaxed);
+                if analyzing != held {
+                    held = analyzing;
+                    let stamp = engine.shared.consumed.load(Ordering::Acquire) + engine::LATENCY;
+                    let data = if held { [0x90, 36, 100] } else { [0x80, 36, 0] };
+                    let _ = engine.midi.push(engine::MidiEvent {
+                        stamp,
+                        data,
+                        len: 3,
+                    });
+                }
                 let due = (t0.elapsed().as_secs_f64() * engine::CODEC_RATE) as u64;
-                while played < due && engine.audio.pop().is_ok() {
+                while played < due
+                    && let Ok([l, r]) = engine.audio.pop()
+                {
                     played += 1;
                     engine.shared.consumed.fetch_add(1, Ordering::Release);
+                    if analyzing {
+                        tap.push(l, r);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }

@@ -1,4 +1,4 @@
-//! The editor: nine screens on Bluebox blue, laid out on a 1280 × 960 design grid that
+//! The editor: ten screens on Bluebox blue, laid out on a 1280 × 960 design grid that
 //! scales with the window.
 
 // Layout is pixel arithmetic on small numbers: the float/int casts cannot lose anything
@@ -110,6 +110,7 @@ enum Page {
     Mod,
     Seq,
     Fx,
+    Analyzer,
     Setup,
 }
 
@@ -119,7 +120,8 @@ impl Page {
             Self::Home => BgView::Home,
             Self::Programs => BgView::Programs,
             Self::Osc => BgView::Osc,
-            Self::Filter => BgView::Filter,
+            // The analyzer shares the filter page's view.
+            Self::Filter | Self::Analyzer => BgView::Filter,
             Self::Amp => BgView::Amp,
             Self::Mod => BgView::Mod,
             Self::Seq => BgView::Seq,
@@ -129,7 +131,7 @@ impl Page {
     }
 }
 
-const PAGES: [(Page, &str); 9] = [
+const PAGES: [(Page, &str); 10] = [
     (Page::Home, "HOME"),
     (Page::Programs, "PROGRAMS"),
     (Page::Osc, "OSC"),
@@ -138,6 +140,7 @@ const PAGES: [(Page, &str); 9] = [
     (Page::Mod, "MOD"),
     (Page::Seq, "SEQ"),
     (Page::Fx, "FX"),
+    (Page::Analyzer, "ANALYZER"),
     (Page::Setup, "SETUP"),
 ];
 
@@ -274,6 +277,11 @@ struct Gui {
     last_interaction: Option<Instant>,
     /// Previous frame's pointer hover position to detect cursor motion.
     last_pointer_pos: Option<Pos2>,
+    /// The ANALYZER page: its display state and the choices on it.
+    analysis: crate::analyzer::Analysis,
+    an_view: crate::analyzer::View,
+    an_octaves: bool,
+    an_live: bool,
 }
 
 /// Builds the editor.
@@ -327,6 +335,10 @@ impl Gui {
             filter_curve_cache: None,
             last_interaction: None,
             last_pointer_pos: None,
+            analysis: crate::analyzer::Analysis::default(),
+            an_view: crate::analyzer::View::default(),
+            an_octaves: false,
+            an_live: true,
         }
     }
 }
@@ -1303,6 +1315,7 @@ impl Gui {
                     Page::Mod => self.modulation(&mut cx),
                     Page::Seq => self.seq(&mut cx),
                     Page::Fx => self.fx(&mut cx),
+                    Page::Analyzer => self.analyzer_page(&mut cx),
                     Page::Setup => self.setup_page(&mut cx),
                 }
                 self.tabs(&mut cx);
@@ -1312,7 +1325,10 @@ impl Gui {
         if page_changed {
             self.bg3d.set_view(self.page.bg_view());
         }
-        let active = self.detect_active_interaction(ctx, page_changed);
+        // The audio thread feeds the analyzer only while its page shows.
+        let analyzing = self.page == Page::Analyzer;
+        self.shared.tap.on.store(analyzing, Ordering::Relaxed);
+        let active = self.detect_active_interaction(ctx, page_changed) || analyzing;
         if self.bg3d.needs_repaint() {
             if active || self.bg3d.is_transitioning() {
                 ctx.request_repaint();
@@ -1515,7 +1531,7 @@ impl Gui {
             [pos2(10.0, H - 80.0), pos2(W - 10.0, H - 80.0)],
             st(1.0, white(0.18)),
         );
-        let step = (W - 96.0) / 9.0;
+        let step = (W - 96.0) / PAGES.len() as f32;
         for (i, (page, name)) in PAGES.iter().enumerate() {
             let c = pos2(48.0 + step * (i as f32 + 0.5), H - 36.0);
             let on = *page == self.page;
@@ -1541,6 +1557,385 @@ impl Gui {
                 .clicked()
             {
                 self.page = *page;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ analyzer
+
+    /// ANALYZER: spectrum (FFT curve or third-octave bars), L/R meters, a triggered
+    /// oscilloscope and live readouts of the plugin's own output.
+    fn analyzer_page(&mut self, cx: &mut Cx) {
+        use crate::analyzer::{
+            Channel, DB_BOT, DB_TOP, NBANDS, NPTS, SCOPE_POINTS, SCOPE_SECONDS, freq_at,
+            freq_label, meter_pos,
+        };
+        let row = 94.0;
+        if let Some(i) = cx.selector(
+            pos2(48.0, row),
+            &["1/3-OCT", "FFT"],
+            usize::from(!self.an_octaves),
+            13.0,
+            "an-mode",
+        ) {
+            self.an_octaves = i == 0;
+        }
+        cx.text(
+            pos2(280.0, row),
+            Align2::LEFT_CENTER,
+            "IN",
+            13.0,
+            MUTED,
+            true,
+            2.0,
+        );
+        let channels = [Channel::Both, Channel::Left, Channel::Right];
+        let ch = channels
+            .iter()
+            .position(|c| *c == self.an_view.channel)
+            .unwrap_or(0);
+        if let Some(i) = cx.selector(pos2(316.0, row), &["L+R", "L", "R"], ch, 13.0, "an-ch") {
+            self.an_view.channel = channels[i];
+        }
+        cx.text(
+            pos2(516.0, row),
+            Align2::LEFT_CENTER,
+            "SR",
+            13.0,
+            MUTED,
+            true,
+            2.0,
+        );
+        let rate = self.shared.tap.rate.load(Ordering::Relaxed);
+        let sr = if rate.is_multiple_of(1000) {
+            format!("{}K", rate / 1000)
+        } else {
+            format!("{:.1}K", rate as f32 / 1000.0)
+        };
+        cx.text(
+            pos2(552.0, row),
+            Align2::LEFT_CENTER,
+            &sr,
+            14.0,
+            INK,
+            true,
+            1.0,
+        );
+        let reset = Rect::from_min_size(pos2(986.0, row - 18.0), vec2(132.0, BUTTON_H));
+        let live = Rect::from_min_size(pos2(1130.0, row - 18.0), vec2(102.0, BUTTON_H));
+        let reset_clicked = cx.button(reset, "RESET PEAKS", false, "an-reset");
+        if cx.capsule(live, "LIVE", self.an_live, "an-live") {
+            self.an_live = !self.an_live;
+        }
+
+        if self.an_live {
+            let dt = cx.ui.input(|i| i.unstable_dt);
+            self.analysis.update(&self.shared.tap, dt, self.an_view);
+        }
+        if reset_clicked {
+            self.analysis.reset_peaks();
+        }
+        let a = &self.analysis;
+        let db = |v: f32| {
+            if v <= -99.5 {
+                "-INF".to_owned()
+            } else {
+                format!("{v:.1}")
+            }
+        };
+
+        cx.text(
+            pos2(46.0, 146.0),
+            Align2::LEFT_CENTER,
+            "SPECTRUM",
+            40.0,
+            INK,
+            false,
+            -0.5,
+        );
+        let analysis = if self.an_octaves {
+            format!("1/3-OCT · {NBANDS} BANDS")
+        } else {
+            format!("FFT {} · HANN", a.nfft)
+        };
+        let peak = a.peak[0].max(a.peak[1]);
+        cx.caption(
+            pos2(48.0, 172.0),
+            &format!("{analysis} · RMS {} DB · PEAK {}", db(a.rms), db(peak)),
+            INK2,
+        );
+
+        // Spectrum.
+        let g = Rect::from_min_max(pos2(48.0, 205.0), pos2(W - 48.0, 406.0));
+        let frame = st(1.0, white(0.3));
+        cx.painter()
+            .rect_stroke(g, CornerRadius::same(2), frame, StrokeKind::Inside);
+        let plot = g.shrink2(vec2(8.0, 12.0));
+        let xmap = |f: f32| plot.min.x + (f / 20.0).log10() / 3.0 * plot.width();
+        let ymap = |v: f32| {
+            plot.max.y - (v.clamp(DB_BOT, DB_TOP) - DB_BOT) / (DB_TOP - DB_BOT) * plot.height()
+        };
+        Self::dot_grid(cx, g, 4);
+        for v in [-6.0, -24.0, -48.0, -72.0] {
+            cx.text(
+                pos2(g.min.x + 12.0, ymap(v)),
+                Align2::LEFT_CENTER,
+                &format!("{v:.0}"),
+                10.0,
+                MUTED,
+                true,
+                1.0,
+            );
+        }
+        let base = plot.max.y;
+        if self.an_octaves {
+            let w = plot.width() / NBANDS as f32;
+            for (i, (v, h)) in a.bands.iter().zip(&a.band_hold).enumerate() {
+                let x = xmap(freq_at(i, NBANDS));
+                let bar =
+                    Rect::from_min_max(pos2(x - w * 0.34, ymap(*v)), pos2(x + w * 0.34, base));
+                cx.painter().rect_filled(bar, 0.0, white(0.22));
+                cx.painter().line_segment(
+                    [pos2(bar.min.x, bar.min.y), pos2(bar.max.x, bar.min.y)],
+                    st(2.0, INK),
+                );
+                let hy = ymap(*h);
+                cx.painter()
+                    .line_segment([pos2(bar.min.x, hy), pos2(bar.max.x, hy)], st(1.0, MUTED));
+            }
+        } else {
+            let pts: Vec<Pos2> = (0..NPTS)
+                .map(|i| pos2(xmap(freq_at(i, NPTS)), ymap(a.curve[i])))
+                .collect();
+            let mut mesh = egui::Mesh::default();
+            let fill = white(0.12);
+            for (i, p) in pts.iter().enumerate() {
+                mesh.colored_vertex(*p, fill);
+                mesh.colored_vertex(pos2(p.x, base), fill);
+                if i > 0 {
+                    let k = (2 * i) as u32;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k - 1, k, k + 1);
+                }
+            }
+            cx.painter().add(Shape::mesh(mesh));
+            let hold: Vec<Pos2> = (0..NPTS)
+                .map(|i| pos2(xmap(freq_at(i, NPTS)), ymap(a.hold[i])))
+                .collect();
+            cx.painter().add(Shape::line(hold, st(1.0, MUTED)));
+            cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        }
+        if let Some(i) = a.strongest() {
+            let f = freq_at(i, NPTS);
+            let x = xmap(f);
+            let mut y = g.min.y;
+            while y < g.max.y {
+                cx.painter()
+                    .line_segment([pos2(x, y), pos2(x, (y + 4.0).min(g.max.y))], st(1.0, INK2));
+                y += 8.0;
+            }
+            cx.text(
+                pos2(x + 8.0, g.min.y - 13.0),
+                Align2::LEFT_CENTER,
+                &freq_label(f),
+                12.0,
+                ACCENT,
+                true,
+                1.5,
+            );
+        }
+        let ticks = [
+            (20.0, "20 HZ"),
+            (50.0, "50"),
+            (100.0, "100"),
+            (200.0, "200"),
+            (500.0, "500"),
+            (1000.0, "1K"),
+            (2000.0, "2K"),
+            (5000.0, "5K"),
+            (10_000.0, "10K"),
+            (20_000.0, "20K"),
+        ];
+        for (k, (f, label)) in ticks.iter().enumerate() {
+            let align = match k {
+                0 => Align2::LEFT_CENTER,
+                9 => Align2::RIGHT_CENTER,
+                _ => Align2::CENTER_CENTER,
+            };
+            cx.text(pos2(xmap(*f), 422.0), align, label, 12.0, INK2, true, 2.0);
+        }
+
+        // Meters.
+        let (m0, m1) = (84.0, 1140.0);
+        let mx = |v: f32| m0 + meter_pos(v) * (m1 - m0);
+        for (c, (y, label)) in [(468.0, "L"), (504.0, "R")].into_iter().enumerate() {
+            cx.text(
+                pos2(48.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                13.0,
+                INK2,
+                true,
+                2.0,
+            );
+            cx.painter()
+                .line_segment([pos2(m0, y), pos2(m1, y)], st(1.2, white(0.35)));
+            let xl = mx(a.level[c]);
+            if xl > m0 + 0.5 {
+                cx.painter()
+                    .line_segment([pos2(m0, y), pos2(xl, y)], st(4.0, INK));
+            }
+            let hot = a.peak[c] > -6.0;
+            cx.painter()
+                .circle_filled(pos2(mx(a.peak[c]), y), 5.0, if hot { ACCENT } else { INK });
+            cx.text(
+                pos2(W - 48.0, y),
+                Align2::RIGHT_CENTER,
+                &format!("{} DB", db(a.level[c])),
+                13.0,
+                INK,
+                true,
+                1.5,
+            );
+        }
+        for v in [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0] {
+            let x = mx(v);
+            cx.painter()
+                .line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, MUTED));
+            cx.text(
+                pos2(x, 541.0),
+                Align2::CENTER_CENTER,
+                &format!("{v:.0}"),
+                11.0,
+                MUTED,
+                true,
+                1.0,
+            );
+        }
+        cx.painter().line_segment(
+            [pos2(40.0, 564.0), pos2(W - 40.0, 564.0)],
+            st(1.0, white(0.18)),
+        );
+
+        // Oscilloscope.
+        cx.caption(pos2(48.0, 580.0), "OSCILLOSCOPE", INK);
+        cx.text(
+            pos2(W - 48.0, 588.0),
+            Align2::RIGHT_CENTER,
+            &format!("{:.1} MS", SCOPE_SECONDS * 1000.0),
+            13.0,
+            INK2,
+            true,
+            2.0,
+        );
+        let sc = Rect::from_min_max(pos2(48.0, 609.0), pos2(W - 48.0, 795.0));
+        cx.painter()
+            .rect_stroke(sc, CornerRadius::same(2), frame, StrokeKind::Inside);
+        Self::dot_grid(cx, sc, 3);
+        let mid = sc.center().y;
+        cx.painter().line_segment(
+            [pos2(sc.min.x + 6.0, mid), pos2(sc.max.x - 6.0, mid)],
+            st(1.0, white(0.25)),
+        );
+        let half = sc.height() / 2.0 - 12.0;
+        let sx =
+            |i: usize| sc.min.x + 8.0 + i as f32 / (SCOPE_POINTS - 1) as f32 * (sc.width() - 16.0);
+        let trace: Vec<Pos2> = a
+            .scope
+            .iter()
+            .enumerate()
+            .map(|(i, v)| pos2(sx(i), mid - (v / a.amp).clamp(-1.0, 1.0) * half))
+            .collect();
+        cx.painter().add(Shape::line(trace, st(1.8, INK)));
+        if let Some(t) = a.trigger {
+            cx.painter().circle_filled(pos2(sx(t), mid), 4.5, ACCENT);
+        }
+
+        // Readouts.
+        let y = 838.0;
+        cx.text(
+            pos2(48.0, y),
+            Align2::LEFT_CENTER,
+            "TRIG",
+            13.0,
+            MUTED,
+            true,
+            2.0,
+        );
+        if let Some(i) = cx.selector(
+            pos2(108.0, y),
+            &["RISE", "FALL"],
+            usize::from(self.an_view.falling),
+            13.0,
+            "an-trig",
+        ) {
+            self.an_view.falling = i == 1;
+        }
+        cx.text(
+            pos2(364.0, y),
+            Align2::LEFT_CENTER,
+            "PHASE",
+            13.0,
+            MUTED,
+            true,
+            2.0,
+        );
+        let bar = Rect::from_min_max(pos2(434.0, y - 5.0), pos2(614.0, y + 5.0));
+        cx.painter().rect_stroke(
+            bar,
+            CornerRadius::same(2),
+            st(1.0, white(0.45)),
+            StrokeKind::Inside,
+        );
+        let c = bar.center().x;
+        let e = c + a.corr.clamp(-1.0, 1.0) * (bar.width() / 2.0 - 2.0);
+        cx.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(c.min(e), bar.min.y + 2.0),
+                pos2(c.max(e), bar.max.y - 2.0),
+            ),
+            CornerRadius::same(1),
+            INK,
+        );
+        cx.painter().line_segment(
+            [pos2(c, bar.min.y - 3.0), pos2(c, bar.max.y + 3.0)],
+            st(1.0, INK2),
+        );
+        let cells = [
+            (772.0, "L", db(a.level[0])),
+            (896.0, "R", db(a.level[1])),
+            (1018.0, "CORR", format!("{:+.2}", a.corr)),
+        ];
+        for (x, label, value) in cells {
+            let r = cx.text(
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                label,
+                13.0,
+                MUTED,
+                true,
+                2.0,
+            );
+            cx.text(
+                pos2(r.max.x + 12.0, y),
+                Align2::LEFT_CENTER,
+                &value,
+                15.0,
+                INK,
+                true,
+                1.0,
+            );
+        }
+    }
+
+    /// The analyzer's dotted grid inside `rect`: `rows` rows of dots, 24 columns.
+    fn dot_grid(cx: &Cx, rect: Rect, rows: usize) {
+        let inner = rect.shrink2(vec2(8.0, 8.0));
+        for r in 0..rows {
+            let y = inner.min.y + inner.height() * r as f32 / (rows - 1) as f32;
+            for k in 0..=24 {
+                let x = inner.min.x + inner.width() * k as f32 / 24.0;
+                cx.painter().circle_filled(pos2(x, y), 1.1, white(0.28));
             }
         }
     }
@@ -4501,7 +4896,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "HOME", "PROGRAMS", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX", "SETUP"
+                "HOME", "PROGRAMS", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX", "ANALYZER", "SETUP"
             ]
         );
         assert_eq!(snapshot::Snapshot::pages(), names);
@@ -4514,6 +4909,7 @@ mod tests {
             Page::Mod,
             Page::Seq,
             Page::Fx,
+            Page::Analyzer,
             Page::Setup,
         ];
         assert!(PAGES.iter().map(|(p, _)| *p).eq(pages));
@@ -4729,6 +5125,33 @@ mod tests {
             .expect("a value above the label")
             .rect
             .center()
+    }
+
+    #[test]
+    fn the_analyzer_shows_the_output_and_taps_it_only_while_showing() {
+        let mut h = Harness::new();
+        h.show(Page::Home);
+        assert!(!h.shared.tap.on.load(Ordering::Relaxed));
+        h.show(Page::Analyzer);
+        assert!(h.shared.tap.on.load(Ordering::Relaxed));
+        // A 1 kHz tone at half scale, left only.
+        for i in 0..16_384 {
+            let v = 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin();
+            h.shared.tap.push(v, 0.0);
+        }
+        let t = h.settle();
+        assert!(
+            has(&t, "1.0K"),
+            "the strongest frequency is marked: {:?}",
+            strings(&t)
+        );
+        assert!(has(&t, "-9.0 DB"), "left reads the tone's RMS");
+        assert!(has(&t, "-INF DB"), "right is silent");
+        // RIGHT alone shows no tone.
+        let t = h.click_text("R");
+        assert!(!has(&t, "1.0K"));
+        h.show(Page::Fx);
+        assert!(!h.shared.tap.on.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -5177,7 +5600,7 @@ mod tests {
     fn page_contents_are_unchanged() {
         // Every label and value each page draws for the init program, in drawing order.
         let mut h = Harness::new();
-        let want: [(&str, u64); 9] = PAGE_FINGERPRINTS;
+        let want: [(&str, u64); 10] = PAGE_FINGERPRINTS;
         for ((page, name), (want_name, want_fp)) in PAGES.into_iter().zip(want) {
             assert_eq!(name, want_name);
             let t = h.show(page);
@@ -5186,16 +5609,17 @@ mod tests {
         }
     }
 
-    const PAGE_FINGERPRINTS: [(&str, u64); 9] = [
-        ("HOME", 4_193_383_017_694_646_907),
-        ("PROGRAMS", 15_347_755_755_420_381_824),
-        ("OSC", 200_332_924_613_611_752),
-        ("FILTER", 6_731_861_223_366_587_835),
-        ("AMP", 6_329_825_176_745_864_700),
-        ("MOD", 9_664_103_519_370_375_716),
-        ("SEQ", 11_444_170_473_001_153_736),
-        ("FX", 1_208_913_721_590_940_383),
-        ("SETUP", 1_821_283_962_855_100_796),
+    const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
+        ("HOME", 11_941_328_060_093_518_421),
+        ("PROGRAMS", 1_520_254_211_811_992_872),
+        ("OSC", 4_345_652_712_527_846_608),
+        ("FILTER", 4_538_035_748_008_263_829),
+        ("AMP", 4_009_568_779_809_934_492),
+        ("MOD", 13_347_087_110_663_449_060),
+        ("SEQ", 2_289_549_395_215_639_472),
+        ("FX", 10_806_616_510_690_097_233),
+        ("ANALYZER", 18_315_501_122_250_961_337),
+        ("SETUP", 1_720_935_530_754_993_948),
     ];
 
     #[test]
@@ -5209,7 +5633,7 @@ mod tests {
         };
         assert_eq!(at("BLUEBOX"), (40.0, 30.0));
         assert!((at("PANIC").1 - (30.0 + (13.0 * CAP_DROP).round())).abs() < 1e-4);
-        let step = (W - 96.0) / 9.0;
+        let step = (W - 96.0) / PAGES.len() as f32;
         for (i, (_, name)) in PAGES.iter().enumerate() {
             let r = find(&t, name);
             let r = t
