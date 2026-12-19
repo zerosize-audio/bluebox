@@ -12,8 +12,19 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 fetch() { # url, zip name
-  curl --fail --silent --show-error --location --retry 4 --retry-delay 5 \
-    --user-agent 'Mozilla/5.0 (CI)' -o "$work/$2" "$1"
+  # The site sometimes answers a runner with a page instead of the zip (status 200), which
+  # curl's own retries cannot see: check for the zip signature and try again.
+  local attempt info
+  for attempt in 1 2 3 4 5 6; do
+    info="$(curl --fail --silent --show-error --location --retry 4 --retry-delay 5 \
+      --user-agent 'Mozilla/5.0 (CI)' -o "$work/$2" \
+      --write-out '%{http_code} %{content_type} %{size_download} bytes' "$1")" || info="curl failed"
+    [[ "$(head -c 2 "$work/$2" 2>/dev/null)" == "PK" ]] && break
+    echo "warning: $2 attempt $attempt is not a zip ($info)" >&2
+    head -c 300 "$work/$2" 2>/dev/null | tr -c '[:print:]\n' '.' >&2 && echo >&2
+    [[ $attempt -lt 6 ]] || { echo "error: could not download $1" >&2; exit 1; }
+    sleep $((attempt * 15))
+  done
   if command -v unzip >/dev/null; then
     unzip -q -o "$work/$2" -d "$work/${2%.zip}"
   else # Git Bash on Windows has no unzip; every runner has Python.
