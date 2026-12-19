@@ -264,13 +264,14 @@ fn stock_headroom_run_is_bit_exact() {
 /// extrapolated from the last two samples, its start the previous end) and every pulse
 /// edge (free run, reset and sync, thru-zero FM) is solved against that moving level,
 /// where it used to be held per sample. This run's pulse width follows an LFO, so its
-/// edges move; a constant pulse width takes the earlier code path and is bit for bit
-/// unchanged. PWM alias at 2× OS drops by 28–41 dB (5 kHz −32.2 → −65.7 dBc).
+/// edges move. One solver meets every level, moving or not, and a constant pulse width
+/// is bit for bit unchanged (its first guess, the trajectory's exact inverse, is the
+/// root). PWM alias at 2× OS drops by 28–41 dB (5 kHz −32.2 → −65.7 dBc).
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0xb5cf_f87f_b160_a0fc,
-    stock_quiet: 0x2d34_02df_114e_b3bd,
-    analog: 0x4a1d_43f6_94ef_8807,
-    analog_quiet: 0x5c89_da59_7365_dbae,
+    stock: 0x2153_e7e6_b76f_610a,
+    stock_quiet: 0xee74_0f73_8d5e_506e,
+    analog: 0xd020_8d92_d6fb_4d9e,
+    analog_quiet: 0x20ff_cf0b_436c_2785,
 });
 
 /// The golden hashes.
