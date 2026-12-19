@@ -63,7 +63,11 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 | ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file, named or described; load, rename, revert, export `.syx` | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks, destinations picked from a list, with their own randomiser |
-| ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Setup](docs/screenshots/setup.png) **SETUP**: OS files, extensions, engine statistics |
+| ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: spectrum (FFT or third-octave), L/R meters, triggered scope, correlation of the output |
+| ![Setup](docs/screenshots/setup.png) **SETUP**: OS files, extensions, engine statistics | |
+
+Drag or scroll any value to change it (Shift for fine steps). Double-click a value to type
+it: a number, or a name from its list. Alt/Option-click returns it to its default.
 
 [`examples/screenshots.rs`](crates/bluebox/examples/screenshots.rs) renders these from the
 real editor code while the engine runs. On Linux it draws them with egui's OpenGL painter on
