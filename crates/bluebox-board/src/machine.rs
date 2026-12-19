@@ -392,6 +392,15 @@ impl Machine {
         }
     }
 
+    /// Switches how finely the analog oscillators and their modulation are stepped
+    /// ([`bluebox_analog::voice::OscQuality`]) live, without restarting the emulator.
+    /// Does nothing without the voice board.
+    pub fn set_osc_quality(&mut self, quality: bluebox_analog::voice::OscQuality) {
+        if let Some(mut v) = self.voices_mut() {
+            v.set_osc_quality(quality);
+        }
+    }
+
     /// Toggles thru-zero frequency reversal synchronously on both the DSP `TzTap` and the
     /// analog voice board without restarting the emulator.
     pub fn set_thru_zero(&mut self, on: bool) {

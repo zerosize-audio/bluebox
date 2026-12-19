@@ -1715,3 +1715,84 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
         }
     }
 }
+
+/// Period of `x` in samples (fractional): the strongest autocorrelation peak below
+/// `max_lag` after the autocorrelation first turns negative, refined by a parabola.
+fn period_samples(x: &[f64], max_lag: usize) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let mean = x.iter().sum::<f64>() / x.len() as f64;
+    let ac: Vec<f64> = x.iter().map(|&v| v - mean).collect();
+    let corr = |lag: usize| -> f64 { (0..ac.len() - lag).map(|i| ac[i] * ac[i + lag]).sum() };
+    let start = (1..max_lag).find(|&l| corr(l) < 0.0).unwrap_or(1);
+    let best = (start..max_lag)
+        .max_by(|&l1, &l2| corr(l1).total_cmp(&corr(l2)))
+        .expect("lags");
+    let (before, peak, after) = (corr(best - 1), corr(best), corr(best + 1));
+    #[allow(clippy::cast_precision_loss)]
+    let lag = best as f64;
+    lag + 0.5 * (before - after) / (before - 2.0 * peak + after)
+}
+
+/// The reference oscillator stepping on the full board: osc 1 modulating itself through
+/// thru-zero FM renders deterministically, stays finite and in tune, and the stepping
+/// can be switched live (as the plugin does when the host starts an offline render).
+#[test]
+fn reference_oscillators_on_the_board_are_deterministic_and_in_tune() {
+    use bluebox_analog::voice::OscQuality;
+    let render = |quality: OscQuality, live: Option<OscQuality>| -> Option<Vec<f64>> {
+        let mut params = BoardParams::default();
+        params.extensions.tzfm = true;
+        params.extensions.math_osc = true;
+        let mut b = Machine::from_private(params).expect("firmware parses")?;
+        b.connect_voices(VoiceLinkParams {
+            osc_quality: quality,
+            ..VoiceLinkParams::default()
+        });
+        b.run_until(Time::from_ms(1500.0));
+        let mut prog = clean_init_program();
+        prog[85] = 25; // Mod 1 src = OSC 1
+        prog[86] = 149; // Mod 1 amt = +50
+        prog[87] = 1; // Mod 1 dest = OSC 1 FREQ (thru-zero self-FM)
+        let end = b.midi_send(&edit_buffer_dump(&prog));
+        b.run_until(end + Time::from_ms(80.0));
+        if let Some(q) = live {
+            b.set_osc_quality(q);
+        }
+        b.midi_send(&[0x90, 48, 100]);
+        b.run_for(Time::from_ms(120.0));
+        let _ = b.take_audio();
+        b.run_for(Time::from_ms(100.0));
+        Some(b.take_audio().into_iter().map(|f| f.main[0]).collect())
+    };
+    let Some(std) = render(OscQuality::Standard, None) else {
+        eprintln!("skipping: no private firmware");
+        return;
+    };
+    let r1 = render(OscQuality::Reference, None).expect("firmware present");
+    let r2 = render(OscQuality::Reference, None).expect("firmware present");
+    let live = render(OscQuality::Standard, Some(OscQuality::Reference)).expect("firmware");
+    assert!(
+        r1.iter().zip(&r2).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "reference renders differ"
+    );
+    assert!(r1.iter().all(|x| x.is_finite()), "non-finite output");
+    let (p_std, p_ref) = (period_samples(&std, 1200), period_samples(&r1, 1200));
+    let (a_std, a_ref, a_live) = (rms_ac(&std), rms_ac(&r1), rms_ac(&live));
+    eprintln!(
+        "self-FM +50: period standard {p_std:.3}, reference {p_ref:.3}; rms {a_std:.4} / {a_ref:.4} \
+         (live switch {a_live:.4}); difference {:.4}",
+        rms_diff_1d(&std, &r1)
+    );
+    assert!(
+        (p_ref / p_std - 1.0).abs() < 0.002,
+        "the reference stepping changed the pitch: {p_std} vs {p_ref}"
+    );
+    assert!(
+        (a_ref / a_std - 1.0).abs() < 0.2 && (a_live / a_std - 1.0).abs() < 0.2,
+        "level changed: {a_std} / {a_ref} / {a_live}"
+    );
+    assert!(
+        rms_diff_1d(&std, &r1) > 0.0,
+        "the reference stepping did nothing"
+    );
+}

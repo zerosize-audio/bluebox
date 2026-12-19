@@ -7,7 +7,7 @@
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
 //!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
 //!     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] [--dac2-wav <dac2.wav>] [--no-noise]
-//!     [--zero-cross-gate] [--x-gate]
+//!     [--zero-cross-gate] [--x-gate] [--reference-osc] [--osc-substeps <n>]
 //! ```
 //!
 //! * `<program>`: `bank-number` (both 1-based, e.g. `2-15`) or a 1-based index into the
@@ -49,6 +49,11 @@
 //!   each voice's VCA opens and closes only where its input is at zero.
 //! * `--x-gate`: the x-gate VCA: the gate with all four oscillators restarted at note
 //!   onset (`bluebox_board::xgate`).
+//! * `--reference-osc`: steps the analog oscillators and the modulation between them at
+//!   256 × 48 kHz (`bluebox_analog::voice::OscQuality::Reference`, the plugin's
+//!   "reference" offline setting); many times slower.
+//! * `--osc-substeps <n>`: the reference stepping with exactly `n` sub-steps per voice
+//!   sample (for convergence studies).
 //!
 //! Besides the WAV, it prints digests of the SPI byte stream, the CV samples and the
 //! DAC1 output, so runs can be compared for identity.
@@ -66,6 +71,7 @@ use bluebox_analog::precision::Precision;
 use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
+use bluebox_analog::voice::OscQuality;
 use bluebox_board::{
     AnalogParams, AudioFrame, BoardParams, Engine, Extensions, Machine, Time, VoiceLinkParams,
     files,
@@ -101,6 +107,7 @@ struct Args {
     vca_gate: VcaGate,
     os: Oversampling,
     hist: bool,
+    osc_quality: OscQuality,
 }
 
 fn usage() -> String {
@@ -108,7 +115,8 @@ fn usage() -> String {
      [--velocity <1-127>] [--exact] [--no-jit] [--fast] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
      [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
      [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
-     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--x-gate]"
+     [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--x-gate] [--reference-osc] \
+     [--osc-substeps <n>]"
         .to_owned()
 }
 
@@ -198,6 +206,7 @@ fn parse_args() -> Result<Args, String> {
     let mut dac2_wav = None;
     let mut os = Oversampling::X8;
     let mut hist = false;
+    let mut osc_quality = OscQuality::Standard;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -251,6 +260,15 @@ fn parse_args() -> Result<Args, String> {
                 };
             }
             "--hist" => hist = true,
+            "--reference-osc" => osc_quality = OscQuality::Reference,
+            "--osc-substeps" => {
+                osc_quality = OscQuality::ReferenceSubsteps(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(usage)?,
+                );
+            }
             _ => pos.push(a),
         }
     }
@@ -279,6 +297,7 @@ fn parse_args() -> Result<Args, String> {
         vca_gate,
         os,
         hist,
+        osc_quality,
     })
 }
 
@@ -420,6 +439,7 @@ fn run(a: &Args) -> Result<(), String> {
                 },
                 ..link.analog
             },
+            osc_quality: a.osc_quality,
             ..link
         });
     }

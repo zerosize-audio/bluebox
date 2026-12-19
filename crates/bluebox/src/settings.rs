@@ -89,6 +89,40 @@ impl OversamplingMode {
     }
 }
 
+/// How finely the analog oscillators (osc 1 and osc 2) and the modulation between them
+/// are stepped: the realtime stepping, or "reference" at 256 × 48 kHz. Only the
+/// oscillators change; the filter, VCA, codec and firmware keep their rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OscillatorQuality {
+    /// The realtime stepping (always used for realtime playback).
+    #[default]
+    Standard = 0,
+    /// Reference: oscillators and every modulation between them at 256 × 48 kHz, for
+    /// offline renders (many times slower than real time).
+    Reference = 1,
+}
+
+impl OscillatorQuality {
+    /// Converts a stored atomic byte back to [`OscillatorQuality`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Reference,
+            _ => Self::Standard,
+        }
+    }
+
+    /// The voice board's stepping ([`bluebox_analog::voice::OscQuality`]).
+    #[must_use]
+    pub const fn to_analog(self) -> bluebox_analog::voice::OscQuality {
+        match self {
+            Self::Standard => bluebox_analog::voice::OscQuality::Standard,
+            Self::Reference => bluebox_analog::voice::OscQuality::Reference,
+        }
+    }
+}
+
 /// Polyphony mode: number of full synth voices run in parallel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
@@ -150,6 +184,9 @@ pub struct Settings {
     pub oversampling: OversamplingMode,
     /// Analog/codec oversampling ratio for offline rendering (16× by default).
     pub offline_oversampling: OversamplingMode,
+    /// Analog oscillator stepping for offline rendering (standard by default; realtime
+    /// playback always uses the standard stepping).
+    pub offline_oscillators: OscillatorQuality,
     /// Subtle animated 3D blueprint background behind the editor (on by default).
     pub bg_animation: bool,
     /// The user's own program names, keyed by [`program_key`] of the program's contents,
@@ -170,6 +207,7 @@ impl Default for Settings {
             seq_mode: SeqMode::Note,
             oversampling: OversamplingMode::X2,
             offline_oversampling: OversamplingMode::X16,
+            offline_oscillators: OscillatorQuality::Standard,
             bg_animation: true,
             program_names: BTreeMap::new(),
         }
@@ -218,6 +256,17 @@ impl Settings {
             self.offline_oversampling
         } else {
             self.oversampling
+        }
+    }
+
+    /// Effective oscillator stepping for realtime (`offline == false`: always
+    /// [`OscillatorQuality::Standard`]) or offline rendering.
+    #[must_use]
+    pub const fn effective_oscillators(&self, offline: bool) -> OscillatorQuality {
+        if offline {
+            self.offline_oscillators
+        } else {
+            OscillatorQuality::Standard
         }
     }
 
@@ -398,6 +447,21 @@ pub(crate) mod tests {
         assert!(s.bg_animation);
         assert_eq!(s.effective_oversampling(false), OversamplingMode::X2);
         assert_eq!(s.effective_oversampling(true), OversamplingMode::X16);
+        assert_eq!(s.offline_oscillators, OscillatorQuality::Standard);
+        assert_eq!(s.effective_oscillators(false), OscillatorQuality::Standard);
+        assert_eq!(s.effective_oscillators(true), OscillatorQuality::Standard);
+        let r = Settings {
+            offline_oscillators: OscillatorQuality::Reference,
+            ..Settings::default()
+        };
+        // Reference is for offline renders only.
+        assert_eq!(r.effective_oscillators(false), OscillatorQuality::Standard);
+        assert_eq!(r.effective_oscillators(true), OscillatorQuality::Reference);
+        assert_eq!(
+            OscillatorQuality::from_u8(OscillatorQuality::Reference as u8),
+            OscillatorQuality::Reference
+        );
+        assert_eq!(OscillatorQuality::from_u8(0), OscillatorQuality::Standard);
     }
 
     #[test]
@@ -456,6 +520,10 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
+                offline_oscillators: OscillatorQuality::Reference,
+                ..base.clone()
+            },
+            Settings {
                 bg_animation: false,
                 ..base.clone()
             },
@@ -483,18 +551,19 @@ pub(crate) mod tests {
             seq_mode: SeqMode::Enabled,
             oversampling: OversamplingMode::X4,
             offline_oversampling: OversamplingMode::X8,
+            offline_oscillators: OscillatorQuality::Reference,
             bg_animation: false,
             program_names: [("0123456789abcdef".to_owned(), "Big Pad".to_owned())].into(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Enabled","oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Enabled","oversampling":"X4","offline_oversampling":"X8","offline_oscillators":"Reference","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","offline_oscillators":"Standard","bg_animation":true,"program_names":{}}"#
         );
-        // Files from before program names and seq_mode still load.
+        // Files from before program names, seq_mode and offline_oscillators still load.
         let old: Settings = serde_json::from_str(
             r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#,
         )
