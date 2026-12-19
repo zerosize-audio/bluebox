@@ -1656,7 +1656,7 @@ fn process_pair_coupled(
             let rate_scale = cross_path_pair_step(&mut cy, sides, laws, dt);
 
             // Advance active TZFM cores over [t_s, t_s + dt] at the mean rate the paths
-            // gave them (`a₁ = 0`, zero `a_prev` lag) with exact analytical moment
+            // gave them (constant over the sub-step, no lag) with exact analytical moment
             // accumulation; unmodulated one-way modulators reuse exact `ma_dco`.
             for k in 0..2 {
                 if !v_active[k] {
