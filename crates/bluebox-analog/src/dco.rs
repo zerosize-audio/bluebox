@@ -304,8 +304,8 @@ impl Moments {
 /// The voice hands it over linear in each sample (as the thru-zero core's rate is),
 /// between the pin's values at the sample's ends, which it extrapolates from the pin's
 /// per-sample averages. Every place that places a pulse edge solves
-/// `v(t) = c + s·t` on its own exact trajectory ([`Threshold::meet`]); a constant level
-/// (`s = 0`) takes each trajectory's closed-form inverse unchanged.
+/// `v(t) = c + s·t` on its own exact trajectory with one solver ([`Threshold::meet`]),
+/// whatever the level does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Threshold {
     /// Level at the step start, V.
@@ -384,32 +384,30 @@ impl Threshold {
     ) -> ([f64; 2], usize) {
         let (ga, gb) = (va - self.at(a), vb - self.at(b));
         let mut out = ([0.0; 2], 0);
-        if self.s != 0.0 {
-            let (da, db) = (dv_at(a) - self.s, dv_at(b) - self.s);
-            if Self::crosses(da, db) {
-                // The extremum of `v − level`, by bisection on the slopes.
-                let (mut lo, mut hi) = (a, b);
-                for _ in 0..64 {
-                    let mid = 0.5 * (lo + hi);
-                    if mid <= lo || mid >= hi {
-                        break;
-                    }
-                    if ((dv_at(mid) - self.s) < 0.0) == (da < 0.0) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
+        let (da, db) = (dv_at(a) - self.s, dv_at(b) - self.s);
+        if Self::crosses(da, db) {
+            // The extremum of `v − level`, by bisection on the slopes.
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    break;
                 }
-                let te = 0.5 * (lo + hi);
-                let ge = v_at(te) - self.at(te);
-                for (x, y, gx, gy) in [(a, te, ga, ge), (te, b, ge, gb)] {
-                    if Self::crosses(gx, gy) {
-                        out.0[out.1] = self.meet(x, y, gx, gy, &t_of, &v_at, &dv_at).clamp(x, y);
-                        out.1 += 1;
-                    }
+                if ((dv_at(mid) - self.s) < 0.0) == (da < 0.0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
                 }
-                return out;
             }
+            let te = 0.5 * (lo + hi);
+            let ge = v_at(te) - self.at(te);
+            for (x, y, gx, gy) in [(a, te, ga, ge), (te, b, ge, gb)] {
+                if Self::crosses(gx, gy) {
+                    out.0[out.1] = self.meet(x, y, gx, gy, &t_of, &v_at, &dv_at).clamp(x, y);
+                    out.1 += 1;
+                }
+            }
+            return out;
         }
         if Self::crosses(ga, gb) {
             out.0[0] = self.meet(a, b, ga, gb, t_of, v_at, dv_at);
@@ -420,9 +418,10 @@ impl Threshold {
 
     /// The time in `[a, b]` at which a smooth monotone trajectory `v_at` (slope `dv_at`,
     /// exact inverse `t_of` for a fixed level) meets the level, given its offsets `ga`,
-    /// `gb` from the level at the ends ([`Threshold::crosses`]). A constant level is the
-    /// trajectory's own inverse; a moving one is the root of `v(t) − c − s·t`, by
-    /// Newton from the secant, kept inside the bracket.
+    /// `gb` from the level at the ends ([`Threshold::crosses`]): the root of
+    /// `v(t) − c − s·t`, by Newton kept inside the bracket, from the trajectory's exact
+    /// inverse at the level the secant points to. One solver for every level: one that
+    /// holds is met by its first guess, to rounding.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn meet(
         &self,
@@ -434,15 +433,22 @@ impl Threshold {
         v_at: impl Fn(f64) -> f64,
         dv_at: impl Fn(f64) -> f64,
     ) -> f64 {
-        if self.s == 0.0 {
-            return t_of(self.c);
-        }
         let below_a = ga < 0.0;
         let (mut lo, mut hi) = (a, b);
-        let mut t = (b - a).mul_add(ga / (ga - gb), a).clamp(a, b);
+        // First guess: the trajectory's exact inverse at the level where the secant
+        // meets it (for a level that holds, that is already the root).
+        let t_sec = (b - a).mul_add(ga / (ga - gb), a).clamp(a, b);
+        let t_inv = t_of(self.at(t_sec));
+        let mut t = if t_inv >= a && t_inv <= b {
+            t_inv
+        } else {
+            t_sec
+        };
         for _ in 0..48 {
-            let g = v_at(t) - self.at(t);
-            if g == 0.0 {
+            let (v, l) = (v_at(t), self.at(t));
+            let g = v - l;
+            // Met to rounding: `t` is the root.
+            if g.abs() <= 8.0 * f64::EPSILON * (v.abs() + l.abs()) {
                 return t;
             }
             if (g < 0.0) == below_a {
