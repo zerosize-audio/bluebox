@@ -26,6 +26,8 @@ model is chosen on the FILTER page, where the stock filter is the default.
   tables or (OSC 3/4: MATH) from closed-form waveforms that morph continuously, with the
   firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
   hardware does not have, is added on top, with a choice of a circuit-level or ideal core.
+  The oscillators are band-limited, with aliasing below −98 dBc, and thru-zero FM is
+  modelled on the analog circuit, with no shortcuts for particular modulation sources.
 - **Additional filters.** Besides the stock 2/4-pole low-pass, the FILTER page offers
   pole-mixed high-pass, band-pass, notch and phaser responses of the same chip, plus a
   transistor ladder, a 12 dB state-variable filter (low/high-pass and band-pass/notch), a
