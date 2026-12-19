@@ -27,6 +27,11 @@
 //!   the tables' domain (off-grid pulse widths, range edges, large current steps before
 //!   the transistor lets go, a pulse-width threshold in the slow part of the waveform)
 //!   are integrated directly with the same Radau IIA solver at 1e-13 V per step.
+//! * The pulse comparator's threshold moves linearly over each sample (`Threshold`:
+//!   the pulse-width pin sits behind an RC network, so it is continuous), and every
+//!   pulse edge — free run, reset (tables, direct integration, the fast analytic
+//!   discharge) and the thru-zero core — is the root of the trajectory against that
+//!   moving level, not against a level held over the sample.
 //! * The waveform leaves this block as exact per-sample moments (∫w dt, ∫t·w dt and
 //!   ∫t²·w dt) rather than point samples: split at every breakpoint, shaper corner and
 //!   event, linear pieces of the shaper integrated exactly, the rounded corners by
@@ -275,12 +280,189 @@ impl Moments {
         self.pulse[3] += level_p * d4;
     }
 
+    /// Adds the pulse of a constant voltage `v` against `thr` on `[a, b]`.
+    fn add_flat_pulse(&mut self, thr: &Threshold, v: f64, a: f64, b: f64) {
+        if let Some((pa, pb)) = thr.below(v, a, b) {
+            self.add_pulse(pa, pb);
+        }
+    }
+
     /// Adds a pulse that is high on `[a, b]`.
-    fn add_pulse(&mut self, a: f64, b: f64) {
+    pub(crate) fn add_pulse(&mut self, a: f64, b: f64) {
         self.pulse[0] += b - a;
         self.pulse[1] += 0.5 * (b * b - a * a);
         self.pulse[2] += cube_span(a, b);
         self.pulse[3] += quartic_span(a, b);
+    }
+}
+
+/// The pulse comparator's threshold over one step: `c + s·t` with `t` from the step
+/// start, V.
+///
+/// The pulse-width pin sits behind the board's 47 k / 2200 pF network, so its voltage is
+/// continuous and the comparator's edge falls where the ramp meets the *moving* level.
+/// The voice hands it over linear in each sample (as the thru-zero core's rate is),
+/// between the pin's values at the sample's ends, which it extrapolates from the pin's
+/// per-sample averages. Every place that places a pulse edge solves
+/// `v(t) = c + s·t` on its own exact trajectory ([`Threshold::meet`]); a constant level
+/// (`s = 0`) takes each trajectory's closed-form inverse unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Threshold {
+    /// Level at the step start, V.
+    pub c: f64,
+    /// Slope, V/s.
+    pub s: f64,
+}
+
+impl Threshold {
+    /// A level that holds over the step.
+    pub(crate) const fn constant(v: f64) -> Self {
+        Self { c: v, s: 0.0 }
+    }
+
+    /// From `v0` at the step start to `v1` at its end `h` later.
+    pub(crate) fn ramp(v0: f64, v1: f64, h: f64) -> Self {
+        Self {
+            c: v0,
+            s: (v1 - v0) / h,
+        }
+    }
+
+    /// The level at `t`.
+    #[inline]
+    pub(crate) fn at(&self, t: f64) -> f64 {
+        self.s.mul_add(t, self.c)
+    }
+
+    /// The same level with the time origin moved to `t0`.
+    #[inline]
+    pub(crate) fn shifted(self, t0: f64) -> Self {
+        Self {
+            c: self.at(t0),
+            s: self.s,
+        }
+    }
+
+    /// Where a constant voltage `v` is below the level within `[a, b]` (the pulse is
+    /// high), if anywhere.
+    #[inline]
+    pub(crate) fn below(&self, v: f64, a: f64, b: f64) -> Option<(f64, f64)> {
+        let (la, lb) = (self.at(a), self.at(b));
+        match (v < la, v < lb) {
+            (true, true) => Some((a, b)),
+            (false, false) => None,
+            (hi_a, _) => {
+                let tc = (b - a).mul_add((la - v) / (la - lb), a).clamp(a, b);
+                if hi_a { Some((a, tc)) } else { Some((tc, b)) }
+            }
+        }
+    }
+
+    /// Whether a trajectory that is `ga = v(a) − level(a)` and `gb = v(b) − level(b)` away
+    /// from the level at the ends of a piece crosses it inside.
+    #[inline]
+    pub(crate) fn crosses(ga: f64, gb: f64) -> bool {
+        (ga < 0.0 && gb > 0.0) || (ga > 0.0 && gb < 0.0)
+    }
+
+    /// Every time in `[a, b]` at which a smooth monotone trajectory meets the level, in
+    /// order (see [`Threshold::meet`]; `va`, `vb` are its voltages at the ends), with the
+    /// number found. The trajectory's slope is monotone over the piece, so `v − level`
+    /// has at most one extremum, where the slope equals the level's: a level moving
+    /// with the ramp can be met twice (around a thru-zero turn, say), once on each side
+    /// of it. A constant level meets a monotone trajectory at most once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn crossings(
+        &self,
+        a: f64,
+        b: f64,
+        va: f64,
+        vb: f64,
+        t_of: impl Fn(f64) -> f64,
+        v_at: impl Fn(f64) -> f64,
+        dv_at: impl Fn(f64) -> f64,
+    ) -> ([f64; 2], usize) {
+        let (ga, gb) = (va - self.at(a), vb - self.at(b));
+        let mut out = ([0.0; 2], 0);
+        if self.s != 0.0 {
+            let (da, db) = (dv_at(a) - self.s, dv_at(b) - self.s);
+            if Self::crosses(da, db) {
+                // The extremum of `v − level`, by bisection on the slopes.
+                let (mut lo, mut hi) = (a, b);
+                for _ in 0..64 {
+                    let mid = 0.5 * (lo + hi);
+                    if mid <= lo || mid >= hi {
+                        break;
+                    }
+                    if ((dv_at(mid) - self.s) < 0.0) == (da < 0.0) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let te = 0.5 * (lo + hi);
+                let ge = v_at(te) - self.at(te);
+                for (x, y, gx, gy) in [(a, te, ga, ge), (te, b, ge, gb)] {
+                    if Self::crosses(gx, gy) {
+                        out.0[out.1] = self.meet(x, y, gx, gy, &t_of, &v_at, &dv_at).clamp(x, y);
+                        out.1 += 1;
+                    }
+                }
+                return out;
+            }
+        }
+        if Self::crosses(ga, gb) {
+            out.0[0] = self.meet(a, b, ga, gb, t_of, v_at, dv_at);
+            out.1 = 1;
+        }
+        out
+    }
+
+    /// The time in `[a, b]` at which a smooth monotone trajectory `v_at` (slope `dv_at`,
+    /// exact inverse `t_of` for a fixed level) meets the level, given its offsets `ga`,
+    /// `gb` from the level at the ends ([`Threshold::crosses`]). A constant level is the
+    /// trajectory's own inverse; a moving one is the root of `v(t) − c − s·t`, by
+    /// Newton from the secant, kept inside the bracket.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn meet(
+        &self,
+        a: f64,
+        b: f64,
+        ga: f64,
+        gb: f64,
+        t_of: impl Fn(f64) -> f64,
+        v_at: impl Fn(f64) -> f64,
+        dv_at: impl Fn(f64) -> f64,
+    ) -> f64 {
+        if self.s == 0.0 {
+            return t_of(self.c);
+        }
+        let below_a = ga < 0.0;
+        let (mut lo, mut hi) = (a, b);
+        let mut t = (b - a).mul_add(ga / (ga - gb), a).clamp(a, b);
+        for _ in 0..48 {
+            let g = v_at(t) - self.at(t);
+            if g == 0.0 {
+                return t;
+            }
+            if (g < 0.0) == below_a {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            let tn = t - g / (dv_at(t) - self.s);
+            let tn = if tn.is_finite() && tn > lo && tn < hi {
+                tn
+            } else {
+                0.5 * (lo + hi)
+            };
+            let done = (tn - t).abs() <= 4.0 * f64::EPSILON * t.abs().max(b - a);
+            t = tn;
+            if done || hi - lo <= 4.0 * f64::EPSILON * hi.abs() {
+                break;
+            }
+        }
+        t
     }
 }
 
@@ -586,12 +768,25 @@ impl WaveConverter {
         v_pw: f64,
         events: &[(f64, ConverterEvent)],
     ) -> Moments {
+        self.advance_pw(h, v_ws, [v_pw, v_pw], events)
+    }
+
+    /// As [`Self::advance`], with the pulse-width CV moving linearly from `v_pw[0]` at
+    /// the sample start to `v_pw[1]` at its end: the comparator's edges fall where the
+    /// ramp meets the moving level.
+    pub fn advance_pw(
+        &mut self,
+        h: f64,
+        v_ws: f64,
+        v_pw: [f64; 2],
+        events: &[(f64, ConverterEvent)],
+    ) -> Moments {
         let i_before = self.i0;
         self.update_current(v_ws);
         if self.i0.to_bits() != i_before.to_bits() {
             self.current_changed(0.0);
         }
-        let v_pw = v_pw + self.p.pw_offset;
+        let v_pw = Threshold::ramp(v_pw[0] + self.p.pw_offset, v_pw[1] + self.p.pw_offset, h);
         let mut m = Moments::default();
         let mut t = 0.0;
         for &(te, ev) in events {
@@ -881,7 +1076,7 @@ impl WaveConverter {
         r.mode = ResetMode::Direct { x, dt, tol };
     }
 
-    fn integrate(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
+    fn integrate(&mut self, a: f64, b: f64, v_pw: Threshold, m: &mut Moments) {
         let mut t = a;
         while self.reset.is_some() && t < b {
             t = self.integrate_reset(t, b, v_pw, m);
@@ -996,7 +1191,7 @@ impl WaveConverter {
         let v_end = v0 + slope0 * dt * er;
         if v_end.max(v0) > self.p.v_compliance - 2.0 {
             let mut m = Moments::default();
-            self.integrate_numeric(a, b, 0.0, &mut m);
+            self.integrate_numeric(a, b, Threshold::constant(0.0), &mut m);
             return;
         }
         let er2 = if fast && x.abs() < 1e-2 {
@@ -1021,7 +1216,7 @@ impl WaveConverter {
     /// Advances a reset from `a` towards `b`; returns the time reached (`b`, the
     /// hand-off, or the point where a tabulated reset had to switch to direct
     /// integration).
-    fn integrate_reset(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) -> f64 {
+    fn integrate_reset(&mut self, a: f64, b: f64, v_pw: Threshold, m: &mut Moments) -> f64 {
         enum Next {
             Continue(f64),
             Handoff(f64, f64),
@@ -1036,7 +1231,7 @@ impl WaveConverter {
                 let end = th.map_or(b, |th| b.min(th));
                 let (tol, shaper) = (*tol, self.shaper);
                 net.integrate_oracle(self.i0, self.drive, x, a, end, dt, &tol, |s| {
-                    dense_moments(&shaper, s, v_pw, m);
+                    dense_moments(&shaper, s, &v_pw, m);
                     true
                 });
                 if th.is_some_and(|th| end >= th) {
@@ -1064,9 +1259,10 @@ impl WaveConverter {
                     |f| (f + T_HOLD, f + T_HOLD),
                 );
                 let end = b.min(th).min(horizon);
+                let (pw_a, pw_b) = (v_pw.at(a), v_pw.at(end));
                 if self.precision != Precision::Fast
-                    && v_pw > band_lo - 1e-3
-                    && v_pw < band_hi + 1e-3
+                    && pw_a.max(pw_b) > band_lo - 1e-3
+                    && pw_a.min(pw_b) < band_hi + 1e-3
                 {
                     // The pulse edge would sit on the slow part of the waveform, where
                     // the tables' waveform is not accurate enough to place it.
@@ -1082,7 +1278,7 @@ impl WaveConverter {
                         m.slope[2] += t_rise.mul_add(t_rise.mul_add(s0, 2.0 * s1), s2);
                         m.slope[3] += t_rise
                             .mul_add(t_rise.mul_add(t_rise.mul_add(s0, 3.0 * s1), 3.0 * s2), s3);
-                        let (p0, p1, p2, p3) = plan.pulse(v_pw, ta, tb);
+                        let (p0, p1, p2, p3) = plan.pulse(&v_pw.shifted(t_rise), ta, tb);
                         m.pulse[0] += p0;
                         m.pulse[1] += t_rise.mul_add(p0, p1);
                         m.pulse[2] += t_rise.mul_add(t_rise.mul_add(p0, 2.0 * p1), p2);
@@ -1136,7 +1332,7 @@ impl WaveConverter {
         t_dis: f64,
         a: f64,
         end: f64,
-        v_pw: f64,
+        v_pw: Threshold,
         m: &mut Moments,
     ) {
         if a >= end {
@@ -1150,7 +1346,7 @@ impl WaveConverter {
             let va = v_at(a);
             let vb = v_at(ramp_end);
             let (lo, hi) = (vb.min(va), vb.max(va));
-            let mut cuts = [0.0f64; 7];
+            let mut cuts = [0.0f64; 8];
             let mut n = 0;
             for level in self.shaper.edges() {
                 if level > lo && level < hi {
@@ -1158,8 +1354,10 @@ impl WaveConverter {
                     n += 1;
                 }
             }
-            if v_pw > lo && v_pw < hi {
-                cuts[n] = (t_rise + (v_pw - v0) / slope).clamp(a, ramp_end);
+            let t_of = |level: f64| t_rise + (level - v0) / slope;
+            let (edges, ne) = v_pw.crossings(a, ramp_end, va, vb, t_of, v_at, |_| slope);
+            for &t in &edges[..ne] {
+                cuts[n] = t.clamp(a, ramp_end);
                 n += 1;
             }
             let cuts = &mut cuts[..n];
@@ -1167,19 +1365,15 @@ impl WaveConverter {
             let mut ta = a;
             for &tb in cuts.iter().chain(std::iter::once(&ramp_end)) {
                 if tb > ta {
-                    self.gauss(ta, tb, &v_at, v_pw, m);
+                    self.gauss(ta, tb, &v_at, &v_pw, m);
                 }
                 ta = tb;
             }
         }
         let flat_start = a.max(t_split);
         if end > flat_start {
-            m.add_const(
-                self.shaper.eval(v_sat),
-                f64::from(u8::from(v_sat < v_pw)),
-                flat_start,
-                end,
-            );
+            m.add_const(self.shaper.eval(v_sat), 0.0, flat_start, end);
+            m.add_flat_pulse(&v_pw, v_sat, flat_start, end);
         }
     }
 
@@ -1190,7 +1384,7 @@ impl WaveConverter {
     /// end voltage is the root of `Q(v) = Q_end` (one Newton step from the ramp's end,
     /// whose error is of second order in the junction's 4e-4 share of the capacitance).
     #[allow(clippy::too_many_lines)]
-    fn integrate_free(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
+    fn integrate_free(&mut self, a: f64, b: f64, v_pw: Threshold, m: &mut Moments) {
         let fast = self.precision == Precision::Fast;
         let alpha = self.i0 + self.p.i_offset;
         let (beta, k, slope0) = if fast {
@@ -1247,8 +1441,31 @@ impl WaveConverter {
             } else {
                 self.shaper.eval(vm)
             };
-            m.add_const(s, f64::from(u8::from(vm < v_pw)), a, b);
+            m.add_const(s, 0.0, a, b);
+            m.add_flat_pulse(&v_pw, vm, a, b);
         } else {
+            // Times at which the ramp crosses a level (monotonic within the segment).
+            let t_of = |level: f64| {
+                let x = k * (level - v0) / slope0;
+                if x.abs() < 1e-8 {
+                    a + (level - v0) / slope0
+                } else {
+                    a + x.det_ln_1p() / k
+                }
+            };
+            // The pulse edge where the ramp meets the comparator's level, then from the
+            // charge balance: one Newton step in time on `q(t) = Q(level(t))`.
+            let below_a = v0 < v_pw.at(a);
+            let (mut pulse_edges, n_pulse) = v_pw.crossings(a, b, v0, v_end, t_of, v_at, |t| {
+                k.mul_add(v_at(t) - v0, slope0)
+            });
+            for t in &mut pulse_edges[..n_pulse] {
+                let level = v_pw.at(*t);
+                let (q_pw, c_pw) = self.collector_charge(level);
+                let rate = c_pw.mul_add(-v_pw.s, beta.mul_add(level, alpha));
+                *t = (*t + (q_pw - q_at(*t)) / rate).clamp(a, b);
+            }
+            let pulse_edges = &pulse_edges[..n_pulse];
             let (lo, hi) = if v0 <= v_end {
                 (v0, v_end)
             } else {
@@ -1297,22 +1514,15 @@ impl WaveConverter {
                                 a.mul_add(a.mul_add(a.mul_add(i0, 3.0 * i1), 3.0 * i2), i3);
                         }
                     }
-                    if v_pw > lo && v_pw < hi {
-                        let x = k * (v_pw - v0) / slope0;
-                        let t0 = if x.abs() < 1e-8 {
-                            a + (v_pw - v0) / slope0
-                        } else {
-                            a + x.det_ln_1p() / k
-                        };
-                        let q_pw = self.collector_charge(v_pw).0;
-                        let t_pw = (t0 + (q_pw - q_at(t0)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
-                        if v0 < v_pw {
-                            m.add_pulse(a, t_pw);
-                        } else {
-                            m.add_pulse(t_pw, b);
+                    // The pulse is high from `a` while below and flips at each edge.
+                    let mut high = below_a;
+                    let mut t = a;
+                    for &t_pw in pulse_edges.iter().chain(std::iter::once(&b)) {
+                        if high {
+                            m.add_pulse(t, t_pw);
                         }
-                    } else if v0 < v_pw {
-                        m.add_pulse(a, b);
+                        high = !high;
+                        t = t_pw;
                     }
                     self.v = v1;
                     self.q_ct = q_end;
@@ -1321,16 +1531,7 @@ impl WaveConverter {
                     return;
                 }
             }
-            // Times at which the ramp crosses a level (monotonic within the segment).
-            let t_of = |level: f64| {
-                let x = k * (level - v0) / slope0;
-                if x.abs() < 1e-8 {
-                    a + (level - v0) / slope0
-                } else {
-                    a + x.det_ln_1p() / k
-                }
-            };
-            let mut cuts = [0.0f64; 7];
+            let mut cuts = [0.0f64; 8];
             let mut n = 0;
             // The corners' edges: Gauss–Legendre needs the transfer smooth in a piece.
             for level in edges {
@@ -1339,11 +1540,8 @@ impl WaveConverter {
                     n += 1;
                 }
             }
-            if v_pw > lo && v_pw < hi {
-                // The pulse edge from the charge balance: one Newton step in time.
-                let t = t_of(v_pw);
-                let q_pw = self.collector_charge(v_pw).0;
-                cuts[n] = (t + (q_pw - q_at(t)) / beta.mul_add(v_pw, alpha)).clamp(a, b);
+            for &t_pw in pulse_edges {
+                cuts[n] = t_pw;
                 n += 1;
             }
             let cuts = &mut cuts[..n];
@@ -1351,7 +1549,7 @@ impl WaveConverter {
             let mut ta = a;
             for &tb in cuts.iter().chain(std::iter::once(&b)) {
                 if tb > ta {
-                    self.gauss(ta, tb, &v_at, v_pw, m);
+                    self.gauss(ta, tb, &v_at, &v_pw, m);
                 }
                 ta = tb;
             }
@@ -1362,7 +1560,7 @@ impl WaveConverter {
         self.inv_c_ct = inv_cg;
     }
 
-    fn gauss(&self, a: f64, b: f64, v_at: &impl Fn(f64) -> f64, v_pw: f64, m: &mut Moments) {
+    fn gauss(&self, a: f64, b: f64, v_at: &impl Fn(f64) -> f64, v_pw: &Threshold, m: &mut Moments) {
         const X: f64 = 0.774_596_669_241_483_4; // √(3/5)
         let fast = self.precision == Precision::Fast;
         let c = 0.5 * (a + b);
@@ -1394,14 +1592,14 @@ impl WaveConverter {
         m.slope[1] += r * sm;
         m.slope[2] += r * sq;
         m.slope[3] += r * sc;
-        if v_mid < v_pw {
+        if v_mid < v_pw.at(c) {
             m.add_pulse(a, b);
         }
     }
 
     /// Sub-stepped trapezoidal free run (only near the current source's compliance,
     /// i.e. when no reset arrives for a long time).
-    fn integrate_numeric(&mut self, a: f64, b: f64, v_pw: f64, m: &mut Moments) {
+    fn integrate_numeric(&mut self, a: f64, b: f64, v_pw: Threshold, m: &mut Moments) {
         const SUB_FAST: usize = 4;
         const SUB: usize = 16;
         if self.precision == Precision::Fast {
@@ -1409,7 +1607,7 @@ impl WaveConverter {
             let i_cur = self.net.i_src_fast(self.i0, self.v);
             let inv_c = self.inv_c_ct;
             let dv_est = i_cur * inv_c * dt;
-            let dark_above = self.shaper.edges()[5].max(v_pw) + 0.5;
+            let dark_above = self.shaper.edges()[5].max(v_pw.at(a).max(v_pw.at(b))) + 0.5;
             if self.v > dark_above && (self.v + dv_est) > dark_above {
                 // Above both the shaper's return-to-zero and pulse comparator: both
                 // slope and pulse moments are identically zero; only track `v`.
@@ -1434,12 +1632,8 @@ impl WaveConverter {
             if dv_est.abs() < 1e-7 {
                 let v1 = self.v + dv_est;
                 let vm = 0.5 * (self.v + v1);
-                m.add_const(
-                    self.shaper.eval_fast(vm),
-                    f64::from(u8::from(vm < v_pw)),
-                    a,
-                    b,
-                );
+                m.add_const(self.shaper.eval_fast(vm), 0.0, a, b);
+                m.add_flat_pulse(&v_pw, vm, a, b);
                 self.set_v(v1);
                 return;
             }
@@ -1452,7 +1646,7 @@ impl WaveConverter {
                 let vp = v0 + hs * i0 / c;
                 let i1 = self.net.i_src_fast(self.i0, vp);
                 let v1 = v0 + 0.5 * hs * (i0 + i1) / c;
-                trap_moments(&self.shaper, t0, t0 + hs, v0, v1, v_pw, m);
+                trap_moments(&self.shaper, t0, t0 + hs, v0, v1, &v_pw, m);
                 self.v = v1;
             }
             self.set_v(self.v);
@@ -1467,7 +1661,7 @@ impl WaveConverter {
             let vp = v0 + hs * i0 / c;
             let (i1, _) = self.net.i_src(self.i0, vp);
             let v1 = v0 + 0.5 * hs * (i0 + i1) / c;
-            trap_moments(&self.shaper, t0, t0 + hs, v0, v1, v_pw, m);
+            trap_moments(&self.shaper, t0, t0 + hs, v0, v1, &v_pw, m);
             self.v = v1;
         }
         self.set_v(self.v);
@@ -1513,20 +1707,29 @@ fn exprel2(x: f64) -> f64 {
 
 /// Trapezoidal moments of a step from (t0, v0) to (t1, v1), with the pulse edge placed
 /// by linear interpolation.
-fn trap_moments(sh: &Shaper, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &mut Moments) {
+fn trap_moments(
+    sh: &Shaper,
+    t0: f64,
+    t1: f64,
+    v0: f64,
+    v1: f64,
+    v_pw: &Threshold,
+    m: &mut Moments,
+) {
     let (s0, s1) = (sh.eval(v0), sh.eval(v1));
     let dt = t1 - t0;
     m.slope[0] += 0.5 * dt * (s0 + s1);
     m.slope[1] += 0.5 * dt * (s0 * t0 + s1 * t1);
     m.slope[2] += 0.5 * dt * (s0 * t0 * t0 + s1 * t1 * t1);
     m.slope[3] += 0.5 * dt * (s0 * t0 * t0 * t0 + s1 * t1 * t1 * t1);
-    let (p0, p1) = (v0 < v_pw, v1 < v_pw);
+    let (l0, l1) = (v_pw.at(t0), v_pw.at(t1));
+    let (p0, p1) = (v0 < l0, v1 < l1);
     if p0 == p1 {
         if p0 {
             m.add_pulse(t0, t1);
         }
     } else {
-        let tc = t0 + dt * ((v_pw - v0) / (v1 - v0)).clamp(0.0, 1.0);
+        let tc = t0 + dt * ((l0 - v0) / ((v1 - v0) - (l1 - l0))).clamp(0.0, 1.0);
         let (ta, tb) = if p0 { (t0, tc) } else { (tc, t1) };
         m.add_pulse(ta, tb);
     }
@@ -1534,7 +1737,7 @@ fn trap_moments(sh: &Shaper, t0: f64, t1: f64, v0: f64, v1: f64, v_pw: f64, m: &
 
 /// Moments of one step from its dense output: 5-point Gauss–Legendre on the pieces
 /// between the shaper's corner edges, the pulse edge by bisection on the interpolant.
-fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
+fn dense_moments(sh: &Shaper, s: &Step, v_pw: &Threshold, m: &mut Moments) {
     let (t0, t1) = s.t;
     // Pieces between level crossings (the dense output is checked at its four nodes).
     let ts = [
@@ -1549,7 +1752,7 @@ fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
     for level in sh.edges() {
         for k in 0..3 {
             if (vs[k] < level) != (vs[k + 1] < level) {
-                cuts[n] = bisect_level(s, level, ts[k], ts[k + 1]);
+                cuts[n] = bisect_level(s, &Threshold::constant(level), ts[k], ts[k + 1]);
                 n += 1;
             }
         }
@@ -1579,9 +1782,9 @@ fn dense_moments(sh: &Shaper, s: &Step, v_pw: f64, m: &mut Moments) {
         a = b;
     }
     let mut a = t0;
-    let mut below = vs[0] < v_pw;
+    let mut below = vs[0] < v_pw.at(ts[0]);
     for k in 0..3 {
-        if (vs[k + 1] < v_pw) != below {
+        if (vs[k + 1] < v_pw.at(ts[k + 1])) != below {
             let tc = bisect_level(s, v_pw, ts[k], ts[k + 1]);
             if below {
                 m.add_pulse(a, tc);
@@ -1605,12 +1808,12 @@ pub(crate) const GAUSS5: [(f64, f64); 5] = [
 ];
 
 /// Where the dense output of `s` crosses `level` between `a` and `b` (bisection).
-fn bisect_level(s: &Step, level: f64, a: f64, b: f64) -> f64 {
-    let below_a = s.v_at(a) < level;
+fn bisect_level(s: &Step, level: &Threshold, a: f64, b: f64) -> f64 {
+    let below_a = s.v_at(a) < level.at(a);
     let (mut lo, mut hi) = (a, b);
     for _ in 0..64 {
         let mid = 0.5 * (lo + hi);
-        if (s.v_at(mid) < level) == below_a {
+        if (s.v_at(mid) < level.at(mid)) == below_a {
             lo = mid;
         } else {
             hi = mid;
@@ -1706,6 +1909,92 @@ mod tests {
                 assert_eq!(a.charge_current().to_bits(), b.charge_current().to_bits());
                 assert_eq!(a.resetting(), b.resetting());
             }
+        }
+    }
+
+    /// Runs `n` samples of a 2 kHz converter at 96 kHz whose pulse-width level sweeps
+    /// a 1.3 kHz sine over most of the ramp, each sample split into `split` steps
+    /// (the level linear over each, or held at its midpoint with `hold`); returns the
+    /// per-sample pulse moments about the sample start.
+    fn pwm_run(
+        precision: Precision,
+        solver: ResetSolver,
+        split: usize,
+        hold: bool,
+    ) -> Vec<[f64; 2]> {
+        let mut c = conv();
+        c.set_precision(precision);
+        c.set_reset_solver(solver);
+        let h = 1.0 / 96_000.0;
+        let period = 48;
+        let pw = |t: f64| 0.4f64.mul_add((std::f64::consts::TAU * 1300.0 * t).sin(), 0.6);
+        let mut out = Vec::new();
+        for k in 0..20 * period {
+            let rise = (k % period == 0).then_some(0.3 * h);
+            let hs = h / split as f64;
+            let mut acc = [0.0; 2];
+            for j in 0..split {
+                let t_s = j as f64 * hs;
+                let mut ev = Vec::new();
+                if let Some(r) = rise {
+                    for (te, high) in [(r, true), (r + 2e-6, false)] {
+                        if te >= t_s && te < t_s + hs {
+                            ev.push((te - t_s, ConverterEvent::Timer(high)));
+                        }
+                    }
+                }
+                // The sample's level: linear between the sine's values at its ends.
+                let (p0, p1) = (pw(f64::from(k) * h), pw(f64::from(k + 1) * h));
+                let lvl = |t: f64| (p1 - p0).mul_add(t / h, p0);
+                let knots = if hold {
+                    let v = lvl(t_s + 0.5 * hs);
+                    [v, v]
+                } else {
+                    [lvl(t_s), lvl(t_s + hs)]
+                };
+                let m = c.advance_pw(hs, 3.2, knots, &ev);
+                acc[0] += m.pulse[0];
+                acc[1] += t_s.mul_add(m.pulse[0], m.pulse[1]);
+            }
+            out.push(acc);
+        }
+        out
+    }
+
+    /// The comparator meets the moving level exactly: one step per sample gives the
+    /// pulse that splitting the sample into finer steps gives (the old per-sample hold
+    /// of the level is off by the level's slope times the sample), on the free run, the
+    /// tabulated and the directly integrated resets alike.
+    #[test]
+    fn moving_pulse_width_level_is_met_exactly() {
+        let h = 1.0 / 96_000.0;
+        for (precision, solver) in [
+            (Precision::Reference, ResetSolver::Tabulated),
+            (
+                Precision::Reference,
+                ResetSolver::Direct(ResetSolver::FALLBACK),
+            ),
+            (Precision::Fast, ResetSolver::Tabulated),
+        ] {
+            let one = pwm_run(precision, solver, 1, false);
+            let fine = pwm_run(precision, solver, 16, false);
+            let held = pwm_run(precision, solver, 1, true);
+            let zoh_fine = pwm_run(precision, solver, 256, true);
+            let err = |x: &[[f64; 2]], y: &[[f64; 2]]| {
+                x.iter()
+                    .zip(y)
+                    .map(|(a, b)| ((a[0] - b[0]).abs() / h).max((a[1] - b[1]).abs() / (h * h)))
+                    .fold(0.0f64, f64::max)
+            };
+            let (e_split, e_held, e_zoh) =
+                (err(&one, &fine), err(&held, &fine), err(&zoh_fine, &fine));
+            println!(
+                "{precision:?} {solver:?}: split {e_split:.2e} held {e_held:.2e} fine hold {e_zoh:.2e}"
+            );
+            // Splitting only refines the free run's one-step charge balance (1e-13 s).
+            assert!(e_split < 1e-7, "{e_split}");
+            assert!(e_zoh < 1e-2, "{e_zoh}");
+            assert!(e_held > 1e-2, "{e_held}");
         }
     }
 }
