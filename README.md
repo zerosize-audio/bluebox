@@ -10,9 +10,11 @@ It emulates the hardware, not the sound. The instrument's own firmware runs unmo
 - the AD1836 codec between them and the analog board.
 
 The analog voices (oscillator cores, filter, VCA, output stage) are modelled at component
-level: the oscillators locate every edge and corner analytically at its sub-sample time and
-band-limit it by exact integration against a quadratic B-spline kernel (aliasing below
-−98 dBc, no BLEP tables), and the filter's OTA cells are solved with Newton iteration around
+level. The oscillators use an unusual design of our own, **EMP-oscillators** (exact-event
+moment projection): they solve the oscillator circuit in continuous time, place every edge
+and corner at its exact sub-sample time, and band-limit the waveform by integrating it
+exactly, with no BLEP tables or wavetables. [docs/oscillators.md](docs/oscillators.md)
+describes them in detail. The filter's OTA cells are solved with Newton iteration around
 the whole resonance loop on a stiffness-adaptive trapezoidal/backward-Euler integrator.
 
 ### Beyond the hardware
@@ -26,8 +28,8 @@ model is chosen on the FILTER page, where the stock filter is the default.
   tables or (OSC 3/4: MATH) from closed-form waveforms that morph continuously, with the
   firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
   hardware does not have, is added on top, with a choice of a circuit-level or ideal core.
-  The oscillators are band-limited, with aliasing below −98 dBc, and thru-zero FM is
-  modelled on the analog circuit, with no shortcuts for particular modulation sources.
+  The oscillators are band-limited [EMP-oscillators](docs/oscillators.md), and thru-zero
+  FM is modelled on the analog circuit, with no shortcuts for particular modulation sources.
 - **Additional filters.** Besides the stock 2/4-pole low-pass, the FILTER page offers
   pole-mixed high-pass, band-pass, notch and phaser responses of the same chip, plus a
   transistor ladder, a 12 dB state-variable filter (low/high-pass and band-pass/notch), a
@@ -159,7 +161,7 @@ These are not on the hardware. Each one can be switched off on SETUP:
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
-  both are alias-free.
+  both are band-limited by the same exact integration.
 - **Math oscillators:** osc 3/4 play band-limited, morphing waveform families computed
   from phase instead of wavetables.
 - **VCA gate:** a zero-cross VCA gate. In x-gate mode it also restarts all four
