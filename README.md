@@ -10,7 +10,10 @@ It emulates the hardware, not the sound. The instrument's own firmware runs unmo
 - the AD1836 codec between them and the analog board.
 
 The analog voices (oscillator cores, filter, VCA, output stage) are modelled at component
-level.
+level: the oscillators locate every edge and corner analytically at its sub-sample time and
+band-limit it by exact integration against a quadratic B-spline kernel (aliasing below
+−98 dBc, no BLEP tables), and the filter's OTA cells are solved with Newton iteration around
+the whole resonance loop on a stiffness-adaptive trapezoidal/backward-Euler integrator.
 
 ### Beyond the hardware
 
