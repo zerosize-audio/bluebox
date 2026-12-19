@@ -126,14 +126,17 @@
 //! sample start and `x[i]` at its end, so the phase is quadratic within a sample. Every
 //! event — window reflections, wraps, sync, zero frequency, the shaper's corners and the
 //! pulse comparator's crossings — is located in closed form (quadratic roots; with the
-//! Early effect `V_eq` is the exponential of a quadratic phase, inverted with `ln_1p`),
+//! Early effect `V_eq` is the exponential of a quadratic phase, inverted with `ln_1p`;
+//! the pulse comparator's level moves linearly over the sample like the converter's,
+//! and its crossings are the roots of `V_eq(t)` against it, on each side of the one
+//! point where their slopes agree),
 //! and the per-sample moments `∫w, ∫t·w, ∫t²·w` of the exact piecewise waveform go to
 //! the voice's quadratic B-spline kernel like the converter's. The band-limiting of every
 //! discontinuity (steps and kinks, at any sub-sample time, in either direction) comes
 //! from that projection; no separate BLEP is needed (alias ≤ −104 dBc on the audit grid,
 //! see the tests).
 
-use crate::dco::{GAUSS5, Moments, Shaper, cube_span, quartic_span};
+use crate::dco::{GAUSS5, Moments, Shaper, Threshold, cube_span, quartic_span};
 use crate::physics::exprel;
 use crate::rng::Rng;
 use crate::signal::Signal;
@@ -386,8 +389,8 @@ pub(crate) struct Drive {
     pub v_ref: f64,
     /// Reference ramp in a reset at the sample start.
     pub resetting: bool,
-    /// Pulse comparator threshold including its offset, V.
-    pub v_pw: f64,
+    /// Pulse comparator threshold including its offset over the step, V.
+    pub v_pw: Threshold,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -867,8 +870,8 @@ impl Tzfm {
                 let h2 = h * h;
                 let (dt, dm, dq, d4) = (h, 0.5 * h2, h2 * h / 3.0, 0.25 * h2 * h2);
                 m.slope = [s * dt, s * dm, s * dq, s * d4];
-                if v < drive.v_pw {
-                    m.pulse = [dt, dm, dq, d4];
+                if let Some((pa, pb)) = drive.v_pw.below(v, 0.0, h) {
+                    m.add_pulse(pa, pb);
                 }
                 self.v_eq = v;
             }
@@ -885,7 +888,7 @@ impl Tzfm {
                     reflect: 1.0,
                     mode: Mode::Phase,
                 };
-                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                w.run(h, a0, a1, syncs, off_at, shaper, &drive.v_pw, &mut m);
                 self.state = State::Phase { phi: w.x };
                 self.v_eq = w.x * v_pk;
             }
@@ -915,7 +918,7 @@ impl Tzfm {
                         Mode::Stopped
                     },
                 };
-                w.run(h, a0, a1, syncs, off_at, shaper, drive.v_pw, &mut m);
+                w.run(h, a0, a1, syncs, off_at, shaper, &drive.v_pw, &mut m);
                 (v, d) = (w.x, w.d);
                 self.state = State::Circuit { v, d };
                 self.v_eq = v;
@@ -1183,7 +1186,7 @@ impl Walker {
         syncs: &[f64],
         off_at: Option<f64>,
         sh: &Shaper,
-        v_pw: f64,
+        v_pw: &Threshold,
         m: &mut Moments,
     ) {
         if syncs.is_empty() && off_at.is_none() && a1 == 0.0 {
@@ -1232,7 +1235,7 @@ impl Walker {
         a0: f64,
         a1: f64,
         sh: &Shaper,
-        v_pw: f64,
+        v_pw: &Threshold,
         m: &mut Moments,
     ) {
         let rate = |t: f64| a1.mul_add(t, a0);
@@ -1293,7 +1296,7 @@ impl Walker {
         self.d = 1.0;
     }
 
-    fn flat(&self, a: f64, b: f64, sh: &Shaper, v_pw: f64, m: &mut Moments) {
+    fn flat(&self, a: f64, b: f64, sh: &Shaper, v_pw: &Threshold, m: &mut Moments) {
         let v = self.scale * self.x;
         let s = sh.eval(v);
         let (dt, dm, dq, d4) = (
@@ -1306,11 +1309,8 @@ impl Walker {
         m.slope[1] += s * dm;
         m.slope[2] += s * dq;
         m.slope[3] += s * d4;
-        if v < v_pw {
-            m.pulse[0] += dt;
-            m.pulse[1] += dm;
-            m.pulse[2] += dq;
-            m.pulse[3] += d4;
+        if let Some((pa, pb)) = v_pw.below(v, a, b) {
+            m.add_pulse(pa, pb);
         }
     }
 }
@@ -1327,7 +1327,7 @@ fn integrate_span(
     va: f64,
     vb: f64,
     sh: &Shaper,
-    v_pw: f64,
+    v_pw: &Threshold,
     m: &mut Moments,
 ) {
     let c = 0.5 * (a + b);
@@ -1373,7 +1373,7 @@ fn integrate_span(
         m.slope[2] += w * s2;
         m.slope[3] += w * s3;
     }
-    if vm < v_pw {
+    if vm < v_pw.at(c) {
         m.pulse[0] += b - a;
         m.pulse[1] += 0.5 * (b * b - a * a);
         m.pulse[2] += cube_span(a, b);
@@ -1394,7 +1394,7 @@ fn integrate(
     xa: f64,
     xb: f64,
     sh: &Shaper,
-    v_pw: f64,
+    v_pw: &Threshold,
     m: &mut Moments,
 ) {
     if tb <= ta {
@@ -1412,10 +1412,24 @@ fn integrate(
                 n += 1;
             }
         }
-        if v_pw > lo && v_pw < hi {
-            cuts[n] = (r.t_at(v_pw / scale, ta, tb), v_pw);
-            n += 1;
-        }
+    }
+    // dV/dt = scale·(a₀ + a₁(t − t₀))·(g + β(x − x₀)) along the piece.
+    let (edges, ne) = v_pw.crossings(
+        ta,
+        tb,
+        va,
+        vb,
+        |level| r.t_at(level / scale, ta, tb),
+        |t| scale * r.x(t),
+        |t| {
+            let rate = r.a1.mul_add(t - r.t0, r.a0);
+            scale * rate * r.beta.mul_add(r.x(t) - r.x0, r.g)
+        },
+    );
+    for &t in &edges[..ne] {
+        let t = t.clamp(ta, tb);
+        cuts[n] = (t, v_pw.at(t));
+        n += 1;
     }
     if n == 0 {
         integrate_span(r, scale, ta, tb, va, vb, sh, v_pw, m);
@@ -1539,7 +1553,7 @@ mod tests {
             c_t: 1e-9,
             v_ref: 2.5,
             resetting: false,
-            v_pw: 2.5,
+            v_pw: Threshold::constant(2.5),
         };
         let mut d = Draw::new(Rng::stream(0, "t"), Tolerances::nominal());
         let shaper = Shaper::new(&crate::dco::ConverterParams::draw(&mut d, 12.0));
@@ -1586,7 +1600,7 @@ mod tests {
             c_t: 1e-9,
             v_ref: 1.0,
             resetting: false,
-            v_pw: 2.5,
+            v_pw: Threshold::constant(2.5),
         };
         let mut d = Draw::new(Rng::stream(0, "t"), Tolerances::typical());
         let shaper = Shaper::new(&crate::dco::ConverterParams::draw(&mut d, 12.0));
@@ -1619,5 +1633,119 @@ mod tests {
             tz.v_eq().is_finite() && m1.unwrap().slope[0].is_finite(),
             "zero f0 must not poison Tzfm with NaN"
         );
+    }
+
+    /// The pulse of a core against a pulse-width level sweeping a 757 Hz sine, each
+    /// sample split into `split` steps (the level linear over each, or held at the
+    /// sample's midpoint with `hold`), with a hard sync every 37 samples, at the FM input
+    /// `x0 + x1·sin(2π·2.9 kHz·t)` (sampled at the sample ends, linear in between as
+    /// the core's rate is): per-sample pulse moments about the sample start.
+    fn pwm_run(
+        core: TzCore,
+        params: TzfmParams,
+        (x0, x1): (f64, f64),
+        split: usize,
+        hold: bool,
+    ) -> Vec<[f64; 2]> {
+        let mut d = Draw::new(Rng::stream(0, "t"), Tolerances::nominal());
+        let shaper = Shaper::new(&crate::dco::ConverterParams::draw(&mut d, 12.0));
+        let h = 1.0 / 96_000.0;
+        let mut tz = Tzfm::new(TzfmConfig {
+            core,
+            params,
+            thru_zero: true,
+        });
+        // V_pk = I·T/C = 0.37 V at 6.75 kHz; the level sweeps 10–90 % of it at 757 Hz.
+        let pw = |t: f64| 0.37 * 0.4f64.mul_add((std::f64::consts::TAU * 757.0 * t).sin(), 0.5);
+        let fm = |t: f64| x1.mul_add((std::f64::consts::TAU * 2900.0 * t).sin(), x0);
+        let mut out = Vec::new();
+        for k in 0..20_000 {
+            let (p0, p1) = (pw(f64::from(k) * h), pw(f64::from(k + 1) * h));
+            let (m0, m1) = (fm(f64::from(k) * h), fm(f64::from(k + 1) * h));
+            let sync = (k % 37 == 5).then_some(0.4 * h);
+            let hs = h / split as f64;
+            let mut acc = [0.0; 2];
+            for j in 0..split {
+                let t_s = j as f64 * hs;
+                let lvl = |t: f64| (p1 - p0).mul_add(t / h, p0);
+                let v_pw = if hold {
+                    Threshold::constant(lvl(0.5 * h))
+                } else {
+                    Threshold::ramp(lvl(t_s), lvl(t_s + hs), hs)
+                };
+                let drive = Drive {
+                    i0: 2.5e-6,
+                    i_os: 0.0,
+                    v_a: 60.0,
+                    c_t: 1e-9,
+                    v_ref: 0.3,
+                    resetting: false,
+                    v_pw,
+                };
+                let syncs: Vec<f64> = sync
+                    .filter(|&ts| ts >= t_s && ts < t_s + hs)
+                    .map(|ts| ts - t_s)
+                    .into_iter()
+                    .collect();
+                let t0 = f64::from(k) * h + t_s;
+                let m = tz
+                    .step(
+                        t0,
+                        hs,
+                        &drive,
+                        &shaper,
+                        &[],
+                        &syncs,
+                        1.0,
+                        (m1 - m0).mul_add((t_s + hs) / h, m0),
+                        0.0,
+                        Some(6750.0),
+                    )
+                    .expect("engaged");
+                acc[0] += m.pulse[0];
+                acc[1] += t_s.mul_add(m.pulse[0], m.pulse[1]);
+            }
+            out.push(acc);
+        }
+        out
+    }
+
+    /// The core's pulse edge meets the moving level exactly (splitting the sample
+    /// changes nothing), forwards, backwards and through zero (where the level can be
+    /// met twice in a piece), for the phase and circuit cores.
+    #[test]
+    fn moving_pulse_width_level_is_met_exactly() {
+        let h = 1.0 / 96_000.0;
+        let early = TzfmParams {
+            early: true,
+            ..TzfmParams::ideal()
+        };
+        for (core, params) in [
+            (TzCore::Ideal, TzfmParams::ideal()),
+            (TzCore::Circuit, TzfmParams::ideal()),
+            (TzCore::Circuit, early),
+        ] {
+            // Forwards, backwards, and through zero with turns (rate 1 + 4x).
+            for x in [(0.6, 0.0), (-0.7, 0.0), (0.0, 1.0)] {
+                let one = pwm_run(core, params, x, 1, false);
+                let fine = pwm_run(core, params, x, 16, false);
+                let held = pwm_run(core, params, x, 1, true);
+                // From the first sync on (engaging takes the rate of its first step).
+                let err = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+                    a.iter()
+                        .zip(b)
+                        .skip(6)
+                        .map(|(p, q)| ((p[0] - q[0]).abs() / h).max((p[1] - q[1]).abs() / (h * h)))
+                        .fold(0.0f64, f64::max)
+                };
+                let (e_split, e_held) = (err(&one, &fine), err(&held, &fine));
+                println!(
+                    "{core:?} early {} x {x:?}: split {e_split:.2e} held {e_held:.2e}",
+                    params.early
+                );
+                assert!(e_split < 1e-9, "{e_split}");
+                assert!(e_held > 1e-2, "{e_held}");
+            }
+        }
     }
 }
