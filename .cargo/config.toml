@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --package xtask --release --"
+
+# Every warning is an error, here and in CI: rustc's, clippy's and cargo's own (manifest
+# warnings included, which RUSTFLAGS cannot reach).
+[build]
+warnings = "deny"
