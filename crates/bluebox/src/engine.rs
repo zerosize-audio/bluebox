@@ -154,6 +154,8 @@ pub struct Shared {
     pub speed_milli: AtomicU32,
     /// Instantaneous stereo output RMS mapped to `0..=1000` (for UI animation).
     pub level_milli: AtomicU32,
+    /// The output as the ANALYZER page sees it.
+    pub tap: crate::analyzer::Tap,
     /// Host transport tempo × 1000 (`0` when host does not provide a tempo).
     pub host_bpm_milli: AtomicU32,
     /// Whether the sequencer is (believed to be) running.
@@ -201,6 +203,7 @@ impl Shared {
             dropouts: AtomicU32::new(0),
             speed_milli: AtomicU32::new(0),
             level_milli: AtomicU32::new(0),
+            tap: crate::analyzer::Tap::new(),
             host_bpm_milli: AtomicU32::new(0),
             seq_running: AtomicBool::new(false),
             host_sync: AtomicBool::new(false),

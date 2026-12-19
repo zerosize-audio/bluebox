@@ -4,6 +4,7 @@
 //! The plugin ships no vendor firmware. It loads the user's OS files from a folder they
 //! choose (or the standard data folder) and stays silent until it finds them.
 
+pub mod analyzer;
 pub mod bg3d;
 pub mod editor;
 pub mod engine;
@@ -738,6 +739,11 @@ impl Plugin for Bluebox {
         context: &mut impl InitContext<Self>,
     ) -> bool {
         self.host_rate = f64::from(buffer_config.sample_rate);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        self.shared
+            .tap
+            .rate
+            .store(buffer_config.sample_rate.round() as u32, Ordering::Relaxed);
         self.step = CODEC_RATE / self.host_rate;
         self.resampler = HostResampler::new(self.host_rate);
         self.last_midi_stamp = 0;
@@ -872,6 +878,8 @@ impl Plugin for Bluebox {
         let shared = &self.shared;
         let offline = self.offline;
         let resampler = &mut self.resampler;
+        // The analyzer page reads the output only while it is showing.
+        let tap = shared.tap.on.load(Ordering::Relaxed).then_some(&shared.tap);
         for mut frame in buffer.iter_samples() {
             let sample = resampler.next_frame(|| {
                 woke = true;
@@ -881,6 +889,9 @@ impl Plugin for Bluebox {
                 let s = sample[ch];
                 *out = s;
                 sum_sq += s * s;
+            }
+            if let Some(tap) = tap {
+                tap.push(sample[0], sample[1]);
             }
         }
         let end_consumed = self.shared.consumed.load(Ordering::Relaxed);
