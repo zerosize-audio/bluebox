@@ -32,36 +32,65 @@ use nih_plug_egui::egui_glow::{self, glow};
 
 const HARDWARE_GLB: &[u8] = include_bytes!("../assets/hardware.glb");
 
-const COBALT: [f32; 3] = [
-    0x1e as f32 / 255.0,
-    0x4d as f32 / 255.0,
-    0xa8 as f32 / 255.0,
-];
-const LINE_MID: [f32; 3] = [
-    0x86 as f32 / 255.0,
-    0xaa as f32 / 255.0,
-    0xe4 as f32 / 255.0,
-];
-const LINE_ICE: [f32; 3] = [
-    0xbc as f32 / 255.0,
-    0xd0 as f32 / 255.0,
-    0xf5 as f32 / 255.0,
-];
-const LINE_INK: [f32; 3] = [
-    0xf4 as f32 / 255.0,
-    0xf7 as f32 / 255.0,
-    0xff as f32 / 255.0,
-];
-const ORANGE: [f32; 3] = [
-    0xff as f32 / 255.0,
-    0x7a as f32 / 255.0,
-    0x3d as f32 / 255.0,
-];
-const AMBER: [f32; 3] = [
-    0xff as f32 / 255.0,
-    0xcb as f32 / 255.0,
-    0x9a as f32 / 255.0,
-];
+/// The background's colours, sRGB in 0..=1 as the shaders take them: the ground the
+/// machine stands on (and the fog it fades into), the three line inks from faint to bright,
+/// and the lit accent with its warmer glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub ground: [f32; 3],
+    pub mid: [f32; 3],
+    pub ice: [f32; 3],
+    pub ink: [f32; 3],
+    pub accent: [f32; 3],
+    pub amber: [f32; 3],
+}
+
+/// An sRGB colour as the shaders take it.
+const fn srgb(rgb: u32) -> [f32; 3] {
+    [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+    ]
+}
+
+/// Where each channel of the mid and ice line inks sits between ground and ink, and of the
+/// amber glow between accent and ink: Blueprint's own tints, kept for any skin.
+const MID_WEIGHTS: [f32; 3] = [104.0 / 214.0, 93.0 / 170.0, 60.0 / 87.0];
+const ICE_WEIGHTS: [f32; 3] = [158.0 / 214.0, 131.0 / 170.0, 77.0 / 87.0];
+const AMBER_WEIGHTS: [f32; 3] = [0.0, 81.0 / 125.0, 93.0 / 194.0];
+
+impl Palette {
+    /// Bluebox blue: the kit's Blueprint skin (cobalt ground, ink, safety orange).
+    pub const BLUEPRINT: Self = Self {
+        ground: srgb(0x1e_4d_a8),
+        mid: srgb(0x86_aa_e4),
+        ice: srgb(0xbc_d0_f5),
+        ink: srgb(0xf4_f7_ff),
+        accent: srgb(0xff_7a_3d),
+        amber: srgb(0xff_cb_9a),
+    };
+
+    /// The palette of a skin with this ground, ink and accent (sRGB bytes): the line inks
+    /// and the glow are mixed from them at Blueprint's weights, so the Blueprint skin gives
+    /// [`Palette::BLUEPRINT`].
+    #[must_use]
+    pub fn from_rgb(ground: [u8; 3], ink: [u8; 3], accent: [u8; 3]) -> Self {
+        let unit = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
+        let (ground, ink, accent) = (unit(ground), unit(ink), unit(accent));
+        let mix = |from: [f32; 3], to: [f32; 3], w: [f32; 3]| {
+            std::array::from_fn(|i| from[i] + (to[i] - from[i]) * w[i])
+        };
+        Self {
+            ground,
+            mid: mix(ground, ink, MID_WEIGHTS),
+            ice: mix(ground, ink, ICE_WEIGHTS),
+            ink,
+            accent,
+            amber: mix(accent, ink, AMBER_WEIGHTS),
+        }
+    }
+}
 
 const FOG_DENSITY: f32 = 0.013;
 
@@ -1098,6 +1127,7 @@ struct FrameSnapshot {
     cutoff_slice_alpha: f32,
     focus_bracket_alpha: f32,
     backing_scale: f32,
+    palette: Palette,
 }
 
 /// Desired offscreen FBO geometry and MSAA configuration for a physical viewport.
@@ -1178,6 +1208,7 @@ pub struct Bg3d {
     spin_accum: f32,
     backing_scale: f32,
     last_instant: Option<Instant>,
+    palette: Palette,
     gl_state: Arc<Mutex<Option<GlScene>>>,
     /// The GL context on which setting up the scene failed, if any. Setup is not retried
     /// on the same live context: a retry every frame would recompile and leak each time.
@@ -1222,6 +1253,7 @@ impl Bg3d {
             spin_accum: 0.0,
             backing_scale: 1.0,
             last_instant: None,
+            palette: Palette::BLUEPRINT,
             gl_state: Arc::new(Mutex::new(None)),
             gl_failed: Arc::new(Mutex::new(None)),
         }
@@ -1501,7 +1533,13 @@ impl Bg3d {
             cutoff_slice_alpha: self.intensity.orange_alpha * self.cutoff_alpha * 0.85,
             focus_bracket_alpha: self.intensity.orange_alpha * self.focus_alpha * 0.85,
             backing_scale: self.backing_scale,
+            palette: self.palette,
         }
+    }
+
+    /// Draws the machine in `palette` (the editor's skin) from the next frame on.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
     }
 
     /// Creates the `egui::PaintCallback` that renders the 3D scene into `rect`.
@@ -1739,6 +1777,8 @@ impl MsaaTarget {
 
 struct GlScene {
     ctx: Weak<glow::Context>,
+    /// The fog colour of this frame's passes (the palette's ground).
+    fog: [f32; 3],
     solid_prog: glow::Program,
     solid_u: SolidUniforms,
     sil_prog: glow::Program,
@@ -2134,6 +2174,7 @@ impl GlScene {
             clean.take_all();
             Ok(Self {
                 ctx: Arc::downgrade(gl),
+                fog: Palette::BLUEPRINT.ground,
                 solid_prog,
                 solid_u,
                 sil_prog,
@@ -2371,6 +2412,8 @@ impl GlScene {
         let mv_model = mat4_mul(&view, &model);
 
         let spec = msaa_target_spec(w, h, snap.backing_scale);
+        let palette = snap.palette;
+        self.fog = palette.ground;
 
         unsafe {
             self.ensure_msaa(gl, spec, target_fbo);
@@ -2391,7 +2434,7 @@ impl GlScene {
             gl.depth_func(glow::LESS);
 
             if use_msaa {
-                gl.clear_color(COBALT[0], COBALT[1], COBALT[2], 1.0);
+                gl.clear_color(palette.ground[0], palette.ground[1], palette.ground[2], 1.0);
                 gl.clear_depth_f64(1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             } else {
@@ -2404,7 +2447,7 @@ impl GlScene {
                 gl.disable(glow::BLEND);
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(2.0, 2.5);
-                self.bind_solid(gl, &mv_model, &proj, 0.0, COBALT, 1.0, 0.0);
+                self.bind_solid(gl, &mv_model, &proj, 0.0, palette.ground, 1.0, 0.0);
                 gl.bind_vertex_array(Some(self.occluder.vao));
                 gl.draw_elements(
                     glow::TRIANGLES,
@@ -2439,7 +2482,7 @@ impl GlScene {
                 gl.uniform_matrix_4_f32_slice(self.dot_u.proj.as_ref(), false, &proj);
                 gl.uniform_1_f32(self.dot_u.size.as_ref(), 2.3);
                 gl.uniform_1_f32(self.dot_u.pixel_ratio.as_ref(), dpr);
-                gl.uniform_3_f32_slice(self.dot_u.color.as_ref(), &LINE_ICE);
+                gl.uniform_3_f32_slice(self.dot_u.color.as_ref(), &palette.ice);
                 gl.uniform_1_f32(self.dot_u.opacity.as_ref(), snap.floor_alpha * 1.45);
                 gl.bind_vertex_array(Some(self.floor_dots.vao));
                 gl.draw_arrays(glow::POINTS, 0, self.floor_dots.vert_count);
@@ -2451,7 +2494,7 @@ impl GlScene {
                     &mv_root,
                     &proj,
                     0.0,
-                    LINE_ICE,
+                    palette.ice,
                     snap.floor_alpha,
                     FOG_DENSITY,
                 );
@@ -2464,7 +2507,7 @@ impl GlScene {
                     &mv_turntable,
                     &proj,
                     0.0,
-                    LINE_MID,
+                    palette.mid,
                     snap.floor_alpha * 1.15,
                     FOG_DENSITY,
                 );
@@ -2480,7 +2523,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0,
-                    LINE_MID,
+                    palette.mid,
                     snap.xray_alpha,
                     FOG_DENSITY,
                 );
@@ -2496,7 +2539,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0012,
-                    LINE_ICE,
+                    palette.ice,
                     snap.primary_alpha,
                     FOG_DENSITY,
                 );
@@ -2509,7 +2552,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0014,
-                    LINE_INK,
+                    palette.ink,
                     snap.control_alpha,
                     FOG_DENSITY,
                 );
@@ -2522,7 +2565,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0011,
-                    LINE_MID,
+                    palette.mid,
                     snap.detail_alpha,
                     FOG_DENSITY,
                 );
@@ -2539,7 +2582,7 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0018,
-                    LINE_ICE,
+                    palette.ice,
                     snap.primary_alpha,
                 );
                 gl.bind_vertex_array(Some(self.primary_sils.vao));
@@ -2553,7 +2596,7 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0020,
-                    LINE_INK,
+                    palette.ink,
                     snap.control_alpha,
                 );
                 gl.bind_vertex_array(Some(self.control_sils.vao));
@@ -2567,7 +2610,7 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0015,
-                    LINE_MID,
+                    palette.mid,
                     snap.detail_alpha,
                 );
                 gl.bind_vertex_array(Some(self.detail_sils.vao));
@@ -2582,7 +2625,7 @@ impl GlScene {
                     &slice_mv,
                     &proj,
                     0.0,
-                    ORANGE,
+                    palette.accent,
                     snap.cutoff_slice_alpha,
                     FOG_DENSITY,
                 );
@@ -2601,7 +2644,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0,
-                    ORANGE,
+                    palette.accent,
                     snap.lit_orange_alpha,
                     FOG_DENSITY,
                 );
@@ -2618,7 +2661,7 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0,
-                    AMBER,
+                    palette.amber,
                     snap.lit_amber_alpha,
                     FOG_DENSITY,
                 );
@@ -2657,7 +2700,7 @@ impl GlScene {
                     &focus_mv,
                     &proj,
                     0.0,
-                    ORANGE,
+                    palette.accent,
                     snap.focus_bracket_alpha,
                     FOG_DENSITY,
                 );
@@ -2768,7 +2811,7 @@ impl GlScene {
             gl.uniform_1_f32(self.solid_u.depth_bias.as_ref(), depth_bias);
             gl.uniform_3_f32_slice(self.solid_u.color.as_ref(), &color);
             gl.uniform_1_f32(self.solid_u.opacity.as_ref(), opacity);
-            gl.uniform_3_f32_slice(self.solid_u.fog_color.as_ref(), &COBALT);
+            gl.uniform_3_f32_slice(self.solid_u.fog_color.as_ref(), &self.fog);
             gl.uniform_1_f32(self.solid_u.fog_density.as_ref(), fog_density);
         }
     }
@@ -2795,7 +2838,7 @@ impl GlScene {
             gl.uniform_1_f32(self.sil_u.depth_bias.as_ref(), depth_bias);
             gl.uniform_3_f32_slice(self.sil_u.color.as_ref(), &color);
             gl.uniform_1_f32(self.sil_u.opacity.as_ref(), opacity);
-            gl.uniform_3_f32_slice(self.sil_u.fog_color.as_ref(), &COBALT);
+            gl.uniform_3_f32_slice(self.sil_u.fog_color.as_ref(), &self.fog);
             gl.uniform_1_f32(self.sil_u.fog_density.as_ref(), FOG_DENSITY);
         }
     }
@@ -2804,6 +2847,24 @@ impl GlScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blueprint_skin_gives_the_blueprint_palette() {
+        let p = Palette::from_rgb([0x1e, 0x4d, 0xa8], [0xf4, 0xf7, 0xff], [0xff, 0x7a, 0x3d]);
+        let b = Palette::BLUEPRINT;
+        for (x, y) in [
+            (p.ground, b.ground),
+            (p.mid, b.mid),
+            (p.ice, b.ice),
+            (p.ink, b.ink),
+            (p.accent, b.accent),
+            (p.amber, b.amber),
+        ] {
+            for i in 0..3 {
+                assert!((x[i] - y[i]).abs() < 1e-6, "{x:?} vs {y:?}");
+            }
+        }
+    }
 
     #[test]
     fn hardware_glb_extracts_all_blueprint_layers() {
