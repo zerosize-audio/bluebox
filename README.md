@@ -67,7 +67,7 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 
 | | |
 |---|---|
-| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file, named or described; load, rename, revert, export `.syx` | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file, named or described; load, rename, revert, export `.syx` to the edit buffer or a slot | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks, destinations picked from a list, with their own randomiser |
 | ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: spectrum (FFT or third-octave), L/R meters, triggered scope, correlation of the output |
@@ -168,9 +168,18 @@ setting, modulation destination or source that the hardware does not have ends i
 (for example `TZFM*`, `MODEL*`, `CEM HIGH-PASS*`, `FM 3→1*`, `OSC 1*`); the `*` is
 optional when you type a value.
 
-**EXPORT .SYX** on PROGRAMS writes a program the original instrument can load. Routings to
-a Bluebox destination or from a Bluebox source become OFF, and the instrument plays its
-stock low-pass whatever the filter model; the status line counts what was lowered.
+**EXPORT .SYX** on PROGRAMS saves the edit buffer as a program the original instrument can
+load. A save dialog opens in the `exports` folder of the data folder, with the program's
+name as the file name. EXPORT TO chooses what the file does on the instrument:
+
+- **EDIT BUFFER** replaces the sound it is playing, and stores nothing.
+- **BANK SLOT** stores the program in the bank (1–4) and program (1–128) chosen; these
+  start at the program selected in the list. The program's name follows it, cut to the
+  instrument's 16 ASCII characters (accents dropped, curly quotes and dashes made plain,
+  anything else a space).
+
+Routings to a Bluebox destination or from a Bluebox source become OFF, and the instrument
+plays its stock low-pass whatever the filter model; the status line counts what was lowered.
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and

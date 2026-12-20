@@ -269,6 +269,15 @@ struct Gui {
     pick: Arc<Mutex<Option<PickFuture>>>,
     /// The outcome of the last OS file import.
     import_msg: Option<String>,
+    /// Where EXPORT sends the program.
+    export_to: ExportTo,
+    /// The bank and program (0-based, as on the wire) EXPORT stores into.
+    export_slot: (u8, u8),
+    /// The listed program `export_slot` was taken from: it follows the selection.
+    export_slot_of: Option<usize>,
+    /// The open save dialog, polled once per frame, and the export it saves.
+    save: Arc<Mutex<Option<SaveFuture>>>,
+    pending_export: Option<Export>,
     drag: Option<(usize, f32)>,
     rng: Rng,
     bg3d: Bg3d,
@@ -331,6 +340,11 @@ impl Gui {
             fw_text,
             pick: Arc::default(),
             import_msg: None,
+            export_to: ExportTo::EditBuffer,
+            export_slot: (0, 0),
+            export_slot_of: None,
+            save: Arc::default(),
+            pending_export: None,
             drag: None,
             rng: Rng::new(),
             bg3d,
@@ -824,6 +838,7 @@ impl Gui {
                 );
                 self.header(&mut cx);
                 self.poll_pick(&cx);
+                self.poll_save(&cx);
                 let needs_os = self.shared.status() == Status::NoFirmware;
                 match self.page {
                     _ if needs_os && self.page != Page::Setup => self.firmware_prompt(&mut cx),
@@ -1739,6 +1754,87 @@ impl Gui {
         }
     }
 
+    /// Makes the edit buffer ready for the instrument and opens the save dialog for it, in
+    /// the exports folder, named after the program. Nothing is written until a file is
+    /// chosen ([`Gui::poll_save`]).
+    fn export(&mut self, cx: &Cx) {
+        if self
+            .save
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return;
+        }
+        let name = self.export_name(&cx.params.program());
+        self.pending_export = Some(export_program(
+            &cx.params.program(),
+            cx.params.filter_type(),
+            self.export_target_chosen(),
+            name.as_deref(),
+        ));
+        let file = export_file_name(name.as_deref(), unix_time());
+        let dir = exports_dir();
+        open_dialog(&self.save, move || {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Export the program")
+                .add_filter("SysEx", &["syx"])
+                .set_file_name(file)
+                .set_can_create_directories(true);
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            Box::pin(dialog.save_file())
+        });
+    }
+
+    /// The target chosen on PROGRAMS.
+    fn export_target_chosen(&self) -> ExportTarget {
+        if self.export_to == ExportTo::Slot {
+            let (bank, prog) = self.export_slot;
+            ExportTarget::Slot { bank, prog }
+        } else {
+            ExportTarget::EditBuffer
+        }
+    }
+
+    /// The name of `program`, the edit buffer: the user's own name for it, else the name of
+    /// the listed program loaded into it (the user's, else the file's).
+    fn export_name(&self, program: &[u8; 192]) -> Option<String> {
+        self.read_settings(|s| s.program_name(program).map(str::to_owned))
+            .or_else(|| {
+                let f = self.factory.as_ref()?.get(self.loaded?)?;
+                self.program_name(f)
+            })
+    }
+
+    /// Polls the open save dialog without blocking; a chosen file gets the export, and a
+    /// cancelled dialog writes nothing.
+    fn poll_save(&mut self, cx: &Cx) {
+        let mut slot = self.save.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(future) = slot.as_mut() else {
+            return;
+        };
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => cx
+                .ui
+                .ctx()
+                .request_repaint_after(Duration::from_millis(100)),
+            Poll::Ready(chosen) => {
+                *slot = None;
+                drop(slot);
+                let export = self.pending_export.take();
+                self.last = match (chosen, export) {
+                    (Some(file), Some(export)) => write_export(file.path(), &export),
+                    _ => "EXPORT CANCELLED".to_owned(),
+                };
+            }
+        }
+    }
+
     /// Shown in place of the page while no OS files are found.
     fn firmware_prompt(&mut self, cx: &mut Cx) {
         let x = 160.0;
@@ -2190,7 +2286,7 @@ impl Gui {
             Self::set_program(cx, &r);
         }
         if cx.button(b(1.0, 1.0), "EXPORT .SYX", false, "p-export") {
-            self.last = export_syx(&cx.params.program(), cx.params.filter_type());
+            self.export(cx);
         }
         if let Some((_, _, params, name)) = &chosen {
             let editing = self.renaming.is_some();
@@ -2214,14 +2310,95 @@ impl Gui {
                 self.save_name(params, "");
             }
         }
-        cx.text(pos2(x, 514.0), Align2::LEFT_TOP, "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nwrites the edit buffer to the data folder.\nNames you give are kept on this machine.", BODY, SKIN.ink_2());
+        self.export_target(cx, x, chosen.map(|(bank, prog, ..)| (bank, prog)));
+        cx.text(pos2(x, 650.0), Align2::LEFT_TOP, "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nsaves the edit buffer as a .syx the\ninstrument loads. Names stay on this machine.", BODY, SKIN.ink_2());
         cx.text(
-            pos2(x, 610.0),
+            pos2(x, 750.0),
             Align2::LEFT_TOP,
             &self.last,
             Type::STATUS,
             SKIN.accent,
         );
+    }
+
+    /// Where EXPORT sends the program, under the buttons from `x`: the edit buffer, or a
+    /// bank and program slot, which starts at `selected` (the listed program's) and follows
+    /// the selection.
+    fn export_target(&mut self, cx: &mut Cx, x: f32, selected: Option<(u8, u8)>) {
+        if self.export_slot_of != Some(self.selected) {
+            self.export_slot_of = Some(self.selected);
+            if let Some(slot) = selected {
+                self.export_slot = slot;
+            }
+        }
+        cx.caption(pos2(x, 506.0), "EXPORT TO", SKIN.ink_2());
+        if let Some(t) = cx.selector(
+            pos2(x, 544.0),
+            &["EDIT BUFFER", "BANK SLOT"],
+            self.export_to as usize,
+            Type::TAB,
+            "export-target",
+        ) {
+            self.export_to = if t == 1 {
+                ExportTo::Slot
+            } else {
+                ExportTo::EditBuffer
+            };
+        }
+        let y = 598.0;
+        if self.export_to == ExportTo::EditBuffer {
+            cx.text(
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                "REPLACES THE SOUND PLAYING",
+                Type::CAPTION,
+                SKIN.ink_3(),
+            );
+            return;
+        }
+        let (bank, prog) = self.export_slot;
+        let mut b = i32::from(bank);
+        let mut p = i32::from(prog);
+        let bank_text = |v: i32| (v + 1).to_string();
+        let prog_text = |v: i32| format!("{:03}", v + 1);
+        let read_bank = |t: &str| t.trim().parse::<i32>().ok().map(|v| v - 1);
+        let read_prog = read_bank;
+        let h = metrics::ROW_H;
+        let row =
+            |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, y - h / 2.0), pos2(x1, y + h / 2.0));
+        at(
+            cx.ui,
+            row(x, x + 130.0),
+            "export-bank",
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut b, 0..=3)
+                        .caption("BANK")
+                        .format(&bank_text)
+                        .parse(&read_bank)
+                        .default(i32::from(selected.map_or(0, |s| s.0)))
+                        .id_salt("export-bank"),
+                )
+            },
+        );
+        at(
+            cx.ui,
+            row(x + 140.0, W),
+            "export-prog",
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut p, 0..=127)
+                        .caption("PROGRAM")
+                        .format(&prog_text)
+                        .parse(&read_prog)
+                        .default(i32::from(selected.map_or(0, |s| s.1)))
+                        .id_salt("export-prog"),
+                )
+            },
+        );
+        self.export_slot = (b.clamp(0, 3) as u8, p.clamp(0, 127) as u8);
     }
 
     fn osc(&mut self, cx: &mut Cx) {
@@ -3639,15 +3816,20 @@ fn describe(p: &[u8; 192]) -> String {
     format!("{src}{}", if seq { " · SEQ" } else { "" })
 }
 
-type PickFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
+/// An open OS file dialog: what it gives when the user is done with it.
+type DialogFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+/// The OS file dialog's choice of files to open.
+type PickFuture = DialogFuture<Option<Vec<rfd::FileHandle>>>;
+/// The OS file dialog's choice of a file to save.
+type SaveFuture = DialogFuture<Option<rfd::FileHandle>>;
 
 /// Opens a file dialog and puts its future in `slot`, to be polled once per frame.
 /// On macOS the dialog is made on the main queue after the current frame: a modal panel
 /// opened inside baseview's draw callback would re-enter the view.
 #[cfg(target_os = "macos")]
-fn open_dialog(
-    slot: &Arc<Mutex<Option<PickFuture>>>,
-    make: impl FnOnce() -> PickFuture + Send + 'static,
+fn open_dialog<T: 'static>(
+    slot: &Arc<Mutex<Option<DialogFuture<T>>>>,
+    make: impl FnOnce() -> DialogFuture<T> + Send + 'static,
 ) {
     let slot = Arc::clone(slot);
     dispatch2::DispatchQueue::main().exec_async(move || {
@@ -3660,9 +3842,9 @@ fn open_dialog(
 /// modal loop on this thread (Windows shows it from its own thread, Linux talks to the
 /// desktop portal over D-Bus), so it can be made at once.
 #[cfg(not(target_os = "macos"))]
-fn open_dialog(
-    slot: &Arc<Mutex<Option<PickFuture>>>,
-    make: impl FnOnce() -> PickFuture + Send + 'static,
+fn open_dialog<T: 'static>(
+    slot: &Arc<Mutex<Option<DialogFuture<T>>>>,
+    make: impl FnOnce() -> DialogFuture<T> + Send + 'static,
 ) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(make());
 }
@@ -3716,33 +3898,112 @@ fn program_name_text(raw: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Writes the edit buffer as a `.syx` into the data folder, as a program the original
-/// instrument can load; returns a status line. Bluebox additions are lowered first (see
+/// The choice of target on PROGRAMS, in the order its segment shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportTo {
+    EditBuffer,
+    Slot,
+}
+
+/// Where EXPORT sends a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportTarget {
+    /// The instrument's edit buffer: loading the file replaces the sound it is playing, and
+    /// nothing is stored.
+    EditBuffer,
+    /// A program slot: loading the file stores the program in `bank` (0–3) as `prog`
+    /// (0–127), as the wire numbers them.
+    Slot { bank: u8, prog: u8 },
+}
+
+/// A program made ready for the instrument: the bytes of its `.syx` and how many Bluebox
+/// settings were lowered to make it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Export {
+    bytes: Vec<u8>,
+    lowered: usize,
+}
+
+/// The `.syx` of `program` for `target`. Bluebox additions are lowered first (see
 /// [`table::for_hardware`]); the filter model is not in the dump, so the instrument plays
-/// its stock filter. The line counts what was lowered.
-fn export_syx(program: &[u8; 192], filter: FilterType) -> String {
-    let Some(dir) = crate::settings::data_dir() else {
-        return "NO DATA FOLDER".into();
-    };
+/// its stock filter, and a model other than that counts as lowered too. A slot's dump is
+/// followed by the program's `name`, when it has one, for the same slot.
+fn export_program(
+    program: &[u8; 192],
+    filter: FilterType,
+    target: ExportTarget,
+    name: Option<&str>,
+) -> Export {
     let (hardware, mut lowered) = table::for_hardware(program);
     if filter != FilterType::Cem3396 {
         lowered += 1;
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let path = dir.join("exports").join(format!("bluebox-{stamp}.syx"));
-    let result = std::fs::create_dir_all(path.parent().unwrap_or(&dir))
-        .and_then(|()| std::fs::write(&path, engine::program_message(&hardware)));
-    match result {
-        Ok(()) if lowered == 0 => format!("WROTE {}", shown(&path)),
-        Ok(()) => format!(
-            "WROTE {} · {lowered} BLUEBOX SETTING{} LOWERED",
-            shown(&path),
-            if lowered == 1 { "" } else { "S" }
-        ),
-        Err(e) => format!("EXPORT FAILED: {e}"),
+    let bytes = match target {
+        // An edit-buffer dump names no slot, and a name message needs one: it goes unnamed.
+        ExportTarget::EditBuffer => engine::program_message(&hardware),
+        ExportTarget::Slot { bank, prog } => {
+            let mut m = engine::program_dump_message(bank, prog, &hardware);
+            if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+                m.extend(engine::program_name_message(bank, prog, name));
+            }
+            m
+        }
+    };
+    Export { bytes, lowered }
+}
+
+/// The file name the save dialog offers: the program's `name` made safe for a file name on
+/// every system, else `bluebox-<stamp>`; with `.syx`. Characters are first brought to ASCII
+/// as for the instrument ([`engine::ascii_char`]), then any character a file system
+/// forbids becomes `_`, and leading or trailing spaces and dots go.
+fn export_file_name(name: Option<&str>, stamp: u64) -> String {
+    let safe = name.map_or_else(String::new, |name| {
+        name.chars()
+            .map(|c| match engine::ascii_char(c) {
+                b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|' => '_',
+                b => char::from(b),
+            })
+            .collect::<String>()
+            .trim_matches([' ', '.'])
+            .to_owned()
+    });
+    if safe.is_empty() {
+        format!("bluebox-{stamp}.syx")
+    } else {
+        format!("{safe}.syx")
     }
+}
+
+/// Writes `export` to `path` (making its folder); returns the status line, which counts
+/// what was lowered.
+fn write_export(path: &std::path::Path, export: &Export) -> String {
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, &export.bytes));
+    match (result, export.lowered) {
+        (Ok(()), 0) => format!("WROTE {}", shown(path)),
+        (Ok(()), n) => format!(
+            "WROTE {} · {n} BLUEBOX SETTING{} LOWERED",
+            shown(path),
+            if n == 1 { "" } else { "S" }
+        ),
+        (Err(e), _) => format!("EXPORT FAILED: {e}"),
+    }
+}
+
+/// The folder the save dialog opens in: `exports` in the data folder, made if need be.
+fn exports_dir() -> Option<PathBuf> {
+    let dir = crate::settings::data_dir()?.join("exports");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Seconds since the Unix epoch, for default file names.
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Headless rendering of the editor, for the documentation screenshots
@@ -4865,66 +5126,167 @@ mod tests {
     }
 
     #[test]
-    fn exporting_writes_a_program_dump_into_the_data_folder() {
-        let data = crate::settings::data_dir().unwrap();
-        let _ = std::fs::remove_dir_all(&data);
+    fn exporting_writes_the_file_chosen() {
+        let dir = std::env::temp_dir().join(format!("bluebox-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let p = table::init_program();
-        let line = export_syx(&p, FilterType::Cem3396);
-        assert!(line.starts_with("WROTE "), "{line}");
-        let files: Vec<PathBuf> = std::fs::read_dir(data.join("exports"))
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        assert_eq!(files.len(), 1);
-        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("bluebox-"), "{name}");
-        assert_eq!(files[0].extension().unwrap(), "syx");
-        assert!(line.ends_with(&name), "{line}");
-        assert_eq!(
-            std::fs::read(&files[0]).unwrap(),
-            engine::program_message(&p)
-        );
-        std::fs::remove_dir_all(&data).unwrap();
+        let export = export_program(&p, FilterType::Cem3396, ExportTarget::EditBuffer, None);
+        assert_eq!(export.lowered, 0);
+        // The folder is made if need be.
+        let path = dir.join("sub").join("Pad.syx");
+        let line = write_export(&path, &export);
+        assert_eq!(line, format!("WROTE {}", shown(&path)));
+        assert_eq!(std::fs::read(&path).unwrap(), engine::program_message(&p));
+        // A file where the folder goes fails, and says so.
+        std::fs::write(dir.join("file"), b"").unwrap();
+        let line = write_export(&dir.join("file").join("x.syx"), &export);
+        assert!(line.starts_with("EXPORT FAILED: "), "{line}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_save_dialog_opens_in_the_exports_folder() {
+        let dir = exports_dir().unwrap();
+        assert_eq!(dir, crate::settings::data_dir().unwrap().join("exports"));
+        assert!(dir.is_dir());
     }
 
     #[test]
     fn exporting_lowers_bluebox_additions_for_the_instrument() {
-        let data = crate::settings::data_dir().unwrap();
-        let _ = std::fs::remove_dir_all(&data);
         let mut p = table::init_program();
         let at = |name: &str| table::PROGRAM.iter().position(|s| s.name == name).unwrap();
         p[at("Mod 1 Destination")] = 69; // FM 3→1*
         p[at("Mod 1 Source")] = 26; // OSC 2*
-        let line = export_syx(&p, FilterType::Ladder);
-        assert!(line.ends_with(" · 3 BLUEBOX SETTINGS LOWERED"), "{line}");
-        let file = std::fs::read_dir(data.join("exports"))
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path();
         let (hardware, n) = table::for_hardware(&p);
         assert_eq!(n, 2);
         assert_eq!(hardware[at("Mod 1 Destination")], 0);
         assert_eq!(hardware[at("Mod 1 Source")], 0);
-        assert_eq!(
-            std::fs::read(&file).unwrap(),
-            engine::program_message(&hardware)
+        // The filter model counts too.
+        let export = export_program(&p, FilterType::Ladder, ExportTarget::EditBuffer, None);
+        assert_eq!(export.lowered, 3);
+        assert_eq!(export.bytes, engine::program_message(&hardware));
+        let slot = ExportTarget::Slot { bank: 2, prog: 9 };
+        let stored = export_program(&p, FilterType::Cem3396, slot, None);
+        assert_eq!(stored.lowered, 2);
+        assert_eq!(stored.bytes, engine::program_dump_message(2, 9, &hardware));
+        // The status line counts them.
+        let dir = std::env::temp_dir().join(format!("bluebox-lowered-{}", std::process::id()));
+        let line = write_export(&dir.join("a.syx"), &export);
+        assert!(line.ends_with(" · 3 BLUEBOX SETTINGS LOWERED"), "{line}");
+        let line = write_export(
+            &dir.join("b.syx"),
+            &Export {
+                lowered: 1,
+                ..export
+            },
         );
-        std::fs::remove_dir_all(&data).unwrap();
+        assert!(line.ends_with(" · 1 BLUEBOX SETTING LOWERED"), "{line}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn exporting_reports_a_failure() {
-        let data = crate::settings::data_dir().unwrap();
-        let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(&data).unwrap();
-        // A file where the exports folder goes.
-        std::fs::write(data.join("exports"), b"").unwrap();
-        let line = export_syx(&table::init_program(), FilterType::Cem3396);
-        assert!(line.starts_with("EXPORT FAILED: "), "{line}");
-        std::fs::remove_dir_all(&data).unwrap();
+    fn a_slot_export_stores_the_program_and_its_name() {
+        let p = table::init_program();
+        let slot = ExportTarget::Slot { bank: 3, prog: 127 };
+        let named = export_program(&p, FilterType::Cem3396, slot, Some("Glass Bells"));
+        assert_eq!(
+            named.bytes,
+            [
+                engine::program_dump_message(3, 127, &p),
+                engine::program_name_message(3, 127, "Glass Bells"),
+            ]
+            .concat()
+        );
+        // Read back as a programs file, it is that program in that slot, with that name.
+        let list = parse_programs(&named.bytes);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].bank, list[0].prog), (3, 127));
+        assert_eq!(list[0].params, p);
+        assert_eq!(list[0].name.as_deref(), Some("Glass Bells"));
+        // No name, or a blank one: the dump alone.
+        for name in [None, Some("  ")] {
+            let plain = export_program(&p, FilterType::Cem3396, slot, name);
+            assert_eq!(plain.bytes, engine::program_dump_message(3, 127, &p));
+        }
+        // The edit buffer has no slot, so no name.
+        let buffer = export_program(&p, FilterType::Cem3396, ExportTarget::EditBuffer, Some("X"));
+        assert_eq!(buffer.bytes, engine::program_message(&p));
+    }
+
+    #[test]
+    fn export_files_are_named_after_their_program() {
+        assert_eq!(export_file_name(Some("Glass Bells"), 7), "Glass Bells.syx");
+        assert_eq!(
+            export_file_name(None, 1_700_000_000),
+            "bluebox-1700000000.syx"
+        );
+        // Characters file systems forbid become `_`; non-ASCII as for the instrument.
+        assert_eq!(export_file_name(Some("A/B: C?"), 7), "A_B_ C_.syx");
+        assert_eq!(export_file_name(Some("Crème \\ <1>"), 7), "Creme _ _1_.syx");
+        // Leading and trailing dots and spaces go; nothing left falls back to the time.
+        assert_eq!(export_file_name(Some(" ..Pad. "), 7), "Pad.syx");
+        assert_eq!(export_file_name(Some("..."), 7), "bluebox-7.syx");
+        assert_eq!(export_file_name(Some("日本"), 7), "bluebox-7.syx");
+    }
+
+    #[test]
+    fn the_export_target_is_chosen_on_programs() {
+        let mut h = Harness::new();
+        let t = h.show(Page::Programs);
+        assert!(has(&t, "EXPORT TO"));
+        assert!(has(&t, "REPLACES THE SOUND PLAYING"));
+        assert!(!has(&t, "PROGRAM"));
+        assert_eq!(h.gui.export_target_chosen(), ExportTarget::EditBuffer);
+        // A slot starts at the selected program's.
+        let t = h.click_text("BANK SLOT");
+        assert!(!has(&t, "REPLACES THE SOUND PLAYING"));
+        assert!(has(&t, "001"));
+        assert_eq!(
+            h.gui.export_target_chosen(),
+            ExportTarget::Slot { bank: 0, prog: 0 }
+        );
+        // It follows the selection: the third program is bank 2's program 3.
+        h.gui.selected = 2;
+        let t = h.settle();
+        let prog = t.iter().rfind(|d| d.text == "003").map(|d| d.rect).unwrap();
+        assert!(prog.min.y > find(&t, "EXPORT TO").rect.max.y);
+        assert_eq!(
+            h.gui.export_target_chosen(),
+            ExportTarget::Slot { bank: 1, prog: 2 }
+        );
+        // Its steppers move it; the wire numbers are one less than those shown.
+        h.click(pos2(prog.max.x + 14.0, prog.center().y));
+        let t = h.settle();
+        assert!(t.iter().any(|d| d.text == "004"));
+        assert_eq!(
+            h.gui.export_target_chosen(),
+            ExportTarget::Slot { bank: 1, prog: 3 }
+        );
+        // Back to the edit buffer.
+        h.click_text("EDIT BUFFER");
+        assert_eq!(h.gui.export_target_chosen(), ExportTarget::EditBuffer);
+    }
+
+    #[test]
+    fn exports_take_the_programs_name() {
+        let mut h = Harness::new();
+        h.show(Page::Programs);
+        let edit = h.params.program();
+        assert_eq!(h.gui.export_name(&edit), None);
+        // The loaded program's name: from the file, else the user's own for it.
+        h.gui.loaded = Some(1);
+        assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Glass Bells"));
+        let rename = |h: &Harness, p: &[u8; 192], name: &str| {
+            h.params.settings.write().unwrap().rename_program(p, name);
+        };
+        let loaded = factory()[1].params;
+        rename(&h, &loaded, "My Bells");
+        assert_eq!(h.gui.export_name(&edit).as_deref(), Some("My Bells"));
+        // The user's name for the edit buffer itself comes first.
+        rename(&h, &edit, "Edited");
+        assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Edited"));
+        h.gui.loaded = None;
+        assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Edited"));
     }
 
     // ------------------------------------------------------------ rendering
@@ -4993,10 +5355,12 @@ mod tests {
     // caption together; the texts are otherwise those drawn before the kit. The kit's
     // steppers draw their chevrons as lines too (no ‹ › texts around FILTER's model, AMP's
     // and SEQ's destinations and MOD's sixteen pickers), and the analyzer's scale marks
-    // come with the R meter, before its readout.
+    // come with the R meter, before its readout. PROGRAMS adds EXPORT's target under its
+    // buttons (EXPORT TO, the EDIT BUFFER / BANK SLOT segment and what the edit buffer
+    // does) before its note, whose wording follows the save dialog.
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
-        ("PROGRAMS", 2_937_534_517_975_517_882),
+        ("PROGRAMS", 10_697_554_885_265_077_257),
         ("OSC", 12_941_324_717_485_088_592),
         ("FILTER", 1_208_664_252_862_810_216),
         ("AMP", 3_221_320_830_086_135_393),

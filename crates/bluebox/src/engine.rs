@@ -533,6 +533,85 @@ pub fn program_message(p: &[u8; 192]) -> Vec<u8> {
     m
 }
 
+/// A program data dump: the program is stored into `bank` (0–3) and `program` (0–127),
+/// written to flash on the instrument.
+#[must_use]
+pub fn program_dump_message(bank: u8, program: u8, p: &[u8; 192]) -> Vec<u8> {
+    let mut m = vec![0xF0, 0x01, 0x20, 0x01, 0x02, bank & 0x03, program & 0x7F];
+    m.extend(pack_7to8(p));
+    m.push(0xF7);
+    m
+}
+
+/// A program name message: the 16 characters of `name` (see [`hardware_name`]) for the
+/// program in `bank` (0–3) and `program` (0–127).
+#[must_use]
+pub fn program_name_message(bank: u8, program: u8, name: &str) -> Vec<u8> {
+    let mut m = vec![0xF0, 0x01, 0x20, 0x01, 0x11, bank & 0x03, program & 0x7F];
+    m.extend(hardware_name(name));
+    m.push(0xF7);
+    m
+}
+
+/// Length of a program name on the instrument, in characters.
+pub const HARDWARE_NAME_LEN: usize = 16;
+
+/// `name` as the instrument takes it: 16 printable ASCII characters, cut after 16 and padded
+/// with spaces. Each character becomes one: printable ASCII is kept, accented Latin letters
+/// lose their accents, typographic quotes, dashes and the like become their ASCII forms
+/// (see [`ascii_char`]), and anything else becomes a space.
+#[must_use]
+pub fn hardware_name(name: &str) -> [u8; HARDWARE_NAME_LEN] {
+    let mut out = [b' '; HARDWARE_NAME_LEN];
+    for (o, c) in out.iter_mut().zip(name.chars()) {
+        *o = ascii_char(c);
+    }
+    out
+}
+
+/// The printable ASCII character closest to `c`; a space when none is close.
+#[must_use]
+pub const fn ascii_char(c: char) -> u8 {
+    match c {
+        ' '..='~' => c as u8,
+        'À'..='Æ' | 'Ā' | 'Ă' | 'Ą' => b'A',
+        'à'..='æ' | 'ā' | 'ă' | 'ą' => b'a',
+        'Ç' | 'Ć' | 'Č' => b'C',
+        'ç' | 'ć' | 'č' => b'c',
+        'Ð' | 'Ď' | 'Đ' => b'D',
+        'ð' | 'ď' | 'đ' => b'd',
+        'È'..='Ë' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => b'E',
+        'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => b'e',
+        'Ì'..='Ï' | 'Ī' | 'İ' => b'I',
+        'ì'..='ï' | 'ī' | 'ı' => b'i',
+        'Ł' => b'L',
+        'ł' => b'l',
+        'Ñ' | 'Ń' | 'Ň' => b'N',
+        'ñ' | 'ń' | 'ň' => b'n',
+        'Ò'..='Ö' | 'Ø' | 'Ō' | 'Ő' | 'Œ' => b'O',
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' | 'œ' => b'o',
+        'Ř' => b'R',
+        'ř' => b'r',
+        'Ś' | 'Š' | 'Ş' => b'S',
+        'ś' | 'š' | 'ş' | 'ß' => b's',
+        'Ť' => b'T',
+        'ť' => b't',
+        'Ù'..='Ü' | 'Ū' | 'Ů' | 'Ű' => b'U',
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => b'u',
+        'Ý' | 'Ÿ' => b'Y',
+        'ý' | 'ÿ' => b'y',
+        'Ź' | 'Ż' | 'Ž' => b'Z',
+        'ź' | 'ż' | 'ž' => b'z',
+        '‘' | '’' | '‚' | '′' | '´' => b'\'',
+        '“' | '”' | '„' | '″' | '«' | '»' => b'"',
+        '‐' | '‑' | '‒' | '–' | '—' | '−' => b'-',
+        '·' | '•' | '…' => b'.',
+        '×' => b'x',
+        '÷' => b'/',
+        _ => b' ',
+    }
+}
+
 /// First-order AC-coupling DC blocker removing the AD1836 DAC's ~55 mV differential
 /// offset (and any residual analog bias) before the plugin's stereo output.
 #[derive(Debug, Clone, Copy)]
@@ -2551,6 +2630,53 @@ mod tests {
         assert_eq!(m.last(), Some(&0xF7));
         assert!(m[1..m.len() - 1].iter().all(|b| b & 0x80 == 0));
         assert_eq!(bluebox_os::unpack_8to7(&m[5..m.len() - 1])[..192], p);
+    }
+
+    #[test]
+    fn a_stored_program_dump_names_its_bank_and_program() {
+        let mut p = crate::table::init_program();
+        p[7] = 0x7F;
+        let m = program_dump_message(3, 127, &p);
+        assert_eq!(m.len(), 7 + 220 + 1);
+        assert_eq!(m[..7], [0xF0, 0x01, 0x20, 0x01, 0x02, 3, 127]);
+        assert_eq!(m.last(), Some(&0xF7));
+        assert!(m[1..m.len() - 1].iter().all(|b| b & 0x80 == 0));
+        // The same packed data as the edit-buffer dump.
+        assert_eq!(m[7..], program_message(&p)[5..]);
+        assert_eq!(bluebox_os::unpack_8to7(&m[7..m.len() - 1])[..192], p);
+        assert_eq!(program_dump_message(0, 0, &p)[5..7], [0, 0]);
+    }
+
+    #[test]
+    fn a_program_name_message_carries_sixteen_characters() {
+        let m = program_name_message(1, 42, "Glass Bells");
+        let mut want = vec![0xF0, 0x01, 0x20, 0x01, 0x11, 1, 42];
+        want.extend(b"Glass Bells     ");
+        want.push(0xF7);
+        assert_eq!(m, want);
+        assert_eq!(m.len(), 7 + HARDWARE_NAME_LEN + 1);
+    }
+
+    #[test]
+    fn names_are_brought_to_the_instruments_characters() {
+        // Cut after 16, padded with spaces.
+        assert_eq!(
+            &hardware_name("A very long program name"),
+            b"A very long prog"
+        );
+        assert_eq!(&hardware_name(""), b"                ");
+        assert_eq!(&hardware_name("~Pad!"), b"~Pad!           ");
+        // Accents go, typographic punctuation becomes ASCII, one character for one.
+        assert_eq!(&hardware_name("Crème Brûlée"), b"Creme Brulee    ");
+        assert_eq!(&hardware_name("Łódź – “Bass”"), b"Lodz - \"Bass\"   ");
+        // Anything else, and control characters, become spaces.
+        assert_eq!(&hardware_name("Pad\t\u{7}🎹ü"), b"Pad   u         ");
+        assert_eq!(&hardware_name("日本"), b"                ");
+        assert!(
+            hardware_name("\u{0}\u{7f}\u{80}\u{a0}é")
+                .iter()
+                .all(|c| (0x20..0x7F).contains(c))
+        );
     }
 
     #[test]
