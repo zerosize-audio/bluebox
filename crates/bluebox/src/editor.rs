@@ -622,11 +622,20 @@ impl Cx<'_> {
         let last = FilterType::COUNT as i32 - 1;
         let before = i32::from(cur as u8);
         let mut v = before;
-        let name = |v: i32| {
+        // Every model but the stock CEM3396 low-pass is a Bluebox addition: marked with `*`,
+        // which typing may leave out.
+        let plain = |v: i32| {
             FilterType::ALL[v.clamp(0, last) as usize]
                 .name()
                 .to_uppercase()
         };
+        let name = |v: i32| {
+            let ty = FilterType::ALL[v.clamp(0, last) as usize];
+            let mark = if ty == FilterType::Cem3396 { "" } else { "*" };
+            format!("{}{mark}", plain(v))
+        };
+        let read =
+            |t: &str| zerosize_ui::entry::read(t.trim().trim_end_matches('*'), 0, last, &plain);
         let h = stepper_height(size);
         let rect = Rect::from_min_max(pos2(pos.x, pos.y - h / 2.0), pos2(W, pos.y + h / 2.0));
         at(
@@ -638,6 +647,7 @@ impl Cx<'_> {
                 ui.add(
                     Stepper::new(&mut v, 0..=last)
                         .format(&name)
+                        .parse(&read)
                         .wrap(true)
                         .default(i32::from(FilterType::Cem3396 as u8))
                         .accent(cur != FilterType::Cem3396)
@@ -2180,7 +2190,7 @@ impl Gui {
             Self::set_program(cx, &r);
         }
         if cx.button(b(1.0, 1.0), "EXPORT .SYX", false, "p-export") {
-            self.last = export_syx(&cx.params.program());
+            self.last = export_syx(&cx.params.program(), cx.params.filter_type());
         }
         if let Some((_, _, params, name)) = &chosen {
             let editing = self.renaming.is_some();
@@ -3706,19 +3716,31 @@ fn program_name_text(raw: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Writes the edit buffer as a `.syx` into the data folder; returns a status line.
-fn export_syx(program: &[u8; 192]) -> String {
+/// Writes the edit buffer as a `.syx` into the data folder, as a program the original
+/// instrument can load; returns a status line. Bluebox additions are lowered first (see
+/// [`table::for_hardware`]); the filter model is not in the dump, so the instrument plays
+/// its stock filter. The line counts what was lowered.
+fn export_syx(program: &[u8; 192], filter: FilterType) -> String {
     let Some(dir) = crate::settings::data_dir() else {
         return "NO DATA FOLDER".into();
     };
+    let (hardware, mut lowered) = table::for_hardware(program);
+    if filter != FilterType::Cem3396 {
+        lowered += 1;
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let path = dir.join("exports").join(format!("bluebox-{stamp}.syx"));
     let result = std::fs::create_dir_all(path.parent().unwrap_or(&dir))
-        .and_then(|()| std::fs::write(&path, engine::program_message(program)));
+        .and_then(|()| std::fs::write(&path, engine::program_message(&hardware)));
     match result {
-        Ok(()) => format!("WROTE {}", shown(&path)),
+        Ok(()) if lowered == 0 => format!("WROTE {}", shown(&path)),
+        Ok(()) => format!(
+            "WROTE {} · {lowered} BLUEBOX SETTING{} LOWERED",
+            shown(&path),
+            if lowered == 1 { "" } else { "S" }
+        ),
         Err(e) => format!("EXPORT FAILED: {e}"),
     }
 }
@@ -4534,6 +4556,27 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_filter_model_may_leave_out_its_mark() {
+        for (typed, want) in [
+            ("transistor ladder", FilterType::Ladder),
+            ("Vocal Formant*", FilterType::Formant),
+            ("cem3396 lp", FilterType::Cem3396),
+        ] {
+            let mut h = Harness::new();
+            let t = h.show(Page::Filter);
+            let at = find(&t, "CEM3396 LP").rect.center();
+            h.double_click(at);
+            h.type_enter(typed);
+            let sets = h.filter_type_sets();
+            if want == FilterType::Cem3396 {
+                assert!(sets.is_empty() || sets == [want], "{typed}: {sets:?}");
+            } else {
+                assert_eq!(sets, [want], "{typed}");
+            }
+        }
+    }
+
+    #[test]
     fn double_clicking_a_step_types_its_value() {
         let mut h = Harness::new();
         h.show(Page::Seq);
@@ -4826,7 +4869,7 @@ mod tests {
         let data = crate::settings::data_dir().unwrap();
         let _ = std::fs::remove_dir_all(&data);
         let p = table::init_program();
-        let line = export_syx(&p);
+        let line = export_syx(&p, FilterType::Cem3396);
         assert!(line.starts_with("WROTE "), "{line}");
         let files: Vec<PathBuf> = std::fs::read_dir(data.join("exports"))
             .unwrap()
@@ -4846,13 +4889,40 @@ mod tests {
     }
 
     #[test]
+    fn exporting_lowers_bluebox_additions_for_the_instrument() {
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        let mut p = table::init_program();
+        let at = |name: &str| table::PROGRAM.iter().position(|s| s.name == name).unwrap();
+        p[at("Mod 1 Destination")] = 69; // FM 3→1*
+        p[at("Mod 1 Source")] = 26; // OSC 2*
+        let line = export_syx(&p, FilterType::Ladder);
+        assert!(line.ends_with(" · 3 BLUEBOX SETTINGS LOWERED"), "{line}");
+        let file = std::fs::read_dir(data.join("exports"))
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        let (hardware, n) = table::for_hardware(&p);
+        assert_eq!(n, 2);
+        assert_eq!(hardware[at("Mod 1 Destination")], 0);
+        assert_eq!(hardware[at("Mod 1 Source")], 0);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            engine::program_message(&hardware)
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
     fn exporting_reports_a_failure() {
         let data = crate::settings::data_dir().unwrap();
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         // A file where the exports folder goes.
         std::fs::write(data.join("exports"), b"").unwrap();
-        let line = export_syx(&table::init_program());
+        let line = export_syx(&table::init_program(), FilterType::Cem3396);
         assert!(line.starts_with("EXPORT FAILED: "), "{line}");
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -5480,11 +5550,14 @@ mod tests {
         );
         // Clicking the model label opens the 12-model popup list; picking TRANSISTOR LADDER sets Ladder.
         h.host.sets.lock().unwrap().clear();
+        // Every model but the stock CEM3396 LP is a Bluebox addition, marked with `*`.
         let opened = h.click_text("CEM3396 LP");
-        assert!(has(&opened, "TRANSISTOR LADDER"));
-        assert!(has(&opened, "SALLEN-KEY DIODE"));
-        assert!(has(&opened, "VOCAL FORMANT"));
-        let ladder_pos = find(&opened, "TRANSISTOR LADDER").rect.center();
+        assert!(!has(&opened, "CEM3396 LP*"));
+        assert!(has(&opened, "CEM HIGH-PASS*"));
+        assert!(has(&opened, "TRANSISTOR LADDER*"));
+        assert!(has(&opened, "SALLEN-KEY DIODE*"));
+        assert!(has(&opened, "VOCAL FORMANT*"));
+        let ladder_pos = find(&opened, "TRANSISTOR LADDER*").rect.center();
         h.click(ladder_pos);
         assert_eq!(h.filter_type_sets(), [FilterType::Ladder]);
         // Init patch resets a non-default filter type back to CEM3396 and records it in undo history.
