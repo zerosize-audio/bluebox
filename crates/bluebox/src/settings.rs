@@ -178,8 +178,6 @@ pub struct Settings {
     pub hq_dsp_fx: bool,
     /// Follow the host's transport (MIDI clock into the emulator).
     pub host_sync: bool,
-    /// Sequencer run mode (`Note` trigger by default).
-    pub seq_mode: SeqMode,
     /// Analog/codec oversampling ratio for realtime playback (2× by default).
     pub oversampling: OversamplingMode,
     /// Analog/codec oversampling ratio for offline rendering (16× by default).
@@ -204,7 +202,6 @@ impl Default for Settings {
             math_osc: true,
             hq_dsp_fx: false,
             host_sync: true,
-            seq_mode: SeqMode::Note,
             oversampling: OversamplingMode::X2,
             offline_oversampling: OversamplingMode::X16,
             offline_oscillators: OscillatorQuality::Standard,
@@ -437,7 +434,6 @@ pub(crate) mod tests {
         assert!(s.math_osc);
         assert!(!s.hq_dsp_fx);
         assert!(s.host_sync);
-        assert_eq!(s.seq_mode, SeqMode::Note);
         assert_eq!(s.oversampling, OversamplingMode::X2);
         assert_eq!(s.offline_oversampling, OversamplingMode::X16);
         assert_eq!(PolyphonyMode::default(), PolyphonyMode::Off);
@@ -512,10 +508,6 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
-                seq_mode: SeqMode::Enabled,
-                ..base.clone()
-            },
-            Settings {
                 offline_oversampling: OversamplingMode::X8,
                 ..base.clone()
             },
@@ -548,7 +540,6 @@ pub(crate) mod tests {
             math_osc: false,
             hq_dsp_fx: false,
             host_sync: true,
-            seq_mode: SeqMode::Enabled,
             oversampling: OversamplingMode::X4,
             offline_oversampling: OversamplingMode::X8,
             offline_oscillators: OscillatorQuality::Reference,
@@ -557,15 +548,17 @@ pub(crate) mod tests {
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Enabled","oversampling":"X4","offline_oversampling":"X8","offline_oscillators":"Reference","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","offline_oscillators":"Reference","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"seq_mode":"Note","oversampling":"X2","offline_oversampling":"X16","offline_oscillators":"Standard","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","offline_oscillators":"Standard","bg_animation":true,"program_names":{}}"#
         );
-        // Files from before program names, seq_mode and offline_oscillators still load.
+        // Files from before program names and offline_oscillators still load, and so do
+        // files from when the sequencer mode was a global setting (it is saved with the patch
+        // now, so the old field is ignored).
         let old: Settings = serde_json::from_str(
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false}"#,
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"host_sync":false,"seq_mode":"Enabled"}"#,
         )
         .unwrap();
         assert_eq!(

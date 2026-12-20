@@ -2188,7 +2188,6 @@ impl Gui {
         self.shared
             .host_sync
             .store(new.host_sync, Ordering::Relaxed);
-        self.shared.set_seq_mode(new.seq_mode);
         self.shared
             .set_oversampling(new.oversampling, new.offline_oversampling);
         self.shared.set_offline_oscillators(new.offline_oscillators);
@@ -3412,7 +3411,7 @@ impl Gui {
         cx.caption(pos2(330.0, 90.0), "DEST", INK2);
         cx.picker(pos2(400.0, 98.0), 56 + self.track, 15.0);
         cx.caption(pos2(740.0, 90.0), "SEQ", INK2);
-        let seq_mode = self.read_settings(|s| s.seq_mode as usize);
+        let seq_mode = self.params.seq_mode() as usize;
         if let Some(i) = cx.selector(
             pos2(792.0, 98.0),
             &["NOTE", "OFF", "ON"],
@@ -3420,9 +3419,8 @@ impl Gui {
             13.0,
             "seq-run-mode",
         ) {
-            let mut settings = self.params.settings();
-            settings.seq_mode = [SeqMode::Note, SeqMode::Disabled, SeqMode::Enabled][i];
-            self.apply_settings(settings);
+            self.params
+                .set_seq_mode([SeqMode::Note, SeqMode::Disabled, SeqMode::Enabled][i]);
         }
         let running = self.shared.seq_running.load(Ordering::Relaxed);
         if cx.button(
@@ -6072,7 +6070,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seq_mode_switches_without_a_restart() {
+    fn the_seq_mode_switches_without_a_restart_and_stays_out_of_the_settings() {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
         h.gui.page = Page::Seq;
@@ -6090,18 +6088,20 @@ mod tests {
             "changing seq_mode does not restart"
         );
         assert_eq!(h.shared.seq_mode(), SeqMode::Disabled);
-        assert_eq!(Settings::load().seq_mode, SeqMode::Disabled);
+        assert_eq!(h.params.seq_mode(), SeqMode::Disabled);
 
         h.click_text("ON");
         assert!(h.controls().is_empty());
         assert_eq!(h.shared.seq_mode(), SeqMode::Enabled);
-        assert_eq!(Settings::load().seq_mode, SeqMode::Enabled);
+        assert_eq!(h.params.seq_mode(), SeqMode::Enabled);
 
         h.click_text("NOTE");
         assert!(h.controls().is_empty());
         assert_eq!(h.shared.seq_mode(), SeqMode::Note);
-        assert_eq!(Settings::load().seq_mode, SeqMode::Note);
-        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(h.params.seq_mode(), SeqMode::Note);
+        // It is part of the patch, not of the global settings.
+        assert!(!data.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

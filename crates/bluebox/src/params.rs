@@ -12,7 +12,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::engine::{Control, Shared};
-use crate::settings::{PolyphonyMode, Settings};
+use crate::settings::{PolyphonyMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 
 /// The editor's design size; the window scales it to fit.
@@ -61,6 +61,8 @@ pub struct BlueboxParams {
     polyphony: AtomicU8,
     /// Per-instance project-level polyphonic voice stereo spread (`0..=100`%), saved per project.
     voice_spread: AtomicU8,
+    /// Per-instance sequencer run mode (`SeqMode` as `u8`), saved with the patch.
+    seq_mode: AtomicU8,
     shared: Arc<Shared>,
     ids: Vec<String>,
 }
@@ -138,6 +140,7 @@ impl BlueboxParams {
             settings: RwLock::new(Settings::load()),
             polyphony: AtomicU8::new(PolyphonyMode::default() as u8),
             voice_spread: AtomicU8::new(0),
+            seq_mode: AtomicU8::new(SeqMode::default() as u8),
             shared: shared.clone(),
             ids,
         }
@@ -185,6 +188,18 @@ impl BlueboxParams {
         let pct = pct.min(100);
         self.voice_spread.store(pct, Ordering::Release);
         self.shared.set_voice_spread(pct);
+    }
+
+    /// This plugin instance's sequencer run mode (saved with the patch).
+    #[must_use]
+    pub fn seq_mode(&self) -> SeqMode {
+        SeqMode::from_u8(self.seq_mode.load(Ordering::Acquire))
+    }
+
+    /// Sets this plugin instance's sequencer run mode (live / no restart).
+    pub fn set_seq_mode(&self, mode: SeqMode) {
+        self.seq_mode.store(mode as u8, Ordering::Release);
+        self.shared.set_seq_mode(mode);
     }
 
     /// This plugin instance's active analog filter topology (automatable, saved per project).
@@ -237,6 +252,9 @@ unsafe impl Params for BlueboxParams {
         if let Ok(s) = serde_json::to_string(&self.voice_spread()) {
             m.insert("voice-spread".into(), s);
         }
+        if let Ok(s) = serde_json::to_string(&self.seq_mode()) {
+            m.insert("seq-mode".into(), s);
+        }
         m
     }
 
@@ -257,6 +275,11 @@ unsafe impl Params for BlueboxParams {
             .and_then(|s| serde_json::from_str::<u8>(s).ok())
             .unwrap_or(0);
         self.set_voice_spread(spread);
+        let seq_mode = serialized
+            .get("seq-mode")
+            .and_then(|s| serde_json::from_str::<SeqMode>(s).ok())
+            .unwrap_or_default();
+        self.set_seq_mode(seq_mode);
     }
 }
 
@@ -436,17 +459,18 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_size_and_polyphony_are_saved_and_restored() {
+    fn the_editor_size_polyphony_and_seq_mode_are_saved_and_restored() {
         let shared = engine::shared();
         let p = BlueboxParams::new(&shared);
         let saved = p.serialize_fields();
         assert_eq!(
             saved.keys().collect::<Vec<_>>(),
-            ["editor-state", "polyphony", "voice-spread"]
+            ["editor-state", "polyphony", "seq-mode", "voice-spread"]
         );
         assert_eq!(saved["editor-state"], r#"{"size":[800,600]}"#);
         assert_eq!(saved["polyphony"], r#""Off""#);
         assert_eq!(saved["voice-spread"], "0");
+        assert_eq!(saved["seq-mode"], r#""Note""#);
         let mut restored = BTreeMap::new();
         restored.insert(
             "editor-state".to_owned(),
@@ -454,28 +478,37 @@ mod tests {
         );
         restored.insert("polyphony".to_owned(), r#""X4""#.to_owned());
         restored.insert("voice-spread".to_owned(), "75".to_owned());
+        restored.insert("seq-mode".to_owned(), r#""Disabled""#.to_owned());
         p.deserialize_fields(&restored);
         assert_eq!(p.editor_state.size(), (1024, 768));
         assert_eq!(p.polyphony(), PolyphonyMode::X4);
         assert_eq!(shared.polyphony(), PolyphonyMode::X4);
         assert_eq!(p.voice_spread(), 75);
         assert_eq!(shared.voice_spread(), 75);
+        assert_eq!(p.seq_mode(), SeqMode::Disabled);
+        assert_eq!(shared.seq_mode(), SeqMode::Disabled);
         assert!(matches!(
             shared.controls.pop(),
             Some(Control::Polyphony(PolyphonyMode::X4))
         ));
-        // Unreadable or missing state leaves the size alone and defaults polyphony/spread.
+        // Unreadable or missing state leaves the size alone and defaults polyphony, spread and
+        // the sequencer mode.
         restored.insert("editor-state".to_owned(), "nonsense".to_owned());
         restored.insert("polyphony".to_owned(), "nonsense".to_owned());
         restored.insert("voice-spread".to_owned(), "nonsense".to_owned());
+        restored.insert("seq-mode".to_owned(), "nonsense".to_owned());
         p.deserialize_fields(&restored);
         assert_eq!(p.editor_state.size(), (1024, 768));
         assert_eq!(p.polyphony(), PolyphonyMode::Off);
         assert_eq!(p.voice_spread(), 0);
+        assert_eq!(p.seq_mode(), SeqMode::Note);
+        p.set_seq_mode(SeqMode::Enabled);
+        // A project saved before the mode was part of the patch starts in NOTE.
         p.deserialize_fields(&BTreeMap::new());
         assert_eq!(p.editor_state.size(), (1024, 768));
         assert_eq!(p.polyphony(), PolyphonyMode::Off);
         assert_eq!(p.voice_spread(), 0);
+        assert_eq!(p.seq_mode(), SeqMode::Note);
     }
 
     #[test]
