@@ -7,8 +7,10 @@
 # nothing. The release notes come from .github/release-notes/v<version>.md.
 #
 # The tests that need the instrument's OS files get them from Sequential at run time
-# (.github/scripts/fetch-os-files.sh). They stay in the runner's temp folder: they are never
-# committed, cached or uploaded, and the plugins load the user's own copy at run time.
+# (.github/scripts/fetch-os-files.sh). They stay in the runner's temp folder and are never
+# committed or uploaded; the repository's private Actions cache keeps them between runs, so
+# CI only downloads them when the cache misses (Sequential's site sometimes refuses runners).
+# The plugins load the user's own copy at run time.
 name: CI
 
 on:
@@ -69,6 +71,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.name }}
+
+      - name: Cache the OS files
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/os-files
+          key: os-files-${{ runner.os }}-${{ hashFiles('.github/scripts/fetch-os-files.sh') }}
 
       - name: Fetch the OS files
         run: |
