@@ -82,6 +82,9 @@ an offscreen EGL surface, so the 3D background is included.
 
 ## Install
 
+Bluebox runs on macOS 11 (Big Sur) or newer, on Apple Silicon and Intel; Windows x64; and
+Linux x86-64.
+
 The easiest way is the [Zerosize Audio manager](https://github.com/zerosize-audio/manager),
 which installs and updates Bluebox (VST3 and CLAP, plus the Audio Unit on macOS) on macOS,
 Windows and Linux. Download it from its
@@ -139,6 +142,8 @@ press APPLY.
 ## The plugin
 
 - **Formats:** VST3 and CLAP on macOS, Windows and Linux; Audio Unit (v2) on macOS.
+- **Systems:** macOS 11 (Big Sur) or newer, universal (Apple Silicon and Intel); Windows
+  x64; Linux x86-64.
 - **Parameters:** all 128 program parameters and 64 sequencer steps are host-automatable.
 - **Window:** resizable from its corner grip (640×480 to 2048×1536), and the size is
   saved with the project.
