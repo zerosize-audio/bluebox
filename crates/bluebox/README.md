@@ -77,4 +77,5 @@ sudo apt-get install libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1
   dump.
 - With HOST CLOCK set to SYNC, the host transport is sent to the emulator as MIDI clock.
 
-The Geist fonts in `assets/fonts` are licensed under the SIL Open Font License (`OFL.txt`).
+The editor draws with the Zerosize Audio UI kit (`zerosize-ui`), which embeds the Geist
+fonts; they are licensed under the SIL Open Font License (`assets/fonts/OFL.txt`).

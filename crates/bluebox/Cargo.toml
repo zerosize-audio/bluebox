@@ -18,6 +18,8 @@ ad1836 = { path = "../ad1836" }
 pic18 = { path = "../pic18" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+# The Zerosize Audio UI kit: the controls, fonts and skin shared by the plugin editors.
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "2acda295c514d8bae4637e4d0398c48b74dd38e2" }
 rtrb = "0.3"
 crossbeam-queue = "0.3"
 serde = { version = "1", features = ["derive"] }

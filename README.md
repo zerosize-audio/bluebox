@@ -237,7 +237,8 @@ firmware, programs, schematics or other Sequential/DSI material is part of this
 repository or of the plugin binaries. You download the OS files from Sequential yourself.
 
 The code is licensed under MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0
-([LICENSE-APACHE](LICENSE-APACHE)), at your option. The Geist fonts in
-`crates/bluebox/assets/fonts` are under the SIL Open Font License. VST3 builds link the
+([LICENSE-APACHE](LICENSE-APACHE)), at your option. The Geist fonts, which the
+editor gets from the Zerosize Audio UI kit (`zerosize-ui`), are under the SIL Open Font
+License (`crates/bluebox/assets/fonts/OFL.txt`). VST3 builds link the
 VST3 SDK bindings (`vst3-sys`, GPL-3.0), so distributed VST3 binaries are covered by the
 GPL-3.0.
