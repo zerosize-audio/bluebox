@@ -756,7 +756,7 @@ impl Plugin for Bluebox {
         self.shared
             .host_sync
             .store(settings.host_sync, Ordering::Relaxed);
-        self.shared.set_seq_mode(settings.seq_mode);
+        self.shared.set_seq_mode(self.params.seq_mode());
         self.shared
             .set_oversampling(settings.oversampling, settings.offline_oversampling);
         self.shared
@@ -765,7 +765,7 @@ impl Plugin for Bluebox {
         self.shared.set_voice_spread(self.params.voice_spread());
         self.shared.set_filter_type(self.params.filter_type());
         self.shared.automation_stamp.store(0, Ordering::Release);
-        self.last_seq_mode = settings.seq_mode;
+        self.last_seq_mode = self.params.seq_mode();
         self.offline = offline;
         self.shared.offline.store(offline, Ordering::Release);
         if self.engine.is_none() {
