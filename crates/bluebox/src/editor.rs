@@ -1434,7 +1434,7 @@ impl Gui {
         }
         let rect = Rect::from_min_size(pos2(1076.0, top), vec2(80.0, BUTTON_H));
         let tzfm = self.read_settings(|s| s.tzfm);
-        if cx.capsule(rect, "TZFM", tzfm, "hdr-tzfm") {
+        if cx.capsule(rect, "TZFM*", tzfm, "hdr-tzfm") {
             let mut settings = self.params.settings();
             settings.tzfm = !tzfm;
             self.apply_settings(settings);
@@ -2938,7 +2938,7 @@ impl Gui {
         let math_osc = self.read_settings(|s| s.math_osc);
         if cx.capsule(
             Rect::from_min_size(pos2(1092.0, 83.0), vec2(140.0, 30.0)),
-            "MATH OSC",
+            "MATH OSC*",
             math_osc,
             "mathosc",
         ) {
@@ -3088,7 +3088,7 @@ impl Gui {
         cx.text(
             pos2(280.0, 100.0),
             Align2::LEFT_CENTER,
-            "MODEL",
+            "MODEL*",
             12.0,
             INK2,
             true,
@@ -3246,7 +3246,7 @@ impl Gui {
             38.0,
             &[(31, "VOLUME"), (30, "PAN"), (88, "CURVE")],
         );
-        cx.caption(pos2(790.0, 380.0), "VCA GATE · GLOBAL", INK2);
+        cx.caption(pos2(790.0, 380.0), "VCA GATE* · GLOBAL", INK2);
         let cur = self.read_settings(|s| s.gate as usize);
         if let Some(i) = cx.selector(
             pos2(790.0, 420.0),
@@ -3841,7 +3841,7 @@ impl Gui {
         cx.hline(280.0);
         cx.caption(pos2(48.0, 298.0), "EXTENSIONS", INK);
         let row = |i: f32| 326.0 + i * 31.0;
-        cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE", INK2);
+        cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
             &["OFF", "ZERO-CROSS", "X-GATE"],
@@ -3852,7 +3852,7 @@ impl Gui {
             gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM", INK2);
+        cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(1.0)),
             &["OFF", "ON"],
@@ -3863,7 +3863,7 @@ impl Gui {
             tzfm = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE", INK2);
+        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(2.0)),
             &["CIRCUIT", "IDEAL"],
@@ -3874,7 +3874,7 @@ impl Gui {
             ideal_tz_core = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4", INK2);
+        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(3.0)),
             &["STOCK", "MATH"],
@@ -3885,7 +3885,7 @@ impl Gui {
             math_osc = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX", INK2);
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(4.0)),
             &["STOCK", "HQ"],
@@ -3902,7 +3902,7 @@ impl Gui {
             OversamplingMode::X8,
             OversamplingMode::X16,
         ];
-        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS", INK2);
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(5.0)),
             &["2×", "4×", "8×", "16×"],
@@ -3913,7 +3913,7 @@ impl Gui {
             oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS", INK2);
+        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(6.0)),
             &["2×", "4×", "8×", "16×"],
@@ -3924,7 +3924,7 @@ impl Gui {
             offline_oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(7.0) - 8.0), "OFFLINE OSC", INK2);
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "OFFLINE OSC*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(7.0)),
             &["STANDARD", "REFERENCE"],
@@ -3948,7 +3948,7 @@ impl Gui {
         }
         let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
         let poly = self.params.polyphony();
-        cx.caption(pos2(48.0, row(9.0) - 8.0), "POLYPHONY", INK2);
+        cx.caption(pos2(48.0, row(9.0) - 8.0), "POLYPHONY*", INK2);
         if let Some(i) = cx.selector(
             pos2(300.0, row(9.0)),
             &["OFF", "4×", "8×"],
@@ -3962,7 +3962,7 @@ impl Gui {
         let mut next_row = 10.0;
         if poly_now != PolyphonyMode::Off {
             let y = row(next_row);
-            cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD", INK2);
+            cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD*", INK2);
             let mut spread = self.params.voice_spread();
             let track = Rect::from_min_size(pos2(300.0, y - 1.0), vec2(220.0, 2.0));
             let resp = cx.ui.interact(
@@ -5304,7 +5304,7 @@ mod tests {
         let mut h = Harness::new();
         h.params.set_polyphony(PolyphonyMode::X4);
         let t = h.show(Page::Setup);
-        let at = find(&t, "VOICE SPREAD").rect.center();
+        let at = find(&t, "VOICE SPREAD*").rect.center();
         let readout = t
             .iter()
             .find(|d| d.text.ends_with('%') && (d.rect.center().y - at.y).abs() < 12.0)
@@ -5472,7 +5472,7 @@ mod tests {
             );
         }
         // With MATH OSC off (stock mode), the placeholder label is shown.
-        h.click_text("MATH OSC");
+        h.click_text("MATH OSC*");
         let t = h.settle();
         assert!(has(&t, "WAVESHAPE 1"));
     }
@@ -5490,12 +5490,12 @@ mod tests {
             (43, 20, "FILTER CUTOFF", |d| {
                 d.text == "OFF" && (d.rect.center().y - 440.0).abs() < 20.0
             }),
-            (85, 25, "OSC 1", |d| {
+            (85, 25, "OSC 1*", |d| {
                 d.text == "OFF"
                     && d.rect.center().x < 250.0
                     && (d.rect.center().y - 590.0).abs() < 20.0
             }),
-            (90, 26, "OSC 2", |d| {
+            (90, 26, "OSC 2*", |d| {
                 d.text == "OFF"
                     && d.rect.center().x < 250.0
                     && (d.rect.center().y - 634.0).abs() < 20.0
@@ -5635,7 +5635,7 @@ mod tests {
                 "IDLE",
                 "INIT",
                 "SEQ START",
-                "TZFM",
+                "TZFM*",
                 "PANIC",
             ] {
                 assert!(has(&t, label), "{label}");
@@ -5654,25 +5654,30 @@ mod tests {
         // Every label and value each page draws for the init program, in drawing order.
         let mut h = Harness::new();
         let want: [(&str, u64); 10] = PAGE_FINGERPRINTS;
+        let mut changed = Vec::new();
         for ((page, name), (want_name, want_fp)) in PAGES.into_iter().zip(want) {
             assert_eq!(name, want_name);
             let t = h.show(page);
             let joined = stable(&t).join("|");
-            assert_eq!(fnv(&joined), want_fp, "{name}: {joined}");
+            let got = fnv(&joined);
+            if got != want_fp {
+                changed.push(format!("{name} {got}: {joined}"));
+            }
         }
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
     }
 
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
-        ("HOME", 11_941_328_060_093_518_421),
-        ("PROGRAMS", 1_520_254_211_811_992_872),
-        ("OSC", 4_345_652_712_527_846_608),
-        ("FILTER", 4_538_035_748_008_263_829),
-        ("AMP", 4_009_568_779_809_934_492),
-        ("MOD", 13_347_087_110_663_449_060),
-        ("SEQ", 2_289_549_395_215_639_472),
-        ("FX", 10_806_616_510_690_097_233),
-        ("ANALYZER", 18_315_501_122_250_961_337),
-        ("SETUP", 12_068_490_178_401_109_373),
+        ("HOME", 16_554_622_917_253_464_443),
+        ("PROGRAMS", 9_699_524_765_340_817_138),
+        ("OSC", 14_343_399_544_642_603_278),
+        ("FILTER", 8_606_121_865_692_671_033),
+        ("AMP", 5_600_944_838_210_175_050),
+        ("MOD", 5_831_904_885_137_687_818),
+        ("SEQ", 14_702_662_313_772_070_894),
+        ("FX", 5_740_002_900_683_800_343),
+        ("ANALYZER", 4_048_700_999_123_463_479),
+        ("SETUP", 5_252_225_689_900_470_307),
     ];
 
     #[test]
@@ -5814,7 +5819,7 @@ mod tests {
         let mut h = Harness::new();
         let data = crate::settings::data_dir().unwrap();
         let _ = std::fs::remove_dir_all(&data);
-        h.click_text("TZFM");
+        h.click_text("TZFM*");
         match &h.controls()[..] {
             [Control::Restart(s)] => assert!(!s.tzfm),
             other => panic!("{other:?}"),
@@ -5899,8 +5904,8 @@ mod tests {
 
         // Switching POLYPHONY to 4x or 8x is per-instance (saved with project, not global
         // settings) and reveals the per-project VOICE SPREAD slider.
-        assert!(!has(&texts, "VOICE SPREAD"));
-        let poly_y = find(&texts, "POLYPHONY").rect.center().y;
+        assert!(!has(&texts, "VOICE SPREAD*"));
+        let poly_y = find(&texts, "POLYPHONY*").rect.center().y;
         let poly_4x = texts
             .iter()
             .find(|d| d.text == "4×" && (d.rect.center().y - poly_y).abs() < 14.0)
@@ -5915,7 +5920,7 @@ mod tests {
         ));
 
         let poly_texts = h.settle();
-        let spread_y = find(&poly_texts, "VOICE SPREAD").rect.center().y;
+        let spread_y = find(&poly_texts, "VOICE SPREAD*").rect.center().y;
         assert!(has(&poly_texts, "0%"));
         // Click halfway along the VOICE SPREAD track (x = 300..520 -> midpoint 410 = 50%).
         h.click(pos2(410.0, spread_y));
@@ -5967,7 +5972,7 @@ mod tests {
         assert_eq!(Settings::load().oversampling, OversamplingMode::X16);
         // OFFLINE OS "8×": updates shared/settings without restarting realtime playback.
         let texts = h.settle();
-        let off_y = find(&texts, "OFFLINE OS").rect.center().y;
+        let off_y = find(&texts, "OFFLINE OS*").rect.center().y;
         let off_8x = texts
             .iter()
             .find(|d| d.text == "8×" && (d.rect.center().y - off_y).abs() < 14.0)
@@ -5996,7 +6001,7 @@ mod tests {
             OscillatorQuality::Standard
         );
         let texts = h.settle();
-        let y = find(&texts, "OFFLINE OSC").rect.center().y;
+        let y = find(&texts, "OFFLINE OSC*").rect.center().y;
         let reference = find(&texts, "REFERENCE").rect.center();
         assert!(
             (reference.y - y).abs() < 14.0,
@@ -6038,7 +6043,7 @@ mod tests {
         assert!(!h.params.settings().hq_dsp_fx);
 
         let texts = h.settle();
-        let fx_y = find(&texts, "DSP FX").rect.center().y;
+        let fx_y = find(&texts, "DSP FX*").rect.center().y;
         let hq = texts
             .iter()
             .find(|d| d.text == "HQ" && (d.rect.center().y - fx_y).abs() < 14.0)

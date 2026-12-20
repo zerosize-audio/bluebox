@@ -144,7 +144,8 @@ press APPLY.
   saved with the project.
 - **Settings:** the OS folder, extensions and host clock are global to the machine.
   They live in `settings.json` in the data folder, shared by every instance and project.
-  Projects keep only the program, the sequence and the window size.
+  Projects (and DAW presets) keep the program, the sequence, the window size, the
+  polyphony and voice spread, and the sequencer's run mode (NOTE / OFF / ON).
 - **Program names:** the desktop program dumps carry no names, so each row describes its
   program (`ANALOG + DIGITAL · SEQ`). A programs file with name messages shows its names.
   RENAME gives any program your own name: it is kept in the machine's settings and follows
@@ -157,7 +158,10 @@ press APPLY.
 
 ### Extensions
 
-These are not on the hardware. Each one can be switched off on SETUP:
+These are not on the hardware. Each one can be switched off on SETUP. On screen, every
+setting, modulation destination or source that the hardware does not have ends in `*`
+(for example `TZFM*`, `MODEL*`, `FM 3→1*`, `OSC 1*`); the `*` is optional when you type
+a value.
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
