@@ -324,22 +324,24 @@ pub const DESTS: [&str; 81] = [
 ];
 
 /// Extended non-sequencer modulation destinations 69–79 (`Fmt::ModDest`):
-/// linear/thru-zero FM (69–74) and mod-slot amounts (75–79).
+/// linear/thru-zero FM (69–74) and mod-slot amounts (75–79). They are Bluebox additions,
+/// so each label ends in `*`.
 pub const EXT_DESTS: [&str; 11] = [
-    "FM 3→1",
-    "FM 4→2",
-    "FM 4→3",
-    "FM 3→4",
-    "FM 2→1",
-    "FM 1→2",
-    "MOD 1 AMT",
-    "MOD 2 AMT",
-    "MOD 3 AMT",
-    "MOD 4 AMT",
-    "MOD ALL AMT",
+    "FM 3→1*",
+    "FM 4→2*",
+    "FM 4→3*",
+    "FM 3→4*",
+    "FM 2→1*",
+    "FM 1→2*",
+    "MOD 1 AMT*",
+    "MOD 2 AMT*",
+    "MOD 3 AMT*",
+    "MOD 4 AMT*",
+    "MOD ALL AMT*",
 ];
 
-/// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26.
+/// Modulation sources 0–24, plus the emulator's analog oscillator sources 25–26 (marked
+/// `*`, like every Bluebox addition that the original instrument does not have).
 pub const SOURCES: [&str; 27] = [
     "OFF",
     "SEQ 1",
@@ -366,8 +368,8 @@ pub const SOURCES: [&str; 27] = [
     "NOISE",
     "OSC 3",
     "OSC 4",
-    "OSC 1",
-    "OSC 2",
+    "OSC 1*",
+    "OSC 2*",
 ];
 
 /// LFO shapes.
@@ -503,7 +505,8 @@ pub fn format(fmt: Fmt, v: i32) -> String {
 #[must_use]
 pub fn parse(fmt: Fmt, lo: i32, hi: i32, text: &str) -> Option<i32> {
     let norm = |s: &str| {
-        s.split_whitespace()
+        s.trim_end_matches('*')
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_uppercase()
@@ -613,6 +616,12 @@ mod tests {
     fn numbers_read_as_the_value_shown() {
         // Bipolar −99…+99 over 0..=198.
         assert_eq!(parse(Fmt::Bipolar, 0, 198, "0"), Some(99));
+        // The `*` that marks a Bluebox addition is optional when typing.
+        assert_eq!(parse(Fmt::Source, 0, 26, "osc 1"), Some(25));
+        assert_eq!(parse(Fmt::Source, 0, 26, "OSC 2*"), Some(26));
+        assert_eq!(parse(Fmt::Source, 0, 26, "osc 3"), Some(23));
+        assert_eq!(parse(Fmt::ModDest, 0, 79, "fm 3→1"), Some(69));
+        assert_eq!(parse(Fmt::ModDest, 0, 79, "MOD ALL AMT*"), Some(79));
         assert_eq!(parse(Fmt::Bipolar, 0, 198, "-20"), Some(79));
         assert_eq!(parse(Fmt::Bipolar, 0, 198, " +20 "), Some(119));
         assert_eq!(parse(Fmt::Bipolar, 0, 198, "500"), Some(198));
@@ -780,7 +789,7 @@ mod tests {
                 SOURCES[25],
                 SOURCES[26]
             ),
-            ("OFF", "FILTER ENV", "OSC 4", "OSC 1", "OSC 2")
+            ("OFF", "FILTER ENV", "OSC 4", "OSC 1*", "OSC 2*")
         );
         assert_eq!(
             fnv(&[
@@ -800,7 +809,7 @@ mod tests {
         );
     }
 
-    const NAMES_FINGERPRINT: u64 = 4_042_064_010_822_353_536;
+    const NAMES_FINGERPRINT: u64 = 8_387_753_247_358_468_742;
 
     #[test]
     fn table_formats_fall_back_to_the_number_outside_their_lists() {
@@ -855,12 +864,12 @@ mod tests {
             (Fmt::Dest, 76, "MOD 1 AMT"),
             (Fmt::Dest, 79, "MOD 4 AMT"),
             (Fmt::Dest, 80, "MOD ALL AMT"),
-            (Fmt::ModDest, 69, "FM 3→1"),
-            (Fmt::ModDest, 73, "FM 2→1"),
-            (Fmt::ModDest, 74, "FM 1→2"),
-            (Fmt::ModDest, 75, "MOD 1 AMT"),
-            (Fmt::ModDest, 78, "MOD 4 AMT"),
-            (Fmt::ModDest, 79, "MOD ALL AMT"),
+            (Fmt::ModDest, 69, "FM 3→1*"),
+            (Fmt::ModDest, 73, "FM 2→1*"),
+            (Fmt::ModDest, 74, "FM 1→2*"),
+            (Fmt::ModDest, 75, "MOD 1 AMT*"),
+            (Fmt::ModDest, 78, "MOD 4 AMT*"),
+            (Fmt::ModDest, 79, "MOD ALL AMT*"),
             (Fmt::Source, 23, "OSC 3"),
             (Fmt::Trigger, 13, "KEY HIT ONCE"),
             (Fmt::Transpose, 1, "-36"),
