@@ -554,6 +554,33 @@ fn signed(v: i32) -> String {
     }
 }
 
+/// The highest modulation destination the original instrument has outside the sequencer.
+pub const HARDWARE_MOD_DEST_MAX: u8 = 68;
+/// The highest modulation source the original instrument has.
+pub const HARDWARE_SOURCE_MAX: u8 = 24;
+
+/// `program` lowered to what the original instrument supports, for a program dump it can
+/// load, with the number of settings that changed. Bluebox's own modulation destinations
+/// (`FM 3→1*` … `MOD ALL AMT*`) and sources (`OSC 1*`, `OSC 2*`) have no hardware
+/// equivalent, so their routings are dropped: the destination or source becomes OFF.
+#[must_use]
+pub fn for_hardware(program: &[u8; 192]) -> ([u8; 192], usize) {
+    let mut out = *program;
+    let mut lowered = 0;
+    for (v, spec) in out.iter_mut().zip(PROGRAM.iter()) {
+        let max = match spec.fmt {
+            Fmt::ModDest => HARDWARE_MOD_DEST_MAX,
+            Fmt::Source => HARDWARE_SOURCE_MAX,
+            _ => continue,
+        };
+        if *v > max {
+            *v = 0;
+            lowered += 1;
+        }
+    }
+    (out, lowered)
+}
+
 /// The program a fresh instance starts with: two saws a fifth-cent apart, open filter,
 /// organ-style VCA, keys on, sequencer silent.
 #[must_use]
@@ -724,6 +751,40 @@ mod tests {
             assert_eq!(s.short, s.short.to_uppercase(), "{n}");
         }
         assert_eq!(PROGRAM.iter().filter(|s| s.min != 0).count(), MIN_NONZERO);
+    }
+
+    #[test]
+    fn programs_for_the_hardware_drop_bluebox_routings() {
+        let init = init_program();
+        assert_eq!(for_hardware(&init), (init, 0));
+        let dest = |name: &str| {
+            PROGRAM
+                .iter()
+                .position(|s| s.name == name)
+                .expect("parameter")
+        };
+        let mut p = init;
+        p[dest("LFO 1 Destination")] = 69; // FM 3→1*
+        p[dest("Mod 2 Destination")] = 79; // MOD ALL AMT*
+        p[dest("Mod 3 Source")] = 25; // OSC 1*
+        p[dest("Mod 4 Source")] = 24; // OSC 4: hardware, kept
+        p[dest("Foot Destination")] = 68; // the last hardware destination, kept
+        let mut want = p;
+        want[dest("LFO 1 Destination")] = 0;
+        want[dest("Mod 2 Destination")] = 0;
+        want[dest("Mod 3 Source")] = 0;
+        assert_eq!(for_hardware(&p), (want, 3));
+        // Every value that is left is one the hardware has.
+        let (hw, _) = for_hardware(&[255; 192]);
+        for (n, s) in PROGRAM.iter().enumerate() {
+            match s.fmt {
+                Fmt::ModDest => assert!(hw[n] <= HARDWARE_MOD_DEST_MAX, "{n}"),
+                Fmt::Source => assert!(hw[n] <= HARDWARE_SOURCE_MAX, "{n}"),
+                _ => {}
+            }
+        }
+        assert_eq!(SOURCES[usize::from(HARDWARE_SOURCE_MAX)], "OSC 4");
+        assert!(!DESTS[usize::from(HARDWARE_MOD_DEST_MAX)].ends_with('*'));
     }
 
     const MIN_NONZERO: usize = 1;

@@ -165,8 +165,12 @@ press APPLY.
 
 These are not on the hardware. Each one can be switched off on SETUP. On screen, every
 setting, modulation destination or source that the hardware does not have ends in `*`
-(for example `TZFM*`, `MODEL*`, `FM 3→1*`, `OSC 1*`); the `*` is optional when you type
-a value.
+(for example `TZFM*`, `MODEL*`, `CEM HIGH-PASS*`, `FM 3→1*`, `OSC 1*`); the `*` is
+optional when you type a value.
+
+**EXPORT .SYX** on PROGRAMS writes a program the original instrument can load. Routings to
+a Bluebox destination or from a Bluebox source become OFF, and the instrument plays its
+stock low-pass whatever the filter model; the status line counts what was lowered.
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
