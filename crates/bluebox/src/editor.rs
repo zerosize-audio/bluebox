@@ -1,5 +1,10 @@
 //! The editor: ten screens on Bluebox blue, laid out on a 1280 × 960 design grid that
 //! scales with the window.
+//!
+//! The controls, fonts, colours and metrics are the Zerosize Audio UI kit's (`zerosize_ui`),
+//! in its BLUEPRINT skin. What the kit has no widget for (the steppers and their choice
+//! lists, the modulation rows, the sequencer steps, the analyzer and the 3D background) is
+//! drawn here, from the kit's skin, type scale and metrics.
 
 // Layout is pixel arithmetic on small numbers: the float/int casts cannot lose anything
 // that matters, and short coordinate names read better than long ones here.
@@ -25,10 +30,15 @@ use std::time::{Duration, Instant};
 use bluebox_analog::filter::FilterType;
 use nih_plug::prelude::{Editor, ParamSetter};
 use nih_plug_egui::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
-    Sense, Shape, Stroke, StrokeKind, Vec2, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2,
 };
 use nih_plug_egui::{EguiState, create_egui_editor};
+use zerosize_ui::metrics::{self, CANVAS_H as H, CANVAS_W as W};
+use zerosize_ui::{
+    AmountSlider, Backdrop, Button, Capsule, DotGraph, Header, Icon, Knob, KnobSize, KnobStyle,
+    Node, NodeLayout, NodeState, Readout, Scanlines, Segment, Skin, Spread, Step, TabBar, Type,
+    entry, text,
+};
 
 use crate::bg3d::{Bg3d, BgParams, BgView};
 use crate::engine::{self, Control, Shared, Status};
@@ -39,13 +49,8 @@ use crate::settings::{
 };
 use crate::table::{self, Fmt};
 
-// Palette.
-const BG: Color32 = Color32::from_rgb(0x1e, 0x4d, 0xa8);
-const INK: Color32 = Color32::from_rgb(0xf4, 0xf7, 0xff);
-const INK2: Color32 = Color32::from_rgb(0xbc, 0xd0, 0xf5);
-const MUTED: Color32 = Color32::from_rgb(0x7f, 0x9d, 0xdb);
-const ACCENT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x3d);
-const HIGHLIGHT: Color32 = Color32::from_rgb(0xff, 0xcb, 0x9a);
+/// Bluebox's colours: the kit's blueprint skin. Every colour on screen is one of its roles.
+const SKIN: Skin = Skin::BLUEPRINT;
 
 /// A path for display, with the home folder shown as `~`.
 fn shown(p: &std::path::Path) -> String {
@@ -60,46 +65,35 @@ fn shown(p: &std::path::Path) -> String {
         .unwrap_or_else(|| p.display().to_string())
 }
 
-/// An opaque colour `a` of the way from the background to white, mixed in display terms.
-/// Outlines use it: a translucent white premultiplies in linear light, so anti-aliased
-/// curves come out much fainter than pixel-aligned straight edges.
-fn ink(a: f32) -> Color32 {
-    let m = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * a).round() as u8;
-    Color32::from_rgb(m(BG.r()), m(BG.g()), m(BG.b()))
-}
-
-fn white(a: f32) -> Color32 {
-    Color32::from_white_alpha((a * 255.0) as u8)
-}
-
 fn st(width: f32, color: Color32) -> Stroke {
     Stroke::new(width, color)
 }
 
-const W: f32 = 1280.0;
-const H: f32 = 960.0;
-/// Every button and capsule is this tall, centred on the rect its caller lays out.
-const BUTTON_H: f32 = 36.0;
-
-/// `rect` at the common button height, about the same centre.
-/// How far below the line's middle the middle of capital letters falls, per point of
-/// font size: the line box leaves room for descenders that all-caps labels don't use.
-/// Measured on the monospace font.
-const CAP_DROP: f32 = 0.058;
-
+/// `rect` at the kit's button height, about the same centre.
 fn button_rect(rect: Rect) -> Rect {
-    Rect::from_center_size(rect.center(), vec2(rect.width(), BUTTON_H))
+    Rect::from_center_size(rect.center(), vec2(rect.width(), metrics::BUTTON_H))
 }
-/// The scanlines' colour, premultiplied in display terms (`white` premultiplies in linear
-/// light, several times brighter at low alpha).
-const SCANLINE: Color32 = Color32::from_rgba_premultiplied(7, 7, 7, 7);
+
+/// Mono text of the kit's type scale at `size` points, with `tracking`: for the drawings
+/// the kit has no widget for (steppers, lists, plots), whose sizes their layouts need.
+const fn mono(size: f32, tracking: f32) -> Type {
+    Type {
+        mono: true,
+        size,
+        tracking,
+    }
+}
+
+/// Large sans titles (page names, program names): the kit's title face.
+const TITLE: Type = Type::TITLE;
+/// Prose: the kit's body face.
+const BODY: Type = Type::BODY;
+
 /// Idle ambient 3D background repaint cadence (~30 FPS) when no user input or camera
 /// transition is active.
 const AMBIENT_BG_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 /// Grace window after pointer/scroll/key input during which repaints remain at full rate.
 const INTERACTION_HIGH_FPS_WINDOW: Duration = Duration::from_millis(250);
-/// The header row's height; the faceplate starts below it.
-const HEADER: f32 = 60.0;
 
 /// The screens, in tab order.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +124,11 @@ impl Page {
             Self::Fx => BgView::Fx,
             Self::Setup => BgView::Setup,
         }
+    }
+
+    /// The page's place in the tab bar.
+    fn index(self) -> usize {
+        PAGES.iter().position(|(p, _)| *p == self).unwrap_or(0)
     }
 }
 
@@ -271,10 +270,10 @@ struct Gui {
     drag: Option<(usize, f32)>,
     rng: Rng,
     bg3d: Bg3d,
-    /// Cached 1×3 tiled scanline overlay texture (recreated when the GL/egui context resets).
-    scanline_tex: Option<egui::TextureHandle>,
+    /// The kit's display scanlines over the background (one cached tiled texture quad).
+    scanlines: Scanlines,
     /// Memoized filter frequency response curve points keyed by filter parameters & plot rect.
-    filter_curve_cache: Option<(FilterCurveKey, Vec<Pos2>)>,
+    filter_curve_cache: Option<(FilterCurveKey, Vec<[f32; 2]>)>,
     /// Timestamp of the last active user interaction for full-FPS responsiveness.
     last_interaction: Option<Instant>,
     /// Previous frame's pointer hover position to detect cursor motion.
@@ -333,7 +332,7 @@ impl Gui {
             drag: None,
             rng: Rng::new(),
             bg3d,
-            scanline_tex: None,
+            scanlines: Scanlines::default(),
             filter_curve_cache: None,
             last_interaction: None,
             last_pointer_pos: None,
@@ -353,66 +352,51 @@ pub fn create(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Option<Box<dyn
         gui,
         |ctx, gui| {
             gui.bg3d.reset_gl_context();
-            gui.scanline_tex = None;
+            gui.scanlines = Scanlines::default();
             setup(ctx);
         },
         |ctx, setter, gui| gui.frame(ctx, setter),
     )
 }
 
+/// The kit's fonts and the blueprint skin.
 fn setup(ctx: &egui::Context) {
-    scale::configure(ctx);
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "geist".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/Geist-VariableFont_wght.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "geist-mono".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/GeistMono-VariableFont_wght.ttf"
-        ))),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "geist".into());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "geist-mono".into());
-    ctx.set_fonts(fonts);
-    ctx.style_mut(|s| {
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = BG;
-        s.visuals.override_text_color = Some(INK);
-        s.visuals.extreme_bg_color = Color32::from_rgb(0x17, 0x3f, 0x8f);
-        s.visuals.selection.bg_fill = ACCENT.linear_multiply(0.5);
-        s.visuals.text_cursor.stroke = st(1.5, INK);
-    });
+    zerosize_ui::install(ctx, SKIN);
 }
 
-/// The value being typed in, after a double-click on a value: one at a time, kept in
-/// egui's memory under [`ENTRY`].
-#[derive(Clone)]
-struct Entry {
-    /// The control the value is typed for.
-    key: egui::Id,
-    text: String,
-    /// The last Enter picked nothing: the text shows red until it changes.
-    bad: bool,
-    /// The field has yet to take focus: no loss of focus closes it this frame.
-    fresh: bool,
+/// The key of the typed-value field of parameter `n` (one field is open at a time).
+fn entry_key(n: usize) -> egui::Id {
+    egui::Id::new(("value-entry", n))
 }
 
-const ENTRY: &str = "value-entry";
+/// The knob size of the kit for a knob laid out with radius `r`.
+fn knob_size(r: f32) -> KnobSize {
+    if r >= 50.0 {
+        KnobSize::Large
+    } else if r >= 36.0 {
+        KnobSize::Medium
+    } else {
+        KnobSize::Small
+    }
+}
 
-/// Text typed in a value field that picked nothing.
-const BAD: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+/// Lays out `add` in `rect` (left to right, top-aligned), with ids salted by `id`.
+fn at<R>(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash,
+    layout: egui::Layout,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .id_salt(id)
+            .layout(layout),
+        add,
+    )
+    .inner
+}
 
 /// Drawing context for one frame.
 struct Cx<'a> {
@@ -426,63 +410,25 @@ impl Cx<'_> {
         self.ui.painter()
     }
 
-    fn text(
-        &self,
-        pos: Pos2,
-        align: Align2,
-        s: &str,
-        size: f32,
-        color: Color32,
-        mono: bool,
-        spacing: f32,
-    ) -> Rect {
-        let mut job = LayoutJob::default();
-        job.append(
-            s,
-            0.0,
-            egui::TextFormat {
-                font_id: if mono {
-                    FontId::monospace(size)
-                } else {
-                    FontId::proportional(size)
-                },
-                color,
-                extra_letter_spacing: spacing,
-                ..Default::default()
-            },
-        );
-        let galley = self.ui.fonts(|f| f.layout_job(job));
-        let rect = align.anchor_size(pos, galley.size());
-        self.painter().galley(rect.min, galley, color);
-        rect
+    /// Text in the kit's type `ty`, anchored at `pos`; returns its rect.
+    fn text(&self, pos: Pos2, align: Align2, s: &str, ty: Type, color: Color32) -> Rect {
+        zerosize_ui::paint_tracked(self.painter(), pos, align, s, ty, color)
     }
 
     /// The width of `s` as `text` would lay it out.
-    fn text_width(&self, s: &str, size: f32, mono: bool, spacing: f32) -> f32 {
-        let mut job = LayoutJob::default();
-        job.append(
-            s,
-            0.0,
-            egui::TextFormat {
-                font_id: if mono {
-                    FontId::monospace(size)
-                } else {
-                    FontId::proportional(size)
-                },
-                extra_letter_spacing: spacing,
-                ..Default::default()
-            },
-        );
-        self.ui.fonts(|f| f.layout_job(job)).size().x
+    fn text_width(&self, s: &str, ty: Type) -> f32 {
+        zerosize_ui::tracked_width(self.painter(), ty, s)
     }
 
+    /// A caption (the kit's caption type) whose box starts at `pos`.
     fn caption(&self, pos: Pos2, s: &str, color: Color32) -> Rect {
-        self.text(pos, Align2::LEFT_TOP, s, 13.0, color, true, 3.0)
+        self.text(pos, Align2::LEFT_TOP, s, Type::CAPTION, color)
     }
 
+    /// A divider across the page.
     fn hline(&self, y: f32) {
         self.painter()
-            .line_segment([pos2(48.0, y), pos2(W - 48.0, y)], st(1.0, white(0.18)));
+            .line_segment([pos2(48.0, y), pos2(W - 48.0, y)], st(1.0, SKIN.line()));
     }
 
     fn value(&self, n: usize) -> i32 {
@@ -505,11 +451,10 @@ impl Cx<'_> {
         self.ui.input(|i| i.modifiers.alt)
     }
 
-    /// The typed-value field every value shares. `open` (the value's text, given on the
-    /// frame of a double-click) opens a field over `at` for the control `key`, with the
-    /// text selected. Enter reads the text with `read` and returns the value it picks; text
-    /// that picks nothing turns red and the field stays. Escape or a click elsewhere
-    /// leaves the value as it was.
+    /// The kit's typed-value field for the control `key`. `open` (the value's text, given on
+    /// the frame of a double-click) opens it over `at` with the text selected. Enter reads
+    /// the text with `read` and returns the value it picks; text that picks nothing turns
+    /// red and the field stays. Escape or a click elsewhere leaves the value as it was.
     fn entry(
         &mut self,
         key: egui::Id,
@@ -517,91 +462,19 @@ impl Cx<'_> {
         at: Rect,
         read: impl Fn(&str) -> Option<i32>,
     ) -> Option<i32> {
-        let slot = egui::Id::new(ENTRY);
-        let mut state = self
-            .ui
-            .memory(|m| m.data.get_temp::<Option<Entry>>(slot))
-            .flatten();
         if let Some(text) = open {
-            state = Some(Entry {
-                key,
-                text,
-                bad: false,
-                fresh: true,
-            });
+            entry::open(self.ui.ctx(), key, text);
         }
-        let mut e = state.filter(|e| e.key == key)?;
-        let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
-        let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
-        let mut ui = self
-            .ui
-            .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
-        ui.painter()
-            .rect_filled(field.expand(2.0), CornerRadius::same(3), BG);
-        let edit_id = key.with((ENTRY, "edit"));
-        let before = e.text.clone();
-        let resp = ui.put(
-            field,
-            egui::TextEdit::singleline(&mut e.text)
-                .id(edit_id)
-                .font(FontId::monospace(16.0))
-                .text_color(if e.bad { BAD } else { INK })
-                .horizontal_align(egui::Align::Center)
-                // Centred in the field's height. Geist Mono sits high in its line box, so the
-                // top margin is larger than the bottom one.
-                .vertical_align(egui::Align::Center)
-                .min_size(field.size())
-                .margin(egui::Margin {
-                    left: 6,
-                    right: 6,
-                    top: 5,
-                    bottom: 3,
-                })
-                .char_limit(16)
-                .frame(true),
-        );
-        if e.text != before {
-            e.bad = false;
-        }
-        let was_fresh = e.fresh;
-        if e.fresh {
-            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(e.text.chars().count()),
-                )));
-                st.store(ui.ctx(), edit_id);
-            }
-            resp.request_focus();
-            e.fresh = false;
-        }
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut picked = None;
-        let mut keep = true;
-        if enter {
-            picked = read(&e.text);
-            if picked.is_some() {
-                keep = false;
-            } else {
-                e.bad = true;
-                e.fresh = true;
-            }
-        } else if escape || (!was_fresh && !resp.has_focus()) {
-            keep = false;
-        }
-        self.ui
-            .memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
-        picked
+        entry::show(self.ui, key, at, &read)
     }
 
     /// The typed-value field for parameter `n`, opened when `open` and read as the
-    /// parameter's values read.
+    /// parameter's values read (`table::parse`).
     fn param_entry(&mut self, n: usize, open: bool, at: Rect) {
         let (lo, hi) = range(n);
         let open = open.then(|| format_param(n, self.value(n)));
         let read = |t: &str| table::parse(fmt_of(n), lo.into(), hi.into(), t);
-        if let Some(v) = self.entry(egui::Id::new((ENTRY, n)), open, at, read) {
+        if let Some(v) = self.entry(entry_key(n), open, at, read) {
             self.set(n, v);
         }
     }
@@ -627,174 +500,68 @@ impl Cx<'_> {
         }
     }
 
-    /// A clickable text button; true when clicked.
+    /// The kit's button over `rect` (at the kit's button height); true when clicked.
     fn button(&mut self, rect: Rect, label: &str, strong: bool, id: &str) -> bool {
-        let rect = button_rect(rect);
-        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
-        let border = if r.hovered() {
-            ink(0.85)
-        } else if strong {
-            ink(0.7)
-        } else {
-            ink(0.4)
-        };
-        self.painter().rect_stroke(
-            rect,
-            CornerRadius::same(3),
-            st(1.0, border),
-            StrokeKind::Inside,
-        );
-        if r.is_pointer_button_down_on() {
-            self.painter()
-                .rect_filled(rect, CornerRadius::same(3), white(0.08));
-        }
-        let color = if strong { INK } else { INK2 };
-        // A leading icon character is drawn as a shape (the fonts have no such glyphs, and a
-        // fallback font's metrics would shift the label), centred with the label as a group.
-        let icon = label
-            .split_once(' ')
-            .filter(|(i, _)| matches!(*i, "⚄" | "■" | "▶"));
-        if let Some((icon, text)) = icon {
-            const ICON: f32 = 9.0;
-            const GAP: f32 = 12.0;
-            let w = ICON + GAP + self.text_width(text, 13.0, true, 3.0);
-            let left = rect.center().x - w / 2.0;
-            let c = pos2(left + ICON / 2.0, rect.center().y + 13.0 * CAP_DROP);
-            let sq = Rect::from_center_size(c, vec2(ICON, ICON));
-            match icon {
-                "⚄" => {
-                    self.painter().rect_stroke(
-                        sq,
-                        CornerRadius::same(2),
-                        st(1.0, color),
-                        StrokeKind::Inside,
-                    );
-                    self.painter().circle_filled(c, 1.3, color);
-                }
-                "■" => {
-                    self.painter().rect_filled(sq.shrink(1.0), 0.0, color);
-                }
-                _ => {
-                    let pts = vec![
-                        pos2(sq.min.x + 1.0, sq.min.y),
-                        pos2(sq.max.x, c.y),
-                        pos2(sq.min.x + 1.0, sq.max.y),
-                    ];
-                    self.painter()
-                        .add(Shape::convex_polygon(pts, color, Stroke::NONE));
-                }
-            }
-            self.text(
-                pos2(left + ICON + GAP, rect.center().y + 13.0 * CAP_DROP),
-                Align2::LEFT_CENTER,
-                text,
-                13.0,
-                color,
-                true,
-                3.0,
-            );
-        } else {
-            self.text(
-                rect.center() + vec2(0.0, 13.0 * CAP_DROP),
-                Align2::CENTER_CENTER,
-                label,
-                13.0,
-                color,
-                true,
-                3.0,
-            );
-        }
-        r.clicked()
+        self.button_with(rect, label, None, strong, true, id)
     }
 
-    /// A row of options; returns the one clicked.
+    /// The kit's button with an optional icon, disabled unless `enabled`.
+    fn button_with(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        icon: Option<Icon>,
+        strong: bool,
+        enabled: bool,
+        id: &str,
+    ) -> bool {
+        let rect = button_rect(rect);
+        let mut button = Button::new(label).strong(strong).width(rect.width());
+        if let Some(icon) = icon {
+            button = button.icon(icon);
+        }
+        at(self.ui, rect, id, egui::Layout::default(), |ui| {
+            ui.add_enabled(enabled, button).clicked()
+        })
+    }
+
+    /// The kit's segment of options, its row centred on `pos.y` from `pos.x`; returns the
+    /// option clicked.
     fn selector(
         &mut self,
         pos: Pos2,
         options: &[&str],
         selected: usize,
-        size: f32,
+        style: Type,
         id: &str,
     ) -> Option<usize> {
-        let mut x = pos.x;
-        let mut out = None;
-        for (i, o) in options.iter().enumerate() {
-            let color = if i == selected { INK } else { MUTED };
-            let r = self.text(
-                pos2(x, pos.y),
-                Align2::LEFT_CENTER,
-                o,
-                size,
-                color,
-                true,
-                2.0,
-            );
-            let hit = self
-                .ui
-                .interact(r.expand(6.0), egui::Id::new((id, i)), Sense::click());
-            if i == selected {
-                self.painter().line_segment(
-                    [pos2(r.min.x, r.max.y + 5.0), pos2(r.max.x, r.max.y + 5.0)],
-                    st(2.0, ACCENT),
-                );
-            } else if hit.hovered() {
-                self.text(
-                    pos2(x, pos.y),
-                    Align2::LEFT_CENTER,
-                    o,
-                    size,
-                    INK2,
-                    true,
-                    2.0,
-                );
-            }
-            if hit.clicked() {
-                out = Some(i);
-            }
-            x = r.max.x + size * 1.8;
-        }
-        out
+        let h = 2.0 * (text::row_baseline(0.0) + 8.0);
+        let rect = Rect::from_min_max(pos2(pos.x, pos.y - h / 2.0), pos2(W, pos.y + h / 2.0));
+        let mut chosen = selected;
+        let changed = at(self.ui, rect, id, egui::Layout::default(), |ui| {
+            ui.add(Segment::new(&mut chosen, options).style(style))
+                .changed()
+        });
+        changed.then_some(chosen)
     }
 
-    /// A rounded on/off capsule; returns true when clicked.
+    /// The kit's capsule, at the right end of `rect` (at the kit's button height); returns
+    /// true when clicked.
     fn capsule(&mut self, rect: Rect, label: &str, on: bool, id: &str) -> bool {
-        const DOT_R: f32 = 4.0;
-        const GAP: f32 = 10.0;
         let rect = button_rect(rect);
-        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
-        let border = if r.hovered() {
-            ink(0.85)
-        } else if on {
-            ink(0.6)
-        } else {
-            ink(0.4)
-        };
-        // Fully round ends: the radius is half the height.
-        self.painter().rect_stroke(
+        let mut state = on;
+        at(
+            self.ui,
             rect,
-            CornerRadius::same((BUTTON_H / 2.0) as u8),
-            st(1.0, border),
-            StrokeKind::Inside,
-        );
-        // The dot and the label are centred together, with equal space at both ends.
-        let label_w = self.text_width(label, 12.0, true, 2.0);
-        let left = rect.center().x - (2.0 * DOT_R + GAP + label_w) / 2.0;
-        let dot = pos2(left + DOT_R, rect.center().y + 12.0 * CAP_DROP);
-        if on {
-            self.painter().circle_filled(dot, DOT_R, ACCENT);
-        } else {
-            self.painter().circle_stroke(dot, DOT_R, st(1.0, MUTED));
-        }
-        self.text(
-            pos2(left + 2.0 * DOT_R + GAP, rect.center().y + 12.0 * CAP_DROP),
-            Align2::LEFT_CENTER,
-            label,
-            12.0,
-            if on { INK } else { INK2 },
-            true,
-            2.0,
-        );
-        r.clicked()
+            id,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| ui.add(Capsule::new(&mut state, label)).clicked(),
+        )
+    }
+
+    /// The small down-pointing mark after a value that opens a list, centred at `c`.
+    fn list_mark(&self, c: Pos2, color: Color32) {
+        Icon::Down.paint(self.painter(), c, color);
     }
 
     /// A stepper whose value, when clicked, opens a list of every choice to pick from.
@@ -802,39 +569,26 @@ impl Cx<'_> {
         let id = egui::Id::new(("picker", n));
         let (clicked, label, end) = self.stepper_parts(pos, n, size);
         // A small down-pointing mark after the arrows says the value opens a list.
-        let (gap, hw, hh) = if size < 14.0 {
-            (9.0, 4.0, 2.5)
-        } else {
-            (12.0, 5.0, 3.0)
-        };
-        let c = pos2(end.max.x + gap, pos.y + size * CAP_DROP);
-        self.painter().add(Shape::convex_polygon(
-            vec![
-                pos2(c.x - hw, c.y - hh),
-                pos2(c.x + hw, c.y - hh),
-                pos2(c.x, c.y + hh),
-            ],
-            INK2,
-            Stroke::NONE,
-        ));
+        let gap = if size < 14.0 { 9.0 } else { 12.0 };
+        let c = pos2(end.max.x + gap, pos.y);
         let mark = Rect::from_center_size(c, vec2(18.0, 18.0));
-        let mark_clicked = self
-            .ui
-            .interact(mark, id.with("mark"), Sense::click())
-            .clicked();
+        let mark_resp = self.ui.interact(mark, id.with("mark"), Sense::click());
+        self.list_mark(
+            c,
+            if mark_resp.hovered() {
+                SKIN.ink
+            } else {
+                SKIN.ink_2()
+            },
+        );
         let mut open = self
             .ui
             .memory(|m| m.data.get_temp::<bool>(id))
             .unwrap_or(false);
-        if clicked || mark_clicked {
+        if clicked || mark_resp.clicked() {
             open = !open;
         }
-        if self.ui.memory(|m| {
-            m.data
-                .get_temp::<Option<Entry>>(egui::Id::new(ENTRY))
-                .flatten()
-                .is_some_and(|e| e.key == egui::Id::new((ENTRY, n)))
-        }) {
+        if entry::is_open(self.ui.ctx(), entry_key(n)) {
             open = false;
         }
         if open {
@@ -843,86 +597,88 @@ impl Cx<'_> {
         self.ui.memory_mut(|m| m.data.insert_temp(id, open));
     }
 
-    /// Draws every value of parameter `n` in columns, on top of the page, under `anchor`.
-    /// Picking one sets it. Returns whether the list stays open: a pick, Escape or a click
-    /// elsewhere closes it.
-    fn choice_list(&mut self, id: egui::Id, anchor: Rect, n: usize) -> bool {
-        const SIZE: f32 = 13.0;
-        const ROW: f32 = 26.0;
-        const ROWS: usize = 16;
+    /// A list of `items` in columns of `rows`, on top of the page, under `anchor` (above
+    /// it when there is no room). Returns the item picked and whether the list stays open:
+    /// a pick, Escape or a click elsewhere closes it.
+    fn popup_list(
+        &mut self,
+        id: egui::Id,
+        anchor: Rect,
+        items: &[String],
+        current: usize,
+        rows: usize,
+        row_h: f32,
+    ) -> (Option<usize>, bool) {
         const PAD: f32 = 8.0;
-        let (lo, hi) = range(n);
-        let items: Vec<(i32, String)> = (i32::from(lo)..=i32::from(hi))
-            .map(|v| (v, format_param(n, v)))
-            .collect();
-        let cols = items.len().div_ceil(ROWS);
+        let ty = Type::VALUE_SM;
+        let cols = items.len().div_ceil(rows);
         let col_w = items
             .iter()
-            .map(|(_, t)| self.text_width(t, SIZE, true, 1.0))
+            .map(|t| self.text_width(t, ty))
             .fold(0.0, f32::max)
             + 28.0;
         let size = vec2(
             cols as f32 * col_w + 2.0 * PAD,
-            ROWS.min(items.len()) as f32 * ROW + 2.0 * PAD,
+            rows.min(items.len()) as f32 * row_h + 2.0 * PAD,
         );
         // Below the value, kept inside the faceplate; above it when there is no room.
         let mut min = pos2(anchor.min.x - PAD, anchor.max.y + 8.0);
         min.x = min.x.min(W - 20.0 - size.x).max(20.0);
         if min.y + size.y > H - 20.0 {
-            min.y = (anchor.min.y - 8.0 - size.y).max(HEADER + 4.0);
+            min.y = (anchor.min.y - 8.0 - size.y).max(metrics::HEADER_H + 4.0);
         }
         let panel = Rect::from_min_size(min, size);
         let layer = egui::LayerId::new(egui::Order::Foreground, id);
-        let mut ui = self
+        let ui = self
             .ui
             .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(panel));
-        let cx = Cx {
-            ui: &mut ui,
-            setter: self.setter,
-            params: self.params,
-        };
         // The panel itself takes clicks, so none reach the page underneath.
-        let _ = cx.ui.interact(panel, id.with("panel"), Sense::click());
-        cx.painter().rect(
+        let _ = ui.interact(panel, id.with("panel"), Sense::click());
+        ui.painter().rect(
             panel,
-            CornerRadius::same(6),
-            BG,
-            st(1.0, ink(0.45)),
+            CornerRadius::same(metrics::RADIUS_LG),
+            SKIN.ground,
+            st(1.0, SKIN.line_hi()),
             StrokeKind::Inside,
         );
-        let current = cx.value(n);
-        let mut keep = true;
-        for (k, (v, text)) in items.iter().enumerate() {
-            let (col, row) = (k / ROWS, k % ROWS);
+        let mut picked = None;
+        for (k, text) in items.iter().enumerate() {
+            let (col, row) = (k / rows, k % rows);
             let cell = Rect::from_min_size(
                 pos2(
                     panel.min.x + PAD + col as f32 * col_w,
-                    panel.min.y + PAD + row as f32 * ROW,
+                    panel.min.y + PAD + row as f32 * row_h,
                 ),
-                vec2(col_w - 4.0, ROW),
+                vec2(col_w - 4.0, row_h),
             );
-            let resp = cx.ui.interact(cell, id.with(k), Sense::click());
-            let chosen = *v == current;
+            let resp = ui.interact(cell, id.with(k), Sense::click());
+            let chosen = k == current;
             if chosen {
-                cx.painter().rect_filled(cell, 3.0, ink(0.12));
+                ui.painter().rect_filled(
+                    cell,
+                    CornerRadius::same(metrics::RADIUS_MD),
+                    SKIN.press(),
+                );
             } else if resp.hovered() {
-                cx.painter().rect_filled(cell, 3.0, ink(0.06));
+                ui.painter().rect_filled(
+                    cell,
+                    CornerRadius::same(metrics::RADIUS_MD),
+                    SKIN.field(),
+                );
             }
-            cx.text(
-                pos2(cell.min.x + 10.0, cell.center().y + SIZE * CAP_DROP),
+            zerosize_ui::paint_tracked(
+                ui.painter(),
+                pos2(cell.min.x + 10.0, cell.center().y),
                 Align2::LEFT_CENTER,
                 text,
-                SIZE,
-                if chosen { ACCENT } else { INK },
-                true,
-                1.0,
+                ty,
+                if chosen { SKIN.accent } else { SKIN.ink },
             );
             if resp.clicked() {
-                cx.set(n, *v);
-                keep = false;
+                picked = Some(k);
             }
         }
-        let (escape, outside) = cx.ui.input(|i| {
+        let (escape, outside) = ui.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.pointer.any_click()
@@ -931,7 +687,22 @@ impl Cx<'_> {
                         .is_some_and(|p| !panel.contains(p) && !anchor.contains(p)),
             )
         });
-        keep && !escape && !outside
+        (picked, picked.is_none() && !escape && !outside)
+    }
+
+    /// Draws every value of parameter `n` in columns, on top of the page, under `anchor`.
+    /// Picking one sets it. Returns whether the list stays open.
+    fn choice_list(&mut self, id: egui::Id, anchor: Rect, n: usize) -> bool {
+        let (lo, hi) = range(n);
+        let values: Vec<i32> = (i32::from(lo)..=i32::from(hi)).collect();
+        let items: Vec<String> = values.iter().map(|&v| format_param(n, v)).collect();
+        let current = values.iter().position(|&v| v == self.value(n));
+        let (picked, keep) =
+            self.popup_list(id, anchor, &items, current.unwrap_or(usize::MAX), 16, 26.0);
+        if let Some(k) = picked {
+            self.set(n, values[k]);
+        }
+        keep
     }
 
     /// Sets the automatable `filter_type` plugin parameter.
@@ -945,35 +716,54 @@ impl Cx<'_> {
         }
     }
 
-    /// A Blueprint stepper + popup picker for [`FilterType`] on the Filter page.
-    fn filter_type_picker(&mut self, pos: Pos2, size: f32) {
-        let id = egui::Id::new("filter_type_picker");
-        let cur = self.params.filter_type();
-        let cur_idx = cur as usize;
-        let count = FilterType::COUNT;
-        let left = self.text(pos, Align2::LEFT_CENTER, "‹", size * 1.3, INK2, false, 0.0);
-        let label_text = cur.name().to_uppercase();
+    /// The previous / next arrows of a stepper and its value between them, in the value's
+    /// colour `value_color`; returns the rects of the arrows and the value.
+    fn stepper_text(
+        &self,
+        pos: Pos2,
+        label: &str,
+        size: f32,
+        value_color: Color32,
+    ) -> (Rect, Rect, Rect) {
+        let arrow = Type {
+            mono: false,
+            size: size * 1.3,
+            tracking: 0.0,
+        };
+        let left = self.text(pos, Align2::LEFT_CENTER, "‹", arrow, SKIN.ink_2());
         let mid = self.text(
             pos2(left.max.x + 12.0, pos.y),
             Align2::LEFT_CENTER,
-            &label_text,
-            size,
-            if cur == FilterType::Cem3396 {
-                INK
-            } else {
-                ACCENT
-            },
-            true,
-            1.5,
+            label,
+            mono(size, 1.5),
+            value_color,
         );
         let right = self.text(
             pos2(mid.max.x + 12.0, pos.y),
             Align2::LEFT_CENTER,
             "›",
-            size * 1.3,
-            INK2,
-            false,
-            0.0,
+            arrow,
+            SKIN.ink_2(),
+        );
+        (left, mid, right)
+    }
+
+    /// A stepper + popup picker for [`FilterType`] on the Filter page.
+    fn filter_type_picker(&mut self, pos: Pos2, size: f32) {
+        let id = egui::Id::new("filter_type_picker");
+        let cur = self.params.filter_type();
+        let cur_idx = cur as usize;
+        let count = FilterType::COUNT;
+        let label_text = cur.name().to_uppercase();
+        let (left, mid, right) = self.stepper_text(
+            pos,
+            &label_text,
+            size,
+            if cur == FilterType::Cem3396 {
+                SKIN.ink
+            } else {
+                SKIN.accent
+            },
         );
         let pad = vec2(6.0, 6.0);
         let lr = self
@@ -1003,107 +793,34 @@ impl Cx<'_> {
                 self.set_filter_type(FilterType::ALL[(cur_idx + step) % count]);
             }
         }
-        let c = pos2(right.max.x + 12.0, pos.y + size * CAP_DROP);
-        self.painter().add(Shape::convex_polygon(
-            vec![
-                pos2(c.x - 5.0, c.y - 3.0),
-                pos2(c.x + 5.0, c.y - 3.0),
-                pos2(c.x, c.y + 3.0),
-            ],
-            INK2,
-            Stroke::NONE,
-        ));
+        let c = pos2(right.max.x + 12.0, pos.y);
         let mark = Rect::from_center_size(c, vec2(18.0, 18.0));
-        let mark_clicked = self
-            .ui
-            .interact(mark, id.with("mark"), Sense::click())
-            .clicked();
+        let mark_resp = self.ui.interact(mark, id.with("mark"), Sense::click());
+        self.list_mark(
+            c,
+            if mark_resp.hovered() {
+                SKIN.ink
+            } else {
+                SKIN.ink_2()
+            },
+        );
         let mut open = self
             .ui
             .memory(|m| m.data.get_temp::<bool>(id))
             .unwrap_or(false);
-        if (mr.clicked() && !self.alt()) || mark_clicked {
+        if (mr.clicked() && !self.alt()) || mark_resp.clicked() {
             open = !open;
         }
         if open {
-            const ITEM_SIZE: f32 = 13.0;
-            const ROW: f32 = 28.0;
-            const PAD: f32 = 8.0;
-            const ROWS: usize = 6;
-            let anchor = mid.union(mark);
-            let cols = FilterType::COUNT.div_ceil(ROWS);
-            let col_w = FilterType::ALL
+            let items: Vec<String> = FilterType::ALL
                 .iter()
-                .map(|t| self.text_width(&t.name().to_uppercase(), ITEM_SIZE, true, 1.0))
-                .fold(0.0, f32::max)
-                + 32.0;
-            let sz = vec2(
-                cols as f32 * col_w + 2.0 * PAD,
-                ROWS.min(FilterType::COUNT) as f32 * ROW + 2.0 * PAD,
-            );
-            let min = pos2(
-                (anchor.min.x - PAD).min(W - 20.0 - sz.x).max(20.0),
-                anchor.max.y + 8.0,
-            );
-            let panel = Rect::from_min_size(min, sz);
-            let layer = egui::LayerId::new(egui::Order::Foreground, id);
-            let mut ui = self
-                .ui
-                .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(panel));
-            let cx = Cx {
-                ui: &mut ui,
-                setter: self.setter,
-                params: self.params,
-            };
-            let _ = cx.ui.interact(panel, id.with("panel"), Sense::click());
-            cx.painter().rect(
-                panel,
-                CornerRadius::same(6),
-                BG,
-                st(1.0, ink(0.45)),
-                StrokeKind::Inside,
-            );
-            let mut keep = true;
-            for (k, &ty) in FilterType::ALL.iter().enumerate() {
-                let (col, row) = (k / ROWS, k % ROWS);
-                let cell = Rect::from_min_size(
-                    pos2(
-                        panel.min.x + PAD + col as f32 * col_w,
-                        panel.min.y + PAD + row as f32 * ROW,
-                    ),
-                    vec2(col_w - 4.0, ROW),
-                );
-                let resp = cx.ui.interact(cell, id.with(k), Sense::click());
-                let chosen = ty == cur;
-                if chosen {
-                    cx.painter().rect_filled(cell, 3.0, ink(0.12));
-                } else if resp.hovered() {
-                    cx.painter().rect_filled(cell, 3.0, ink(0.06));
-                }
-                cx.text(
-                    pos2(cell.min.x + 10.0, cell.center().y + ITEM_SIZE * CAP_DROP),
-                    Align2::LEFT_CENTER,
-                    &ty.name().to_uppercase(),
-                    ITEM_SIZE,
-                    if chosen { ACCENT } else { INK },
-                    true,
-                    1.0,
-                );
-                if resp.clicked() {
-                    cx.set_filter_type(ty);
-                    keep = false;
-                }
+                .map(|t| t.name().to_uppercase())
+                .collect();
+            let (picked, keep) = self.popup_list(id, mid.union(mark), &items, cur_idx, 6, 28.0);
+            if let Some(k) = picked {
+                self.set_filter_type(FilterType::ALL[k]);
             }
-            let (escape, outside) = cx.ui.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.pointer.any_click()
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|p| !panel.contains(p) && !anchor.contains(p)),
-                )
-            });
-            open = keep && !escape && !outside;
+            open = keep;
         }
         self.ui.memory_mut(|m| m.data.insert_temp(id, open));
     }
@@ -1112,26 +829,8 @@ impl Cx<'_> {
     /// rect of the whole control.
     fn stepper_parts(&mut self, pos: Pos2, n: usize, size: f32) -> (bool, Rect, Rect) {
         let v = self.value(n);
-        let left = self.text(pos, Align2::LEFT_CENTER, "‹", size * 1.3, INK2, false, 0.0);
         let label = format_param(n, v);
-        let mid = self.text(
-            pos2(left.max.x + 12.0, pos.y),
-            Align2::LEFT_CENTER,
-            &label,
-            size,
-            INK,
-            true,
-            1.5,
-        );
-        let right = self.text(
-            pos2(mid.max.x + 12.0, pos.y),
-            Align2::LEFT_CENTER,
-            "›",
-            size * 1.3,
-            INK2,
-            false,
-            0.0,
-        );
+        let (left, mid, right) = self.stepper_text(pos, &label, size, SKIN.ink);
         if self
             .ui
             .interact(
@@ -1196,7 +895,9 @@ impl Gui {
         f(&guard)
     }
 
-    fn update_bg3d(&mut self, ctx: &egui::Context) {
+    /// Sets the 3D background's switch, view and the synth parameters it shows. The kit's
+    /// faceplate steps and paints it (see the [`Backdrop`] impl).
+    fn update_bg3d(&mut self) {
         let (bg_animation, tzfm_on, host_sync) =
             self.read_settings(|s| (s.bg_animation, s.tzfm, s.host_sync));
         self.bg3d.set_enabled(bg_animation);
@@ -1204,18 +905,6 @@ impl Gui {
             return;
         }
         self.bg3d.set_view(self.page.bg_view());
-
-        let backing_scale = ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or_else(|| {
-                let zoom = ctx.zoom_factor();
-                if zoom > 0.0 {
-                    ctx.pixels_per_point() / zoom
-                } else {
-                    1.0
-                }
-            });
-        self.bg3d.set_backing_scale(backing_scale);
 
         let cutoff = self.params.values[16].value() as f32 / 164.0;
         let resonance = self.params.values[22].value() as f32 / 100.0;
@@ -1247,16 +936,6 @@ impl Gui {
             bpm: bpm.clamp(30.0, 250.0),
             pointer_parallax: true,
         });
-
-        if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
-            let nx = (p.x / W) * 2.0 - 1.0;
-            let ny = (p.y / H) * 2.0 - 1.0;
-            self.bg3d.set_pointer(nx, ny);
-        } else {
-            self.bg3d.set_pointer(0.0, 0.0);
-        }
-
-        self.bg3d.step_realtime();
     }
 
     /// Returns `true` when the user is actively interacting (dragging, clicking, scrolling,
@@ -1300,20 +979,29 @@ impl Gui {
 
     fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
         let prev_page = self.page;
-        self.update_bg3d(ctx);
+        self.update_bg3d();
         let state = self.params.editor_state.clone();
         // Zoom the design grid to the window the host gave (see `scale`).
         scale::apply_zoom(ctx, &state);
         let params = self.params.clone();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(SKIN.ground))
             .show(ctx, |ui| {
+                // Everything is laid out on the design grid, from the window's top-left.
+                let design = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(design));
                 let mut cx = Cx {
-                    ui,
+                    ui: &mut ui,
                     setter,
                     params: &params,
                 };
-                background(&cx, &self.bg3d, &mut self.scanline_tex);
+                // The ground, the 3D background and the scanlines, deepest first, then the
+                // faceplate frame.
+                zerosize_ui::faceplate_with(
+                    cx.ui,
+                    self.page.index(),
+                    &mut [&mut self.bg3d, &mut self.scanlines],
+                );
                 self.header(&mut cx);
                 self.poll_pick(&cx);
                 let needs_os = self.shared.status() == Status::NoFirmware;
@@ -1355,19 +1043,6 @@ impl Gui {
     // ------------------------------------------------------------------ chrome
 
     fn header(&mut self, cx: &mut Cx) {
-        // The header sits above the faceplate, whose top edge (see `background`) is its rule;
-        // everything in it is centred on the row.
-        let y = HEADER / 2.0;
-        let top = y - BUTTON_H / 2.0;
-        cx.text(
-            pos2(40.0, y),
-            Align2::LEFT_CENTER,
-            "BLUEBOX",
-            15.0,
-            INK,
-            true,
-            5.0,
-        );
         let prog = self
             .loaded
             .and_then(|i| self.factory.as_ref()?.get(i))
@@ -1375,79 +1050,76 @@ impl Gui {
                 || "EDIT".to_owned(),
                 |f| format!("{}·{:03}", f.bank + 1, f.prog + 1),
             );
-        let r = cx.caption(pos2(190.0, y - 8.0), "PROG", INK2);
-        cx.text(
-            pos2(r.max.x + 12.0, y),
-            Align2::LEFT_CENTER,
-            &prog,
-            18.0,
-            HIGHLIGHT,
-            true,
-            1.0,
-        );
-        let r = cx.caption(pos2(360.0, y - 8.0), "BPM", INK2);
-        cx.text(
-            pos2(r.max.x + 12.0, y),
-            Align2::LEFT_CENTER,
-            &cx.value(66).to_string(),
-            18.0,
-            INK,
-            true,
-            1.0,
-        );
-        let r = cx.caption(pos2(480.0, y - 8.0), "TRANS", INK2);
-        self.header_transpose(cx, r, pos2(r.max.x + 12.0, y));
-
+        let bpm = cx.value(66).to_string();
         let (status, color) = match self.shared.status() {
-            Status::Idle => ("IDLE".to_owned(), MUTED),
-            Status::Booting => ("BOOTING".to_owned(), HIGHLIGHT),
+            Status::Idle => ("IDLE".to_owned(), SKIN.ink_3()),
+            Status::Booting => ("BOOTING".to_owned(), SKIN.ink),
             Status::Running => {
                 let speed = f64::from(self.shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
-                (format!("RUNNING · {speed:.2}× RT"), INK2)
+                (format!("RUNNING · {speed:.2}× RT"), SKIN.ink_2())
             }
-            Status::NoFirmware => ("NO OS FILES · SEE SETUP".to_owned(), ACCENT),
-            Status::Failed => ("OS FILES DID NOT LOAD".to_owned(), ACCENT),
+            Status::NoFirmware => ("NO OS FILES · SEE SETUP".to_owned(), SKIN.accent),
+            Status::Failed => ("OS FILES DID NOT LOAD".to_owned(), SKIN.accent),
         };
-        cx.text(
-            pos2(620.0, y),
-            Align2::LEFT_CENTER,
-            &status,
-            12.0,
-            color,
-            true,
-            2.0,
-        );
-
-        let rect = Rect::from_min_size(pos2(864.0, top), vec2(64.0, BUTTON_H));
-        if cx.button(rect, "INIT", false, "hdr-init") {
+        let mut running = self.shared.seq_running.load(Ordering::Relaxed);
+        let mut tzfm = self.read_settings(|s| s.tzfm);
+        let (mut init, mut seq, mut tz, mut panic) = (false, false, false, false);
+        let (setter, params) = (cx.setter, cx.params);
+        let row = metrics::header_rect(Rect::from_min_size(Pos2::ZERO, vec2(W, H)));
+        at(cx.ui, row, "header", egui::Layout::default(), |ui| {
+            Header::new("BLUEBOX").show(
+                ui,
+                |ui| {
+                    // The program readout is in accent while the edit buffer is shown.
+                    ui.add(Readout::new("PROG", &prog).accent(self.loaded.is_none()));
+                    ui.add(Readout::new("BPM", &bpm));
+                    self.header_transpose(&mut Cx { ui, setter, params });
+                    // The engine state, in accent when the OS files are missing.
+                    let w = zerosize_ui::tracked_width(ui.painter(), Type::STATUS, &status);
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(w, Type::READOUT.size + 4.0), Sense::hover());
+                    let y = text::center_for_baseline(
+                        text::row_baseline(rect.center().y),
+                        Type::STATUS,
+                    );
+                    zerosize_ui::paint_tracked(
+                        ui.painter(),
+                        pos2(rect.left(), y),
+                        Align2::LEFT_CENTER,
+                        &status,
+                        Type::STATUS,
+                        color,
+                    );
+                },
+                |ui| {
+                    panic = ui.add(Button::new("PANIC")).clicked();
+                    tz = ui.add(Capsule::new(&mut tzfm, "TZFM*")).clicked();
+                    let seq_label = if running { "SEQ STOP" } else { "SEQ START" };
+                    seq = ui.add(Capsule::new(&mut running, seq_label)).clicked();
+                    init = ui.add(Button::new("INIT")).clicked();
+                },
+            );
+        });
+        if init {
             self.init_patch(cx);
         }
-        let running = self.shared.seq_running.load(Ordering::Relaxed);
-        let rect = Rect::from_min_size(pos2(940.0, top), vec2(124.0, BUTTON_H));
-        if cx.capsule(
-            rect,
-            if running { "SEQ STOP" } else { "SEQ START" },
-            running,
-            "hdr-seq",
-        ) {
+        if seq {
             self.shared.send(Control::StartStop);
         }
-        let rect = Rect::from_min_size(pos2(1076.0, top), vec2(80.0, BUTTON_H));
-        let tzfm = self.read_settings(|s| s.tzfm);
-        if cx.capsule(rect, "TZFM*", tzfm, "hdr-tzfm") {
+        if tz {
             let mut settings = self.params.settings();
-            settings.tzfm = !tzfm;
+            settings.tzfm = !settings.tzfm;
             self.apply_settings(settings);
         }
-        let rect = Rect::from_min_size(pos2(1168.0, top), vec2(72.0, BUTTON_H));
-        if cx.button(rect, "PANIC", false, "hdr-panic") {
+        if panic {
             self.shared.send(Control::Panic);
         }
     }
 
     /// Interactive transpose readout in the header: click for a choice list, drag or scroll
-    /// to adjust, double-click to type, Alt-click to reset to 0.
-    fn header_transpose(&mut self, cx: &mut Cx, caption: Rect, pos: Pos2) {
+    /// to adjust, double-click to type, Alt-click to reset to 0. Laid out as the kit lays
+    /// out a readout, on the header row's baseline.
+    fn header_transpose(&mut self, cx: &mut Cx) {
         const N: usize = 55;
         let (lo, hi) = range(N);
         let v = cx.value(N);
@@ -1457,36 +1129,53 @@ impl Gui {
             .memory(|m| m.data.get_temp::<bool>(id))
             .unwrap_or(false);
         let text = format_param(N, v);
-        let est_w = cx.text_width(&text, 18.0, true, 1.0);
-        let est_hit = caption.union(Rect::from_min_size(
-            pos2(pos.x, pos.y - 16.0),
-            vec2(est_w + 24.0, 32.0),
-        ));
-        let hot = open || cx.ui.rect_contains_pointer(est_hit);
+        // As wide as the widest value, so the status after it stays put.
+        let widest = (i32::from(lo)..=i32::from(hi))
+            .map(|v| cx.text_width(&format_param(N, v), Type::READOUT))
+            .fold(0.0, f32::max);
+        let cap_w = cx.text_width("TRANS", Type::CAPTION);
+        let (row, _) = cx.ui.allocate_exact_size(
+            vec2(
+                cap_w + metrics::SPACE_3 + widest + 20.0,
+                Type::READOUT.size + 4.0,
+            ),
+            Sense::hover(),
+        );
+        let base = text::row_baseline(row.center().y);
+        let caption = cx.text(
+            pos2(row.left(), text::center_for_baseline(base, Type::CAPTION)),
+            Align2::LEFT_CENTER,
+            "TRANS",
+            Type::CAPTION,
+            SKIN.ink_2(),
+        );
+        let value_y = text::center_for_baseline(base, Type::READOUT);
+        let dragging = self.drag.is_some_and(|(n, _)| n == N);
         let val_rect = cx.text(
-            pos,
+            pos2(caption.max.x + metrics::SPACE_3, value_y),
             Align2::LEFT_CENTER,
             &text,
-            18.0,
-            if hot { HIGHLIGHT } else { INK },
-            true,
-            1.0,
+            Type::READOUT,
+            if open || dragging {
+                SKIN.accent
+            } else {
+                SKIN.ink
+            },
         );
-        let c = pos2(val_rect.max.x + 11.0, pos.y + 18.0 * CAP_DROP);
-        cx.painter().add(Shape::convex_polygon(
-            vec![
-                pos2(c.x - 4.5, c.y - 2.5),
-                pos2(c.x + 4.5, c.y - 2.5),
-                pos2(c.x, c.y + 2.5),
-            ],
-            if hot { HIGHLIGHT } else { INK2 },
-            Stroke::NONE,
-        ));
+        let c = pos2(val_rect.max.x + 11.0, value_y);
         let hit = caption
             .union(val_rect)
             .union(Rect::from_center_size(c, vec2(18.0, 18.0)))
             .expand2(vec2(4.0, 6.0));
         let resp = cx.ui.interact(hit, id.with("hdr"), Sense::click_and_drag());
+        cx.list_mark(
+            c,
+            if resp.hovered() {
+                SKIN.ink
+            } else {
+                SKIN.ink_2()
+            },
+        );
         let param = &cx.params.values[N];
         if resp.drag_started() {
             cx.setter.begin_set_parameter(param);
@@ -1499,7 +1188,12 @@ impl Gui {
         {
             let fine = cx.ui.input(|i| i.modifiers.shift);
             let span = f32::from(hi - lo).max(1.0);
-            let per_px = span / if fine { 900.0 } else { 220.0 };
+            let per_px = span
+                / if fine {
+                    metrics::DRAG_FINE_PX
+                } else {
+                    metrics::DRAG_PX
+                };
             *acc = (*acc - resp.drag_delta().y * per_px + resp.drag_delta().x * per_px * 0.5)
                 .clamp(f32::from(lo), f32::from(hi));
             let nv = acc.round() as i32;
@@ -1538,38 +1232,17 @@ impl Gui {
         cx.ui.memory_mut(|m| m.data.insert_temp(id, open));
     }
 
+    /// The kit's tab bar along the bottom.
     fn tabs(&mut self, cx: &mut Cx) {
-        cx.painter().line_segment(
-            [pos2(10.0, H - 80.0), pos2(W - 10.0, H - 80.0)],
-            st(1.0, white(0.18)),
-        );
-        let step = (W - 96.0) / PAGES.len() as f32;
-        for (i, (page, name)) in PAGES.iter().enumerate() {
-            let c = pos2(48.0 + step * (i as f32 + 0.5), H - 36.0);
-            let on = *page == self.page;
-            let r = cx.text(
-                c,
-                Align2::CENTER_CENTER,
-                name,
-                15.0,
-                if on { INK } else { INK2 },
-                true,
-                3.5,
-            );
-            if on {
-                cx.painter().circle_filled(pos2(c.x, H - 62.0), 4.0, ACCENT);
-            }
-            if cx
-                .ui
-                .interact(
-                    r.expand2(vec2(14.0, 18.0)),
-                    egui::Id::new(("tab", i)),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                self.page = *page;
-            }
+        let mut selected = self.page.index();
+        let names = PAGES.map(|(_, name)| name);
+        let rect = metrics::tabbar_rect(Rect::from_min_size(Pos2::ZERO, vec2(W, H)));
+        let changed = at(cx.ui, rect, "tabs", egui::Layout::default(), |ui| {
+            ui.add(TabBar::new(&mut selected, &names).spread(Spread::Cells))
+                .changed()
+        });
+        if changed {
+            self.page = PAGES[selected].0;
         }
     }
 
@@ -1587,7 +1260,7 @@ impl Gui {
             pos2(48.0, row),
             &["1/3-OCT", "FFT"],
             usize::from(!self.an_octaves),
-            13.0,
+            Type::SEGMENT,
             "an-mode",
         ) {
             self.an_octaves = i == 0;
@@ -1596,27 +1269,29 @@ impl Gui {
             pos2(280.0, row),
             Align2::LEFT_CENTER,
             "IN",
-            13.0,
-            MUTED,
-            true,
-            2.0,
+            Type::CAPTION,
+            SKIN.ink_3(),
         );
         let channels = [Channel::Both, Channel::Left, Channel::Right];
         let ch = channels
             .iter()
             .position(|c| *c == self.an_view.channel)
             .unwrap_or(0);
-        if let Some(i) = cx.selector(pos2(316.0, row), &["L+R", "L", "R"], ch, 13.0, "an-ch") {
+        if let Some(i) = cx.selector(
+            pos2(316.0, row),
+            &["L+R", "L", "R"],
+            ch,
+            Type::SEGMENT,
+            "an-ch",
+        ) {
             self.an_view.channel = channels[i];
         }
         cx.text(
             pos2(516.0, row),
             Align2::LEFT_CENTER,
             "SR",
-            13.0,
-            MUTED,
-            true,
-            2.0,
+            Type::CAPTION,
+            SKIN.ink_3(),
         );
         let rate = self.shared.tap.rate.load(Ordering::Relaxed);
         let sr = if rate.is_multiple_of(1000) {
@@ -1628,13 +1303,11 @@ impl Gui {
             pos2(552.0, row),
             Align2::LEFT_CENTER,
             &sr,
-            14.0,
-            INK,
-            true,
-            1.0,
+            Type::VALUE_SM,
+            SKIN.ink,
         );
-        let reset = Rect::from_min_size(pos2(986.0, row - 18.0), vec2(132.0, BUTTON_H));
-        let live = Rect::from_min_size(pos2(1130.0, row - 18.0), vec2(102.0, BUTTON_H));
+        let reset = Rect::from_min_size(pos2(986.0, row - 18.0), vec2(132.0, metrics::BUTTON_H));
+        let live = Rect::from_min_size(pos2(1130.0, row - 18.0), vec2(102.0, metrics::BUTTON_H));
         let reset_clicked = cx.button(reset, "RESET PEAKS", false, "an-reset");
         if cx.capsule(live, "LIVE", self.an_live, "an-live") {
             self.an_live = !self.an_live;
@@ -1660,10 +1333,8 @@ impl Gui {
             pos2(46.0, 146.0),
             Align2::LEFT_CENTER,
             "SPECTRUM",
-            40.0,
-            INK,
-            false,
-            -0.5,
+            TITLE.sized(40.0),
+            SKIN.ink,
         );
         let analysis = if self.an_octaves {
             format!("1/3-OCT · {NBANDS} BANDS")
@@ -1674,12 +1345,12 @@ impl Gui {
         cx.caption(
             pos2(48.0, 172.0),
             &format!("{analysis} · RMS {} DB · PEAK {}", db(a.rms), db(peak)),
-            INK2,
+            SKIN.ink_2(),
         );
 
         // Spectrum.
         let g = Rect::from_min_max(pos2(48.0, 205.0), pos2(W - 48.0, 406.0));
-        let frame = st(1.0, white(0.3));
+        let frame = st(1.0, SKIN.line_hi());
         cx.painter()
             .rect_stroke(g, CornerRadius::same(2), frame, StrokeKind::Inside);
         let plot = g.shrink2(vec2(8.0, 12.0));
@@ -1693,10 +1364,8 @@ impl Gui {
                 pos2(g.min.x + 12.0, ymap(v)),
                 Align2::LEFT_CENTER,
                 &format!("{v:.0}"),
-                10.0,
-                MUTED,
-                true,
-                1.0,
+                Type::SUBLABEL,
+                SKIN.ink_3(),
             );
         }
         let base = plot.max.y;
@@ -1706,21 +1375,23 @@ impl Gui {
                 let x = xmap(freq_at(i, NBANDS));
                 let bar =
                     Rect::from_min_max(pos2(x - w * 0.34, ymap(*v)), pos2(x + w * 0.34, base));
-                cx.painter().rect_filled(bar, 0.0, white(0.22));
+                cx.painter().rect_filled(bar, 0.0, SKIN.line_hi());
                 cx.painter().line_segment(
                     [pos2(bar.min.x, bar.min.y), pos2(bar.max.x, bar.min.y)],
-                    st(2.0, INK),
+                    st(2.0, SKIN.ink),
                 );
                 let hy = ymap(*h);
-                cx.painter()
-                    .line_segment([pos2(bar.min.x, hy), pos2(bar.max.x, hy)], st(1.0, MUTED));
+                cx.painter().line_segment(
+                    [pos2(bar.min.x, hy), pos2(bar.max.x, hy)],
+                    st(1.0, SKIN.ink_3()),
+                );
             }
         } else {
             let pts: Vec<Pos2> = (0..NPTS)
                 .map(|i| pos2(xmap(freq_at(i, NPTS)), ymap(a.curve[i])))
                 .collect();
             let mut mesh = egui::Mesh::default();
-            let fill = white(0.12);
+            let fill = SKIN.line_hi();
             for (i, p) in pts.iter().enumerate() {
                 mesh.colored_vertex(*p, fill);
                 mesh.colored_vertex(pos2(p.x, base), fill);
@@ -1734,26 +1405,26 @@ impl Gui {
             let hold: Vec<Pos2> = (0..NPTS)
                 .map(|i| pos2(xmap(freq_at(i, NPTS)), ymap(a.hold[i])))
                 .collect();
-            cx.painter().add(Shape::line(hold, st(1.0, MUTED)));
-            cx.painter().add(Shape::line(pts, st(2.0, INK)));
+            cx.painter().add(Shape::line(hold, st(1.0, SKIN.ink_3())));
+            cx.painter().add(Shape::line(pts, st(2.0, SKIN.ink)));
         }
         if let Some(i) = a.strongest() {
             let f = freq_at(i, NPTS);
             let x = xmap(f);
             let mut y = g.min.y;
             while y < g.max.y {
-                cx.painter()
-                    .line_segment([pos2(x, y), pos2(x, (y + 4.0).min(g.max.y))], st(1.0, INK2));
+                cx.painter().line_segment(
+                    [pos2(x, y), pos2(x, (y + 4.0).min(g.max.y))],
+                    st(1.0, SKIN.ink_2()),
+                );
                 y += 8.0;
             }
             cx.text(
                 pos2(x + 8.0, g.min.y - 13.0),
                 Align2::LEFT_CENTER,
                 &freq_label(f),
-                12.0,
-                ACCENT,
-                true,
-                1.5,
+                Type::STATUS,
+                SKIN.accent,
             );
         }
         let ticks = [
@@ -1774,7 +1445,13 @@ impl Gui {
                 9 => Align2::RIGHT_CENTER,
                 _ => Align2::CENTER_CENTER,
             };
-            cx.text(pos2(xmap(*f), 422.0), align, label, 12.0, INK2, true, 2.0);
+            cx.text(
+                pos2(xmap(*f), 422.0),
+                align,
+                label,
+                Type::STATUS,
+                SKIN.ink_2(),
+            );
         }
 
         // Meters.
@@ -1785,60 +1462,57 @@ impl Gui {
                 pos2(48.0, y),
                 Align2::LEFT_CENTER,
                 label,
-                13.0,
-                INK2,
-                true,
-                2.0,
+                Type::CAPTION,
+                SKIN.ink_2(),
             );
-            cx.painter()
-                .line_segment([pos2(m0, y), pos2(m1, y)], st(1.2, white(0.35)));
+            cx.painter().line_segment(
+                [pos2(m0, y), pos2(m1, y)],
+                st(metrics::STROKE_RING, SKIN.line_hi()),
+            );
             let xl = mx(a.level[c]);
             if xl > m0 + 0.5 {
                 cx.painter()
-                    .line_segment([pos2(m0, y), pos2(xl, y)], st(4.0, INK));
+                    .line_segment([pos2(m0, y), pos2(xl, y)], st(4.0, SKIN.ink));
             }
             let hot = a.peak[c] > -6.0;
-            cx.painter()
-                .circle_filled(pos2(mx(a.peak[c]), y), 5.0, if hot { ACCENT } else { INK });
+            cx.painter().circle_filled(
+                pos2(mx(a.peak[c]), y),
+                5.0,
+                if hot { SKIN.accent } else { SKIN.ink },
+            );
             cx.text(
                 pos2(W - 48.0, y),
                 Align2::RIGHT_CENTER,
                 &format!("{} DB", db(a.level[c])),
-                13.0,
-                INK,
-                true,
-                1.5,
+                Type::VALUE_SM,
+                SKIN.ink,
             );
         }
         for v in [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0] {
             let x = mx(v);
             cx.painter()
-                .line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, MUTED));
+                .line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, SKIN.ink_3()));
             cx.text(
                 pos2(x, 541.0),
                 Align2::CENTER_CENTER,
                 &format!("{v:.0}"),
-                11.0,
-                MUTED,
-                true,
-                1.0,
+                Type::SUBLABEL,
+                SKIN.ink_3(),
             );
         }
         cx.painter().line_segment(
             [pos2(40.0, 564.0), pos2(W - 40.0, 564.0)],
-            st(1.0, white(0.18)),
+            st(1.0, SKIN.line()),
         );
 
         // Oscilloscope.
-        cx.caption(pos2(48.0, 580.0), "OSCILLOSCOPE", INK);
+        cx.caption(pos2(48.0, 580.0), "OSCILLOSCOPE", SKIN.ink);
         cx.text(
             pos2(W - 48.0, 588.0),
             Align2::RIGHT_CENTER,
             &format!("{:.1} MS", SCOPE_SECONDS * 1000.0),
-            13.0,
-            INK2,
-            true,
-            2.0,
+            Type::CAPTION,
+            SKIN.ink_2(),
         );
         let sc = Rect::from_min_max(pos2(48.0, 609.0), pos2(W - 48.0, 795.0));
         cx.painter()
@@ -1847,7 +1521,7 @@ impl Gui {
         let mid = sc.center().y;
         cx.painter().line_segment(
             [pos2(sc.min.x + 6.0, mid), pos2(sc.max.x - 6.0, mid)],
-            st(1.0, white(0.25)),
+            st(1.0, SKIN.line()),
         );
         let half = sc.height() / 2.0 - 12.0;
         let sx =
@@ -1858,9 +1532,10 @@ impl Gui {
             .enumerate()
             .map(|(i, v)| pos2(sx(i), mid - (v / a.amp).clamp(-1.0, 1.0) * half))
             .collect();
-        cx.painter().add(Shape::line(trace, st(1.8, INK)));
+        cx.painter().add(Shape::line(trace, st(1.8, SKIN.ink)));
         if let Some(t) = a.trigger {
-            cx.painter().circle_filled(pos2(sx(t), mid), 4.5, ACCENT);
+            cx.painter()
+                .circle_filled(pos2(sx(t), mid), 4.5, SKIN.accent);
         }
 
         // Readouts.
@@ -1869,16 +1544,14 @@ impl Gui {
             pos2(48.0, y),
             Align2::LEFT_CENTER,
             "TRIG",
-            13.0,
-            MUTED,
-            true,
-            2.0,
+            Type::CAPTION,
+            SKIN.ink_3(),
         );
         if let Some(i) = cx.selector(
             pos2(108.0, y),
             &["RISE", "FALL"],
             usize::from(self.an_view.falling),
-            13.0,
+            Type::SEGMENT,
             "an-trig",
         ) {
             self.an_view.falling = i == 1;
@@ -1887,16 +1560,14 @@ impl Gui {
             pos2(364.0, y),
             Align2::LEFT_CENTER,
             "PHASE",
-            13.0,
-            MUTED,
-            true,
-            2.0,
+            Type::CAPTION,
+            SKIN.ink_3(),
         );
         let bar = Rect::from_min_max(pos2(434.0, y - 5.0), pos2(614.0, y + 5.0));
         cx.painter().rect_stroke(
             bar,
             CornerRadius::same(2),
-            st(1.0, white(0.45)),
+            st(1.0, SKIN.line_hi()),
             StrokeKind::Inside,
         );
         let c = bar.center().x;
@@ -1907,11 +1578,11 @@ impl Gui {
                 pos2(c.max(e), bar.max.y - 2.0),
             ),
             CornerRadius::same(1),
-            INK,
+            SKIN.ink,
         );
         cx.painter().line_segment(
             [pos2(c, bar.min.y - 3.0), pos2(c, bar.max.y + 3.0)],
-            st(1.0, INK2),
+            st(1.0, SKIN.ink_2()),
         );
         let cells = [
             (772.0, "L", db(a.level[0])),
@@ -1923,126 +1594,140 @@ impl Gui {
                 pos2(x, y),
                 Align2::LEFT_CENTER,
                 label,
-                13.0,
-                MUTED,
-                true,
-                2.0,
+                Type::CAPTION,
+                SKIN.ink_3(),
             );
             cx.text(
                 pos2(r.max.x + 12.0, y),
                 Align2::LEFT_CENTER,
                 &value,
-                15.0,
-                INK,
-                true,
-                1.0,
+                Type::READOUT.sized(15.0),
+                SKIN.ink,
             );
         }
     }
 
-    /// The analyzer's dotted grid inside `rect`: `rows` rows of dots, 24 columns.
-    fn dot_grid(cx: &Cx, rect: Rect, rows: usize) {
-        let inner = rect.shrink2(vec2(8.0, 8.0));
-        for r in 0..rows {
-            let y = inner.min.y + inner.height() * r as f32 / (rows - 1) as f32;
-            for k in 0..=24 {
-                let x = inner.min.x + inner.width() * k as f32 / 24.0;
-                cx.painter().circle_filled(pos2(x, y), 1.1, white(0.28));
-            }
-        }
+    /// The analyzer's dotted grid inside `rect`: the kit's dot graph with `rows` rows and
+    /// no curve; the analyzer draws its own traces over it.
+    fn dot_grid(cx: &mut Cx, rect: Rect, rows: usize) {
+        at(
+            cx.ui,
+            rect,
+            ("dot-grid", rect.min.y as i32),
+            egui::Layout::default(),
+            |ui| {
+                ui.add(
+                    DotGraph::new(&[])
+                        .size(rect.width(), rect.height())
+                        .rows(rows),
+                );
+            },
+        );
     }
 
     // ------------------------------------------------------------------ widgets
 
-    /// A ring knob for parameter `n`, centred at `c` with radius `r`.
-    fn knob(&mut self, cx: &mut Cx, c: Pos2, r: f32, n: usize, label: &str) {
+    /// The kit's knob for parameter `n`, its ring centred at `c` (laid out for radius `r`),
+    /// with the encoder id `slot` above it when not empty. Drags, the wheel and Alt-click
+    /// come from the kit and reach the host as automation; a double-click opens the typed
+    /// field, read as the parameter's values read (`table::parse`).
+    fn knob(&mut self, cx: &mut Cx, c: Pos2, r: f32, n: usize, label: &str, slot: &str) {
         let (lo, hi) = range(n);
-        let v = cx.value(n);
-        let f = (v - i32::from(lo)) as f32 / f32::from((hi - lo).max(1));
-        let changed = self.reference[n] != u8::try_from(v).unwrap_or(0);
-        let p = cx.painter();
-        p.circle_stroke(c, r, st(1.2, white(0.42)));
-        let angle = |f: f32| (135.0 + 270.0 * f).to_radians();
-        let at = |f: f32| c + vec2(angle(f).cos(), angle(f).sin()) * r;
-        let steps = 48;
-        let pts: Vec<Pos2> = (0..=steps)
-            .map(|i| at(f * i as f32 / steps as f32))
-            .collect();
-        if f > 0.0 {
-            p.add(Shape::line(
-                pts,
-                st(2.4, if changed { ACCENT } else { white(0.85) }),
-            ));
-        }
-        p.circle_filled(
-            at(f),
-            (r * 0.08).max(3.5),
-            if changed { ACCENT } else { INK },
+        let size = knob_size(r);
+        let dia = size.diameter();
+        let top = c.y
+            - dia / 2.0
+            - if slot.is_empty() {
+                0.0
+            } else {
+                22.0 + Type::SUBLABEL.size / 2.0
+            };
+        let area = Rect::from_min_max(pos2(c.x - 120.0, top), pos2(c.x + 120.0, H));
+        let before = cx.value(n);
+        let mut v = before;
+        // A program can hold a value past the table's range: show it as it is (the kit
+        // would clamp the display); any edit comes back into the range.
+        let top_value = i32::from(hi).max(before);
+        let stored = i32::from(self.reference[n]);
+        let format = |v: i32| format_param(n, v);
+        let resp = at(
+            cx.ui,
+            area,
+            ("knob", n),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Knob::new(&mut v, i32::from(lo)..=top_value)
+                        .size(size)
+                        .style(KnobStyle::Arc)
+                        .label(label)
+                        .slot(slot)
+                        .stored(stored)
+                        .default(stored)
+                        .format(&format)
+                        .id_salt(n),
+                )
+            },
         );
-        let text = format_param(n, v);
-        let size = (r * 0.42).clamp(12.0, 34.0) * if text.len() > 5 { 0.62 } else { 1.0 };
-        cx.text(c, Align2::CENTER_CENTER, &text, size, INK, true, 0.0);
-        cx.text(
-            pos2(c.x, c.y + r + 18.0),
-            Align2::CENTER_CENTER,
-            label,
-            (r * 0.2).clamp(11.0, 14.0),
-            INK2,
-            true,
-            2.5,
-        );
-
-        let rect = Rect::from_center_size(c, Vec2::splat(r * 2.0 + 8.0));
-        let resp = cx
-            .ui
-            .interact(rect, egui::Id::new(("knob", n)), Sense::click_and_drag());
         let param = &cx.params.values[n];
         if resp.drag_started() {
             cx.setter.begin_set_parameter(param);
-            self.drag = Some((n, v as f32));
+            self.drag = Some((n, before as f32));
         }
-        if resp.dragged()
-            && let Some((dn, acc)) = self.drag.as_mut()
-            && *dn == n
-        {
-            {
-                let fine = cx.ui.input(|i| i.modifiers.shift);
-                let span = f32::from(hi - lo).max(1.0);
-                let per_px = span / if fine { 900.0 } else { 220.0 };
-                *acc = (*acc - resp.drag_delta().y * per_px + resp.drag_delta().x * per_px * 0.5)
-                    .clamp(f32::from(lo), f32::from(hi));
-                let nv = acc.round() as i32;
-                if nv != param.value() {
-                    cx.setter.set_parameter(param, nv);
-                }
+        if v != before {
+            if self.drag.is_some_and(|(dn, _)| dn == n) {
+                cx.setter
+                    .set_parameter(param, v.clamp(i32::from(lo), i32::from(hi)));
+            } else {
+                cx.set(n, v);
             }
         }
         if resp.drag_stopped() {
             cx.setter.end_set_parameter(param);
             self.drag = None;
         }
-        if resp.clicked() && cx.alt() {
-            cx.set(n, i32::from(self.reference[n]));
-        }
-        let at = Rect::from_center_size(c, vec2(r * 1.7, 30.0));
-        cx.param_entry(n, resp.double_clicked(), at);
-        if resp.hovered() {
-            let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.abs() > 0.5 {
-                cx.set(n, v + scroll.signum() as i32);
-            }
-            resp.on_hover_text(table::PROGRAM.get(n).map_or("", |s| s.name));
-        }
+        // The typed field reads as the parameter's values read, so this replaces the kit's.
+        let typing = resp.double_clicked() && !cx.alt();
+        let field = Rect::from_center_size(c, vec2(dia * 0.8, 30.0));
+        cx.param_entry(n, typing, field);
+        resp.on_hover_text(table::PROGRAM.get(n).map_or("", |s| s.name));
     }
 
-    /// A row of knobs spread over `[x0, x1]`.
+    /// A row of knobs spread over `[x0, x1]`, their rings' tops at `y`.
     fn knob_row(&mut self, cx: &mut Cx, x0: f32, x1: f32, y: f32, r: f32, items: &[(usize, &str)]) {
+        self.knob_row_slots(cx, x0, x1, y, r, items, false);
+    }
+
+    /// [`Self::knob_row`], with the encoder ids E1, E2, … above the knobs when `slots`.
+    #[allow(clippy::too_many_arguments)]
+    fn knob_row_slots(
+        &mut self,
+        cx: &mut Cx,
+        x0: f32,
+        x1: f32,
+        y: f32,
+        r: f32,
+        items: &[(usize, &str)],
+        slots: bool,
+    ) {
         if items.is_empty() {
             return;
         }
         let step = (x1 - x0) / items.len() as f32;
         for (i, (n, label)) in items.iter().enumerate() {
-            self.knob(cx, pos2(x0 + step * (i as f32 + 0.5), y + r), r, *n, label);
+            let slot = if slots {
+                format!("E{}", i + 1)
+            } else {
+                String::new()
+            };
+            self.knob(
+                cx,
+                pos2(x0 + step * (i as f32 + 0.5), y + r),
+                r,
+                *n,
+                label,
+                &slot,
+            );
         }
     }
 
@@ -2051,7 +1736,7 @@ impl Gui {
         let p = cx.painter();
         p.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            st(1.0, white(0.28)),
+            st(1.0, SKIN.line_hi()),
         );
         let total = delay.unwrap_or(0) as f32 + a as f32 + d as f32 + r as f32 + 60.0;
         let sx = rect.width() / total.max(1.0);
@@ -2073,56 +1758,56 @@ impl Gui {
         x += r as f32 * sx;
         pts.push(pos2(x, bottom));
         for q in &pts[1..pts.len() - 1] {
-            p.circle_filled(*q, 3.0, INK);
+            p.circle_filled(*q, 3.0, SKIN.ink);
         }
-        p.add(Shape::line(pts, st(2.0, INK)));
+        p.add(Shape::line(pts, st(2.0, SKIN.ink)));
     }
 
-    /// The random row: amount slider, RANDOM, UNDO. Returns (randomise, undo) clicks.
+    /// The random row: the kit's amount slider, RANDOM and UNDO, centred on `pos.y` from
+    /// `pos.x`. Returns (randomise, undo) clicks.
     fn random_row(cx: &mut Cx, pos: Pos2, amt: &mut f32, can_undo: bool, id: &str) -> (bool, bool) {
-        let r = cx.caption(pos2(pos.x, pos.y - 8.0), "AMOUNT", INK2);
-        let track = Rect::from_min_size(pos2(r.max.x + 18.0, pos.y - 1.0), vec2(150.0, 2.0));
-        let p = cx.painter();
-        p.rect_filled(track, 0.0, white(0.25));
-        let fill = Rect::from_min_size(track.min, vec2(track.width() * *amt, 2.0));
-        p.rect_filled(fill, 0.0, ACCENT);
-        let resp = cx.ui.interact(
-            track.expand2(vec2(8.0, 10.0)),
-            egui::Id::new((id, "amt")),
-            Sense::click_and_drag(),
+        let row = Rect::from_min_max(
+            pos2(pos.x, pos.y - metrics::BUTTON_H / 2.0),
+            pos2(W, pos.y + metrics::BUTTON_H / 2.0),
         );
-        let readout = Rect::from_min_size(pos2(track.max.x + 12.0, pos.y - 14.0), vec2(60.0, 28.0));
+        let percent = |a: f32| (a * 100.0).round() as i32;
+        let was = *amt;
+        let resp = at(cx.ui, row, (id, "amt"), egui::Layout::default(), |ui| {
+            ui.add(AmountSlider::new(amt).track(150.0))
+        });
+        // Double-clicking the track or the percentage types the amount; the track's presses
+        // moved it, so the double-click puts the amount from before them back first.
+        let before = cx.before_press(&resp, percent(was));
+        if let Some(b) = before {
+            *amt = b as f32 / 100.0;
+        }
+        let pct = cx.text_width("100%", Type::READOUT);
+        let readout = Rect::from_min_max(pos2(resp.rect.max.x - pct, row.min.y), resp.rect.max);
         let readout_resp =
             cx.ui
                 .interact(readout, egui::Id::new((id, "amt-value")), Sense::click());
-        let percent = |a: f32| (a * 100.0).round() as i32;
-        let before = cx.before_press(&resp, percent(*amt));
-        if let Some(b) = before {
-            *amt = b as f32 / 100.0;
-        } else if let Some(ptr) = resp.interact_pointer_pos() {
-            *amt = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
-        }
         let typing = before.is_some() || readout_resp.double_clicked();
         let open = typing.then(|| format!("{}%", percent(*amt)));
         let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
-        if let Some(v) = cx.entry(egui::Id::new((ENTRY, id, "amt")), open, readout, read) {
+        let key = egui::Id::new(("amount-entry", id));
+        if let Some(v) = cx.entry(key, open, readout.expand2(vec2(8.0, 0.0)), read) {
             *amt = v as f32 / 100.0;
         }
-        let thumb = pos2(track.min.x + track.width() * *amt, pos.y);
-        cx.painter()
-            .circle_filled(thumb, 6.0, if resp.dragged() { ACCENT } else { INK });
-        cx.text(
-            pos2(track.max.x + 18.0, pos.y),
-            Align2::LEFT_CENTER,
-            &format!("{:.0}%", *amt * 100.0),
-            17.0,
-            INK,
-            true,
-            0.0,
+        let x = resp.rect.max.x + metrics::SPACE_6;
+        let rnd = Rect::from_min_size(pos2(x, row.min.y), vec2(150.0, metrics::BUTTON_H));
+        let undo = Rect::from_min_size(
+            pos2(rnd.max.x + metrics::SPACE_3, row.min.y),
+            vec2(86.0, metrics::BUTTON_H),
         );
-        let rnd = Rect::from_min_size(pos2(track.max.x + 84.0, pos.y - 18.0), vec2(150.0, 36.0));
-        let undo = Rect::from_min_size(pos2(rnd.max.x + 12.0, pos.y - 18.0), vec2(86.0, 36.0));
-        let a = cx.button(rnd, "⚄ RANDOM", true, &format!("{id}-rnd"));
+        let a = cx.button_with(
+            rnd,
+            "RANDOM",
+            Some(Icon::Dice),
+            true,
+            true,
+            &format!("{id}-rnd"),
+        );
+        // UNDO stays readable with nothing to undo (as before); it is strong when it can act.
         let b = cx.button(undo, "UNDO", can_undo, &format!("{id}-undo")) && can_undo;
         (a, b)
     }
@@ -2268,24 +1953,14 @@ impl Gui {
             pos2(x, 200.0),
             Align2::LEFT_TOP,
             "OS FILES NEEDED",
-            30.0,
-            INK,
-            true,
-            4.0,
+            mono(30.0, 4.0),
+            SKIN.ink,
         );
         let body = "Bluebox runs the original operating system, which is not included.\n\
             Choose the official update files from your computer: the main firmware (.hex)\n\
             and the DSP OS (.syx). Add the factory programs (.syx) for the program list.\n\n\
             The files are copied into Bluebox's data folder, so this is asked only once.";
-        cx.text(
-            pos2(x, 270.0),
-            Align2::LEFT_TOP,
-            body,
-            17.0,
-            INK2,
-            false,
-            0.0,
-        );
+        cx.text(pos2(x, 270.0), Align2::LEFT_TOP, body, BODY, SKIN.ink_2());
         let busy = self
             .pick
             .lock()
@@ -2305,20 +1980,16 @@ impl Gui {
             pos2(x, 520.0),
             Align2::LEFT_TOP,
             &format!("DATA FOLDER: {folder}"),
-            12.0,
-            MUTED,
-            true,
-            1.0,
+            Type::STATUS,
+            SKIN.ink_3(),
         );
         if let Some(msg) = &self.import_msg {
             cx.text(
                 pos2(x, 550.0),
                 Align2::LEFT_TOP,
                 msg,
-                13.0,
-                ACCENT,
-                true,
-                1.5,
+                Type::VALUE_SM,
+                SKIN.accent,
             );
         }
     }
@@ -2353,74 +2024,38 @@ impl Gui {
                 || ("EDIT BUFFER".to_owned(), "---".to_owned()),
                 |f| (format!("BANK {}", f.bank + 1), format!("{:03}", f.prog + 1)),
             );
-        // The program number, centred in its block, with previous / next arrows level with
-        // the digits (whose middle sits above the middle of the text row).
+        // The program number, centred in its block, between the kit's previous / next chevrons.
         let (cxm, cym) = (250.0, 226.0);
         cx.text(
             pos2(cxm, 112.0),
             Align2::CENTER_TOP,
             &bank_line,
-            13.0,
-            INK2,
-            true,
-            3.0,
+            Type::CAPTION,
+            SKIN.ink_2(),
         );
-        // The edit buffer's "---" sits on the dash line, below the digits' middle: raise it
-        // so it is level with the arrows as the digits are.
-        let raise = if self.loaded.is_some() { 0.0 } else { 22.0 };
-        cx.text(
-            pos2(cxm, cym - raise),
-            Align2::CENTER_CENTER,
-            &number,
-            150.0,
-            INK,
-            true,
-            -6.0,
+        let size = Type::PATCH_NUMBER.size;
+        let block = Rect::from_min_max(
+            pos2(0.0, cym - size / 2.0),
+            pos2(2.0 * cxm, cym + size / 2.0),
         );
-        let arrow_y = cym - 14.0;
-        let prev = cx.text(
-            pos2(64.0, arrow_y),
-            Align2::CENTER_CENTER,
-            "‹",
-            44.0,
-            INK2,
-            false,
-            0.0,
-        );
-        let next = cx.text(
-            pos2(436.0, arrow_y),
-            Align2::CENTER_CENTER,
-            "›",
-            44.0,
-            INK2,
-            false,
-            0.0,
+        let stepped = at(
+            cx.ui,
+            block,
+            "home-number",
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| zerosize_ui::patch_stepper(ui, &number, size),
         );
         let count = self.factory.as_ref().map_or(0, Vec::len);
-        if count > 0 {
-            let step = |d: isize, s: &mut Self| {
-                let i = s
-                    .loaded
-                    .map_or(0, |i| (i as isize + d).rem_euclid(count as isize) as usize);
-                s.loaded = Some(i);
-                s.selected = i;
-            };
-            if cx
-                .ui
-                .interact(prev.expand(8.0), egui::Id::new("home-prev"), Sense::click())
-                .clicked()
-            {
-                step(-1, self);
-                self.load_selected(cx);
-            }
-            if cx
-                .ui
-                .interact(next.expand(8.0), egui::Id::new("home-next"), Sense::click())
-                .clicked()
-            {
-                step(1, self);
-                self.load_selected(cx);
-            }
+        if count > 0
+            && let Some(step) = stepped
+        {
+            let d: isize = if step == Step::Prev { -1 } else { 1 };
+            let i = self
+                .loaded
+                .map_or(0, |i| (i as isize + d).rem_euclid(count as isize) as usize);
+            self.loaded = Some(i);
+            self.selected = i;
+            self.load_selected(cx);
         }
 
         let x = 500.0;
@@ -2430,15 +2065,7 @@ impl Gui {
                 .unwrap_or_else(|| "FACTORY PROGRAM".to_owned()),
             None => "BLUEBOX".to_owned(),
         };
-        cx.text(
-            pos2(x, 120.0),
-            Align2::LEFT_TOP,
-            &title,
-            52.0,
-            INK,
-            false,
-            -1.0,
-        );
+        cx.text(pos2(x, 120.0), Align2::LEFT_TOP, &title, TITLE, SKIN.ink);
         let changed = (0..192)
             .filter(|&n| self.reference[n] != u8::try_from(cx.value(n)).unwrap_or(0))
             .count();
@@ -2447,7 +2074,7 @@ impl Gui {
         } else {
             format!("{changed} PARAMETERS CHANGED")
         };
-        cx.caption(pos2(x, 186.0), &sub, INK2);
+        cx.caption(pos2(x, 186.0), &sub, SKIN.ink_2());
         let (rnd, undo) = Self::random_row(
             cx,
             pos2(x, 236.0),
@@ -2455,18 +2082,22 @@ impl Gui {
             !self.hist.is_empty(),
             "home",
         );
-        cx.caption(pos2(x, 272.0), "SCOPE", INK2);
-        if let Some(s) = cx.selector(pos2(x + 84.0, 280.0), &SCOPES, self.scope, 13.0, "scope") {
+        cx.caption(pos2(x, 272.0), "SCOPE", SKIN.ink_2());
+        if let Some(s) = cx.selector(
+            pos2(x + 84.0, 280.0),
+            &SCOPES,
+            self.scope,
+            Type::SEGMENT,
+            "scope",
+        ) {
             self.scope = s;
         }
         cx.text(
             pos2(x, 310.0),
             Align2::LEFT_TOP,
             &self.last,
-            12.0,
-            HIGHLIGHT,
-            true,
-            1.0,
+            Type::STATUS,
+            SKIN.accent,
         );
         if rnd {
             let before = cx.params.program();
@@ -2492,7 +2123,7 @@ impl Gui {
         // Signal chain.
         let y = 430.0;
         let p = cx.painter();
-        p.line_segment([pos2(92.0, y), pos2(1170.0, y)], st(1.0, white(0.28)));
+        p.line_segment([pos2(92.0, y), pos2(1170.0, y)], st(1.0, SKIN.line_hi()));
         let oscs = [(0, "OSC 1"), (4, "OSC 2"), (8, "OSC 3"), (12, "OSC 4")];
         for (i, (base, name)) in oscs.iter().enumerate() {
             let c = pos2(
@@ -2500,26 +2131,8 @@ impl Gui {
                 y - 50.0 + (i / 2) as f32 * 100.0,
             );
             let level = cx.value(base + 3);
-            node(cx, c, level > 0);
-            cx.text(
-                pos2(c.x + 44.0, c.y - 9.0),
-                Align2::LEFT_CENTER,
-                name,
-                15.0,
-                INK,
-                true,
-                3.0,
-            );
             let sub = format!("{} · {}", format_param(base + 2, cx.value(base + 2)), level);
-            cx.text(
-                pos2(c.x + 44.0, c.y + 12.0),
-                Align2::LEFT_CENTER,
-                &sub,
-                11.0,
-                INK2,
-                true,
-                1.0,
-            );
+            node(cx, c, name, &sub, level > 0, NodeLayout::Row);
         }
         let chain = [
             (
@@ -2538,25 +2151,7 @@ impl Gui {
         ];
         for (i, (name, sub, on)) in chain.iter().enumerate() {
             let c = pos2(640.0 + i as f32 * 130.0, y);
-            node(cx, c, *on);
-            cx.text(
-                pos2(c.x, c.y + 46.0),
-                Align2::CENTER_CENTER,
-                name,
-                15.0,
-                INK,
-                true,
-                3.0,
-            );
-            cx.text(
-                pos2(c.x, c.y + 68.0),
-                Align2::CENTER_CENTER,
-                sub,
-                11.0,
-                INK2,
-                true,
-                1.0,
-            );
+            node(cx, c, name, sub, *on, NodeLayout::Column);
         }
 
         cx.hline(604.0);
@@ -2570,19 +2165,7 @@ impl Gui {
             (36, "DELAY"),
             (31, "VOLUME"),
         ];
-        let step = (W - 96.0) / 8.0;
-        for (i, _) in knobs.iter().enumerate() {
-            cx.text(
-                pos2(48.0 + step * (i as f32 + 0.5), 640.0),
-                Align2::CENTER_CENTER,
-                &format!("E{}", i + 1),
-                13.0,
-                INK2,
-                true,
-                2.0,
-            );
-        }
-        self.knob_row(cx, 48.0, W - 48.0, 662.0, 56.0, &knobs);
+        self.knob_row_slots(cx, 48.0, W - 48.0, 662.0, 56.0, &knobs, true);
     }
 
     /// Saves the user's name for a program (empty: back to the file's name) and leaves
@@ -2630,12 +2213,12 @@ impl Gui {
 
     fn programs(&mut self, cx: &mut Cx) {
         self.load_factory();
-        cx.caption(pos2(48.0, 90.0), "BANK", INK2);
+        cx.caption(pos2(48.0, 90.0), "BANK", SKIN.ink_2());
         if let Some(b) = cx.selector(
             pos2(120.0, 98.0),
             &["1", "2", "3", "4"],
             self.bank,
-            15.0,
+            Type::TAB,
             "bank",
         ) {
             self.bank = b;
@@ -2660,10 +2243,8 @@ impl Gui {
                     "No factory programs found. Put {} in the OS folder (see Setup).",
                     bluebox_board::files::PROGRAMS_SYX
                 ),
-                16.0,
-                INK2,
-                false,
-                0.0,
+                BODY,
+                SKIN.ink_2(),
             );
         }
         let pages = list.len().div_ceil(28).max(1);
@@ -2673,28 +2254,22 @@ impl Gui {
             pos2(808.0, 150.0),
             Align2::RIGHT_CENTER,
             &label,
-            12.0,
-            INK2,
-            true,
-            2.0,
+            Type::STATUS,
+            SKIN.ink_2(),
         );
         let prev = cx.text(
             pos2(r.min.x - 16.0, 150.0),
             Align2::RIGHT_CENTER,
             "‹",
-            22.0,
-            INK2,
-            false,
-            0.0,
+            BODY.sized(22.0),
+            SKIN.ink_2(),
         );
         let next = cx.text(
             pos2(812.0 + 10.0, 150.0),
             Align2::LEFT_CENTER,
             "›",
-            22.0,
-            INK2,
-            false,
-            0.0,
+            BODY.sized(22.0),
+            SKIN.ink_2(),
         );
         if cx
             .ui
@@ -2722,21 +2297,19 @@ impl Gui {
                 .interact(rect, egui::Id::new(("prog", i)), Sense::click());
             let sel = i == self.selected;
             if sel {
-                cx.painter().rect_filled(rect, 0.0, ink(0.10));
+                cx.painter().rect_filled(rect, 0.0, SKIN.press());
             } else if resp.hovered() {
-                cx.painter().rect_filled(rect, 0.0, ink(0.05));
+                cx.painter().rect_filled(rect, 0.0, SKIN.field());
             }
             cx.painter()
-                .line_segment([rect.left_top(), rect.right_top()], st(1.0, white(0.14)));
+                .line_segment([rect.left_top(), rect.right_top()], st(1.0, SKIN.line()));
             let f = &self.factory.as_ref().expect("loaded")[i];
             cx.text(
                 pos2(rect.min.x + 10.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 &format!("{:03}", f.prog + 1),
-                15.0,
-                if sel { ACCENT } else { INK2 },
-                true,
-                0.0,
+                mono(15.0, 0.0),
+                if sel { SKIN.accent } else { SKIN.ink_2() },
             );
             let desc = describe(&f.params);
             let x = rect.min.x + 66.0;
@@ -2745,29 +2318,23 @@ impl Gui {
                     pos2(x, rect.center().y - 1.0),
                     Align2::LEFT_BOTTOM,
                     &name,
-                    15.0,
-                    INK,
-                    false,
-                    0.0,
+                    BODY.sized(15.0),
+                    SKIN.ink,
                 );
                 cx.text(
                     pos2(x, rect.center().y + 3.0),
                     Align2::LEFT_TOP,
                     &desc,
-                    10.0,
-                    INK2,
-                    true,
-                    1.0,
+                    Type::SUBLABEL,
+                    SKIN.ink_2(),
                 );
             } else {
                 cx.text(
                     pos2(x, rect.center().y),
                     Align2::LEFT_CENTER,
                     &desc,
-                    14.0,
-                    INK,
-                    false,
-                    0.0,
+                    BODY,
+                    SKIN.ink,
                 );
             }
             if resp.clicked() {
@@ -2783,7 +2350,7 @@ impl Gui {
         }
         cx.painter().line_segment(
             [pos2(840.0, 76.0), pos2(840.0, H - 100.0)],
-            st(1.0, white(0.18)),
+            st(1.0, SKIN.line()),
         );
         let x = 880.0;
         let chosen = self
@@ -2792,23 +2359,25 @@ impl Gui {
             .and_then(|l| l.get(self.selected))
             .map(|f| (f.bank, f.prog, f.params, self.program_name(f)));
         if let Some((bank, prog, params, name)) = &chosen {
-            cx.caption(pos2(x, 96.0), &format!("BANK {} · PROGRAM", bank + 1), INK2);
+            cx.caption(
+                pos2(x, 96.0),
+                &format!("BANK {} · PROGRAM", bank + 1),
+                SKIN.ink_2(),
+            );
             cx.text(
                 pos2(x - 6.0, 120.0),
                 Align2::LEFT_TOP,
                 &format!("{:03}", prog + 1),
-                128.0,
-                INK,
-                true,
-                -4.0,
+                Type::PATCH_NUMBER,
+                SKIN.ink,
             );
             let desc = describe(params);
             if let Some(buf) = self.renaming.as_mut() {
                 let field = Rect::from_min_size(pos2(x, 252.0), vec2(352.0, 34.0));
                 let edit = egui::TextEdit::singleline(buf)
                     .char_limit(crate::settings::NAME_LEN)
-                    .font(FontId::proportional(22.0))
-                    .text_color(INK)
+                    .font(text::resolve_in(cx.ui.ctx(), text::sans(22.0)))
+                    .text_color(SKIN.ink)
                     .hint_text(desc.as_str())
                     .frame(true);
                 let resp = cx.ui.put(field, edit);
@@ -2828,14 +2397,12 @@ impl Gui {
                     pos2(x, 256.0),
                     Align2::LEFT_TOP,
                     name.as_deref().unwrap_or(&desc),
-                    22.0,
-                    INK,
-                    false,
-                    0.0,
+                    BODY.sized(22.0),
+                    SKIN.ink,
                 );
             }
             if name.is_some() {
-                cx.caption(pos2(x, 294.0), &desc, INK2);
+                cx.caption(pos2(x, 294.0), &desc, SKIN.ink_2());
             }
         }
         let b = |i: f32, j: f32| {
@@ -2876,33 +2443,23 @@ impl Gui {
                 self.save_name(params, "");
             }
         }
-        cx.text(
-            pos2(x, 514.0),
-            Align2::LEFT_TOP,
-            "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nwrites the edit buffer to the data folder.\nNames you give are kept on this machine.",
-            14.0,
-            INK2,
-            false,
-            0.0,
-        );
+        cx.text(pos2(x, 514.0), Align2::LEFT_TOP, "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nwrites the edit buffer to the data folder.\nNames you give are kept on this machine.", BODY, SKIN.ink_2());
         cx.text(
             pos2(x, 610.0),
             Align2::LEFT_TOP,
             &self.last,
-            12.0,
-            HIGHLIGHT,
-            true,
-            0.0,
+            Type::STATUS,
+            SKIN.accent,
         );
     }
 
     fn osc(&mut self, cx: &mut Cx) {
-        cx.caption(pos2(48.0, 90.0), "SOURCE", INK2);
+        cx.caption(pos2(48.0, 90.0), "SOURCE", SKIN.ink_2());
         if let Some(o) = cx.selector(
             pos2(150.0, 98.0),
             &["1", "2", "3", "4"],
             self.osc,
-            15.0,
+            Type::TAB,
             "osc",
         ) {
             self.osc = o;
@@ -2912,19 +2469,15 @@ impl Gui {
             pos2(330.0, 98.0),
             Align2::LEFT_CENTER,
             "ANALOG",
-            13.0,
-            if analog { ACCENT } else { MUTED },
-            true,
-            3.0,
+            Type::CAPTION,
+            if analog { SKIN.accent } else { SKIN.ink_3() },
         );
         cx.text(
             pos2(440.0, 98.0),
             Align2::LEFT_CENTER,
             "DIGITAL",
-            13.0,
-            if analog { MUTED } else { ACCENT },
-            true,
-            3.0,
+            Type::CAPTION,
+            if analog { SKIN.ink_3() } else { SKIN.accent },
         );
         let base = self.osc * 4;
         if cx.capsule(
@@ -2948,15 +2501,7 @@ impl Gui {
         }
         let shape = cx.value(base + 2);
         let name = format_param(base + 2, shape);
-        cx.text(
-            pos2(48.0, 140.0),
-            Align2::LEFT_TOP,
-            &name,
-            52.0,
-            INK,
-            false,
-            -1.0,
-        );
+        cx.text(pos2(48.0, 140.0), Align2::LEFT_TOP, &name, TITLE, SKIN.ink);
         let math_shape = (!analog && math_osc)
             .then(|| bluebox_mathosc::Shape::from_index(u8::try_from(shape).unwrap_or(0)));
         let sub = if analog {
@@ -2984,17 +2529,12 @@ impl Gui {
                 cx.value(base)
             )
         };
-        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        cx.caption(pos2(48.0, 204.0), &sub, SKIN.ink_2());
         // Waveform (analog shapes and math-osc digital shapes; stock flash has no tables).
+        // Four cycles on the kit's dot graph (points 0..1 across, 0.5 the middle).
         let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
-        for gx in (0..=32).map(|i| rect.min.x + i as f32 * 37.0) {
-            for gy in [8.0, 41.0, 109.0, 142.0] {
-                cx.painter()
-                    .circle_filled(pos2(gx, rect.min.y + gy), 1.2, white(0.28));
-            }
-        }
-        if analog {
-            let f: Box<dyn Fn(f32) -> f32> = match shape {
+        let wave: Option<Box<dyn Fn(f32) -> f32>> = if analog {
+            Some(match shape {
                 0 => Box::new(|t| 1.0 - 2.0 * t),
                 1 => Box::new(|t| 1.0 - 4.0 * (t - 0.5).abs()),
                 2 => Box::new(|t| 0.5 * (1.0 - 2.0 * t) + 0.5 * (1.0 - 4.0 * (t - 0.5).abs())),
@@ -3002,32 +2542,32 @@ impl Gui {
                     let duty = (w - 3) as f32 / 100.0;
                     Box::new(move |t| if t < duty.max(0.01) { 1.0 } else { -1.0 })
                 }
-            };
-            let pts: Vec<Pos2> = (0..=592)
-                .map(|i| {
-                    let t = (i % 148) as f32 / 148.0;
-                    pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 58.0 * f(t))
-                })
-                .collect();
-            cx.painter().add(Shape::line(pts, st(2.0, INK)));
-        } else if let Some(ms) = math_shape {
-            let pts: Vec<Pos2> = (0..=592)
-                .map(|i| {
-                    let t = f64::from(i % 148) / 148.0;
-                    let v = bluebox_mathosc::value(ms, t) as f32;
-                    pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 58.0 * v)
-                })
-                .collect();
-            cx.painter().add(Shape::line(pts, st(2.0, INK)));
+            })
         } else {
+            math_shape.map(|ms| -> Box<dyn Fn(f32) -> f32> {
+                Box::new(move |t| bluebox_mathosc::value(ms, f64::from(t)) as f32)
+            })
+        };
+        let pts: Vec<[f32; 2]> = wave.as_ref().map_or_else(Vec::new, |f| {
+            let half = 58.0 / (rect.height() - 16.0);
+            (0..=592)
+                .map(|i| [i as f32 / 592.0, 0.5 + half * f((i % 148) as f32 / 148.0)])
+                .collect()
+        });
+        at(cx.ui, rect, "osc-wave", egui::Layout::default(), |ui| {
+            ui.add(
+                DotGraph::new(&pts)
+                    .size(rect.width(), rect.height())
+                    .rows(4),
+            );
+        });
+        if wave.is_none() {
             cx.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 &format!("WAVESHAPE {}", shape + 1),
-                18.0,
-                INK2,
-                true,
-                4.0,
+                Type::READOUT,
+                SKIN.ink_2(),
             );
         }
         let glide = [64, 68, 72, 76][self.osc];
@@ -3046,7 +2586,7 @@ impl Gui {
         let x1 = 48.0 + 148.0 * 8.0;
         self.knob_row(cx, 48.0, x1, 430.0, 43.0, &items[..]);
         cx.hline(584.0);
-        cx.caption(pos2(48.0, 604.0), "MIX + PITCH", INK);
+        cx.caption(pos2(48.0, 604.0), "MIX + PITCH", SKIN.ink);
         let mix = [
             (60, "NOISE"),
             (61, "EXT IN"),
@@ -3071,10 +2611,8 @@ impl Gui {
             pos2(48.0, 800.0),
             Align2::LEFT_TOP,
             &summary.join("     "),
-            12.0,
-            INK2,
-            true,
-            2.0,
+            Type::STATUS,
+            SKIN.ink_2(),
         );
     }
 
@@ -3082,17 +2620,21 @@ impl Gui {
         let four = cx.value(80) != 0;
         let ft = cx.params.filter_type();
         let sw = ft.switch_labels();
-        if let Some(i) = cx.selector(pos2(48.0, 100.0), &sw, usize::from(four), 14.0, "poles") {
+        if let Some(i) = cx.selector(
+            pos2(48.0, 100.0),
+            &sw,
+            usize::from(four),
+            Type::SEGMENT,
+            "poles",
+        ) {
             cx.set(80, i as i32);
         }
         cx.text(
             pos2(280.0, 100.0),
             Align2::LEFT_CENTER,
             "MODEL*",
-            12.0,
-            INK2,
-            true,
-            2.0,
+            Type::STATUS,
+            SKIN.ink_2(),
         );
         cx.filter_type_picker(pos2(356.0, 100.0), 14.0);
         let cut = cx.value(16);
@@ -3101,10 +2643,8 @@ impl Gui {
             pos2(48.0, 140.0),
             Align2::LEFT_TOP,
             ft.hero_title(four),
-            52.0,
-            INK,
-            false,
-            -1.0,
+            TITLE,
+            SKIN.ink,
         );
         let sub = format!(
             "{} · CUTOFF {} · RESO {}",
@@ -3112,14 +2652,10 @@ impl Gui {
             cut,
             reso
         );
-        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        cx.caption(pos2(48.0, 204.0), &sub, SKIN.ink_2());
+        // The response on the kit's dot graph: points are 0..1 across the plot (the graph
+        // insets it 8 from `rect`), +24 dB at the top, 1.6 points per dB.
         let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
-        for gx in (0..=32).map(|i| rect.min.x + i as f32 * 37.0) {
-            for gy in [8.0, 75.0, 142.0] {
-                cx.painter()
-                    .circle_filled(pos2(gx, rect.min.y + gy), 1.2, white(0.28));
-            }
-        }
         let curve_key = FilterCurveKey::new(ft, four, cut, reso, rect);
         if self
             .filter_curve_cache
@@ -3132,40 +2668,40 @@ impl Gui {
                 .map_or_else(|| Vec::with_capacity(297), |(_, v)| v);
             pts.clear();
             let fc = 20.0 * 1000f32.powf(cut as f32 / 164.0);
+            let plot_h = rect.height() - 16.0;
             pts.extend((0..=296).map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / 296.0);
                 let db = filter_response_db(ft, four, f, fc, reso as f32);
-                pos2(
-                    rect.min.x + i as f32 * 4.0,
-                    (rect.min.y + 48.0 - db * 1.6).clamp(rect.min.y + 4.0, rect.max.y - 4.0),
-                )
+                let y = (plot_h - 40.0 + db * 1.6) / plot_h;
+                [i as f32 / 296.0, y.clamp(0.0, 1.0)]
             }));
             self.filter_curve_cache = Some((curve_key, pts));
         }
         let pts = self
             .filter_curve_cache
             .as_ref()
-            .map_or_else(Vec::new, |(_, pts)| pts.clone());
-        let cx_x = rect.min.x + rect.width() * cut as f32 / 164.0;
-        cx.painter().add(Shape::dashed_line(
-            &[pos2(cx_x, rect.min.y), pos2(cx_x, rect.max.y)],
-            st(1.0, ACCENT.linear_multiply(0.6)),
-            3.0,
-            5.0,
-        ));
-        cx.painter().add(Shape::line(pts, st(2.0, INK)));
-        let labels = ["20 HZ", "200", "2K", "20K"];
-        for (i, l) in labels.iter().enumerate() {
-            let x = rect.min.x + rect.width() * i as f32 / 3.0;
-            let align = if i == 0 {
-                Align2::LEFT_TOP
-            } else if i == 3 {
-                Align2::RIGHT_TOP
-            } else {
-                Align2::CENTER_TOP
-            };
-            cx.text(pos2(x, 404.0), align, l, 11.0, INK2, true, 2.0);
-        }
+            .map_or(&[][..], |(_, pts)| pts.as_slice());
+        let axis = [
+            (0.0, "20 HZ"),
+            (1.0 / 3.0, "200"),
+            (2.0 / 3.0, "2K"),
+            (1.0, "20K"),
+        ];
+        at(
+            cx.ui,
+            rect,
+            "filter-response",
+            egui::Layout::default(),
+            |ui| {
+                ui.add(
+                    DotGraph::new(pts)
+                        .size(rect.width(), rect.height())
+                        .rows(3)
+                        .marker(cut as f32 / 164.0)
+                        .axis(&axis),
+                );
+            },
+        );
         let knobs = [
             (16, "CUTOFF"),
             (22, "RESO"),
@@ -3178,7 +2714,7 @@ impl Gui {
         ];
         self.knob_row(cx, 48.0, W - 48.0, 440.0, 43.0, &knobs);
         cx.hline(600.0);
-        cx.caption(pos2(48.0, 620.0), "FILTER ENVELOPE", INK);
+        cx.caption(pos2(48.0, 620.0), "FILTER ENVELOPE", SKIN.ink);
         Self::envelope(
             cx,
             Rect::from_min_size(pos2(48.0, 660.0), vec2(700.0, 150.0)),
@@ -3207,7 +2743,7 @@ impl Gui {
     }
 
     fn amp(&mut self, cx: &mut Cx) {
-        cx.caption(pos2(48.0, 80.0), "AMP ENVELOPE", INK);
+        cx.caption(pos2(48.0, 80.0), "AMP ENVELOPE", SKIN.ink);
         Self::envelope(
             cx,
             Rect::from_min_size(pos2(48.0, 116.0), vec2(680.0, 160.0)),
@@ -3246,13 +2782,13 @@ impl Gui {
             38.0,
             &[(31, "VOLUME"), (30, "PAN"), (88, "CURVE")],
         );
-        cx.caption(pos2(790.0, 380.0), "VCA GATE* · GLOBAL", INK2);
+        cx.caption(pos2(790.0, 380.0), "VCA GATE* · GLOBAL", SKIN.ink_2());
         let cur = self.read_settings(|s| s.gate as usize);
         if let Some(i) = cx.selector(
             pos2(790.0, 420.0),
             &["OFF", "ZERO-CROSS", "X-GATE"],
             cur,
-            13.0,
+            Type::SEGMENT,
             "gate",
         ) {
             let mut settings = self.params.settings();
@@ -3260,8 +2796,8 @@ impl Gui {
             self.apply_settings(settings);
         }
         cx.hline(452.0);
-        cx.caption(pos2(48.0, 474.0), "ENVELOPE 3", INK);
-        cx.caption(pos2(220.0, 474.0), "DEST", INK2);
+        cx.caption(pos2(48.0, 474.0), "ENVELOPE 3", SKIN.ink);
+        cx.caption(pos2(220.0, 474.0), "DEST", SKIN.ink_2());
         cx.picker(pos2(290.0, 482.0), 49, 16.0);
         Self::envelope(
             cx,
@@ -3297,12 +2833,12 @@ impl Gui {
     }
 
     fn modulation(&mut self, cx: &mut Cx) {
-        cx.caption(pos2(48.0, 90.0), "LFO", INK2);
+        cx.caption(pos2(48.0, 90.0), "LFO", SKIN.ink_2());
         if let Some(l) = cx.selector(
             pos2(110.0, 98.0),
             &["1", "2", "3", "4"],
             self.lfo,
-            15.0,
+            Type::TAB,
             "lfo",
         ) {
             self.lfo = l;
@@ -3313,10 +2849,8 @@ impl Gui {
             pos2(48.0, 140.0),
             Align2::LEFT_TOP,
             table::LFO_SHAPE_NAMES[shape],
-            52.0,
-            INK,
-            false,
-            -1.0,
+            TITLE,
+            SKIN.ink,
         );
         let sub = format!(
             "LFO {} → {} · FREQ {}",
@@ -3324,12 +2858,12 @@ impl Gui {
             format_param(base + 3, cx.value(base + 3)),
             format_param(base, cx.value(base))
         );
-        cx.caption(pos2(48.0, 204.0), &sub, INK2);
+        cx.caption(pos2(48.0, 204.0), &sub, SKIN.ink_2());
         if let Some(s) = cx.selector(
             pos2(760.0, 186.0),
             &table::LFO_SHAPES,
             shape,
-            14.0,
+            Type::SEGMENT,
             "lfoshape",
         ) {
             cx.set(base + 1, s as i32);
@@ -3340,7 +2874,7 @@ impl Gui {
                 pos2(rect.min.x, rect.center().y),
                 pos2(rect.max.x, rect.center().y),
             ],
-            st(1.0, white(0.16)),
+            st(1.0, SKIN.line()),
         );
         let rnd = [
             0.4, -0.8, 0.9, -0.1, 0.6, -0.5, 0.2, -0.9, 0.7, 0.0, -0.3, 0.8,
@@ -3364,7 +2898,7 @@ impl Gui {
                 pos2(rect.min.x + i as f32 * 2.0, rect.center().y - 46.0 * v)
             })
             .collect();
-        cx.painter().add(Shape::line(pts, st(2.0, INK)));
+        cx.painter().add(Shape::line(pts, st(2.0, SKIN.ink)));
         self.knob_row(
             cx,
             48.0,
@@ -3373,15 +2907,15 @@ impl Gui {
             31.0,
             &[(base, "FREQ"), (base + 2, "AMOUNT")],
         );
-        cx.caption(pos2(420.0, 392.0), "DESTINATION", INK2);
+        cx.caption(pos2(420.0, 392.0), "DESTINATION", SKIN.ink_2());
         cx.picker(pos2(420.0, 440.0), base + 3, 24.0);
         cx.hline(520.0);
-        cx.caption(pos2(48.0, 540.0), "MOD SLOTS", INK);
+        cx.caption(pos2(48.0, 540.0), "MOD SLOTS", SKIN.ink);
         for (i, b) in [85usize, 90, 93, 96].iter().enumerate() {
             let y = 590.0 + i as f32 * 44.0;
             mod_row(cx, 48.0, y, &format!("{}", i + 1), Some(*b), b + 1, b + 2);
         }
-        cx.caption(pos2(672.0, 540.0), "CONTROLLERS", INK);
+        cx.caption(pos2(672.0, 540.0), "CONTROLLERS", SKIN.ink);
         let ctrls = [
             ("PK", 114),
             ("EF", 116),
@@ -3398,48 +2932,42 @@ impl Gui {
     }
 
     fn seq(&mut self, cx: &mut Cx) {
-        cx.caption(pos2(48.0, 90.0), "TRACK", INK2);
+        cx.caption(pos2(48.0, 90.0), "TRACK", SKIN.ink_2());
         if let Some(t) = cx.selector(
             pos2(130.0, 98.0),
             &["1", "2", "3", "4"],
             self.track,
-            15.0,
+            Type::TAB,
             "track",
         ) {
             self.track = t;
         }
-        cx.caption(pos2(330.0, 90.0), "DEST", INK2);
+        cx.caption(pos2(330.0, 90.0), "DEST", SKIN.ink_2());
         cx.picker(pos2(400.0, 98.0), 56 + self.track, 15.0);
-        cx.caption(pos2(740.0, 90.0), "SEQ", INK2);
+        cx.caption(pos2(740.0, 90.0), "SEQ", SKIN.ink_2());
         let seq_mode = self.params.seq_mode() as usize;
         if let Some(i) = cx.selector(
             pos2(792.0, 98.0),
             &["NOTE", "OFF", "ON"],
             seq_mode,
-            13.0,
+            Type::SEGMENT,
             "seq-run-mode",
         ) {
             self.params
                 .set_seq_mode([SeqMode::Note, SeqMode::Disabled, SeqMode::Enabled][i]);
         }
         let running = self.shared.seq_running.load(Ordering::Relaxed);
-        if cx.button(
+        if cx.button_with(
             Rect::from_min_size(pos2(1052.0, 80.0), vec2(180.0, 36.0)),
-            if running { "■ STOP" } else { "▶ START" },
+            if running { "STOP" } else { "START" },
+            Some(if running { Icon::Stop } else { Icon::Play }),
+            true,
             true,
             "seq-start",
         ) {
             self.shared.send(Control::StartStop);
         }
-        cx.text(
-            pos2(48.0, 140.0),
-            Align2::LEFT_TOP,
-            "Drag a step to set it. Double-click: type a value · Right-click: rest (track 1) · Alt-click: reset.",
-            13.0,
-            INK2,
-            false,
-            0.0,
-        );
+        cx.text(pos2(48.0, 140.0), Align2::LEFT_TOP, "Drag a step to set it. Double-click: type a value · Right-click: rest (track 1) · Alt-click: reset.", BODY.sized(13.0), SKIN.ink_2());
         // Steps.
         let top = 200.0;
         let height = 300.0;
@@ -3459,9 +2987,9 @@ impl Gui {
                 st(
                     1.0,
                     if resp.hovered() {
-                        white(0.4)
+                        SKIN.ink_3()
                     } else {
-                        white(0.16)
+                        SKIN.line_hi()
                     },
                 ),
                 StrokeKind::Inside,
@@ -3472,10 +3000,8 @@ impl Gui {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         "RST",
-                        13.0,
-                        HIGHLIGHT,
-                        true,
-                        2.0,
+                        Type::CAPTION,
+                        SKIN.ink,
                     );
                 }
                 table::STEP_REST => {
@@ -3483,10 +3009,8 @@ impl Gui {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         "OFF",
-                        13.0,
-                        MUTED,
-                        true,
-                        2.0,
+                        Type::CAPTION,
+                        SKIN.ink_3(),
                     );
                 }
                 v => {
@@ -3499,16 +3023,14 @@ impl Gui {
                     p.rect_filled(
                         bar,
                         CornerRadius::same(1),
-                        if changed { ACCENT } else { white(0.7) },
+                        if changed { SKIN.accent } else { SKIN.ink_2() },
                     );
                     cx.text(
                         pos2(rect.center().x, rect.min.y - 14.0),
                         Align2::CENTER_CENTER,
                         &v.to_string(),
-                        13.0,
-                        INK,
-                        true,
-                        0.0,
+                        Type::VALUE_SM,
+                        SKIN.ink,
                     );
                 }
             }
@@ -3516,10 +3038,8 @@ impl Gui {
                 pos2(rect.center().x, rect.max.y + 16.0),
                 Align2::CENTER_CENTER,
                 &format!("{}", s + 1),
-                12.0,
-                INK2,
-                true,
-                0.0,
+                Type::SUBLABEL,
+                SKIN.ink_2(),
             );
             let before = cx.before_press(&resp, v);
             if let Some(b) = before {
@@ -3546,12 +3066,12 @@ impl Gui {
         }
         // Random.
         let y = 600.0;
-        cx.caption(pos2(48.0, y - 8.0), "RANDOM", INK);
+        cx.caption(pos2(48.0, y - 8.0), "RANDOM", SKIN.ink);
         if let Some(i) = cx.selector(
             pos2(160.0, y),
             &["THIS TRACK", "ALL 4"],
             usize::from(self.seq_all),
-            13.0,
+            Type::SEGMENT,
             "seq-scope",
         ) {
             self.seq_all = i == 1;
@@ -3560,7 +3080,7 @@ impl Gui {
             pos2(420.0, y),
             &["VALUES", "RHYTHM", "BOTH"],
             self.seq_mode,
-            13.0,
+            Type::SEGMENT,
             "seq-mode",
         ) {
             self.seq_mode = i;
@@ -3638,31 +3158,13 @@ impl Gui {
         ];
         let y = 120.0;
         cx.painter()
-            .line_segment([pos2(160.0, y), pos2(1120.0, y)], st(1.0, white(0.28)));
+            .line_segment([pos2(160.0, y), pos2(1120.0, y)], st(1.0, SKIN.line_hi()));
         for (i, (name, sub, on)) in chain.iter().enumerate() {
             let c = pos2(160.0 + i as f32 * 240.0, y);
-            node(cx, c, *on);
-            cx.text(
-                pos2(c.x, c.y + 44.0),
-                Align2::CENTER_CENTER,
-                name,
-                14.0,
-                INK,
-                true,
-                3.0,
-            );
-            cx.text(
-                pos2(c.x, c.y + 64.0),
-                Align2::CENTER_CENTER,
-                sub,
-                11.0,
-                INK2,
-                true,
-                1.0,
-            );
+            node(cx, c, name, sub, *on, NodeLayout::Column);
         }
         cx.hline(224.0);
-        cx.caption(pos2(48.0, 244.0), "DELAY", INK);
+        cx.caption(pos2(48.0, 244.0), "DELAY", SKIN.ink);
         // Taps.
         let rect = Rect::from_min_size(pos2(48.0, 296.0), vec2(700.0, 130.0));
         let p = cx.painter();
@@ -3671,21 +3173,21 @@ impl Gui {
                 pos2(rect.min.x, rect.max.y - 6.0),
                 pos2(rect.max.x, rect.max.y - 6.0),
             ],
-            st(1.0, white(0.28)),
+            st(1.0, SKIN.line_hi()),
         );
         p.line_segment(
             [
                 pos2(rect.min.x + 4.0, rect.max.y - 6.0),
                 pos2(rect.min.x + 4.0, rect.min.y + 8.0),
             ],
-            st(3.0, INK),
+            st(3.0, SKIN.ink),
         );
         for (t, l) in [(35, 36), (99, 100), (101, 102)] {
             let x = rect.min.x + 4.0 + cx.value(t) as f32 / 166.0 * 690.0;
             let h = cx.value(l) as f32 * 1.1;
             p.line_segment(
                 [pos2(x, rect.max.y - 6.0), pos2(x, rect.max.y - 6.0 - h)],
-                st(3.0, ACCENT),
+                st(3.0, SKIN.accent),
             );
         }
         let delay = [
@@ -3698,12 +3200,13 @@ impl Gui {
             (37, "FB DELAY"),
             (38, "FB FILTER"),
         ];
-        self.knob_row(cx, 48.0, 748.0, 448.0, 26.0, &delay);
+        // Eight small knobs to the divider: the kit's captions (12 pt) need the whole width.
+        self.knob_row(cx, 40.0, 780.0, 448.0, 26.0, &delay);
         cx.painter().line_segment(
             [pos2(790.0, 244.0), pos2(790.0, 544.0)],
-            st(1.0, white(0.18)),
+            st(1.0, SKIN.line()),
         );
-        cx.caption(pos2(830.0, 244.0), "FEEDBACK", INK);
+        cx.caption(pos2(830.0, 244.0), "FEEDBACK", SKIN.ink);
         if cx.capsule(
             Rect::from_min_size(pos2(1100.0, 238.0), vec2(132.0, 30.0)),
             "GRUNGE",
@@ -3721,7 +3224,7 @@ impl Gui {
             &[(32, "FREQ"), (33, "LEVEL")],
         );
         cx.hline(576.0);
-        cx.caption(pos2(48.0, 596.0), "OUTPUT", INK);
+        cx.caption(pos2(48.0, 596.0), "OUTPUT", SKIN.ink);
         self.knob_row(
             cx,
             48.0,
@@ -3759,27 +3262,19 @@ impl Gui {
             )
         });
         let mut settings_dirty = false;
-        cx.caption(pos2(48.0, 90.0), "OS FILES", INK);
-        cx.text(
-            pos2(48.0, 120.0),
-            Align2::LEFT_TOP,
-            &format!(
+        cx.caption(pos2(48.0, 90.0), "OS FILES", SKIN.ink);
+        cx.text(pos2(48.0, 120.0), Align2::LEFT_TOP, &format!(
                 "Bluebox runs the original OS: {} and {} (and, for the program list, {}).\nCHOOSE FILES… copies them into the data folder, {}. Or enter a folder below.",
                 bluebox_board::files::PIC_HEX,
                 bluebox_board::files::DSP_SYX,
                 bluebox_board::files::PROGRAMS_SYX,
                 crate::settings::data_dir().map_or_else(String::new, |d| shown(&d))
-            ),
-            14.0,
-            INK2,
-            false,
-            0.0,
-        );
+            ), BODY, SKIN.ink_2());
         let field = Rect::from_min_size(pos2(48.0, 176.0), vec2(900.0, 36.0));
         cx.ui.put(
             field,
             egui::TextEdit::singleline(&mut self.fw_text)
-                .font(FontId::monospace(14.0))
+                .font(text::resolve_in(cx.ui.ctx(), text::mono(14.0)))
                 .hint_text("FOLDER WITH THE OS FILES")
                 .margin(vec2(10.0, 9.0)),
         );
@@ -3832,65 +3327,67 @@ impl Gui {
             pos2(48.0, 230.0),
             Align2::LEFT_TOP,
             &line,
-            12.0,
-            if found.is_some() { HIGHLIGHT } else { ACCENT },
-            true,
-            1.5,
+            Type::STATUS,
+            if found.is_some() {
+                SKIN.ink
+            } else {
+                SKIN.accent
+            },
         );
 
         cx.hline(280.0);
-        cx.caption(pos2(48.0, 298.0), "EXTENSIONS", INK);
+        cx.caption(pos2(48.0, 298.0), "EXTENSIONS", SKIN.ink);
         let row = |i: f32| 326.0 + i * 31.0;
-        cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE*", INK2);
+        cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
             &["OFF", "ZERO-CROSS", "X-GATE"],
             gate as usize,
-            13.0,
+            Type::SEGMENT,
             "s-gate",
         ) {
             gate = [GateMode::Off, GateMode::ZeroCross, GateMode::XGate][i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM*", INK2);
+        cx.caption(pos2(48.0, row(1.0) - 8.0), "THRU-ZERO FM*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(1.0)),
             &["OFF", "ON"],
             usize::from(tzfm),
-            13.0,
+            Type::SEGMENT,
             "s-tz",
         ) {
             tzfm = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE*", INK2);
+        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(2.0)),
             &["CIRCUIT", "IDEAL"],
             usize::from(ideal_tz_core),
-            13.0,
+            Type::SEGMENT,
             "s-core",
         ) {
             ideal_tz_core = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4*", INK2);
+        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(3.0)),
             &["STOCK", "MATH"],
             usize::from(math_osc),
-            13.0,
+            Type::SEGMENT,
             "s-math",
         ) {
             math_osc = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX*", INK2);
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(4.0)),
             &["STOCK", "HQ"],
             usize::from(hq_dsp_fx),
-            13.0,
+            Type::SEGMENT,
             "s-dsp-fx",
         ) {
             hq_dsp_fx = i == 1;
@@ -3902,45 +3399,45 @@ impl Gui {
             OversamplingMode::X8,
             OversamplingMode::X16,
         ];
-        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS*", INK2);
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(5.0)),
             &["2×", "4×", "8×", "16×"],
             oversampling as usize,
-            13.0,
+            Type::SEGMENT,
             "s-os",
         ) {
             oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS*", INK2);
+        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(6.0)),
             &["2×", "4×", "8×", "16×"],
             offline_oversampling as usize,
-            13.0,
+            Type::SEGMENT,
             "s-os-off",
         ) {
             offline_oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(7.0) - 8.0), "OFFLINE OSC*", INK2);
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "OFFLINE OSC*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(7.0)),
             &["STANDARD", "REFERENCE"],
             offline_oscillators as usize,
-            13.0,
+            Type::SEGMENT,
             "s-osc-off",
         ) {
             offline_oscillators = [OscillatorQuality::Standard, OscillatorQuality::Reference][i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(8.0) - 8.0), "HOST CLOCK", INK2);
+        cx.caption(pos2(48.0, row(8.0) - 8.0), "HOST CLOCK", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(8.0)),
             &["OFF", "SYNC"],
             usize::from(host_sync),
-            13.0,
+            Type::SEGMENT,
             "s-sync",
         ) {
             host_sync = i == 1;
@@ -3948,12 +3445,12 @@ impl Gui {
         }
         let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
         let poly = self.params.polyphony();
-        cx.caption(pos2(48.0, row(9.0) - 8.0), "POLYPHONY*", INK2);
+        cx.caption(pos2(48.0, row(9.0) - 8.0), "POLYPHONY*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(9.0)),
             &["OFF", "4×", "8×"],
             poly as usize,
-            13.0,
+            Type::SEGMENT,
             "s-poly",
         ) {
             self.params.set_polyphony(poly_modes[i]);
@@ -3962,40 +3459,45 @@ impl Gui {
         let mut next_row = 10.0;
         if poly_now != PolyphonyMode::Off {
             let y = row(next_row);
-            cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD*", INK2);
+            cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD*", SKIN.ink_2());
             let mut spread = self.params.voice_spread();
-            let track = Rect::from_min_size(pos2(300.0, y - 1.0), vec2(220.0, 2.0));
-            let resp = cx.ui.interact(
-                track.expand2(vec2(8.0, 10.0)),
-                egui::Id::new("s-voice-spread"),
-                Sense::click_and_drag(),
+            // The kit's amount slider without its caption: its track starts 20 in, at x = 300.
+            let slot = Rect::from_min_max(
+                pos2(280.0, y - metrics::BUTTON_H / 2.0),
+                pos2(W, y + metrics::BUTTON_H / 2.0),
             );
-            let readout = Rect::from_min_size(pos2(track.max.x + 8.0, y - 14.0), vec2(60.0, 28.0));
+            let mut frac = f32::from(spread) / 100.0;
+            let resp = at(
+                cx.ui,
+                slot,
+                "s-voice-spread",
+                egui::Layout::default(),
+                |ui| ui.add(AmountSlider::new(&mut frac).caption("").track(220.0)),
+            );
+            let pct = cx.text_width("100%", Type::READOUT);
+            let readout =
+                Rect::from_min_max(pos2(resp.rect.max.x - pct, slot.min.y), resp.rect.max);
             let readout_resp = cx.ui.interact(
                 readout,
                 egui::Id::new("s-voice-spread-value"),
                 Sense::click(),
             );
             let before = cx.before_press(&resp, i32::from(spread));
-            let alt = cx.alt();
             if let Some(b) = before {
                 spread = u8::try_from(b).unwrap_or(0);
                 self.params.set_voice_spread(spread);
-            } else if resp.clicked() && alt {
+            } else if resp.clicked() && cx.alt() {
                 spread = 0;
                 self.params.set_voice_spread(0);
-            } else if let Some(ptr) = resp.interact_pointer_pos()
-                && (resp.dragged() || resp.clicked())
-            {
-                let frac = ((ptr.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+            } else if resp.changed() {
                 spread = (frac * 100.0).round() as u8;
                 self.params.set_voice_spread(spread);
             }
             let typing = before.is_some() || readout_resp.double_clicked();
             let open = typing.then(|| format!("{spread}%"));
             let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
-            let key = egui::Id::new((ENTRY, "voice-spread"));
-            if let Some(v) = cx.entry(key, open, readout, read) {
+            let key = egui::Id::new("voice-spread-entry");
+            if let Some(v) = cx.entry(key, open, readout.expand2(vec2(8.0, 0.0)), read) {
                 spread = u8::try_from(v).unwrap_or(0);
                 self.params.set_voice_spread(spread);
             }
@@ -4007,36 +3509,18 @@ impl Gui {
                     self.params.set_voice_spread(spread);
                 }
             }
-            let frac = f32::from(spread) / 100.0;
-            let p = cx.painter();
-            p.rect_filled(track, 0.0, white(0.25));
-            p.rect_filled(
-                Rect::from_min_size(track.min, vec2(track.width() * frac, 2.0)),
-                0.0,
-                ACCENT,
-            );
-            p.circle_filled(
-                pos2(track.min.x + track.width() * frac, y),
-                5.5,
-                if resp.dragged() { ACCENT } else { INK },
-            );
-            cx.text(
-                pos2(track.max.x + 16.0, y),
-                Align2::LEFT_CENTER,
-                &format!("{spread}%"),
-                13.0,
-                INK,
-                true,
-                1.0,
-            );
             next_row += 1.0;
         }
-        cx.caption(pos2(48.0, row(next_row) - 8.0), "3D ANIMATION", INK2);
+        cx.caption(
+            pos2(48.0, row(next_row) - 8.0),
+            "3D ANIMATION",
+            SKIN.ink_2(),
+        );
         if let Some(i) = cx.selector(
             pos2(300.0, row(next_row)),
             &["OFF", "ON"],
             usize::from(bg_animation),
-            13.0,
+            Type::SEGMENT,
             "s-bg3d-anim",
         ) {
             bg_animation = i == 1;
@@ -4046,19 +3530,15 @@ impl Gui {
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
             "Thru-zero FM, the core, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.",
-            14.0,
-            INK2,
-            false,
-            0.0,
+            BODY,
+            SKIN.ink_2(),
         );
         cx.text(
             pos2(700.0, 480.0),
             Align2::LEFT_TOP,
             "OFFLINE OSC: REFERENCE runs osc 1 and 2 and every\nmodulation between them (self-FM, cross-FM, sync, PWM)\nat 256 × 48 kHz, for the most exact offline bounce.\nIt applies to offline renders only and renders many\ntimes slower than real time; realtime playback always\nuses STANDARD. The filter and VCA keep their rate.",
-            14.0,
-            INK2,
-            false,
-            0.0,
+            BODY,
+            SKIN.ink_2(),
         );
         let rt_os = oversampling.factor();
         let off_os = offline_oversampling.factor();
@@ -4087,7 +3567,7 @@ impl Gui {
         }
 
         cx.hline(690.0);
-        cx.caption(pos2(48.0, 710.0), "ENGINE", INK);
+        cx.caption(pos2(48.0, 710.0), "ENGINE", SKIN.ink);
         let speed = f64::from(self.shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
         let lines = [
             format!("SPEED         {speed:.2}× REAL TIME"),
@@ -4108,21 +3588,31 @@ impl Gui {
                 pos2(48.0, 750.0 + i as f32 * 26.0),
                 Align2::LEFT_TOP,
                 l,
-                13.0,
-                INK2,
-                true,
-                1.5,
+                Type::VALUE_SM,
+                SKIN.ink_2(),
             );
         }
     }
 }
 
-/// A node of the signal chain.
-fn node(cx: &Cx, c: Pos2, on: bool) {
-    let p = cx.painter();
-    p.circle_filled(c, 28.0, BG);
-    p.circle_stroke(c, 28.0, st(1.5, INK));
-    p.circle_filled(c, 6.0, if on { ACCENT } else { white(0.25) });
+/// The kit's signal-flow node with its ring centred at `c`: text right of the ring in a
+/// `Row`, under it in a `Column`.
+fn node(cx: &mut Cx, c: Pos2, name: &str, sub: &str, on: bool, layout: NodeLayout) {
+    let r = metrics::NODE_D / 2.0;
+    let (rect, align) = match layout {
+        NodeLayout::Row => (
+            Rect::from_min_size(pos2(c.x - r, c.y - r), vec2(W, metrics::NODE_D)),
+            egui::Layout::left_to_right(egui::Align::Center),
+        ),
+        NodeLayout::Column => (
+            Rect::from_min_max(pos2(c.x - 100.0, c.y - r), pos2(c.x + 100.0, H)),
+            egui::Layout::top_down(egui::Align::Center),
+        ),
+    };
+    let state = if on { NodeState::On } else { NodeState::Off };
+    at(cx.ui, rect, ("node", name), align, |ui| {
+        ui.add(Node::new(name).detail(sub).state(state).layout(layout))
+    });
 }
 
 /// A modulation row: source (optional), amount bar, destination.
@@ -4137,16 +3627,14 @@ fn mod_row(
 ) {
     cx.painter().line_segment(
         [pos2(x, y - 20.0), pos2(x + 560.0, y - 20.0)],
-        st(1.0, white(0.14)),
+        st(1.0, SKIN.line()),
     );
     cx.text(
         pos2(x, y),
         Align2::LEFT_CENTER,
         label,
-        13.0,
-        INK2,
-        true,
-        1.5,
+        Type::VALUE_SM,
+        SKIN.ink_2(),
     );
     let mut bx = x + 40.0;
     if let Some(s) = source {
@@ -4157,14 +3645,14 @@ fn mod_row(
     }
     let v = cx.value(amount);
     let bar = Rect::from_min_size(pos2(bx, y - 1.0), vec2(110.0, 2.0));
-    cx.painter().rect_filled(bar, 0.0, white(0.22));
+    cx.painter().rect_filled(bar, 0.0, SKIN.line_hi());
     let mid = bar.center().x;
     let frac = (v - 99) as f32 / 99.0;
     let end = mid + frac * bar.width() / 2.0;
     cx.painter().rect_filled(
         Rect::from_x_y_ranges(mid.min(end)..=mid.max(end), bar.min.y..=bar.max.y),
         0.0,
-        ACCENT,
+        SKIN.accent,
     );
     let resp = cx.ui.interact(
         bar.expand2(vec2(4.0, 10.0)),
@@ -4198,19 +3686,15 @@ fn mod_row(
         pos2(bx + 170.0, y),
         Align2::RIGHT_CENTER,
         &format_param(amount, v),
-        13.0,
-        INK,
-        true,
-        0.0,
+        Type::VALUE_SM,
+        SKIN.ink,
     );
     cx.text(
         pos2(bx + 184.0, y),
         Align2::LEFT_CENTER,
         "→",
-        13.0,
-        INK2,
-        false,
-        0.0,
+        BODY.sized(13.0),
+        SKIN.ink_2(),
     );
     cx.picker(pos2(bx + 204.0, y), dest, 12.0);
 }
@@ -4372,45 +3856,57 @@ fn filter_response_db(ty: FilterType, four_pole: bool, f: f32, fc: f32, reso: f3
     (10.0 * mag2.max(1e-6).log10()).clamp(-54.0, 24.0)
 }
 
-/// The 3D blueprint hardware background, scanlines and faceplate edge behind every screen.
-fn background(cx: &Cx, bg3d: &Bg3d, scanline_tex: &mut Option<egui::TextureHandle>) {
-    let p = cx.painter();
-    let full = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
-    p.rect_filled(full, 0.0, BG);
-    if bg3d.is_visible() {
-        p.add(Shape::Callback(bg3d.paint_callback(full)));
-    } else if bg3d.has_gl_resources() {
-        p.add(Shape::Callback(bg3d.release_callback(full)));
+/// The 3D blueprint hardware drawn behind every screen, as a layer of the kit's faceplate.
+impl Backdrop for Bg3d {
+    fn prepare(&mut self, ctx: &egui::Context) {
+        // Render at the display's physical resolution, whatever the zoom.
+        let backing_scale = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or_else(|| {
+                let zoom = ctx.zoom_factor();
+                if zoom > 0.0 {
+                    ctx.pixels_per_point() / zoom
+                } else {
+                    1.0
+                }
+            });
+        self.set_backing_scale(backing_scale);
+        // With the pointer away the parallax returns to the middle.
+        if ctx.input(|i| i.pointer.hover_pos()).is_none() {
+            Bg3d::set_pointer(self, 0.0, 0.0);
+        }
     }
-    // Scanlines on the display's pixel grid: one pixel thick, every third pixel, at any
-    // zoom, drawn as a single tiled 1×3 texture quad instead of hundreds of line segments.
-    let tex = scanline_tex.get_or_insert_with(|| {
-        let image = egui::ColorImage {
-            size: [1, 3],
-            pixels: vec![SCANLINE, Color32::TRANSPARENT, Color32::TRANSPARENT],
-        };
-        cx.ui.ctx().load_texture(
-            "bluebox-scanlines",
-            image,
-            egui::TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Nearest,
-                wrap_mode: egui::TextureWrapMode::Repeat,
-                mipmap_mode: None,
-            },
-        )
-    });
-    let ppp = cx.ui.ctx().pixels_per_point();
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, H * ppp / 3.0));
-    p.image(tex.id(), full, uv, Color32::WHITE);
-    // The faceplate starts under the header row, so its edge crosses no control.
-    let plate = Rect::from_min_max(pos2(10.0, HEADER), pos2(W - 10.0, H - 10.0));
-    p.rect_stroke(
-        plate,
-        CornerRadius::same(6),
-        st(1.0, white(0.18)),
-        StrokeKind::Inside,
-    );
+
+    fn step(&mut self, _dt: f32) {
+        // The scene keeps wall-clock time of its own (frames come unevenly while idle).
+        if self.is_visible() {
+            self.step_realtime();
+        }
+    }
+
+    fn set_page(&mut self, page: usize) {
+        if let Some((p, _)) = PAGES.get(page) {
+            self.set_view(p.bg_view());
+        }
+    }
+
+    fn set_pointer(&mut self, x: f32, y: f32) {
+        Bg3d::set_pointer(self, x, y);
+    }
+
+    fn repaint_after(&self) -> Option<Duration> {
+        self.needs_repaint().then_some(AMBIENT_BG_REPAINT_INTERVAL)
+    }
+
+    fn shape(&mut self, rect: Rect, _skin: &Skin) -> Option<Shape> {
+        if self.is_visible() {
+            Some(Shape::Callback(self.paint_callback(rect)))
+        } else if self.has_gl_resources() {
+            Some(Shape::Callback(self.release_callback(rect)))
+        } else {
+            None
+        }
+    }
 }
 
 /// A short description of a program from its parameters (the dumps carry no names).
@@ -4527,7 +4023,7 @@ fn export_syx(program: &[u8; 192]) -> String {
 #[doc(hidden)]
 pub mod snapshot {
     use super::{
-        Arc, BlueboxParams, ENTRY, Entry, Gui, PAGES, ParamSetter, Shared, egui, format_param,
+        Arc, BlueboxParams, Gui, PAGES, ParamSetter, Shared, egui, entry, entry_key, format_param,
         setup,
     };
     use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
@@ -4578,14 +4074,8 @@ pub mod snapshot {
 
         /// Opens the typed-value field of parameter `n`, as a double-click on it would.
         pub fn open_entry(&mut self, n: usize) {
-            let entry = Entry {
-                key: egui::Id::new((ENTRY, n)),
-                text: format_param(n, self.gui.params.values[n].value()),
-                bad: false,
-                fresh: true,
-            };
-            self.ctx
-                .memory_mut(|m| m.data.insert_temp(egui::Id::new(ENTRY), Some(entry)));
+            let text = format_param(n, self.gui.params.values[n].value());
+            entry::open(&self.ctx, entry_key(n), text);
         }
 
         /// The page names, in tab order.
@@ -4668,15 +4158,67 @@ mod tests {
         rect: Rect,
     }
 
-    fn texts_in(shape: &Shape, out: &mut Vec<Drawn>) {
+    /// A run of glyphs drawn as one shape: its text, rect, colour and size.
+    struct Piece {
+        text: String,
+        rect: Rect,
+        color: Color32,
+        size: f32,
+    }
+
+    /// The text shapes in `shape`, in drawing order; `None` marks any other shape.
+    fn pieces(shape: &Shape, out: &mut Vec<Option<Piece>>) {
         match shape {
-            Shape::Text(t) => out.push(Drawn {
+            Shape::Text(t) => out.push(Some(Piece {
                 text: t.galley.text().to_owned(),
                 rect: t.galley.rect.translate(t.pos.to_vec2()),
-            }),
-            Shape::Vec(v) => v.iter().for_each(|s| texts_in(s, out)),
-            _ => {}
+                color: t.fallback_color,
+                size: t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map_or(0.0, |s| s.format.font_id.size),
+            })),
+            Shape::Vec(v) => v.iter().for_each(|s| pieces(s, out)),
+            _ => out.push(None),
         }
+    }
+
+    /// The texts drawn by `shapes`. The kit draws tracked text a glyph at a time; glyphs
+    /// drawn one after another on one line, in one colour and size and at most a letter
+    /// spacing apart, are read back as the one text they spell.
+    fn texts_of(shapes: &[Option<Piece>]) -> Vec<Drawn> {
+        let mut out: Vec<(Drawn, Color32, f32)> = Vec::new();
+        let mut joinable = false;
+        for piece in shapes {
+            let Some(p) = piece else {
+                joinable = false;
+                continue;
+            };
+            if joinable && let Some((last, color, size)) = out.last_mut() {
+                let gap = p.rect.min.x - last.rect.max.x;
+                if *color == p.color
+                    && (*size - p.size).abs() < 0.01
+                    && (last.rect.center().y - p.rect.center().y).abs() < 0.5
+                    && (-2.5..=5.5).contains(&gap)
+                {
+                    last.text.push_str(&p.text);
+                    last.rect = last.rect.union(p.rect);
+                    continue;
+                }
+            }
+            out.push((
+                Drawn {
+                    text: p.text.clone(),
+                    rect: p.rect,
+                },
+                p.color,
+                p.size,
+            ));
+            joinable = true;
+        }
+        out.into_iter().map(|(d, _, _)| d).collect()
     }
 
     /// The editor in a headless egui context, drawn at the default window size.
@@ -4740,11 +4282,11 @@ mod tests {
             let ctx = self.ctx.clone();
             let setter = ParamSetter::new(&self.host);
             let out = ctx.run(input, |c| self.gui.frame(c, &setter));
-            let mut texts = Vec::new();
+            let mut all = Vec::new();
             for s in &out.shapes {
-                texts_in(&s.shape, &mut texts);
+                pieces(&s.shape, &mut all);
             }
-            texts
+            texts_of(&all)
         }
 
         /// A few frames, so the zoom and lazily loaded state settle.
@@ -4890,43 +4432,27 @@ mod tests {
             crate::params::DESIGN_SIZE,
             "the editor draws on the design grid"
         );
-        assert!((BUTTON_H - 36.0).abs() < f32::EPSILON);
-        assert!((HEADER - 60.0).abs() < f32::EPSILON);
-        assert!((CAP_DROP - 0.058).abs() < f32::EPSILON);
-        assert_eq!(SCANLINE, Color32::from_rgba_premultiplied(7, 7, 7, 7));
+        assert!((metrics::BUTTON_H - 36.0).abs() < f32::EPSILON);
+        assert!((metrics::HEADER_H - 60.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn the_palette_is_unchanged() {
-        assert_eq!(BG, Color32::from_rgb(0x1e, 0x4d, 0xa8));
-        assert_eq!(INK, Color32::from_rgb(0xf4, 0xf7, 0xff));
-        assert_eq!(INK2, Color32::from_rgb(0xbc, 0xd0, 0xf5));
-        assert_eq!(MUTED, Color32::from_rgb(0x7f, 0x9d, 0xdb));
-        assert_eq!(ACCENT, Color32::from_rgb(0xff, 0x7a, 0x3d));
-        assert_eq!(HIGHLIGHT, Color32::from_rgb(0xff, 0xcb, 0x9a));
-    }
-
-    #[test]
-    fn ink_mixes_the_background_toward_white_opaquely() {
-        assert_eq!(ink(0.0), BG);
-        assert_eq!(ink(1.0), Color32::WHITE);
-        assert_eq!(ink(0.5), Color32::from_rgb(0x8f, 0xa6, 0xd4));
-        assert_eq!(ink(0.4), Color32::from_rgb(0x78, 0x94, 0xcb));
-        assert_eq!(ink(0.85), Color32::from_rgb(0xdd, 0xe4, 0xf2));
-        for a in [0.0, 0.18, 0.4, 0.6, 0.7, 0.85, 1.0] {
-            assert_eq!(ink(a).a(), 255);
+    fn the_skin_is_the_blueprint_palette() {
+        assert_eq!(SKIN, Skin::BLUEPRINT);
+        assert_eq!(SKIN.ground, Color32::from_rgb(0x1e, 0x4d, 0xa8));
+        assert_eq!(SKIN.ink, Color32::from_rgb(0xf4, 0xf7, 0xff));
+        assert_eq!(SKIN.accent, Color32::from_rgb(0xff, 0x7a, 0x3d));
+        // Every neutral is an opaque mix of ground toward ink.
+        for c in [
+            SKIN.ink_2(),
+            SKIN.ink_3(),
+            SKIN.line_hi(),
+            SKIN.grid(),
+            SKIN.line(),
+        ] {
+            assert_eq!(c.a(), 255);
         }
-        // Brighter with more ink, channel by channel.
-        let (lo, hi) = (ink(0.4), ink(0.7));
-        assert!(lo.r() < hi.r() && lo.g() < hi.g() && lo.b() < hi.b());
-    }
-
-    #[test]
-    fn white_is_translucent_white() {
-        assert_eq!(white(0.0), Color32::from_white_alpha(0));
-        assert_eq!(white(0.18), Color32::from_white_alpha(45));
-        assert_eq!(white(1.0), Color32::from_white_alpha(255));
-        assert_eq!(st(1.5, INK), Stroke::new(1.5_f32, INK));
+        assert_eq!(st(1.5, SKIN.ink), Stroke::new(1.5_f32, SKIN.ink));
     }
 
     #[test]
@@ -4939,7 +4465,7 @@ mod tests {
             let b = button_rect(r);
             assert_eq!(b.center(), r.center());
             assert!((b.width() - r.width()).abs() < 1e-4);
-            assert!((b.height() - BUTTON_H).abs() < 1e-4);
+            assert!((b.height() - metrics::BUTTON_H).abs() < 1e-4);
         }
     }
 
@@ -5644,7 +5170,7 @@ mod tests {
                 assert!(has(&t, name), "{name}");
             }
             // The header sits in its row; the tabs along the bottom.
-            assert!(find(&t, "PANIC").rect.center().y < HEADER);
+            assert!(find(&t, "PANIC").rect.center().y < metrics::HEADER_H);
             assert!(find(&t, "SETUP").rect.center().y > H - 80.0);
         }
     }
@@ -5667,17 +5193,20 @@ mod tests {
         assert!(changed.is_empty(), "{}", changed.join("\n"));
     }
 
+    // The kit's header adds its tools right to left (PANIC first) and draws HOME's
+    // previous / next chevrons as lines, and each kit knob draws its value, encoder id and
+    // caption together; the texts are otherwise those drawn before the kit.
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
-        ("HOME", 16_554_622_917_253_464_443),
-        ("PROGRAMS", 9_699_524_765_340_817_138),
-        ("OSC", 14_343_399_544_642_603_278),
-        ("FILTER", 8_606_121_865_692_671_033),
-        ("AMP", 5_600_944_838_210_175_050),
-        ("MOD", 5_831_904_885_137_687_818),
-        ("SEQ", 14_702_662_313_772_070_894),
-        ("FX", 5_740_002_900_683_800_343),
-        ("ANALYZER", 4_048_700_999_123_463_479),
-        ("SETUP", 5_252_225_689_900_470_307),
+        ("HOME", 541_333_490_395_005_690),
+        ("PROGRAMS", 2_937_534_517_975_517_882),
+        ("OSC", 12_941_324_717_485_088_592),
+        ("FILTER", 11_171_935_838_164_887_687),
+        ("AMP", 883_108_571_952_422_204),
+        ("MOD", 16_546_959_897_707_590_484),
+        ("SEQ", 13_045_656_109_740_769_600),
+        ("FX", 7_255_594_558_768_786_465),
+        ("ANALYZER", 9_133_265_883_629_924_393),
+        ("SETUP", 16_737_647_125_653_088_129),
     ];
 
     #[test]
@@ -5690,7 +5219,7 @@ mod tests {
             (r.left().round(), r.center().y.round())
         };
         assert_eq!(at("BLUEBOX"), (40.0, 30.0));
-        assert!((at("PANIC").1 - (30.0 + (13.0 * CAP_DROP).round())).abs() < 1e-4);
+        assert_eq!(at("PANIC").1, 30.0);
         let step = (W - 96.0) / PAGES.len() as f32;
         for (i, (_, name)) in PAGES.iter().enumerate() {
             let r = find(&t, name);
@@ -5720,10 +5249,11 @@ mod tests {
             for ppp in [1.0, 2.0] {
                 for (page, (_, name)) in PAGES.iter().enumerate() {
                     let out = snap.render(page, window, ppp);
-                    let mut texts = Vec::new();
+                    let mut all = Vec::new();
                     for s in &out.shapes {
-                        texts_in(&s.shape, &mut texts);
+                        pieces(&s.shape, &mut all);
                     }
+                    let texts = texts_of(&all);
                     assert!(has(&texts, name), "{page} {window:?}");
                     assert!(out.shapes.len() > 50, "{page} {window:?}");
                     // The zoom follows the saved editor size, which the host's window
@@ -6262,12 +5792,15 @@ mod tests {
 
         let mut h = Harness::new();
         h.settle();
-        let tex_id = h
-            .gui
-            .scanline_tex
-            .as_ref()
-            .expect("scanline texture allocated")
-            .id();
+        // The kit's scanline texture, by its name.
+        let scanline_texture = |ctx: &egui::Context| {
+            ctx.tex_manager()
+                .read()
+                .allocated()
+                .find(|(_, meta)| meta.name == "zerosize-ui-scanlines")
+                .map(|(id, _)| *id)
+        };
+        let tex_id = scanline_texture(&h.ctx).expect("scanline texture allocated");
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
             time: Some(1.0),
@@ -6277,7 +5810,8 @@ mod tests {
         let setter = ParamSetter::new(&h.host);
         let out = ctx.run(input, |c| h.gui.frame(c, &setter));
         // The scanline texture should stay cached across frames (no re-upload on frame N+1).
-        assert_eq!(h.gui.scanline_tex.as_ref().unwrap().id(), tex_id);
+        assert_eq!(scanline_texture(&h.ctx), Some(tex_id));
+        assert!(out.textures_delta.set.iter().all(|(id, _)| *id != tex_id));
         let mut scanline_quads = 0usize;
         let mut line_segments = 0usize;
         for s in &out.shapes {
