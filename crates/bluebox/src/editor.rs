@@ -2,9 +2,11 @@
 //! scales with the window.
 //!
 //! The controls, fonts, colours and metrics are the Zerosize Audio UI kit's (`zerosize_ui`),
-//! in its BLUEPRINT skin. What the kit has no widget for (the steppers and their choice
-//! lists, the modulation rows, the sequencer steps, the analyzer and the 3D background) is
-//! drawn here, from the kit's skin, type scale and metrics.
+//! in its BLUEPRINT skin: knobs, steppers and their choice lists, the modulation sliders,
+//! the sequencer steps, envelopes, the signal chains, program rows, fields and meters. What
+//! is Bluebox's alone (the header's transpose readout, the analyzer's plots, the filter
+//! response, the LFO and delay pictures and the 3D background) is drawn here, from the
+//! kit's skin, type scale and metrics.
 
 // Layout is pixel arithmetic on small numbers: the float/int casts cannot lose anything
 // that matters, and short coordinate names read better than long ones here.
@@ -35,12 +37,12 @@ use nih_plug_egui::egui::{
 use nih_plug_egui::{EguiState, create_egui_editor};
 use zerosize_ui::metrics::{self, CANVAS_H as H, CANVAS_W as W};
 use zerosize_ui::{
-    AmountSlider, Backdrop, Button, Capsule, DotGraph, Header, Icon, Knob, KnobSize, KnobStyle,
-    Node, NodeLayout, NodeState, Readout, Scanlines, Segment, Skin, Spread, Step, TabBar, Type,
-    entry, text,
+    AmountSlider, Backdrop, Button, Capsule, DotGraph, Envelope, Field, Header, Icon, Knob,
+    KnobSize, KnobStyle, LevelMeter, Node, NodeState, PopupList, Readout, Scanlines, Segment,
+    SignalChain, Skin, Slider, Spread, Step, StepBar, Stepper, TabBar, TableRow, Type, entry, text,
 };
 
-use crate::bg3d::{Bg3d, BgParams, BgView};
+use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
@@ -403,6 +405,8 @@ struct Cx<'a> {
     ui: &'a mut egui::Ui,
     setter: &'a ParamSetter<'a>,
     params: &'a BlueboxParams,
+    /// The program as loaded: Alt-click returns a control to it.
+    reference: &'a [u8; 192],
 }
 
 impl Cx<'_> {
@@ -479,27 +483,6 @@ impl Cx<'_> {
         }
     }
 
-    /// For a control a press sets (a slider, a step): on the frame of a double-click, the
-    /// value from before its first press, so the double-click can put it back and type.
-    fn before_press(&self, resp: &egui::Response, v: i32) -> Option<i32> {
-        let id = resp.id.with("before-press");
-        let (pressed, now) = self.ui.input(|i| (i.pointer.primary_pressed(), i.time));
-        if pressed && resp.hovered() {
-            let last = self.ui.memory(|m| m.data.get_temp::<(i32, f64)>(id));
-            // The second press of a double-click keeps the first's value.
-            if last.is_none_or(|(_, t)| now - t > 0.3) {
-                self.ui.memory_mut(|m| m.data.insert_temp(id, (v, now)));
-            }
-        }
-        if resp.double_clicked() {
-            self.ui
-                .memory(|m| m.data.get_temp::<(i32, f64)>(id))
-                .map(|(v, _)| v)
-        } else {
-            None
-        }
-    }
-
     /// The kit's button over `rect` (at the kit's button height); true when clicked.
     fn button(&mut self, rect: Rect, label: &str, strong: bool, id: &str) -> bool {
         self.button_with(rect, label, None, strong, true, id)
@@ -564,130 +547,43 @@ impl Cx<'_> {
         Icon::Down.paint(self.painter(), c, color);
     }
 
-    /// A stepper whose value, when clicked, opens a list of every choice to pick from.
+    /// The kit's stepper for parameter `n`, its value in mono `size` from `pos` (the left
+    /// chevron's cell, centred on `pos.y`). A click on the value or its mark opens every
+    /// value in a list; typed values read as the parameter's values read (`table::parse`);
+    /// Alt-click returns it to the program.
     fn picker(&mut self, pos: Pos2, n: usize, size: f32) {
-        let id = egui::Id::new(("picker", n));
-        let (clicked, label, end) = self.stepper_parts(pos, n, size);
-        // A small down-pointing mark after the arrows says the value opens a list.
-        let gap = if size < 14.0 { 9.0 } else { 12.0 };
-        let c = pos2(end.max.x + gap, pos.y);
-        let mark = Rect::from_center_size(c, vec2(18.0, 18.0));
-        let mark_resp = self.ui.interact(mark, id.with("mark"), Sense::click());
-        self.list_mark(
-            c,
-            if mark_resp.hovered() {
-                SKIN.ink
-            } else {
-                SKIN.ink_2()
+        let (lo, hi) = (i32::from(range(n).0), i32::from(range(n).1));
+        let before = self.value(n);
+        let mut v = before;
+        let stored = i32::from(self.reference[n]);
+        let format = |v: i32| format_param(n, v);
+        let read = |t: &str| table::parse(fmt_of(n), lo, hi, t);
+        let h = stepper_height(size);
+        let rect = Rect::from_min_max(pos2(pos.x, pos.y - h / 2.0), pos2(W, pos.y + h / 2.0));
+        at(
+            self.ui,
+            rect,
+            ("picker", n),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut v, lo..=hi)
+                        .format(&format)
+                        .parse(&read)
+                        .default(stored)
+                        .style(mono(size, 1.5))
+                        .chevron_size(chevron_size(size))
+                        .height(h)
+                        .fit_value(true)
+                        .list(PopupList::ROWS)
+                        .list_within(list_bounds())
+                        .id_salt(("picker", n)),
+                )
             },
         );
-        let mut open = self
-            .ui
-            .memory(|m| m.data.get_temp::<bool>(id))
-            .unwrap_or(false);
-        if clicked || mark_resp.clicked() {
-            open = !open;
+        if v != before {
+            self.set(n, v);
         }
-        if entry::is_open(self.ui.ctx(), entry_key(n)) {
-            open = false;
-        }
-        if open {
-            open = self.choice_list(id, label.union(mark), n);
-        }
-        self.ui.memory_mut(|m| m.data.insert_temp(id, open));
-    }
-
-    /// A list of `items` in columns of `rows`, on top of the page, under `anchor` (above
-    /// it when there is no room). Returns the item picked and whether the list stays open:
-    /// a pick, Escape or a click elsewhere closes it.
-    fn popup_list(
-        &mut self,
-        id: egui::Id,
-        anchor: Rect,
-        items: &[String],
-        current: usize,
-        rows: usize,
-        row_h: f32,
-    ) -> (Option<usize>, bool) {
-        const PAD: f32 = 8.0;
-        let ty = Type::VALUE_SM;
-        let cols = items.len().div_ceil(rows);
-        let col_w = items
-            .iter()
-            .map(|t| self.text_width(t, ty))
-            .fold(0.0, f32::max)
-            + 28.0;
-        let size = vec2(
-            cols as f32 * col_w + 2.0 * PAD,
-            rows.min(items.len()) as f32 * row_h + 2.0 * PAD,
-        );
-        // Below the value, kept inside the faceplate; above it when there is no room.
-        let mut min = pos2(anchor.min.x - PAD, anchor.max.y + 8.0);
-        min.x = min.x.min(W - 20.0 - size.x).max(20.0);
-        if min.y + size.y > H - 20.0 {
-            min.y = (anchor.min.y - 8.0 - size.y).max(metrics::HEADER_H + 4.0);
-        }
-        let panel = Rect::from_min_size(min, size);
-        let layer = egui::LayerId::new(egui::Order::Foreground, id);
-        let ui = self
-            .ui
-            .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(panel));
-        // The panel itself takes clicks, so none reach the page underneath.
-        let _ = ui.interact(panel, id.with("panel"), Sense::click());
-        ui.painter().rect(
-            panel,
-            CornerRadius::same(metrics::RADIUS_LG),
-            SKIN.ground,
-            st(1.0, SKIN.line_hi()),
-            StrokeKind::Inside,
-        );
-        let mut picked = None;
-        for (k, text) in items.iter().enumerate() {
-            let (col, row) = (k / rows, k % rows);
-            let cell = Rect::from_min_size(
-                pos2(
-                    panel.min.x + PAD + col as f32 * col_w,
-                    panel.min.y + PAD + row as f32 * row_h,
-                ),
-                vec2(col_w - 4.0, row_h),
-            );
-            let resp = ui.interact(cell, id.with(k), Sense::click());
-            let chosen = k == current;
-            if chosen {
-                ui.painter().rect_filled(
-                    cell,
-                    CornerRadius::same(metrics::RADIUS_MD),
-                    SKIN.press(),
-                );
-            } else if resp.hovered() {
-                ui.painter().rect_filled(
-                    cell,
-                    CornerRadius::same(metrics::RADIUS_MD),
-                    SKIN.field(),
-                );
-            }
-            zerosize_ui::paint_tracked(
-                ui.painter(),
-                pos2(cell.min.x + 10.0, cell.center().y),
-                Align2::LEFT_CENTER,
-                text,
-                ty,
-                if chosen { SKIN.accent } else { SKIN.ink },
-            );
-            if resp.clicked() {
-                picked = Some(k);
-            }
-        }
-        let (escape, outside) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::Escape),
-                i.pointer.any_click()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| !panel.contains(p) && !anchor.contains(p)),
-            )
-        });
-        (picked, picked.is_none() && !escape && !outside)
     }
 
     /// Draws every value of parameter `n` in columns, on top of the page, under `anchor`.
@@ -697,12 +593,14 @@ impl Cx<'_> {
         let values: Vec<i32> = (i32::from(lo)..=i32::from(hi)).collect();
         let items: Vec<String> = values.iter().map(|&v| format_param(n, v)).collect();
         let current = values.iter().position(|&v| v == self.value(n));
-        let (picked, keep) =
-            self.popup_list(id, anchor, &items, current.unwrap_or(usize::MAX), 16, 26.0);
-        if let Some(k) = picked {
+        let list = PopupList::new(id, &items)
+            .current(current)
+            .within(list_bounds())
+            .show(self.ui, anchor);
+        if let Some(k) = list.picked {
             self.set(n, values[k]);
         }
-        keep
+        !list.close
     }
 
     /// Sets the automatable `filter_type` plugin parameter.
@@ -716,157 +614,67 @@ impl Cx<'_> {
         }
     }
 
-    /// The previous / next arrows of a stepper and its value between them, in the value's
-    /// colour `value_color`; returns the rects of the arrows and the value.
-    fn stepper_text(
-        &self,
-        pos: Pos2,
-        label: &str,
-        size: f32,
-        value_color: Color32,
-    ) -> (Rect, Rect, Rect) {
-        let arrow = Type {
-            mono: false,
-            size: size * 1.3,
-            tracking: 0.0,
-        };
-        let left = self.text(pos, Align2::LEFT_CENTER, "‹", arrow, SKIN.ink_2());
-        let mid = self.text(
-            pos2(left.max.x + 12.0, pos.y),
-            Align2::LEFT_CENTER,
-            label,
-            mono(size, 1.5),
-            value_color,
-        );
-        let right = self.text(
-            pos2(mid.max.x + 12.0, pos.y),
-            Align2::LEFT_CENTER,
-            "›",
-            arrow,
-            SKIN.ink_2(),
-        );
-        (left, mid, right)
-    }
-
-    /// A stepper + popup picker for [`FilterType`] on the Filter page.
+    /// The kit's stepper for the [`FilterType`] on the Filter page: the arrows wrap around,
+    /// the value is in accent unless it is the CEM3396 (the hardware's own filter), and
+    /// Alt-click returns to it.
     fn filter_type_picker(&mut self, pos: Pos2, size: f32) {
-        let id = egui::Id::new("filter_type_picker");
         let cur = self.params.filter_type();
-        let cur_idx = cur as usize;
-        let count = FilterType::COUNT;
-        let label_text = cur.name().to_uppercase();
-        let (left, mid, right) = self.stepper_text(
-            pos,
-            &label_text,
-            size,
-            if cur == FilterType::Cem3396 {
-                SKIN.ink
-            } else {
-                SKIN.accent
+        let last = FilterType::COUNT as i32 - 1;
+        let before = i32::from(cur as u8);
+        let mut v = before;
+        let name = |v: i32| {
+            FilterType::ALL[v.clamp(0, last) as usize]
+                .name()
+                .to_uppercase()
+        };
+        let h = stepper_height(size);
+        let rect = Rect::from_min_max(pos2(pos.x, pos.y - h / 2.0), pos2(W, pos.y + h / 2.0));
+        at(
+            self.ui,
+            rect,
+            "filter_type_picker",
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut v, 0..=last)
+                        .format(&name)
+                        .wrap(true)
+                        .default(i32::from(FilterType::Cem3396 as u8))
+                        .accent(cur != FilterType::Cem3396)
+                        .style(mono(size, 1.5))
+                        .chevron_size(chevron_size(size))
+                        .height(h)
+                        .fit_value(true)
+                        .list(6)
+                        .list_row_height(28.0)
+                        .list_within(list_bounds())
+                        .id_salt("filter_type_picker"),
+                )
             },
         );
-        let pad = vec2(6.0, 6.0);
-        let lr = self
-            .ui
-            .interact(left.expand2(pad), id.with("l"), Sense::click());
-        let rr = self
-            .ui
-            .interact(right.expand2(pad), id.with("r"), Sense::click());
-        let mr = self
-            .ui
-            .interact(mid.expand2(vec2(4.0, 6.0)), id.with("m"), Sense::click());
-        if lr.clicked() {
-            let next = (cur_idx + count - 1) % count;
-            self.set_filter_type(FilterType::ALL[next]);
+        if v != before {
+            self.set_filter_type(FilterType::ALL[v.clamp(0, last) as usize]);
         }
-        if rr.clicked() {
-            let next = (cur_idx + 1) % count;
-            self.set_filter_type(FilterType::ALL[next]);
-        }
-        if mr.clicked() && self.alt() {
-            self.set_filter_type(FilterType::Cem3396);
-        }
-        if mr.hovered() {
-            let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.abs() > 0.5 {
-                let step = if scroll > 0.0 { 1 } else { count - 1 };
-                self.set_filter_type(FilterType::ALL[(cur_idx + step) % count]);
-            }
-        }
-        let c = pos2(right.max.x + 12.0, pos.y);
-        let mark = Rect::from_center_size(c, vec2(18.0, 18.0));
-        let mark_resp = self.ui.interact(mark, id.with("mark"), Sense::click());
-        self.list_mark(
-            c,
-            if mark_resp.hovered() {
-                SKIN.ink
-            } else {
-                SKIN.ink_2()
-            },
-        );
-        let mut open = self
-            .ui
-            .memory(|m| m.data.get_temp::<bool>(id))
-            .unwrap_or(false);
-        if (mr.clicked() && !self.alt()) || mark_resp.clicked() {
-            open = !open;
-        }
-        if open {
-            let items: Vec<String> = FilterType::ALL
-                .iter()
-                .map(|t| t.name().to_uppercase())
-                .collect();
-            let (picked, keep) = self.popup_list(id, mid.union(mark), &items, cur_idx, 6, 28.0);
-            if let Some(k) = picked {
-                self.set_filter_type(FilterType::ALL[k]);
-            }
-            open = keep;
-        }
-        self.ui.memory_mut(|m| m.data.insert_temp(id, open));
     }
+}
 
-    /// Draws a stepper; returns whether its value was clicked, the value's rect and the
-    /// rect of the whole control.
-    fn stepper_parts(&mut self, pos: Pos2, n: usize, size: f32) -> (bool, Rect, Rect) {
-        let v = self.value(n);
-        let label = format_param(n, v);
-        let (left, mid, right) = self.stepper_text(pos, &label, size, SKIN.ink);
-        if self
-            .ui
-            .interact(
-                left.expand(6.0),
-                egui::Id::new(("stepl", n)),
-                Sense::click(),
-            )
-            .clicked()
-        {
-            self.set(n, v - 1);
-        }
-        if self
-            .ui
-            .interact(
-                right.expand(6.0),
-                egui::Id::new(("stepr", n)),
-                Sense::click(),
-            )
-            .clicked()
-        {
-            self.set(n, v + 1);
-        }
-        let mid_r = self.ui.interact(
-            mid.expand2(vec2(3.0, 5.0)),
-            egui::Id::new(("stepm", n)),
-            Sense::click(),
-        );
-        let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
-        if mid_r.hovered() && scroll.abs() > 0.5 {
-            self.set(n, v + scroll.signum() as i32);
-        }
-        let typing = mid_r.double_clicked();
-        self.param_entry(n, typing, mid);
-        // A double-click's two clicks open and close the list; the field takes their place.
-        (mid_r.clicked() && !typing, mid, left.union(right))
-    }
+/// Where choice lists may open: inside the faceplate, under the header.
+fn list_bounds() -> Rect {
+    Rect::from_min_max(
+        pos2(20.0, metrics::HEADER_H + 4.0),
+        pos2(W - 20.0, H - 20.0),
+    )
+}
+
+/// The height of a stepper whose value is in mono `size`: its value's line, with room to
+/// click around it.
+fn stepper_height(size: f32) -> f32 {
+    (size * 1.3 + 10.0).round()
+}
+
+/// The chevron size of a stepper whose value is in mono `size`.
+fn chevron_size(size: f32) -> f32 {
+    (size * 0.6).round()
 }
 
 fn range(n: usize) -> (u8, u8) {
@@ -984,6 +792,7 @@ impl Gui {
         // Zoom the design grid to the window the host gave (see `scale`).
         scale::apply_zoom(ctx, &state);
         let params = self.params.clone();
+        let reference = self.reference;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(SKIN.ground))
             .show(ctx, |ui| {
@@ -994,6 +803,7 @@ impl Gui {
                     ui: &mut ui,
                     setter,
                     params: &params,
+                    reference: &reference,
                 };
                 // The ground, the 3D background and the scanlines, deepest first, then the
                 // faceplate frame.
@@ -1064,41 +874,39 @@ impl Gui {
         let mut running = self.shared.seq_running.load(Ordering::Relaxed);
         let mut tzfm = self.read_settings(|s| s.tzfm);
         let (mut init, mut seq, mut tz, mut panic) = (false, false, false, false);
-        let (setter, params) = (cx.setter, cx.params);
+        let (setter, params, reference) = (cx.setter, cx.params, cx.reference);
         let row = metrics::header_rect(Rect::from_min_size(Pos2::ZERO, vec2(W, H)));
         at(cx.ui, row, "header", egui::Layout::default(), |ui| {
-            Header::new("BLUEBOX").show(
-                ui,
-                |ui| {
-                    // The program readout is in accent while the edit buffer is shown.
-                    ui.add(Readout::new("PROG", &prog).accent(self.loaded.is_none()));
-                    ui.add(Readout::new("BPM", &bpm));
-                    self.header_transpose(&mut Cx { ui, setter, params });
-                    // The engine state, in accent when the OS files are missing.
-                    let w = zerosize_ui::tracked_width(ui.painter(), Type::STATUS, &status);
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(w, Type::READOUT.size + 4.0), Sense::hover());
-                    let y = text::center_for_baseline(
-                        text::row_baseline(rect.center().y),
-                        Type::STATUS,
-                    );
-                    zerosize_ui::paint_tracked(
-                        ui.painter(),
-                        pos2(rect.left(), y),
-                        Align2::LEFT_CENTER,
-                        &status,
-                        Type::STATUS,
-                        color,
-                    );
-                },
-                |ui| {
-                    panic = ui.add(Button::new("PANIC")).clicked();
-                    tz = ui.add(Capsule::new(&mut tzfm, "TZFM*")).clicked();
-                    let seq_label = if running { "SEQ STOP" } else { "SEQ START" };
-                    seq = ui.add(Capsule::new(&mut running, seq_label)).clicked();
-                    init = ui.add(Button::new("INIT")).clicked();
-                },
-            );
+            // The engine state follows the readouts, in accent when the OS files are missing.
+            Header::new("BLUEBOX")
+                .status(&status)
+                .status_color(color)
+                .show(
+                    ui,
+                    |ui| {
+                        // The program readout is in accent while the edit buffer is shown.
+                        ui.add(Readout::new("PROG", &prog).accent(self.loaded.is_none()));
+                        ui.add(Readout::new("BPM", &bpm));
+                        self.header_transpose(&mut Cx {
+                            ui,
+                            setter,
+                            params,
+                            reference,
+                        });
+                    },
+                    |ui| {
+                        panic = ui.add(Button::new("PANIC")).clicked();
+                        tz = ui.add(Capsule::new(&mut tzfm, "TZFM*")).clicked();
+                        // As wide for STOP as for START, so INIT stays put.
+                        let w = Capsule::width_for(ui, "SEQ START")
+                            .max(Capsule::width_for(ui, "SEQ STOP"));
+                        let seq_label = if running { "SEQ STOP" } else { "SEQ START" };
+                        seq = ui
+                            .add(Capsule::new(&mut running, seq_label).width(w))
+                            .clicked();
+                        init = ui.add(Button::new("INIT")).clicked();
+                    },
+                );
         });
         if init {
             self.init_patch(cx);
@@ -1123,11 +931,9 @@ impl Gui {
         const N: usize = 55;
         let (lo, hi) = range(N);
         let v = cx.value(N);
-        let id = egui::Id::new(("picker", N));
-        let mut open = cx
-            .ui
-            .memory(|m| m.data.get_temp::<bool>(id))
-            .unwrap_or(false);
+        // The list's open state lives where a stepper's would, so it opens like one.
+        let id = Stepper::list_id(("picker", N));
+        let mut open = PopupList::is_open(cx.ui.ctx(), id);
         let text = format_param(N, v);
         // As wide as the widest value, so the status after it stays put.
         let widest = (i32::from(lo)..=i32::from(hi))
@@ -1229,7 +1035,7 @@ impl Gui {
         if open {
             open = cx.choice_list(id, hit, N);
         }
-        cx.ui.memory_mut(|m| m.data.insert_temp(id, open));
+        PopupList::set_open(cx.ui.ctx(), id, open);
     }
 
     /// The kit's tab bar along the bottom.
@@ -1454,9 +1260,9 @@ impl Gui {
             );
         }
 
-        // Meters.
+        // Meters: the kit's, on the analyzer's own scale, the peak hot from -6 dB, the scale
+        // marks under the second.
         let (m0, m1) = (84.0, 1140.0);
-        let mx = |v: f32| m0 + meter_pos(v) * (m1 - m0);
         for (c, (y, label)) in [(468.0, "L"), (504.0, "R")].into_iter().enumerate() {
             cx.text(
                 pos2(48.0, y),
@@ -1465,39 +1271,26 @@ impl Gui {
                 Type::CAPTION,
                 SKIN.ink_2(),
             );
-            cx.painter().line_segment(
-                [pos2(m0, y), pos2(m1, y)],
-                st(metrics::STROKE_RING, SKIN.line_hi()),
-            );
-            let xl = mx(a.level[c]);
-            if xl > m0 + 0.5 {
-                cx.painter()
-                    .line_segment([pos2(m0, y), pos2(xl, y)], st(4.0, SKIN.ink));
+            let mut meter = LevelMeter::new(a.level[c])
+                .width(m1 - m0)
+                .scale(meter_pos)
+                .peak(a.peak[c])
+                .hot(-6.0)
+                .thickness(4.0);
+            if c == 1 {
+                meter = meter.ticks(&METER_TICKS);
             }
-            let hot = a.peak[c] > -6.0;
-            cx.painter().circle_filled(
-                pos2(mx(a.peak[c]), y),
-                5.0,
-                if hot { SKIN.accent } else { SKIN.ink },
-            );
+            // The meter's track is 9 points under its top with a 4 point level.
+            let area = Rect::from_min_max(pos2(m0, y - 9.0), pos2(m1, y + 60.0));
+            at(cx.ui, area, ("meter", c), egui::Layout::default(), |ui| {
+                ui.add(meter)
+            });
             cx.text(
                 pos2(W - 48.0, y),
                 Align2::RIGHT_CENTER,
                 &format!("{} DB", db(a.level[c])),
                 Type::VALUE_SM,
                 SKIN.ink,
-            );
-        }
-        for v in [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0] {
-            let x = mx(v);
-            cx.painter()
-                .line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, SKIN.ink_3()));
-            cx.text(
-                pos2(x, 541.0),
-                Align2::CENTER_CENTER,
-                &format!("{v:.0}"),
-                Type::SUBLABEL,
-                SKIN.ink_3(),
             );
         }
         cx.painter().line_segment(
@@ -1645,19 +1438,22 @@ impl Gui {
         let area = Rect::from_min_max(pos2(c.x - 120.0, top), pos2(c.x + 120.0, H));
         let before = cx.value(n);
         let mut v = before;
-        // A program can hold a value past the table's range: show it as it is (the kit
-        // would clamp the display); any edit comes back into the range.
-        let top_value = i32::from(hi).max(before);
         let stored = i32::from(self.reference[n]);
         let format = |v: i32| format_param(n, v);
+        // Typed text reads as the parameter's values read.
+        let read = |t: &str| table::parse(fmt_of(n), lo.into(), hi.into(), t);
         let resp = at(
             cx.ui,
             area,
             ("knob", n),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
+                // A program can hold a value past the table's range: it shows as it is, and
+                // any edit comes back into the range.
                 ui.add(
-                    Knob::new(&mut v, i32::from(lo)..=top_value)
+                    Knob::new(&mut v, i32::from(lo)..=i32::from(hi))
+                        .overrange(true)
+                        .parse(&read)
                         .size(size)
                         .style(KnobStyle::Arc)
                         .label(label)
@@ -1676,8 +1472,7 @@ impl Gui {
         }
         if v != before {
             if self.drag.is_some_and(|(dn, _)| dn == n) {
-                cx.setter
-                    .set_parameter(param, v.clamp(i32::from(lo), i32::from(hi)));
+                cx.setter.set_parameter(param, v);
             } else {
                 cx.set(n, v);
             }
@@ -1686,10 +1481,6 @@ impl Gui {
             cx.setter.end_set_parameter(param);
             self.drag = None;
         }
-        // The typed field reads as the parameter's values read, so this replaces the kit's.
-        let typing = resp.double_clicked() && !cx.alt();
-        let field = Rect::from_center_size(c, vec2(dia * 0.8, 30.0));
-        cx.param_entry(n, typing, field);
         resp.on_hover_text(table::PROGRAM.get(n).map_or("", |s| s.name));
     }
 
@@ -1731,36 +1522,28 @@ impl Gui {
         }
     }
 
-    /// An ADSR picture (with an optional delay stage).
-    fn envelope(cx: &Cx, rect: Rect, delay: Option<i32>, a: i32, d: i32, s: i32, r: i32) {
-        let p = cx.painter();
-        p.line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            st(1.0, SKIN.line_hi()),
-        );
-        let total = delay.unwrap_or(0) as f32 + a as f32 + d as f32 + r as f32 + 60.0;
-        let sx = rect.width() / total.max(1.0);
-        let top = rect.top() + 6.0;
-        let bottom = rect.bottom();
-        let sus = bottom - (bottom - top) * s as f32 / 100.0;
-        let mut x = rect.left();
-        let mut pts = vec![pos2(x, bottom)];
+    /// An ADSR picture (with an optional delay stage) whose zero line is `rect`'s bottom:
+    /// the kit's envelope, each stage as wide as its time, the sustain held for 60.
+    fn envelope(cx: &mut Cx, rect: Rect, delay: Option<i32>, a: i32, d: i32, s: i32, r: i32) {
+        let mut env = Envelope::new(a, d, s, r)
+            .proportional(60)
+            .sustain_max(100)
+            .baseline(true);
         if let Some(dl) = delay {
-            x += dl as f32 * sx;
-            pts.push(pos2(x, bottom));
+            env = env.delay(dl);
         }
-        x += a as f32 * sx;
-        pts.push(pos2(x, top));
-        x += d as f32 * sx;
-        pts.push(pos2(x, sus));
-        x += 60.0 * sx;
-        pts.push(pos2(x, sus));
-        x += r as f32 * sx;
-        pts.push(pos2(x, bottom));
-        for q in &pts[1..pts.len() - 1] {
-            p.circle_filled(*q, 3.0, SKIN.ink);
-        }
-        p.add(Shape::line(pts, st(2.0, SKIN.ink)));
+        // The kit insets its plot 2 points; the peak sits 6 under the top.
+        let area = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + 4.0),
+            pos2(rect.right(), rect.bottom() + 2.0),
+        );
+        at(
+            cx.ui,
+            area,
+            ("envelope", rect.left().to_bits(), rect.top().to_bits()),
+            egui::Layout::default(),
+            |ui| ui.add(env.size(area.width(), area.height())),
+        );
     }
 
     /// The random row: the kit's amount slider, RANDOM and UNDO, centred on `pos.y` from
@@ -1777,7 +1560,7 @@ impl Gui {
         });
         // Double-clicking the track or the percentage types the amount; the track's presses
         // moved it, so the double-click puts the amount from before them back first.
-        let before = cx.before_press(&resp, percent(was));
+        let before = entry::before_press(cx.ui, &resp, percent(was));
         if let Some(b) = before {
             *amt = b as f32 / 100.0;
         }
@@ -2120,39 +1903,41 @@ impl Gui {
             self.last = "UNDONE".into();
         }
 
-        // Signal chain.
-        let y = 430.0;
-        let p = cx.painter();
-        p.line_segment([pos2(92.0, y), pos2(1170.0, y)], st(1.0, SKIN.line_hi()));
-        let oscs = [(0, "OSC 1"), (4, "OSC 2"), (8, "OSC 3"), (12, "OSC 4")];
-        for (i, (base, name)) in oscs.iter().enumerate() {
-            let c = pos2(
-                92.0 + (i % 2) as f32 * 250.0,
-                y - 50.0 + (i / 2) as f32 * 100.0,
-            );
-            let level = cx.value(base + 3);
-            let sub = format!("{} · {}", format_param(base + 2, cx.value(base + 2)), level);
-            node(cx, c, name, &sub, level > 0, NodeLayout::Row);
-        }
+        // Signal chain: the four oscillators 2 × 2 on the left, the wire at y 430 through
+        // FILTER … OUT, 130 apart, OUT's ring centred at x 1160.
+        let oscs: Vec<(String, String, bool)> = [0, 4, 8, 12]
+            .iter()
+            .enumerate()
+            .map(|(i, base)| {
+                let level = cx.value(base + 3);
+                let sub = format!("{} · {}", format_param(base + 2, cx.value(base + 2)), level);
+                (format!("OSC {}", i + 1), sub, level > 0)
+            })
+            .collect();
         let chain = [
             (
-                "FILTER",
+                "FILTER".to_owned(),
                 format!("{} · {}", format_param(80, cx.value(80)), cx.value(16)),
                 true,
             ),
-            ("VCA", format!("ENV {}", cx.value(25)), true),
+            ("VCA".to_owned(), format!("ENV {}", cx.value(25)), true),
             (
-                "DELAY",
+                "DELAY".to_owned(),
                 format!("{} / {} / {}", cx.value(36), cx.value(100), cx.value(102)),
                 cx.value(36) + cx.value(100) + cx.value(102) > 0,
             ),
-            ("DIST", format_param(103, cx.value(103)), cx.value(103) > 0),
-            ("OUT", format_param(30, cx.value(30)), true),
+            (
+                "DIST".to_owned(),
+                format_param(103, cx.value(103)),
+                cx.value(103) > 0,
+            ),
+            ("OUT".to_owned(), format_param(30, cx.value(30)), true),
         ];
-        for (i, (name, sub, on)) in chain.iter().enumerate() {
-            let c = pos2(640.0 + i as f32 * 130.0, y);
-            node(cx, c, name, sub, *on, NodeLayout::Column);
-        }
+        let r = metrics::NODE_D / 2.0;
+        // The wire runs half the source grid's height (two rows 100 apart) under the top.
+        let wire = (100.0 + metrics::NODE_D) / 2.0;
+        let area = Rect::from_min_max(pos2(92.0 - r, 430.0 - wire), pos2(1160.0 + r, H));
+        signal_chain(cx, area, &oscs, &chain, 130.0, "home-chain");
 
         cx.hline(604.0);
         let knobs = [
@@ -2292,58 +2077,31 @@ impl Gui {
                 pos2(48.0 + col as f32 * 396.0, 184.0 + row as f32 * 46.0),
                 vec2(364.0, 46.0),
             );
-            let resp = cx
-                .ui
-                .interact(rect, egui::Id::new(("prog", i)), Sense::click());
             let sel = i == self.selected;
-            if sel {
-                cx.painter().rect_filled(rect, 0.0, SKIN.press());
-            } else if resp.hovered() {
-                cx.painter().rect_filled(rect, 0.0, SKIN.field());
-            }
-            cx.painter()
-                .line_segment([rect.left_top(), rect.right_top()], st(1.0, SKIN.line()));
             let f = &self.factory.as_ref().expect("loaded")[i];
-            cx.text(
-                pos2(rect.min.x + 10.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                &format!("{:03}", f.prog + 1),
-                mono(15.0, 0.0),
-                if sel { SKIN.accent } else { SKIN.ink_2() },
-            );
+            let index = format!("{:03}", f.prog + 1);
             let desc = describe(&f.params);
-            let x = rect.min.x + 66.0;
-            if let Some(name) = self.program_name(f) {
-                cx.text(
-                    pos2(x, rect.center().y - 1.0),
-                    Align2::LEFT_BOTTOM,
-                    &name,
-                    BODY.sized(15.0),
-                    SKIN.ink,
-                );
-                cx.text(
-                    pos2(x, rect.center().y + 3.0),
-                    Align2::LEFT_TOP,
-                    &desc,
-                    Type::SUBLABEL,
-                    SKIN.ink_2(),
-                );
+            let name = self.program_name(f);
+            // A named program shows its name over its description.
+            let cells = [name.as_deref().unwrap_or(&desc)];
+            let mut row = TableRow::new(&index, &cells, PROGRAM_COLUMNS)
+                .height(rect.height())
+                .selected(sel);
+            row = if name.is_some() {
+                row.style(BODY.sized(15.0)).detail(&desc)
             } else {
-                cx.text(
-                    pos2(x, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &desc,
-                    BODY,
-                    SKIN.ink,
-                );
-            }
-            if resp.clicked() {
+                row.style(BODY)
+            };
+            let resp = at(cx.ui, rect, ("prog", i), egui::Layout::default(), |ui| {
+                row.show(ui)
+            });
+            if resp.clicked {
                 if self.selected != i {
                     self.renaming = None;
                 }
                 self.selected = i;
             }
-            if resp.double_clicked() {
+            if resp.double_clicked {
                 self.selected = i;
                 self.load_selected(cx);
             }
@@ -2374,13 +2132,16 @@ impl Gui {
             let desc = describe(params);
             if let Some(buf) = self.renaming.as_mut() {
                 let field = Rect::from_min_size(pos2(x, 252.0), vec2(352.0, 34.0));
-                let edit = egui::TextEdit::singleline(buf)
-                    .char_limit(crate::settings::NAME_LEN)
-                    .font(text::resolve_in(cx.ui.ctx(), text::sans(22.0)))
-                    .text_color(SKIN.ink)
-                    .hint_text(desc.as_str())
-                    .frame(true);
-                let resp = cx.ui.put(field, edit);
+                let resp = at(cx.ui, field, "rename", egui::Layout::default(), |ui| {
+                    ui.add(
+                        Field::editable(buf)
+                            .font(text::sans(22.0))
+                            .hint(&desc)
+                            .char_limit(crate::settings::NAME_LEN)
+                            .width(field.width())
+                            .height(field.height()),
+                    )
+                });
                 if !resp.has_focus() && !resp.lost_focus() {
                     resp.request_focus();
                 }
@@ -2972,97 +2733,36 @@ impl Gui {
         let top = 200.0;
         let height = 300.0;
         let w = (W - 96.0) / 16.0;
+        let (reset, rest) = (i32::from(table::STEP_RESET), i32::from(table::STEP_REST));
+        let words = [(reset, "RST")];
         for s in 0..16 {
             let n = 128 + self.track * 16 + s;
-            let v = cx.value(n);
-            let rect =
-                Rect::from_min_size(pos2(48.0 + s as f32 * w + 4.0, top), vec2(w - 8.0, height));
-            let resp = cx
-                .ui
-                .interact(rect, egui::Id::new(("step", n)), Sense::click_and_drag());
-            let p = cx.painter();
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(2),
-                st(
-                    1.0,
-                    if resp.hovered() {
-                        SKIN.ink_3()
-                    } else {
-                        SKIN.line_hi()
-                    },
-                ),
-                StrokeKind::Inside,
+            let before = cx.value(n);
+            let mut v = before;
+            let (lo, hi) = (i32::from(range(n).0), i32::from(range(n).1));
+            let read = |t: &str| table::parse(fmt_of(n), lo, hi, t);
+            let number = (s + 1).to_string();
+            // The box at `top`, its value above and its number under it.
+            let rect = Rect::from_min_size(
+                pos2(48.0 + s as f32 * w + 4.0, top - StepBar::TEXT_H),
+                vec2(w - 8.0, height + 2.0 * StepBar::TEXT_H),
             );
-            match u8::try_from(v).unwrap_or(0) {
-                table::STEP_RESET => {
-                    cx.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "RST",
-                        Type::CAPTION,
-                        SKIN.ink,
-                    );
-                }
-                table::STEP_REST => {
-                    cx.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "OFF",
-                        Type::CAPTION,
-                        SKIN.ink_3(),
-                    );
-                }
-                v => {
-                    let hgt = height * f32::from(v) / 100.0;
-                    let bar = Rect::from_min_max(
-                        pos2(rect.min.x + 6.0, rect.max.y - hgt),
-                        pos2(rect.max.x - 6.0, rect.max.y - 2.0),
-                    );
-                    let changed = self.reference[n] != v;
-                    p.rect_filled(
-                        bar,
-                        CornerRadius::same(1),
-                        if changed { SKIN.accent } else { SKIN.ink_2() },
-                    );
-                    cx.text(
-                        pos2(rect.center().x, rect.min.y - 14.0),
-                        Align2::CENTER_CENTER,
-                        &v.to_string(),
-                        Type::VALUE_SM,
-                        SKIN.ink,
-                    );
-                }
+            at(cx.ui, rect, ("step", n), egui::Layout::default(), |ui| {
+                ui.add(
+                    StepBar::new(&mut v, 0..=100)
+                        .size(w - 8.0, height)
+                        .number(&number)
+                        .stored(i32::from(self.reference[n]))
+                        .default(reset)
+                        .label(&words)
+                        .rest(rest, "OFF")
+                        .parse(&read)
+                        .id_salt(n),
+                )
+            });
+            if v != before {
+                cx.set(n, v);
             }
-            cx.text(
-                pos2(rect.center().x, rect.max.y + 16.0),
-                Align2::CENTER_CENTER,
-                &format!("{}", s + 1),
-                Type::SUBLABEL,
-                SKIN.ink_2(),
-            );
-            let before = cx.before_press(&resp, v);
-            if let Some(b) = before {
-                cx.set(n, b);
-            } else if let Some(ptr) = resp.interact_pointer_pos()
-                && (resp.dragged() || resp.clicked())
-                && !cx.ui.input(|i| i.modifiers.alt)
-            {
-                let nv = ((rect.max.y - ptr.y) / height * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as i32;
-                cx.set(n, nv);
-            }
-            if resp.clicked() && cx.ui.input(|i| i.modifiers.alt) {
-                cx.set(n, i32::from(table::STEP_RESET));
-            }
-            if resp.secondary_clicked() {
-                let rest = i32::from(table::STEP_REST);
-                cx.set(n, if v == rest { 50 } else { rest });
-            }
-            let at =
-                Rect::from_center_size(pos2(rect.center().x, rect.min.y - 14.0), vec2(w, 28.0));
-            cx.param_entry(n, before.is_some(), at);
         }
         // Random.
         let y = 600.0;
@@ -3156,13 +2856,11 @@ impl Gui {
             ("HACK", cx.value(39).to_string(), cx.value(39) > 0),
             ("OUT", format_param(30, cx.value(30)), true),
         ];
-        let y = 120.0;
-        cx.painter()
-            .line_segment([pos2(160.0, y), pos2(1120.0, y)], st(1.0, SKIN.line_hi()));
-        for (i, (name, sub, on)) in chain.iter().enumerate() {
-            let c = pos2(160.0 + i as f32 * 240.0, y);
-            node(cx, c, name, sub, *on, NodeLayout::Column);
-        }
+        // On a wire at y 120, 240 apart from x 160 to 1120.
+        let chain = chain.map(|(name, sub, on)| (name.to_owned(), sub, on));
+        let r = metrics::NODE_D / 2.0;
+        let area = Rect::from_min_max(pos2(160.0 - r, 120.0 - r), pos2(1120.0 + r, H));
+        signal_chain(cx, area, &[], &chain, 240.0, "fx-chain");
         cx.hline(224.0);
         cx.caption(pos2(48.0, 244.0), "DELAY", SKIN.ink);
         // Taps.
@@ -3271,13 +2969,14 @@ impl Gui {
                 crate::settings::data_dir().map_or_else(String::new, |d| shown(&d))
             ), BODY, SKIN.ink_2());
         let field = Rect::from_min_size(pos2(48.0, 176.0), vec2(900.0, 36.0));
-        cx.ui.put(
-            field,
-            egui::TextEdit::singleline(&mut self.fw_text)
-                .font(text::resolve_in(cx.ui.ctx(), text::mono(14.0)))
-                .hint_text("FOLDER WITH THE OS FILES")
-                .margin(vec2(10.0, 9.0)),
-        );
+        at(cx.ui, field, "fw-folder", egui::Layout::default(), |ui| {
+            ui.add(
+                Field::editable(&mut self.fw_text)
+                    .hint("FOLDER WITH THE OS FILES")
+                    .width(field.width())
+                    .height(field.height()),
+            )
+        });
         if cx.button(
             Rect::from_min_size(pos2(964.0, 176.0), vec2(130.0, 36.0)),
             "APPLY",
@@ -3482,7 +3181,7 @@ impl Gui {
                 egui::Id::new("s-voice-spread-value"),
                 Sense::click(),
             );
-            let before = cx.before_press(&resp, i32::from(spread));
+            let before = entry::before_press(cx.ui, &resp, i32::from(spread));
             if let Some(b) = before {
                 spread = u8::try_from(b).unwrap_or(0);
                 self.params.set_voice_spread(spread);
@@ -3595,23 +3294,31 @@ impl Gui {
     }
 }
 
-/// The kit's signal-flow node with its ring centred at `c`: text right of the ring in a
-/// `Row`, under it in a `Column`.
-fn node(cx: &mut Cx, c: Pos2, name: &str, sub: &str, on: bool, layout: NodeLayout) {
-    let r = metrics::NODE_D / 2.0;
-    let (rect, align) = match layout {
-        NodeLayout::Row => (
-            Rect::from_min_size(pos2(c.x - r, c.y - r), vec2(W, metrics::NODE_D)),
-            egui::Layout::left_to_right(egui::Align::Center),
-        ),
-        NodeLayout::Column => (
-            Rect::from_min_max(pos2(c.x - 100.0, c.y - r), pos2(c.x + 100.0, H)),
-            egui::Layout::top_down(egui::Align::Center),
-        ),
-    };
-    let state = if on { NodeState::On } else { NodeState::Off };
-    at(cx.ui, rect, ("node", name), align, |ui| {
-        ui.add(Node::new(name).detail(sub).state(state).layout(layout))
+/// The kit's signal chain in `area`: `sources` (name, setting, on) two to a row on the
+/// left, then the `chain` on the wire, `spacing` apart and flush right.
+fn signal_chain(
+    cx: &mut Cx,
+    area: Rect,
+    sources: &[(String, String, bool)],
+    chain: &[(String, String, bool)],
+    spacing: f32,
+    id: &str,
+) {
+    let state = |on: bool| if on { NodeState::On } else { NodeState::Off };
+    let sources: Vec<Node<'_>> = sources
+        .iter()
+        .map(|(name, sub, on)| Node::new(name).detail(sub).state(state(*on)))
+        .collect();
+    let nodes: Vec<Node<'_>> = chain
+        .iter()
+        .map(|(name, sub, on)| Node::new(name).detail(sub).state(state(*on)))
+        .collect();
+    at(cx.ui, area, id, egui::Layout::default(), |ui| {
+        SignalChain::new(&nodes)
+            .sources(&sources, 2)
+            .source_step(250.0, 100.0)
+            .spacing(spacing)
+            .show(ui)
     });
 }
 
@@ -3643,52 +3350,37 @@ fn mod_row(
     } else {
         bx += 0.0;
     }
-    let v = cx.value(amount);
-    let bar = Rect::from_min_size(pos2(bx, y - 1.0), vec2(110.0, 2.0));
-    cx.painter().rect_filled(bar, 0.0, SKIN.line_hi());
-    let mid = bar.center().x;
-    let frac = (v - 99) as f32 / 99.0;
-    let end = mid + frac * bar.width() / 2.0;
-    cx.painter().rect_filled(
-        Rect::from_x_y_ranges(mid.min(end)..=mid.max(end), bar.min.y..=bar.max.y),
-        0.0,
-        SKIN.accent,
+    // The amount: -99..=99 about the middle of the track, typed as the table reads it.
+    let before = cx.value(amount);
+    let mut v = before;
+    let (lo, hi) = (i32::from(range(amount).0), i32::from(range(amount).1));
+    let format = |v: i32| format_param(amount, v);
+    let read = |t: &str| table::parse(fmt_of(amount), lo, hi, t);
+    let rect = Rect::from_min_size(
+        pos2(bx, y - Slider::HEIGHT / 2.0),
+        vec2(
+            Slider::TRACK + Slider::GAP + Slider::READOUT,
+            Slider::HEIGHT,
+        ),
     );
-    let resp = cx.ui.interact(
-        bar.expand2(vec2(4.0, 10.0)),
-        egui::Id::new(("modamt", amount)),
-        Sense::click_and_drag(),
+    at(
+        cx.ui,
+        rect,
+        ("modamt", amount),
+        egui::Layout::default(),
+        |ui| {
+            ui.add(
+                Slider::new(&mut v, lo..=hi)
+                    .origin(99)
+                    .format(&format)
+                    .parse(&read)
+                    .id_salt(amount),
+            )
+        },
     );
-    let readout = Rect::from_min_max(pos2(bx + 116.0, y - 14.0), pos2(bx + 174.0, y + 14.0));
-    let readout_resp = cx.ui.interact(
-        readout,
-        egui::Id::new(("modamt-value", amount)),
-        Sense::click(),
-    );
-    let before = cx.before_press(&resp, v);
-    if let Some(b) = before {
-        cx.set(amount, b);
-    } else if resp.clicked() && cx.alt() {
-        cx.set(amount, 99);
-    } else if let Some(ptr) = resp.interact_pointer_pos()
-        && (resp.dragged() || resp.clicked())
-    {
-        let f = ((ptr.x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
-        cx.set(amount, (f * 198.0).round() as i32);
+    if v != before {
+        cx.set(amount, v);
     }
-    cx.param_entry(
-        amount,
-        before.is_some() || readout_resp.double_clicked(),
-        readout,
-    );
-    let v = cx.value(amount);
-    cx.text(
-        pos2(bx + 170.0, y),
-        Align2::RIGHT_CENTER,
-        &format_param(amount, v),
-        Type::VALUE_SM,
-        SKIN.ink,
-    );
     cx.text(
         pos2(bx + 184.0, y),
         Align2::LEFT_CENTER,
@@ -3898,7 +3590,14 @@ impl Backdrop for Bg3d {
         self.needs_repaint().then_some(AMBIENT_BG_REPAINT_INTERVAL)
     }
 
-    fn shape(&mut self, rect: Rect, _skin: &Skin) -> Option<Shape> {
+    fn shape(&mut self, rect: Rect, skin: &Skin) -> Option<Shape> {
+        // The machine is drawn in the skin's ground, ink and accent.
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        self.set_palette(Palette::from_rgb(
+            rgb(skin.ground),
+            rgb(skin.ink),
+            rgb(skin.accent),
+        ));
         if self.is_visible() {
             Some(Shape::Callback(self.paint_callback(rect)))
         } else if self.has_gl_resources() {
@@ -3908,6 +3607,12 @@ impl Backdrop for Bg3d {
         }
     }
 }
+
+/// The analyzer meters' scale marks, in dBFS.
+const METER_TICKS: [f32; 6] = [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0];
+
+/// The columns of a program row: its number, then its name (or description).
+const PROGRAM_COLUMNS: &[(&str, f32)] = &[("", 10.0), ("", 66.0)];
 
 /// A short description of a program from its parameters (the dumps carry no names).
 fn describe(p: &[u8; 192]) -> String {
@@ -4023,8 +3728,8 @@ fn export_syx(program: &[u8; 192]) -> String {
 #[doc(hidden)]
 pub mod snapshot {
     use super::{
-        Arc, BlueboxParams, Gui, PAGES, ParamSetter, Shared, egui, entry, entry_key, format_param,
-        setup,
+        Arc, BlueboxParams, Gui, PAGES, ParamSetter, Shared, Stepper, egui, entry, entry_key,
+        format_param, setup,
     };
     use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
 
@@ -4068,8 +3773,7 @@ pub mod snapshot {
 
         /// Opens the list of choices of parameter `n`'s picker, as a click on it would.
         pub fn open_picker(&mut self, n: usize) {
-            self.ctx
-                .memory_mut(|m| m.data.insert_temp(egui::Id::new(("picker", n)), true));
+            Stepper::set_list_open(&self.ctx, ("picker", n), true);
         }
 
         /// Opens the typed-value field of parameter `n`, as a double-click on it would.
@@ -4453,6 +4157,12 @@ mod tests {
             assert_eq!(c.a(), 255);
         }
         assert_eq!(st(1.5, SKIN.ink), Stroke::new(1.5_f32, SKIN.ink));
+        // The 3D background takes its colours from the skin.
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        let p = Palette::from_rgb(rgb(SKIN.ground), rgb(SKIN.ink), rgb(SKIN.accent));
+        assert_eq!(p.ground, Palette::BLUEPRINT.ground);
+        assert_eq!(p.ink, Palette::BLUEPRINT.ink);
+        assert_eq!(p.accent, Palette::BLUEPRINT.accent);
     }
 
     #[test]
@@ -4694,6 +4404,30 @@ mod tests {
         }
     }
 
+    /// The AMP page's stepper (parameter 49, mono 16 at y 482): its value's rect and the
+    /// centres of its left and right chevrons, which the kit draws as lines beside the
+    /// value (4 points away, in cells twice the chevron's size).
+    fn amp_stepper(h: &Harness, texts: &[Drawn]) -> (Rect, Pos2, Pos2) {
+        let shown = format_param(49, h.params.values[49].value());
+        let value = texts
+            .iter()
+            .find(|d| d.text == shown && (d.rect.center().y - 482.0).abs() < 4.0)
+            .expect("the stepper's value")
+            .rect;
+        let (l, r) = chevrons(value, 16.0);
+        (value, l, r)
+    }
+
+    /// The chevron centres of a stepper whose value, in mono `size`, is drawn at `value`.
+    fn chevrons(value: Rect, size: f32) -> (Pos2, Pos2) {
+        let half = (2.0 * chevron_size(size)).max(18.0) / 2.0;
+        let y = value.center().y;
+        (
+            pos2(value.min.x - 4.0 - half, y),
+            pos2(value.max.x + 4.0 + half, y),
+        )
+    }
+
     /// The centre of the knob labelled `label`: the value drawn just above the label.
     fn knob_at(texts: &[Drawn], label: &str) -> Pos2 {
         let l = find(texts, label).rect;
@@ -4786,17 +4520,8 @@ mod tests {
     fn double_clicking_a_list_value_types_a_name() {
         let mut h = Harness::new();
         let t = h.show(Page::Amp);
-        // The value between the first stepper's arrows.
-        let right = find(&t, "›").rect;
-        let at = t
-            .iter()
-            .filter(|d| {
-                (d.rect.center().y - right.center().y).abs() < 4.0 && d.rect.max.x < right.min.x
-            })
-            .max_by(|a, b| a.rect.max.x.total_cmp(&b.rect.max.x))
-            .expect("the stepper's value")
-            .rect
-            .center();
+        // The value between the stepper's chevrons.
+        let at = amp_stepper(&h, &t).0.center();
         h.double_click(at);
         // The list a single click opens stays closed under the field.
         let wanted = table::format(Fmt::ModDest, 5);
@@ -5195,17 +4920,20 @@ mod tests {
 
     // The kit's header adds its tools right to left (PANIC first) and draws HOME's
     // previous / next chevrons as lines, and each kit knob draws its value, encoder id and
-    // caption together; the texts are otherwise those drawn before the kit.
+    // caption together; the texts are otherwise those drawn before the kit. The kit's
+    // steppers draw their chevrons as lines too (no ‹ › texts around FILTER's model, AMP's
+    // and SEQ's destinations and MOD's sixteen pickers), and the analyzer's scale marks
+    // come with the R meter, before its readout.
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
         ("PROGRAMS", 2_937_534_517_975_517_882),
         ("OSC", 12_941_324_717_485_088_592),
-        ("FILTER", 11_171_935_838_164_887_687),
-        ("AMP", 883_108_571_952_422_204),
-        ("MOD", 16_546_959_897_707_590_484),
-        ("SEQ", 13_045_656_109_740_769_600),
+        ("FILTER", 1_208_664_252_862_810_216),
+        ("AMP", 3_221_320_830_086_135_393),
+        ("MOD", 12_080_639_371_696_352_712),
+        ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
-        ("ANALYZER", 9_133_265_883_629_924_393),
+        ("ANALYZER", 8_936_988_912_218_441_225),
         ("SETUP", 16_737_647_125_653_088_129),
     ];
 
@@ -5318,6 +5046,11 @@ mod tests {
         h.shared.seq_running.store(true, Ordering::Relaxed);
         let t = h.show(Page::Home);
         assert!(has(&t, "SEQ STOP") && !has(&t, "SEQ START"));
+        // The capsule keeps its width, so INIT beside it stays put.
+        let running = find(&t, "INIT").rect;
+        h.shared.seq_running.store(false, Ordering::Relaxed);
+        let t = h.show(Page::Home);
+        assert_eq!(find(&t, "INIT").rect, running);
     }
 
     // ------------------------------------------------------------ interaction
@@ -5678,8 +5411,9 @@ mod tests {
     #[test]
     fn stepping_a_parameter_sets_the_next_value() {
         let mut h = Harness::new();
-        h.gui.page = Page::Amp;
-        h.click_text("›");
+        let t = h.show(Page::Amp);
+        let (_, left, right) = amp_stepper(&h, &t);
+        h.click(right);
         let sets = h.sets();
         assert_eq!(sets.len(), 1, "{sets:?}");
         let (n, v) = sets[0];
@@ -5687,7 +5421,7 @@ mod tests {
         assert_eq!(v, 1);
         // Stepping down from the bottom of the range sets nothing.
         h.host.sets.lock().unwrap().clear();
-        h.click_text("‹");
+        h.click(left);
         assert_eq!(h.sets(), [] as [(usize, i32); 0]);
     }
 
@@ -5730,10 +5464,20 @@ mod tests {
             }
         }
         let mut h = Harness::new();
-        h.gui.page = Page::Filter;
-        // Clicking the stepper arrow `›` advances from Cem3396 to CemHighPass.
-        h.click_text("›");
+        let t = h.show(Page::Filter);
+        // Clicking the stepper's right chevron advances from Cem3396 to CemHighPass.
+        let (_, right) = chevrons(find(&t, "CEM3396 LP").rect, 14.0);
+        h.click(right);
         assert_eq!(h.filter_type_sets(), [FilterType::CemHighPass]);
+        // The left chevron from the first model wraps round to the last.
+        h.host.sets.lock().unwrap().clear();
+        let t = h.settle();
+        let (left, _) = chevrons(find(&t, "CEM3396 LP").rect, 14.0);
+        h.click(left);
+        assert_eq!(
+            h.filter_type_sets(),
+            [*FilterType::ALL.last().expect("models")]
+        );
         // Clicking the model label opens the 12-model popup list; picking TRANSISTOR LADDER sets Ladder.
         h.host.sets.lock().unwrap().clear();
         let opened = h.click_text("CEM3396 LP");

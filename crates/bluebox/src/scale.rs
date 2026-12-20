@@ -1,28 +1,38 @@
 //! The editor window's scale.
 //!
 //! The editor is laid out on a fixed design grid (`DESIGN_SIZE`). The window may be any size
-//! of that shape between `MIN_SCALE` and `MAX_SCALE`, and the UI is zoomed to fill it. The
+//! of that shape between `MIN_SCALE` and `MAX_SCALE` (640 × 480 to 2048 × 1536), and the UI
+//! is zoomed to fill it. The
 //! zoom always comes from the window size the host reports, never from egui's own screen
 //! rectangle, so it follows host resizes. Hosts cannot resize the window themselves (nih-plug
 //! reports a fixed size), so a grip in the bottom-right corner asks the host for a new size,
-//! keeping the aspect ratio. The size is saved with the plugin state. The zoom, the limits
-//! and the grip are the UI kit's (`zerosize_ui::window`); this module ties them to the
-//! plugin's saved editor state.
+//! keeping the aspect ratio. The size is saved with the plugin state. The zoom and the grip
+//! are the UI kit's (`zerosize_ui::window`), within Bluebox's own scale limits; this module
+//! ties them to the plugin's saved editor state.
 
 use nih_plug_egui::EguiState;
 use nih_plug_egui::egui::{self, Ui};
-use zerosize_ui::window;
-pub use zerosize_ui::window::{MAX_SCALE, MIN_SCALE};
+use zerosize_ui::window::{self, ScaleLimits};
 
 use crate::params::DESIGN_SIZE;
 
+/// The smallest scale the grip goes down to.
+pub const MIN_SCALE: f32 = 0.5;
+/// The largest scale the grip goes up to.
+pub const MAX_SCALE: f32 = 1.6;
 /// The scale a new instance opens at (800 × 600), and the grip's double-click returns to.
 pub const DEFAULT_SCALE: f32 = 0.625;
+
+/// The scales the window may take.
+const LIMITS: ScaleLimits = ScaleLimits {
+    min: MIN_SCALE,
+    max: MAX_SCALE,
+};
 
 /// The window size in logical points for `scale`.
 #[must_use]
 pub fn size_for(scale: f32) -> (u32, u32) {
-    window::scaled_size(DESIGN_SIZE, scale)
+    LIMITS.scaled_size(DESIGN_SIZE, scale)
 }
 
 /// The zoom that fits the whole design into a window of `window` logical points.
@@ -35,13 +45,13 @@ pub fn fit(window: (u32, u32)) -> f32 {
 /// without resizing the window) off. Called at the start of every frame; a changed zoom
 /// discards the pass so the frame shown is laid out at the new zoom.
 pub fn apply_zoom(ctx: &egui::Context, state: &EguiState) {
-    window::apply_zoom(ctx, state.size(), DESIGN_SIZE);
+    window::apply_zoom_within(ctx, state.size(), DESIGN_SIZE, LIMITS);
 }
 
 /// The resize grip at the bottom-right corner of `ui` (the design grid). Dragging asks the
 /// host for the size under the pointer; a double-click asks for the default size.
 pub fn grip(ui: &mut Ui, state: &EguiState) {
-    let event = window::resize_grip(ui, state.size(), DESIGN_SIZE, DEFAULT_SCALE);
+    let event = window::resize_grip_within(ui, state.size(), DESIGN_SIZE, DEFAULT_SCALE, LIMITS);
     if let Some(size) = event.request {
         state.set_requested_size(size);
     }
@@ -76,13 +86,13 @@ mod tests {
     }
 
     #[test]
-    fn scale_limits_are_the_kits() {
-        assert!((MIN_SCALE - 0.6).abs() < f32::EPSILON);
-        assert!((MAX_SCALE - 2.5).abs() < f32::EPSILON);
+    fn scale_limits_are_unchanged() {
+        assert!((MIN_SCALE - 0.5).abs() < f32::EPSILON);
+        assert!((MAX_SCALE - 1.6).abs() < f32::EPSILON);
         assert!((DEFAULT_SCALE - 0.625).abs() < f32::EPSILON);
-        assert_eq!(size_for(MIN_SCALE), (768, 576));
+        assert_eq!(size_for(MIN_SCALE), (640, 480));
         assert_eq!(size_for(1.0), (1280, 960));
-        assert_eq!(size_for(MAX_SCALE), (3200, 2400));
+        assert_eq!(size_for(MAX_SCALE), (2048, 1536));
     }
 
     #[test]

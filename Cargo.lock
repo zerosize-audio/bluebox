@@ -3943,7 +3943,7 @@ dependencies = [
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?rev=2acda295c514d8bae4637e4d0398c48b74dd38e2#2acda295c514d8bae4637e4d0398c48b74dd38e2"
+source = "git+https://github.com/zerosize-audio/ui?rev=eb6e575c6565c8bef41864f9800abfdba2a83d0c#eb6e575c6565c8bef41864f9800abfdba2a83d0c"
 dependencies = [
  "egui",
 ]
