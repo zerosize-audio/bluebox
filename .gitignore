@@ -9,6 +9,7 @@ target/
 *.PDF
 /firmware/
 /private/
+/.os-files/
 
 # Local agent worktrees and settings.
 .claude/

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Downloads the instrument's OS files from Sequential, who publish them for free, into the
-# folder given as $1 (outside the checkout), and checks them against known hashes.
+# folder given as $1, and checks them against known hashes. CI passes .os-files, which is
+# git-ignored.
 #
 # CI uses them so the tests that need the OS files run instead of skipping. They are never
 # committed or uploaded (see .gitignore and crates/bluebox-os/src/locate.rs); CI keeps them
