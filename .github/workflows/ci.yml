@@ -14,8 +14,9 @@
 # The tests that need the instrument's OS files get them from Sequential at run time
 # (.github/scripts/fetch-os-files.sh). They are never committed or uploaded: the os-files job
 # downloads them once on macOS (Sequential's site keeps refusing the Linux runners) into the
-# repository's private Actions cache, which every test job restores. The plugins load the
-# user's own copy at run time.
+# repository's private Actions cache, which every test job restores. While the cache holds
+# them, that job runs on Linux and only checks them. The plugins load the user's own copy at
+# run time.
 name: CI
 
 on:
@@ -46,9 +47,32 @@ env:
     libxcb-xfixes0-dev libwayland-dev
 
 jobs:
+  # Whether the OS files are already in the cache, which decides where os-files runs.
+  os-files-cache:
+    name: OS files cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      hit: ${{ steps.lookup.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Look up the OS files
+        id: lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: .os-files
+          key: os-files-${{ hashFiles('.github/scripts/fetch-os-files.sh') }}
+          enableCrossOsArchive: true
+          lookup-only: true
+
+  # On Linux when the cache has the files; on macOS, whose runners can be scarce, only when
+  # they must be downloaded. (One job that moves, not a macOS job that is skipped: a skipped
+  # job would also skip package, plan and publish.)
   os-files:
     name: OS files
-    runs-on: macos-latest
+    needs: os-files-cache
+    runs-on: ${{ needs.os-files-cache.outputs.hit == 'true' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
