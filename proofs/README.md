@@ -42,8 +42,9 @@ Lean 4.35.0 kernel (the third adds Mathlib):
 3. **CB-SPMP oscillator engine (`proofs/cbspmp/`, Lean 4.35.0 + Mathlib v4.35.0):**
    OSC 1 and OSC 2 run on [CB-SPMP](https://github.com/zerosize-audio/cb-spmp)
    (`cb-spmp-handover`, pinned by git rev in `crates/bluebox-analog/Cargo.toml`).
-   `CbSpmpProofs/Engine.lean` is an unchanged copy of CB-SPMP's `anneal/EngineProofs.lean`
-   at that rev (MIT OR Apache-2.0). Checked by `proofs/cbspmp/check.sh` (CI job
+   `CbSpmpProofs/Engine.lean` is a copy of CB-SPMP's `anneal/EngineProofs.lean`
+   at that rev (MIT OR Apache-2.0), unchanged apart from the Lean module header
+   (`module`, `public import`, `@[expose] public section`) that Mathlib asks for. Checked by `proofs/cbspmp/check.sh` (CI job
    `cbspmp-proofs`): clean `lake build` with any warning, error or `sorry` failing the job;
    no `sorry`/`admit`/`axiom`/disabled linter in the sources; every theorem listed in
    `Axioms.lean` depends only on `[propext, Classical.choice, Quot.sound]`.

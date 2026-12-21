@@ -1,3 +1,5 @@
+module
+
 /-
   CB-SPMP v3 engine identities, machine-checked with Mathlib.
 
@@ -6,8 +8,10 @@
   Taylor-shift coefficients) fails to compile rather than surfacing case by case in a
   shootout. Where the handover's formula was wrong, a companion theorem proves it false.
 -/
-import Mathlib.Analysis.SpecialFunctions.Integrals.Basic
-import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
+public import Mathlib.Analysis.SpecialFunctions.Integrals.Basic
+public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
+
+@[expose] public section
 
 open intervalIntegral
 
@@ -298,3 +302,5 @@ theorem ring_projection_exact (kern x : ℝ → ℝ) (P : ℕ → ℝ → ℝ) (
 
 
 end CbSpmp
+
+end
