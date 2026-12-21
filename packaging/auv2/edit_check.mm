@@ -10,6 +10,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 
 #include <cstdio>
+#include <initializer_list>
 
 static AudioUnit g_au = nullptr;
 static bool g_rendering = false;
