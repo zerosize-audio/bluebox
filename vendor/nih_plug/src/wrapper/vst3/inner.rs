@@ -430,6 +430,18 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             .map(|s| s.as_str())
     }
 
+    /// The parameter hash meant by an ID from the host's input parameter changes. VSTHost answers
+    /// `performEdit()` with the parameter's index instead of its ID, so without this every change
+    /// made in the editor is lost there. IDs we know always win; only an unknown ID that is a valid
+    /// index is translated.
+    pub fn resolve_param_id(&self, id: u32) -> u32 {
+        if self.param_by_hash.contains_key(&id) {
+            id
+        } else {
+            self.param_hashes.get(id as usize).copied().unwrap_or(id)
+        }
+    }
+
     /// Convenience function for setting a value for a parameter as triggered by a VST3 parameter
     /// update. The same rate is for updating parameter smoothing.
     ///
