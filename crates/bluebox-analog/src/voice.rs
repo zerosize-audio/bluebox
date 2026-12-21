@@ -124,8 +124,8 @@ pub enum OscQuality {
     Standard,
     /// The most accurate stepping: 16 pieces per span for an open-loop oscillator, and
     /// the network's defect control at rounding level (CB-SPMP's bound), a tick redone
-    /// finer until it meets it, up to [`REFERENCE_MAX_LEVEL`]. Meant for offline
-    /// rendering.
+    /// finer until it meets it, up to [`REFERENCE_MAX_LEVEL`]. The accuracy yardstick
+    /// for tests and offline studies (the plugin always uses [`Self::Standard`]).
     Reference,
     /// Exactly this many pieces per span, open-loop and network alike (for convergence
     /// studies and tests).

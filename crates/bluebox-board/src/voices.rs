@@ -107,8 +107,8 @@ pub struct VoiceLinkParams {
     /// (polyphony) to avoid thread oversubscription.
     pub parallel: bool,
     /// How finely the analog oscillators and their modulation are stepped inside each
-    /// voice sample ([`OscQuality`]): the realtime setting (default) or the most accurate
-    /// reference setting for offline renders.
+    /// voice sample ([`OscQuality`]): the realtime setting (default, the plugin's only
+    /// one) or the most accurate reference setting, for tests and offline studies.
     pub osc_quality: OscQuality,
 }
 

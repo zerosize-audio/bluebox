@@ -74,17 +74,21 @@ by the phase increment.
 
 ## Settings: standard and reference
 
+The plugin always uses the standard setting, for realtime playback and offline renders
+alike. The reference setting remains only as a test and offline-study tool, not in the
+plugin.
+
 | Setting | Open oscillator | Self-FM / cross-FM network |
 |---|---|---|
-| STANDARD (realtime) | 1 phase piece per span between events | up to 4 pieces per sample; defect tolerance 2¹⁶ × rounding level; a tick over it is redone finer |
-| REFERENCE (SETUP: OFFLINE OSC) | 16 phase pieces per span | up to 128 pieces per sample; defect at rounding level (CB-SPMP's own bound); redone finer until met |
+| STANDARD (the plugin) | 1 phase piece per span between events | up to 4 pieces per sample; defect tolerance 2¹⁶ × rounding level; a tick over it is redone finer |
+| REFERENCE (tests and studies) | 16 phase pieces per span | up to 128 pieces per sample; defect at rounding level (CB-SPMP's own bound); redone finer until met |
 
-REFERENCE is the most accurate setting Bluebox offers: CB-SPMP's rounding-level defect
-bound with the finest split that still helps (beyond 128 pieces the defect is already at
-its floor and each level doubles the cost). It applies to offline renders only; realtime
-playback always uses STANDARD. Without any modulation inside the board, the two agree to
-rounding level. The `bluebox-board` `render` example takes `--reference-osc`, and the
-analog crate's `process_pair_with` takes an `OscQuality`.
+REFERENCE is the most accurate setting CB-SPMP has: its rounding-level defect bound with
+the finest split that still helps (beyond 128 pieces the defect is already at its floor
+and each level doubles the cost). It is the yardstick the standard setting is measured
+against. Without any modulation inside the board, the two agree to rounding level. The
+`bluebox-board` `render` example takes `--reference-osc` (and `--osc-substeps <n>`), and
+the analog crate's `process_pair_with` takes an `OscQuality`.
 
 ## Latency
 

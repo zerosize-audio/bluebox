@@ -761,8 +761,6 @@ impl Plugin for Bluebox {
         self.shared.set_seq_mode(self.params.seq_mode());
         self.shared
             .set_oversampling(settings.oversampling, settings.offline_oversampling);
-        self.shared
-            .set_offline_oscillators(settings.offline_oscillators);
         self.shared.set_polyphony(self.params.polyphony());
         self.shared.set_voice_spread(self.params.voice_spread());
         self.shared.set_filter_type(self.params.filter_type());

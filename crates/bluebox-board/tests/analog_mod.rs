@@ -1745,7 +1745,7 @@ fn period_samples(x: &[f64], max_lag: usize) -> f64 {
 
 /// The reference oscillator stepping on the full board: osc 1 modulating itself through
 /// thru-zero FM renders deterministically, stays finite and in tune, and the stepping
-/// can be switched live (as the plugin does when the host starts an offline render).
+/// can be switched live, without restarting the emulator.
 #[test]
 fn reference_oscillators_on_the_board_are_deterministic_and_in_tune() {
     use bluebox_analog::voice::OscQuality;

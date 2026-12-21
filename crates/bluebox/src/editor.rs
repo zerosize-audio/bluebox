@@ -46,9 +46,7 @@ use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
-use crate::settings::{
-    GateMode, OscillatorQuality, OversamplingMode, PolyphonyMode, SeqMode, Settings,
-};
+use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 
 /// Bluebox's colours: the kit's blueprint skin. Every colour on screen is one of its roles.
@@ -1683,7 +1681,6 @@ impl Gui {
             .store(new.host_sync, Ordering::Relaxed);
         self.shared
             .set_oversampling(new.oversampling, new.offline_oversampling);
-        self.shared.set_offline_oscillators(new.offline_oscillators);
         if old.needs_restart(&new) {
             self.shared.send(Control::Restart(Box::new(new)));
             return true;
@@ -3129,7 +3126,6 @@ impl Gui {
             mut hq_dsp_fx,
             mut oversampling,
             mut offline_oversampling,
-            mut offline_oscillators,
             mut host_sync,
             mut bg_animation,
         ) = self.read_settings(|s| {
@@ -3141,7 +3137,6 @@ impl Gui {
                 s.hq_dsp_fx,
                 s.oversampling,
                 s.offline_oversampling,
-                s.offline_oscillators,
                 s.host_sync,
                 s.bg_animation,
             )
@@ -3223,7 +3218,7 @@ impl Gui {
 
         cx.hline(280.0);
         cx.caption(pos2(48.0, 298.0), "EXTENSIONS", SKIN.ink);
-        let row = |i: f32| 326.0 + i * 31.0;
+        let row = |i: f32| 326.0 + i * 33.0;
         cx.caption(pos2(48.0, row(0.0) - 8.0), "VCA GATE*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(0.0)),
@@ -3307,20 +3302,9 @@ impl Gui {
             offline_oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(7.0) - 8.0), "OFFLINE OSC*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "HOST CLOCK", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(7.0)),
-            &["STANDARD", "REFERENCE"],
-            offline_oscillators as usize,
-            Type::SEGMENT,
-            "s-osc-off",
-        ) {
-            offline_oscillators = [OscillatorQuality::Standard, OscillatorQuality::Reference][i];
-            settings_dirty = true;
-        }
-        cx.caption(pos2(48.0, row(8.0) - 8.0), "HOST CLOCK", SKIN.ink_2());
-        if let Some(i) = cx.selector(
-            pos2(300.0, row(8.0)),
             &["OFF", "SYNC"],
             usize::from(host_sync),
             Type::SEGMENT,
@@ -3331,9 +3315,9 @@ impl Gui {
         }
         let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
         let poly = self.params.polyphony();
-        cx.caption(pos2(48.0, row(9.0) - 8.0), "POLYPHONY*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(8.0) - 8.0), "POLYPHONY*", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(9.0)),
+            pos2(300.0, row(8.0)),
             &["OFF", "4×", "8×"],
             poly as usize,
             Type::SEGMENT,
@@ -3342,7 +3326,7 @@ impl Gui {
             self.params.set_polyphony(poly_modes[i]);
         }
         let poly_now = self.params.polyphony();
-        let mut next_row = 10.0;
+        let mut next_row = 9.0;
         if poly_now != PolyphonyMode::Off {
             let y = row(next_row);
             cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD*", SKIN.ink_2());
@@ -3419,19 +3403,8 @@ impl Gui {
             BODY,
             SKIN.ink_2(),
         );
-        cx.text(
-            pos2(700.0, 480.0),
-            Align2::LEFT_TOP,
-            "OFFLINE OSC: REFERENCE solves osc 1 and 2 in 16\npieces per sample, and self/cross-FM to rounding level\n(up to 128 pieces), for the most exact offline bounce.\nIt applies to offline renders only and renders many\ntimes slower than real time; realtime playback always\nuses STANDARD. The filter and VCA keep their rate.",
-            BODY,
-            SKIN.ink_2(),
-        );
         let rt_os = oversampling.factor();
         let off_os = offline_oversampling.factor();
-        let off_osc = match offline_oscillators {
-            OscillatorQuality::Standard => "",
-            OscillatorQuality::Reference => " REFERENCE OSC",
-        };
         let poly_label = match self.params.polyphony() {
             PolyphonyMode::Off => "MONO",
             PolyphonyMode::X4 => "4× POLY",
@@ -3446,7 +3419,6 @@ impl Gui {
             settings.hq_dsp_fx = hq_dsp_fx;
             settings.oversampling = oversampling;
             settings.offline_oversampling = offline_oversampling;
-            settings.offline_oscillators = offline_oscillators;
             settings.host_sync = host_sync;
             settings.bg_animation = bg_animation;
             self.apply_settings(settings);
@@ -3466,7 +3438,7 @@ impl Gui {
                 self.shared.dropouts.load(Ordering::Relaxed)
             ),
             format!(
-                "ENGINE        FAST (CYCLE-EXACT DSP, {rt_os}× RT / {off_os}×{off_osc} OFFLINE, {poly_label})"
+                "ENGINE        FAST (CYCLE-EXACT DSP, {rt_os}× RT / {off_os}× OFFLINE, {poly_label})"
             ),
         ];
         for (i, l) in lines.iter().enumerate() {
@@ -5357,8 +5329,9 @@ mod tests {
     // and SEQ's destinations and MOD's sixteen pickers), and the analyzer's scale marks
     // come with the R meter, before its readout. PROGRAMS adds EXPORT's target under its
     // buttons (EXPORT TO, the EDIT BUFFER / BANK SLOT segment and what the edit buffer
-    // does) before its note, whose wording follows the save dialog. SETUP describes
-    // OFFLINE OSC: REFERENCE as the CB-SPMP oscillators' most accurate settings.
+    // does) before its note, whose wording follows the save dialog. SETUP no longer has
+    // the OFFLINE OSC row, its note or the REFERENCE OSC mark in the engine line (offline
+    // renders always use the standard oscillator stepping).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
         ("PROGRAMS", 10_697_554_885_265_077_257),
@@ -5369,7 +5342,7 @@ mod tests {
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 9_473_788_786_080_961_272),
+        ("SETUP", 3_666_280_995_935_545_662),
     ];
 
     #[test]
@@ -5685,50 +5658,6 @@ mod tests {
         );
         assert_eq!(Settings::load().offline_oversampling, OversamplingMode::X8);
         assert_eq!(h.shared.desired_oversampling(true), OversamplingMode::X8);
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn offline_oscillators_default_to_standard_and_switch_to_reference_without_restart() {
-        let mut h = Harness::new();
-        let data = crate::settings::data_dir().unwrap();
-        let _ = std::fs::remove_dir_all(&data);
-        h.gui.page = Page::Setup;
-        assert_eq!(
-            h.params.settings().offline_oscillators,
-            OscillatorQuality::Standard
-        );
-        let texts = h.settle();
-        let y = find(&texts, "OFFLINE OSC*").rect.center().y;
-        let reference = find(&texts, "REFERENCE").rect.center();
-        assert!(
-            (reference.y - y).abs() < 14.0,
-            "REFERENCE sits on the OFFLINE OSC row"
-        );
-        h.click(reference);
-        // Offline only: realtime playback goes on without a restart.
-        assert!(h.controls().is_empty());
-        assert_eq!(
-            h.params.settings().offline_oscillators,
-            OscillatorQuality::Reference
-        );
-        assert_eq!(
-            Settings::load().offline_oscillators,
-            OscillatorQuality::Reference
-        );
-        assert_eq!(
-            h.shared.desired_oscillators(true),
-            OscillatorQuality::Reference
-        );
-        assert_eq!(
-            h.shared.desired_oscillators(false),
-            OscillatorQuality::Standard
-        );
-        h.click_text("STANDARD");
-        assert_eq!(
-            h.params.settings().offline_oscillators,
-            OscillatorQuality::Standard
-        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 

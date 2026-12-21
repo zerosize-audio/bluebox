@@ -27,9 +27,7 @@ use bluebox_board::{
 use crossbeam_queue::ArrayQueue;
 
 use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, voice_pan_position};
-use crate::settings::{
-    GateMode, OscillatorQuality, OversamplingMode, PolyphonyMode, SeqMode, Settings,
-};
+use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 
 thread_local! {
     static IN_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -180,8 +178,6 @@ pub struct Shared {
     offline_oversampling: AtomicU8,
     /// Oversampling mode of the currently running board (`u8::MAX` if not booted).
     active_oversampling: AtomicU8,
-    /// Configured offline-render oscillator stepping (`OscillatorQuality` as `u8`).
-    offline_oscillators: AtomicU8,
     /// Configured per-instance polyphony mode (`PolyphonyMode` as `u8`).
     polyphony: AtomicU8,
     /// Polyphony mode of the currently running voice pool (`u8::MAX` if not booted).
@@ -218,7 +214,6 @@ impl Shared {
             realtime_oversampling: AtomicU8::new(OversamplingMode::X2 as u8),
             offline_oversampling: AtomicU8::new(OversamplingMode::X16 as u8),
             active_oversampling: AtomicU8::new(u8::MAX),
-            offline_oscillators: AtomicU8::new(OscillatorQuality::Standard as u8),
             polyphony: AtomicU8::new(PolyphonyMode::default() as u8),
             active_polyphony: AtomicU8::new(u8::MAX),
             voice_spread: AtomicU8::new(0),
@@ -269,24 +264,6 @@ impl Shared {
             self.realtime_oversampling.load(Ordering::Acquire)
         };
         OversamplingMode::from_u8(raw)
-    }
-
-    /// Updates the configured offline-render oscillator stepping (lock-free; realtime
-    /// playback always uses [`OscillatorQuality::Standard`]).
-    pub fn set_offline_oscillators(&self, quality: OscillatorQuality) {
-        self.offline_oscillators
-            .store(quality as u8, Ordering::Release);
-    }
-
-    /// Desired oscillator stepping for realtime (`offline == false`: always
-    /// [`OscillatorQuality::Standard`]) or offline rendering.
-    #[must_use]
-    pub fn desired_oscillators(&self, offline: bool) -> OscillatorQuality {
-        if offline {
-            OscillatorQuality::from_u8(self.offline_oscillators.load(Ordering::Acquire))
-        } else {
-            OscillatorQuality::Standard
-        }
     }
 
     /// Oversampling ratio the currently booted board is running at, if any.
@@ -394,7 +371,6 @@ impl Engine {
         shared.stop.store(false, Ordering::Release);
         shared.consumed.store(0, Ordering::Release);
         shared.set_oversampling(settings.oversampling, settings.offline_oversampling);
-        shared.set_offline_oscillators(settings.offline_oscillators);
         shared.set_active_oversampling(None);
         shared.set_active_polyphony(None);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(4096);
@@ -1217,18 +1193,6 @@ impl VoicePool {
         pool
     }
 
-    /// Switches the oscillator stepping of every voice's board (sleeping ones too).
-    fn set_osc_quality(&mut self, quality: OscillatorQuality) {
-        let q = quality.to_analog();
-        self.primary.board.set_osc_quality(q);
-        for h in &self.helpers {
-            if h.shared.dead.load(Ordering::Acquire) {
-                continue;
-            }
-            lock_slot(&h.shared.slot).board.set_osc_quality(q);
-        }
-    }
-
     fn recompute_pan(&mut self) {
         let n = self.len();
         recompute_pan(
@@ -1817,8 +1781,6 @@ struct Worker {
     last_ev_stamp: u64,
     active_os: Option<OversamplingMode>,
     active_poly: Option<PolyphonyMode>,
-    /// Oscillator stepping of the running voice boards (switched live).
-    active_osc: Option<OscillatorQuality>,
 }
 
 impl Worker {
@@ -1842,7 +1804,6 @@ impl Worker {
             last_ev_stamp: 0,
             active_os: None,
             active_poly: None,
-            active_osc: None,
         }
     }
 
@@ -1853,11 +1814,6 @@ impl Worker {
     fn desired_os(&self) -> OversamplingMode {
         let offline = self.shared.offline.load(Ordering::Acquire);
         self.shared.desired_oversampling(offline)
-    }
-
-    fn desired_osc(&self) -> OscillatorQuality {
-        let offline = self.shared.offline.load(Ordering::Acquire);
-        self.shared.desired_oscillators(offline)
     }
 
     fn wake_sync<'a>(&self, program: &'a [u8; 192], settings: &Settings) -> WakeSync<'a> {
@@ -1982,8 +1938,6 @@ impl Worker {
             }
             if let Some((rt, off)) = restart_os {
                 self.shared.set_oversampling(rt, off);
-                self.shared
-                    .set_offline_oscillators(settings.offline_oscillators);
             }
             let want_os = self.desired_os();
             let want_poly = self.shared.polyphony();
@@ -2007,18 +1961,9 @@ impl Worker {
                 }
                 settings.oversampling = self.shared.desired_oversampling(false);
                 settings.offline_oversampling = self.shared.desired_oversampling(true);
-                settings.offline_oscillators = self.shared.desired_oscillators(true);
                 self.boot(&settings, &program, want_os, want_poly);
                 window = (Instant::now(), self.sched, Duration::ZERO);
                 continue;
-            }
-            // The oscillator stepping switches live (offline renders take the setting's).
-            let want_osc = self.desired_osc();
-            if let Some(pool) = self.pool.as_mut()
-                && self.active_osc != Some(want_osc)
-            {
-                pool.set_osc_quality(want_osc);
-                self.active_osc = Some(want_osc);
             }
             if let Some(cmd) = seq_cmd {
                 match cmd {
@@ -2085,14 +2030,11 @@ impl Worker {
             && self.queued_audio() == 0;
         let os_changed = self.pool.is_some() && self.active_os != Some(self.desired_os());
         let poly_changed = self.pool.is_some() && self.active_poly != Some(self.shared.polyphony());
-        let oscillators_changed =
-            self.pool.is_some() && self.active_osc != Some(self.desired_osc());
         let more_work = self.stopping()
             || !self.shared.controls.is_empty()
             || offline_starved
             || os_changed
             || poly_changed
-            || oscillators_changed
             || self.sched < self.shared.consumed.load(Ordering::Acquire) + LATENCY;
         if !more_work {
             std::thread::park_timeout(timeout);
@@ -2100,15 +2042,14 @@ impl Worker {
         self.shared.parked.store(false, Ordering::Relaxed);
     }
 
-    /// Builds and boots one full emulated voice slot at the oversampling `os_mode` with
-    /// the oscillator stepping `osc`.
+    /// Builds and boots one full emulated voice slot.
     fn boot_one(
         shared: &Shared,
         fw: &pic18::FirmwareImage,
         dsp_image: &[u8],
         settings: &Settings,
         program: &[u8; 192],
-        (os_mode, osc): (OversamplingMode, OscillatorQuality),
+        os_mode: OversamplingMode,
         n_voices: usize,
     ) -> Option<VoiceSlot> {
         let oversampling = os_mode.to_codec();
@@ -2146,7 +2087,6 @@ impl Worker {
         };
         link.tz_thru_zero = settings.tzfm;
         link.parallel = n_voices == 1;
-        link.osc_quality = osc.to_analog();
         b.connect_voices(link);
         b.set_vca_gate(gate(settings.gate));
 
@@ -2238,8 +2178,6 @@ impl Worker {
         };
 
         let n_voices = poly_mode.voices();
-        // The oscillator stepping goes with the oversampling (offline renders take theirs).
-        let mode = (os_mode, self.desired_osc());
         let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
             vec![Self::boot_one(
                 &self.shared,
@@ -2247,7 +2185,7 @@ impl Worker {
                 &os.image,
                 settings,
                 program,
-                mode,
+                os_mode,
                 n_voices,
             )]
         } else {
@@ -2260,7 +2198,7 @@ impl Worker {
                         s.spawn(move || {
                             bluebox_board::pipeline::promote_thread();
                             Self::boot_one(
-                                shared, fw_ref, dsp_ref, settings, program, mode, n_voices,
+                                shared, fw_ref, dsp_ref, settings, program, os_mode, n_voices,
                             )
                         })
                     })
@@ -2305,7 +2243,6 @@ impl Worker {
         self.pool = Some(VoicePool::new(slots, initial_spread, self.sched));
         self.active_os = Some(os_mode);
         self.active_poly = Some(poly_mode);
-        self.active_osc = Some(mode.1);
         self.shared.set_active_oversampling(Some(os_mode));
         self.shared.set_active_polyphony(Some(poly_mode));
         self.shared.dropouts.store(0, Ordering::Relaxed);

@@ -50,8 +50,9 @@
 //! * `--x-gate`: the x-gate VCA: the gate with all four oscillators restarted at note
 //!   onset (`bluebox_board::xgate`).
 //! * `--reference-osc`: solves the analog oscillators and the modulation between them
-//!   with the most accurate settings (`bluebox_analog::voice::OscQuality::Reference`, the
-//!   plugin's "reference" offline setting); many times slower.
+//!   with the most accurate settings (`bluebox_analog::voice::OscQuality::Reference`, a
+//!   test and offline-study tool; the plugin always uses the standard setting); many
+//!   times slower.
 //! * `--osc-substeps <n>`: the reference stepping with exactly `n` sub-steps per voice
 //!   sample (for convergence studies).
 //!
