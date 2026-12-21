@@ -12,6 +12,10 @@ fixes for offline rendering (e.g. Reaper VST3/CLAP exports):
   realtime/buffered/offline mode switches immediately even when a host changes mode
   without re-activating the plugin.
 
+It also accepts parameter changes that carry the parameter's index instead of its ID
+(`resolve_param_id()` in `src/wrapper/vst3/inner.rs`). VSTHost sends the editor's own edits
+back that way, so without it loading a program or turning a knob did nothing there.
+
 It also drops the redundant `pub(crate) use unsafe_clap_call;` in
 `src/wrapper/clap/util.rs` (the macro is already in scope through `#[macro_use]`), which
 newer compilers report as an unused import; CI builds with warnings as errors.

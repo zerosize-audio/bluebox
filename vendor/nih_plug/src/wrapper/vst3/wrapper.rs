@@ -1001,7 +1001,9 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                     if let Some(param_change_queue) =
                         param_changes.get_parameter_data(change_queue_idx).upgrade()
                     {
-                        let param_hash = param_change_queue.get_parameter_id();
+                        let param_hash = self
+                            .inner
+                            .resolve_param_id(param_change_queue.get_parameter_id());
                         let num_changes = param_change_queue.get_point_count();
                         if num_changes <= 0 {
                             continue;
