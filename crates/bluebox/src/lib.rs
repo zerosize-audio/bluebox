@@ -617,14 +617,16 @@ impl Bluebox {
     }
 
     /// Exact end-to-end latency in host samples for DAW Plugin Delay Compensation (PDC):
-    /// scheduling buffer (`LATENCY`) + voice pipeline (`VOICE_DELAY = 48`) + VCA limiter
+    /// scheduling buffer (`LATENCY`) + voice pipeline (`VOICE_DELAY = 48`) + the analog
+    /// oscillators' projection ring (`OSC_DELAY = 15.5 / os_factor`) + VCA limiter
     /// (`LIMIT_DELAY = 14 / os_factor`) + active output resampler group delay.
     #[must_use]
     fn total_latency_host_samples(&self, os: OversamplingMode) -> u32 {
         #[allow(clippy::cast_precision_loss)]
         let codec_delay = LATENCY as f64
             + bluebox_board::pipeline::VOICE_DELAY as f64
-            + bluebox_analog::vca::LIMIT_DELAY as f64 / os.factor() as f64
+            + (bluebox_analog::osc::OSC_DELAY + bluebox_analog::vca::LIMIT_DELAY as f64)
+                / os.factor() as f64
             + self.resampler.delay_48k();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
@@ -960,25 +962,27 @@ mod tests {
     #[test]
     fn exact_pdc_latency_tracks_oversampling_and_resampler_delay() {
         let mut b = Bluebox::default();
-        // 48 kHz: resampler delay = 0.0; LATENCY (1536) + VOICE_DELAY (48) + 14 / os
-        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 1591);
-        assert_eq!(b.total_latency_host_samples(OversamplingMode::X4), 1588);
-        assert_eq!(b.total_latency_host_samples(OversamplingMode::X8), 1586);
-        assert_eq!(b.total_latency_host_samples(OversamplingMode::X16), 1585);
+        // 48 kHz: resampler delay = 0.0; LATENCY (1536) + VOICE_DELAY (48)
+        // + (OSC_DELAY (15.5) + LIMIT_DELAY (14)) / os
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 1599);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X4), 1591);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X8), 1588);
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X16), 1586);
 
         // 96 kHz: 2× host samples, resampler delay = 23.5 codec samples
         b.host_rate = 96_000.0;
         b.step = CODEC_RATE / b.host_rate;
         b.resampler = HostResampler::new(96_000.0);
-        // (1536 + 48 + 7 + 23.5) * 2 = 3229
-        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 3229);
+        // (1536 + 48 + 7 + 7.75 + 23.5) * 2 = 3244.5 → 3245 (rounded half away)
+        assert_eq!(b.total_latency_host_samples(OversamplingMode::X2), 3245);
 
         // 44.1 kHz: resampler delay = 32.0 codec samples
         b.host_rate = 44_100.0;
         b.step = CODEC_RATE / b.host_rate;
         b.resampler = HostResampler::new(44_100.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let want_44k1 = ((1536.0_f64 + 48.0 + 7.0 + 32.0) * 44_100.0 / 48_000.0).round() as u32;
+        let want_44k1 =
+            ((1536.0_f64 + 48.0 + 7.0 + 7.75 + 32.0) * 44_100.0 / 48_000.0).round() as u32;
         assert_eq!(
             b.total_latency_host_samples(OversamplingMode::X2),
             want_44k1

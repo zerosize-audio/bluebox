@@ -90,7 +90,6 @@ impl AnalogBoard {
                     precision: p.precision,
                     headroom: p.headroom,
                     vca_gate: p.vca_gate,
-                    kernel: crate::voice::AntiAliasKernel::default(),
                 },
                 supplies,
             )

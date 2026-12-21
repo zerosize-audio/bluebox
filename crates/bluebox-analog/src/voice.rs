@@ -4,8 +4,9 @@
 
 use crate::comparator::LogicEdge;
 use crate::cv::{CvPin, CvPins};
-use crate::dco::{ConverterEvent, ConverterParams, Moments, Shaper, Threshold, WaveConverter};
-use crate::filter::{Control, Filter, FilterParams, fast_exp_hi, fast_tanh};
+use crate::dco::{ConverterEvent, ConverterParams, WaveConverter};
+use crate::filter::{Control, Filter, FilterParams, fast_tanh};
+use crate::osc::{self, Event, Law, Tick, TickOut, Wave};
 use crate::output::{OutputParams, OutputStage};
 use crate::phase_reset::PhaseReset;
 use crate::physics::{T_REF_CURTIS, exprel, kelvin, logistic, sample_sigma, thermal_voltage};
@@ -13,13 +14,11 @@ use crate::precision::Precision;
 use crate::rng::Rng;
 use crate::signal::{Signal, VoiceInputs};
 use crate::tolerance::{Draw, Tolerances};
-use crate::tzfm::{
-    Drive as TzDrive, Modulator, SELF_PM_CYCLES, Track, TzCore, Tzfm, TzfmConfig, TzfmInputs,
-    ln_1p_small,
-};
+use crate::tzfm::{Modulator, SELF_PM_CYCLES, Tzfm, TzfmConfig, TzfmInputs};
 use crate::vca::{Headroom, Vca, VcaParams};
 use crate::vca_gate::{VcaGate, ZeroCrossGate};
 use bluebox_math::Det as _;
+use cb_spmp_handover::exact::Moments;
 
 /// Default internal sample rate: 8 × 48 kHz, matching the codec model's analog streams.
 pub const DEFAULT_SAMPLE_RATE: f64 = 384_000.0;
@@ -98,62 +97,65 @@ impl Thermal {
     }
 }
 
-/// Continuous-time anti-aliasing kernel projecting per-sample waveform moments
-/// `(∫ w dt, ∫ t·w dt, ∫ t²·w dt, ∫ t³·w dt)` onto the oversampled voice stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AntiAliasKernel {
-    /// 2nd-order (quadratic) B-spline (`sinc³`, 3-tap, non-negative, −18 dB/oct).
-    QuadraticBSpline,
-    /// 3rd-order (cubic) B-spline (`sinc⁴`, 4-tap, strictly non-negative, −24 dB/oct).
-    CubicBSpline,
-    /// 6-tap symmetric `C¹` piecewise-cubic Strang–Fix order-3 kernel with exact dyadic
-    /// `/512` coefficients (`v₁ = −25/512`, `v₂ = 84/512`, `d₁ = −51/512`, `d₂ = 358/512`).
-    /// Exact partition of unity, linear reproduction, and quadratic moment constancy
-    /// (3rd-order zeros at every `k·f_s`), flat passband (`−0.56 dB` at 20 kHz / 2× OS),
-    /// and ~20–28 dB lower aliasing than `QuadraticBSpline` across 2×–8× OS.
-    #[default]
-    CubicSf3,
-}
+/// Shortest rising-edge spacing taken as the timer's period, s: the firmware's hard-sync
+/// restart puts a second reset 5 µs after the first (`bluebox-board`'s `tzfm` module),
+/// which is not a period of the oscillator (its fastest is about 50 µs).
+const MIN_TIMER_PERIOD: f64 = 2e-5;
 
-/// Rate at which [`OscQuality::Reference`] steps the analog oscillators: 256 × 48 kHz,
-/// Hz (128 sub-steps per voice sample at 2× oversampling, 64 at 4×, 32 at 8×, 16 at 16×).
-pub const REFERENCE_OSC_HZ: f64 = 256.0 * 48_000.0;
+/// The realtime network's defect tolerance, in units of its rounding-level bound: 2¹⁶,
+/// a phase-rate defect of about 2·10⁻⁸ of the rate at a piece's end.
+pub const STANDARD_TOL: f64 = 65_536.0;
 
-/// How finely the analog oscillators and the modulation between them are stepped inside
-/// each voice sample. Only the oscillators change: the anti-aliasing kernel, mixer,
-/// filter, VCA and output stage run at the voice rate in either mode.
+/// The reference network's finest split: 2⁷ = 128 pieces per span (CB-SPMP's cap is 2¹²;
+/// the defect sits at its rounding floor well before, and each level doubles the cost).
+pub const REFERENCE_MAX_LEVEL: u32 = 7;
+
+/// How finely the analog oscillators are integrated inside each voice sample (one
+/// CB-SPMP tick; see [`crate::osc`]). Only the oscillators change: the projection ring,
+/// mixer, filter, VCA and output stage are the same in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OscQuality {
-    /// The realtime stepping: modulation inside the board (self modulation, the cross
-    /// path between the two oscillators) is integrated in sub-steps of 1.3–2.6 µs only
-    /// while it is in use, and an oscillator driven only from outside the board takes the
-    /// FM input's causal cubic once per sample.
+    /// The realtime stepping: an open-loop oscillator takes one phase piece per span
+    /// between events; the collocation network of oscillators whose rate reads an
+    /// oscillator's output (self modulation, the cross path) splits each span into up
+    /// to 2² pieces as its defect control asks ([`osc::Net`]), at a defect tolerance of
+    /// [`STANDARD_TOL`] times rounding level (a tick over it is redone finer).
     #[default]
     Standard,
-    /// Every running thru-zero core of a voice pair is stepped at [`REFERENCE_OSC_HZ`]:
-    /// each sub-step re-evaluates every modulation computed inside the board (self
-    /// modulation, the cross path, the pulse comparator, sync and timer edges), and reads
-    /// the inputs from outside the board (the FM input stream on its causal cubic, the
-    /// CVs and levels on the lines the standard stepping uses) at the sub-step. Each
-    /// sample's kernel moments are assembled exactly from the sub-steps' moments. Many
-    /// times slower than [`Self::Standard`]: meant for offline rendering.
+    /// The most accurate stepping: 16 pieces per span for an open-loop oscillator, and
+    /// the network's defect control at rounding level (CB-SPMP's bound), a tick redone
+    /// finer until it meets it, up to [`REFERENCE_MAX_LEVEL`]. Meant for offline
+    /// rendering.
     Reference,
-    /// [`Self::Reference`] with exactly this many sub-steps per voice sample (for
-    /// convergence studies and tests).
+    /// Exactly this many pieces per span, open-loop and network alike (for convergence
+    /// studies and tests).
     ReferenceSubsteps(u32),
 }
 
 impl OscQuality {
-    /// Sub-steps per voice sample at the voice rate `fs`, Hz; `None` for
-    /// [`Self::Standard`].
+    /// Pieces per span of a fixed split (`None` for [`Self::Standard`]): the
+    /// non-standard modes.
     #[must_use]
-    pub fn substeps(self, fs: f64) -> Option<usize> {
+    pub fn substeps(self, _fs: f64) -> Option<usize> {
         match self {
             Self::Standard => None,
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Self::Reference => Some((REFERENCE_OSC_HZ / fs).round().max(1.0) as usize),
+            Self::Reference => Some(16),
             Self::ReferenceSubsteps(n) => Some(n.max(1) as usize),
         }
+    }
+
+    /// Pieces per span of an open-loop oscillator.
+    fn open_pieces(self) -> usize {
+        self.substeps(0.0).unwrap_or(1)
+    }
+
+    /// Sets a network's split for this mode.
+    fn configure<const K: usize, const N: usize>(self, net: &mut osc::Net<K, N>) {
+        (net.max_level, net.fixed, net.tol, net.redo) = match self {
+            Self::Standard => (2, None, STANDARD_TOL, true),
+            Self::Reference => (REFERENCE_MAX_LEVEL, None, 1.0, true),
+            Self::ReferenceSubsteps(n) => (0, Some(n.max(1) as usize), 1.0, false),
+        };
     }
 }
 
@@ -181,8 +183,6 @@ pub struct VoiceParams {
     /// VCA gate: stock (default), the zero-cross gate, or the gate with oscillator phase
     /// reset (see [`crate::vca_gate`]).
     pub vca_gate: VcaGate,
-    /// Continuous-time converter anti-aliasing kernel.
-    pub kernel: AntiAliasKernel,
 }
 
 impl Default for VoiceParams {
@@ -197,7 +197,6 @@ impl Default for VoiceParams {
             precision: Precision::Reference,
             headroom: Headroom::Analog,
             vca_gate: VcaGate::Off,
-            kernel: AntiAliasKernel::default(),
         }
     }
 }
@@ -453,17 +452,8 @@ pub struct Voice {
     out: OutputStage,
     pins: CvPins,
     four_pole: bool,
-    /// Continuous-time anti-aliasing kernel overlap-add state (up to 6-tap kernel):
-    /// lane 0 holds the mixer output (`mix`), lane 1 holds the `CubicSf3` anti-aliased
-    /// `osc_a` mod-matrix tap, packed `[mix, osc_a]` for 2-lane NEON updates on aarch64.
-    kernel_buf: [[f64; 2]; 5],
     /// Precomputed `comp.converter_b.shaper(0.0)` (converter B's CT pin is grounded).
     s_b: f64,
-    /// Optional 2×-OS 3-tap post-VCF HF tilt trim (`[-a, 1+2a, -a]`, `a = 30/512`),
-    /// active only at `fs < 120 kHz` with `CubicSf3` to flatten 20 kHz droop from
-    /// −0.73 dB to ±0.05 dB without touching 4×/8×/16× OS or adding pre-VCF overshoot.
-    hf_trim_en: bool,
-    hf_trim_z: [f64; 2],
     rng_dco: Rng,
     rng_vcf: Rng,
     sigma_pin15: f64,
@@ -483,35 +473,15 @@ pub struct Voice {
     stage_probes: Vec<ProbeStage>,
     /// Thru-zero FM add-on on converter A.
     tz: Option<Box<Tzfm>>,
-    /// Converter A's normalised slope over the last sample (cross-voice modulator).
-    last_mod: f64,
-    /// Output of this voice's cross-modulation path (one pole, [`CROSS_PATH_TAU`]) as the
-    /// other voice's TZFM input sees it.
-    cross_y: f64,
-    /// Whether `cross_y` was being integrated on the last coupled sub-step; otherwise it
-    /// restarts from the waveform's instantaneous value when the other voice reads it again.
-    cross_live: bool,
-    /// One-pole (~6 kHz) low-passed `last_mod` for stable, sample-rate-invariant self-PM.
-    last_self_fb: f64,
-    self_fb_alpha: f64,
-    /// Previous sample's self-PM phase offset (cycles), for exact derivative `dφ_self/dt`.
-    last_self_phase: f64,
-    /// Previous sample's coupled-TZFM modulation weights across block boundaries.
-    coupled_prev_w: Option<(f64, f64, f64, f64, Option<f64>)>,
-    /// The coupled solver's FM input stream (`samples`) at the ends of the last three
-    /// samples, oldest first: the history of its causal cubic in [`OscQuality::Reference`].
-    coupled_samp_hist: [f64; 3],
-    /// Timestamp of converter A's last rising timer edge (s) and measured cycle period (s),
-    /// always kept fresh even when `tz` is disengaged so one-way cross-voice sub-stepping
-    /// knows the unmodulated modulator's exact `v_pk`.
+    /// Converter A's oscillator (the CB-SPMP engine's state).
+    osc: Box<OscState>,
+    /// Converter A's last rising timer edge (s) and the measured timer period (s).
     last_rise_t: f64,
     measured_period: f64,
     /// Converter A's pulse-width pin: its value for the previous sample, and the level
     /// at that sample's end (NaN before the first sample; see [`Voice::pw_knots`]).
     pw_prev: f64,
     pw_end: f64,
-    /// Converter A's waveshaper (for the add-on).
-    shaper_a: Shaper,
     /// Zero-cross VCA gate add-on.
     gate: Option<Box<ZeroCrossGate>>,
     /// Oscillator phase reset at onsets, with its scratch for the delayed reset edges
@@ -521,10 +491,6 @@ pub struct Voice {
     phase_sync: Vec<f64>,
     // Cached wave-select / balance sigmoid outputs and precomputed constants for fast mode.
     inv_h: f64,
-    inv_h2: f64,
-    inv_h3: f64,
-    inv_h4: f64,
-    norm_h3: f64,
     wsel_key: u64,
     wsel_v: f64,
     wsel_ea: f64,
@@ -585,12 +551,11 @@ fn tz_len_ok(tz: &TzfmInputs<'_>, n: usize) -> bool {
 
 /// Processes `n` samples of two voices in lock-step, so that either may take the
 /// other's converter output as its TZFM modulator ([`Modulator::OtherVoice`]): osc 2
-/// modulating osc 1 and vice versa. A voice modulated by the other sees the other's
-/// sample `i` when only one direction is used (the modulator is then evaluated first,
-/// matching [`Voice::process_tzfm`] given the same modulator samples); when both voices
-/// cross-modulate each other with TZFM enabled, the pair is integrated jointly via a
-/// 2nd-order midpoint (RK2) coupled solver on the memoryless continuous oscillator ODE
-/// (~768 kHz internal rate) to avoid discrete-delay chaos and sliding-mode chatter.
+/// modulating osc 1 and vice versa. Whenever an
+/// oscillator's rate reads an oscillator's output (self modulation or the cross path, in
+/// either or both directions) the oscillators concerned are solved together, each sample,
+/// by CB-SPMP's Gauss–Legendre collocation network ([`crate::osc::Net`]) over the phases
+/// and their output wires.
 ///
 /// # Panics
 ///
@@ -714,9 +679,9 @@ pub fn stage_pair_split(
 
 /// [`stage_pair_split`] with the oscillators stepped at `quality` ([`OscQuality`]).
 ///
-/// With [`OscQuality::Reference`], every block in which either voice has thru-zero FM
-/// inputs runs through the pair's coupled solver at the reference sub-step, whatever
-/// modulates the cores: one integration for every modulation path.
+/// When either voice's rate law reads an oscillator's output (the cross path between
+/// the two, or self modulation), the pair's two oscillators are one collocation network
+/// ([`osc::Net`]) for the block; otherwise each runs open-loop ([`osc::tick_open`]).
 ///
 /// # Panics
 ///
@@ -734,13 +699,6 @@ pub fn stage_pair_split_with(
     for t in tz.iter().flatten() {
         assert!(tz_len_ok(t, n), "TZFM streams shorter than the block");
     }
-    let cross = tz.map(|t| t.is_some_and(|t| t.modulator.uses_other_voice()));
-    // Order: a voice that takes the other's output runs second.
-    let order = if cross[0] && !cross[1] {
-        [1, 0]
-    } else {
-        [0, 1]
-    };
     let [pl, pr] = probes;
     let [vl, vr] = voices;
     let [ol, or] = outs;
@@ -769,78 +727,40 @@ pub fn stage_pair_split_with(
         vl.begin_block(n, inputs[0], ol, pl),
         vr.begin_block(n, inputs[1], or, pr),
     ];
-    let idle_tz = TzfmInputs::default();
-    let self_pm = tz.map(|t| t.is_some_and(|t| modulator_uses_self(&t.modulator)));
-    // Every voice that reads the other does so through the coupled solver's cross path.
-    let one_way_sub = cross[0] || cross[1];
-    let ref_sub = quality.substeps(vl.fs);
-    // Reference: every block with thru-zero FM inputs runs through the coupled solver.
-    let reference_tz = ref_sub.is_some() && (tz[0].is_some() || tz[1].is_some());
-    if ((cross[0] && cross[1]) || one_way_sub || self_pm[0] || self_pm[1] || reference_tz)
-        && vl.tz.is_some()
-        && vr.tz.is_some()
-    {
-        let tz0 = tz[0].unwrap_or(&idle_tz);
-        let tz1 = tz[1].unwrap_or(&idle_tz);
-        process_pair_coupled(
-            [vl, vr],
-            n,
-            inputs,
-            [tz0, tz1],
-            &mut cur,
-            [&mut ol.osc_a, &mut or.osc_a],
-            ref_sub,
-        );
-    } else {
-        vl.coupled_prev_w = None;
-        vl.cross_live = false;
-        vr.coupled_prev_w = None;
-        vr.cross_live = false;
-        let mut last = [vl.last_mod, vr.last_mod];
-        let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
-        let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
-        let fb_alpha = [vl.self_fb_alpha, vr.self_fb_alpha];
-        let inv_h = [vl.inv_h, vr.inv_h];
+    let network = tz
+        .iter()
+        .flatten()
+        .any(|t| t.modulator.uses_other_voice() || modulator_uses_self(&t.modulator));
+    let n_sub = quality.open_pieces();
+    if network {
+        let mut net = vl.osc.net2.take().unwrap_or_default();
+        quality.configure(&mut net);
+        let tau = osc::WIRE_TAU * vl.fs;
         for i in 0..n {
-            for &k in &order {
-                let other = last[1 - k];
-                let v = if k == 0 { &mut *vl } else { &mut *vr };
-                let osc_a_out = if k == 0 { &mut ol.osc_a } else { &mut or.osc_a };
-                let tzk = tz[k].map(|t| {
-                    let (m, next_ph) = match t.modulator {
-                        Modulator::Samples(s) => (s.at(i), 0.0),
-                        Modulator::OtherVoice => (other, 0.0),
-                        Modulator::Mix { samples, other: w } => {
-                            (w.at(i).mul_add(other, samples.at(i)), 0.0)
-                        }
-                        Modulator::MixWithSelf {
-                            samples,
-                            other: w_other,
-                            own: w_own,
-                        } => {
-                            let beta = SELF_PM_CYCLES * w_own.at(i);
-                            let ph = v.compute_self_pm_phase(i, inputs[k], t, beta, self_fb[k]);
-                            (w_other.at(i).mul_add(other, samples.at(i)), ph)
-                        }
-                    };
-                    let rate = (next_ph - self_ph[k]) * inv_h[k];
-                    self_ph[k] = next_ph;
-                    (t, m, rate)
-                });
-                if tzk.is_none() {
-                    self_ph[k] = 0.0;
-                }
-                let out_m = v.converter_sample(i, inputs[k], &mut cur[k], tzk, osc_a_out);
-                last[k] = out_m;
-                self_fb[k] += fb_alpha[k] * (out_m - self_fb[k]);
+            let a = tz[0].map(|t| (t, Voice::tz_in(t, i)));
+            let b = tz[1].map(|t| (t, Voice::tz_in(t, i)));
+            let p0 = vl.osc_prepare(i, inputs[0], &mut cur[0], a);
+            let p1 = vr.osc_prepare(i, inputs[1], &mut cur[1], b);
+            let mut y = [vl.osc.theta, vr.osc.theta, vl.wire(&p0), vr.wire(&p1)];
+            let [o0, o1] = {
+                let t = [vl.tick(&p0), vr.tick(&p1)];
+                net.tick(&t, &mut y, tau)
+            };
+            [vl.osc.theta, vr.osc.theta, vl.osc.q, vr.osc.q] = y;
+            vl.osc_finish(i, inputs[0], &cur[0], &p0, &o0, &mut ol.osc_a);
+            vr.osc_finish(i, inputs[1], &cur[1], &p1, &o1, &mut or.osc_a);
+        }
+        vl.osc.net2 = Some(net);
+    } else {
+        for (k, v) in [&mut *vl, &mut *vr].into_iter().enumerate() {
+            let osc_a = if k == 0 { &mut ol.osc_a } else { &mut or.osc_a };
+            for i in 0..n {
+                let t = tz[k].map(|t| (t, Voice::tz_in(t, i)));
+                let p = v.osc_prepare(i, inputs[k], &mut cur[k], t);
+                let o = v.osc_open(&p, n_sub);
+                v.osc_finish(i, inputs[k], &cur[k], &p, &o, osc_a);
             }
         }
-        vl.last_mod = last[0];
-        vr.last_mod = last[1];
-        vl.last_self_fb = self_fb[0];
-        vr.last_self_fb = self_fb[1];
-        vl.last_self_phase = self_ph[0];
-        vr.last_self_phase = self_ph[1];
     }
     let [sl, sr] = scratch;
     vl.restore_phase(sl);
@@ -857,1113 +777,72 @@ pub fn stage_pair_split_with(
     ]
 }
 
-/// Per-sample converter state extracted ahead of coupled TZFM sub-stepping.
-struct PreparedConverter {
-    t0: f64,
-    ma_dco: Moments,
-    ct_dco: f64,
-    drive: TzDrive,
-    rises: [f64; 4],
-    n_rises: usize,
-    syncs: [f64; 4],
-    n_syncs: usize,
-    ea: f64,
-    eb: f64,
-    v_pw: f64,
-}
-
-/// Target internal coupled ODE integration rate for high-frequency / extreme-FM coupled
-/// thru-zero oscillators, Hz (8 sub-steps at 2× OS, 4 at 4×, 2 at 8×, 1 at 16×).
-const COUPLED_TARGET_HZ: f64 = 768_000.0;
-/// Base coupled ODE integration rate for moderate instantaneous frequency (`<= 6 kHz`),
-/// Hz (4 sub-steps at 2× OS, 2 at 4×, 1 at 8×/16×; RK2 phase error `< 1e-4` cycles).
-const COUPLED_BASE_HZ: f64 = 384_000.0;
-/// Peak instantaneous frequency threshold (Hz) above which the coupled RK2 solver steps
-/// up from [`COUPLED_BASE_HZ`] to [`COUPLED_TARGET_HZ`].
-const COUPLED_HIGH_FREQ_HZ: f64 = 6_000.0;
-/// Memoryless continuous flyback/comparator transition width (fraction of one cycle) for
-/// the instantaneous modulator of self modulation. A voice reading the other voice does
-/// not use it: see [`CROSS_PATH_TAU`].
-const FLYBACK_EPS: f64 = 0.10;
-/// Time constant (s) of the analog path from one voice's converter output to the other
-/// voice's TZFM input (output buffer and the add-on's V/I stage), one-way or mutual.
-///
-/// A voice sees the other's waveform with its hard edges (the saw's reset, the pulse
-/// comparator) slewed by this pole in time, as the circuit does. Edges smoothed in
-/// *phase* instead (a ramp over a fraction of the cycle) give the waveform steep
-/// segments that the coupled pair can freeze on (the frequency through zero on both
-/// sides): stalls and kHz chatter that the circuit does not have. One-way, the sampled
-/// modulator puts each edge on the sample grid instead; the path keeps it where it is.
-///
-/// ASSUMPTION: ~80 kHz bandwidth; a brute-force reference of the pair behaves the same
-/// for 0.2–2 µs (`tests/tzfm.rs`). The path is DC-coupled, as drawn in [`crate::tzfm`].
-const CROSS_PATH_TAU: f64 = 2e-6;
-/// Points per coupled sub-step (1.3–2.6 µs) at which the two cross paths are integrated
-/// jointly ([`cross_path_pair_step`]): each point a predictor-corrector step of the two
-/// cores' rates, a waveform edge inside a point placed where it falls.
-const CROSS_PATH_POINTS: usize = 8;
-
-/// Exact piecewise-linear mean and peak-deviation reciprocal `(mean, inv_peak_dev)` of
-/// the CEM3396 waveshaper over `[0, v_pk]`. Reduces identically to `(0.5, 2.0)` (i.e.
-/// `2·s − 1`) on pure sawtooth (`v_pk == v_peak`) and pure triangle (`v_pk == v_zero`),
-/// while removing the DC offset of any morphed saw/triangle shape (`v_peak < v_pk < v_zero`)
-/// so envelope-swept TZFM never shifts carrier pitch.
-#[inline]
-fn shaper_norm_params(v_pk: f64, v_peak: f64, v_zero: f64) -> (f64, f64) {
-    if !v_pk.is_finite() || v_pk <= 1e-6 || v_peak <= 1e-6 || v_zero <= v_peak + 1e-6 {
-        return (0.5, 2.0);
-    }
-    let (mean, s_max) = if v_pk <= v_peak {
-        let sm = v_pk / v_peak;
-        (0.5 * sm, sm)
-    } else if v_pk <= v_zero {
-        let s_end = (v_zero - v_pk) / (v_zero - v_peak);
-        let area = 0.5 * v_peak + 0.5 * (v_pk - v_peak) * (1.0 + s_end);
-        (area / v_pk, 1.0)
-    } else {
-        (0.5 * v_zero / v_pk, 1.0)
-    };
-    let peak_dev = mean.max(s_max - mean).max(1e-6);
-    (mean, 1.0 / peak_dev)
-}
-
-/// Where a voice's ramp is over one coupled sub-step, for the cross path.
-#[derive(Clone, Copy)]
-enum SubRamp<'a> {
-    /// A running thru-zero core, followed by its own walker ([`Track`]) at the rate the
-    /// other voice's path gives it as [`cross_path_pair_step`] goes.
-    Core(Track),
-    /// A plain converter: its own ramp inside the sample (timer resets included),
-    /// from `t_s` on, the sample being `h` long; `span` is the ramp's top.
-    Converter {
-        prep: &'a PreparedConverter,
-        h: f64,
-        t_s: f64,
-        span: f64,
-    },
-}
-
-/// One side of [`cross_path_pair_step`]: the voice's ramp and the converter that turns
-/// it into the wire's waveform ([`wire_value`]).
-#[derive(Clone, Copy)]
-struct PathSide<'a> {
-    ramp: SubRamp<'a>,
-    shaper: &'a Shaper,
-    ea: f64,
-    v_pw: f64,
-    v_zero: f64,
-    span: Ramp,
-}
-
-/// A running core's rate law over a coupled sub-step, as the core itself steps
-/// ([`Tzfm::rate_scale`]): its FM input is `depth·(other_w·m + samples)`, `m` the other
-/// voice's path.
-#[derive(Clone, Copy)]
-struct CoreLaw<'a> {
-    core: &'a Tzfm,
+/// The thru-zero FM inputs of one sample.
+#[derive(Debug, Clone, Copy, Default)]
+struct TzIn {
     depth: f64,
     samples: f64,
-    other_w: f64,
-    self_rate: f64,
-    period: f64,
+    other: f64,
+    own: f64,
+    f0: Option<f64>,
 }
 
-impl CoreLaw<'_> {
-    #[inline]
-    fn scale(&self, m_other: f64) -> f64 {
-        let x = self.depth * self.other_w.mul_add(m_other, self.samples);
-        self.core.rate_scale(x, self.self_rate, self.period)
-    }
-}
-
-/// Drives a pole at `y` with the held value `m` for `x` time constants, `a = 1 − e^−x`
-/// its step; returns its exact mean over that time.
-#[inline]
-fn pole_hold(y: &mut f64, m: f64, x: f64, a: f64) -> f64 {
-    let y0 = *y;
-    *y = a.mul_add(m - y0, y0);
-    if x > 1e-12 {
-        (y0 - m).mul_add(a / x, m)
-    } else {
-        y0
-    }
-}
-
-impl PathSide<'_> {
-    /// The pulse comparator's level while in pulse mode, as [`wire_value`] tests it.
-    fn pulse_level(&self) -> Option<f64> {
-        (self.ea < 0.5 && self.v_pw > 0.01 && self.v_pw < self.v_zero).then_some(self.v_pw)
-    }
-
-    /// A converter's ramp voltage a fraction `f` into point `j` (each `hp` long).
-    #[inline]
-    fn v_in_point(&self, j: usize, f: f64, hp: f64) -> f64 {
-        match self.ramp {
-            SubRamp::Core(_) => unreachable!("a core's ramp is followed by its track"),
-            SubRamp::Converter { prep, h, t_s, span } => {
-                #[allow(clippy::cast_precision_loss)]
-                let t = (j as f64 + f).mul_add(hp, t_s);
-                unmodulated_v_eq(prep, span, h, t)
-            }
-        }
-    }
-
-    /// Where, as fractions of point `j`, a converter's hard edges fall (its timer reset,
-    /// the pulse comparator), in order; `n` of them.
-    fn edges_in_point(&self, j: usize, hp: f64) -> ([f64; 4], usize) {
-        let mut e = [0.0; 4];
-        let mut n = 0;
-        let push = |f: f64, e: &mut [f64; 4], n: &mut usize| {
-            if f > 0.0 && f < 1.0 && *n < e.len() {
-                e[*n] = f;
-                *n += 1;
-            }
-        };
-        let SubRamp::Converter { prep, t_s, .. } = self.ramp else {
-            return (e, 0);
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let t0 = (j as f64).mul_add(hp, t_s);
-        if prep.n_rises != 0 {
-            push((prep.rises[0] - t0) / hp, &mut e, &mut n);
-        }
-        if let Some(l) = self.pulse_level() {
-            // Between resets the ramp is straight in time: the crossing of the
-            // comparator's level by interpolation inside each piece.
-            let cuts = [0.0, if n == 1 { e[0] } else { 1.0 }, 1.0];
-            for w in cuts.windows(2) {
-                let (fa, fb) = (w[0], w[1]);
-                if fb - fa < 1e-9 {
-                    continue;
-                }
-                let inset = 1e-6 * (fb - fa);
-                let va = self.v_in_point(j, fa + inset, hp);
-                let vb = self.v_in_point(j, fb - inset, hp);
-                if (va - l) * (vb - l) < 0.0 {
-                    push(((l - va) / (vb - va)).mul_add(fb - fa, fa), &mut e, &mut n);
-                }
-            }
-        }
-        e[..n].sort_by(f64::total_cmp);
-        (e, n)
-    }
-}
-
-/// Advances both cross paths' poles `y` jointly over one coupled sub-step of `dt` seconds
-/// at `points` points ([`CROSS_PATH_POINTS`] in the standard stepping). A running core's ramp is followed by its own walker
-/// ([`Track`]) at its own rate law (`laws`) under the other path at each point, and the
-/// converter's hard-edged output drives the voice's own pole, held between the
-/// waveform's edges, which are placed where they fall inside the point (the pole's
-/// response is then exact: an edge on the point grid instead jitters by up to half a
-/// point, enough to throw the pair off an orbit the circuit keeps). An idle side (`None`)
-/// has no path and reads as `0`.
-///
-/// Returns each core's mean rate scale over the sub-step, under the other path's mean
-/// over each point, which the core then steps at: the core's trajectory depends only on
-/// the integral of its rate, so it lands where the path followed it.
-#[inline]
-fn cross_path_pair_step(
-    y: &mut [f64; 2],
-    sides: [Option<PathSide<'_>>; 2],
-    laws: [Option<CoreLaw<'_>>; 2],
-    dt: f64,
-    points: usize,
-) -> [f64; 2] {
-    #[allow(clippy::cast_precision_loss)]
-    let inv_n = 1.0 / points as f64;
-    let hp = dt * inv_n;
-    let x = hp / CROSS_PATH_TAU;
-    // Not `f64::exp`: the C runtime's can differ by an ulp between CPUs and platforms.
-    let a = 1.0 - fast_exp_hi(-x);
-    let mut tracks = sides.map(|s| match s {
-        Some(PathSide {
-            ramp: SubRamp::Core(t),
-            ..
-        }) => Some(t),
-        _ => None,
-    });
-    let read = |y: [f64; 2], k: usize| if sides[k].is_some() { y[k] } else { 0.0 };
-    // One point of side `k` at the rate scale `sc`: the pole moved, its mean returned.
-    let point = |k: usize, j: usize, sc: f64, yk: &mut f64, track: &mut Option<Track>| -> f64 {
-        let Some(side) = sides[k] else { return 0.0 };
-        let wire = |v: f64| wire_value(v, side.shaper, side.ea, side.v_pw, side.v_zero, side.span);
-        if let Some(track) = track.as_mut() {
-            let mut acc = 0.0;
-            track.run(hp, sc, side.pulse_level(), |ta, tb, v| {
-                let xp = x * (tb - ta) / hp;
-                let ap = if tb - ta >= hp {
-                    a
-                } else {
-                    1.0 - fast_exp_hi(-xp)
-                };
-                acc += (tb - ta) / hp * pole_hold(yk, wire(v), xp, ap);
-            });
-            acc
-        } else {
-            let (edges, n) = side.edges_in_point(j, hp);
-            let mut acc = 0.0;
-            let mut fa = 0.0;
-            for &fb in edges[..n].iter().chain(std::iter::once(&1.0)) {
-                let v = side.v_in_point(j, 0.5 * (fa + fb), hp);
-                let (xp, ap) = if n == 0 {
-                    (x, a)
-                } else {
-                    (x * (fb - fa), 1.0 - fast_exp_hi(-x * (fb - fa)))
-                };
-                acc += (fb - fa) * pole_hold(yk, wire(v), xp, ap);
-                fa = fb;
-            }
-            acc
-        }
-    };
-    let scale = |k: usize, m: [f64; 2]| laws[k].map_or(1.0, |l| l.scale(read(m, 1 - k)));
-    let mut scale_sum = [0.0; 2];
-    for j in 0..points {
-        // Predictor: each core at the rate the other path gives it at the point's start.
-        let mut y_mean = [0.0; 2];
-        for k in 0..2 {
-            let (mut yk, mut tk) = (y[k], tracks[k]);
-            y_mean[k] = point(k, j, scale(k, *y), &mut yk, &mut tk);
-        }
-        // Corrector: at the rate of the other path's mean over the point, which is also the
-        // rate the core steps at.
-        let sc = [scale(0, y_mean), scale(1, y_mean)];
-        for k in 0..2 {
-            point(k, j, sc[k], &mut y[k], &mut tracks[k]);
-            scale_sum[k] += sc[k];
-        }
-    }
-    scale_sum.map(|s| s * inv_n)
-}
-
-/// A converter's ramp over one cycle: its top, V, and the curvature `g = β/α`, 1/V, that
-/// the mirror's Early effect gives it. The capacitor charges as `dV/dt ∝ α + β·V`, so at
-/// phase `u` it stands at `V(u) = ((1 + g·top)^u − 1)/g`: linear for `g = 0`.
-#[derive(Clone, Copy, Debug)]
-struct Ramp {
-    top: f64,
-    g: f64,
-}
-
-impl Ramp {
-    /// No period known yet.
-    const UNKNOWN: Self = Self {
-        top: f64::NAN,
-        g: 0.0,
-    };
-
-    fn known(self) -> bool {
-        self.top.is_finite() && self.top > 0.0
-    }
-
-    /// The phase in `[0, 1)` at which the ramp passes `v`.
-    #[inline]
-    fn phase_at(self, v: f64) -> f64 {
-        if self.g > 0.0 {
-            ln_1p_small(self.g * v) / ln_1p_small(self.g * self.top)
-        } else {
-            v / self.top
-        }
-    }
-}
-
-/// Duty of the pulse comparator (high while the ramp is below `v_pw`): the fraction of
-/// the cycle the ramp spends below it (`v_pw / v_zero`, the triangle's end, while the
-/// ramp is unknown).
-#[inline]
-fn pulse_duty(v_pw: f64, ramp: Ramp, v_zero: f64) -> f64 {
-    let duty = if ramp.known() {
-        ramp.phase_at(v_pw)
-    } else {
-        v_pw / v_zero
-    };
-    duty.clamp(0.01, 0.99)
-}
-
-/// The converter output a voice sends to the other voice's TZFM input, at ramp voltage
-/// `v`: the sloped waveform as `2·slope − 1`, the pulse about its own duty (zero mean),
-/// as the voice's output (`osc_a`) and its per-sample modulator compute it.
-#[inline]
-fn wire_value(v: f64, shaper: &Shaper, ea: f64, v_pw: f64, v_zero: f64, ramp: Ramp) -> f64 {
-    if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
-        let duty = pulse_duty(v_pw, ramp, v_zero);
-        (f64::from(u8::from(v < v_pw)) - duty) / duty.max(1.0 - duty)
-    } else {
-        shaper.eval_fast(v).mul_add(2.0, -1.0).clamp(-1.0, 1.0)
-    }
-}
-
-/// Evaluates a converter's instantaneous, memoryless continuous zero-DC bipolar modulator
-/// output from its equivalent ramp voltage `v_eq` in `[0, v_pk)`, for self modulation.
-/// (Another voice reads this one through the cross path instead: [`wire_value`].) Exact identity on
-/// triangle waves (already continuous at the wrap); smoothly bridges sawtooth reset
-/// flyback and pulse comparator edges over [`FLYBACK_EPS`] cycles; removes DC bias on
-/// both pulse waves (all widths) and morphed saw/triangle shapes.
-#[inline]
-fn instant_mod_out(
-    v_eq: f64,
-    v_pk: f64,
-    shaper: &Shaper,
+/// Converter A's sample, prepared for the engine.
+#[derive(Debug, Clone, Copy)]
+struct Prep {
+    wave: Wave,
+    omega: f64,
+    engaged: bool,
+    drive: [f64; 4],
+    cross: f64,
+    beta: [f64; 2],
+    hold: bool,
+    events: [(f64, Event); 8],
+    n_events: usize,
     ea: f64,
-    v_pw: f64,
-    v_peak: f64,
-    v_zero: f64,
-) -> f64 {
-    mod_out_edges(v_eq, v_pk, shaper, ea, v_pw, v_peak, v_zero, FLYBACK_EPS)
+    eb: f64,
 }
 
-/// [`instant_mod_out`] with the edge width `eps` (fraction of a cycle) given; `0` gives
-/// the waveform with its hard edges.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn mod_out_edges(
-    v_eq: f64,
-    v_pk: f64,
-    shaper: &Shaper,
-    ea: f64,
-    v_pw: f64,
-    v_peak: f64,
-    v_zero: f64,
-    eps: f64,
-) -> f64 {
-    if !v_pk.is_finite() || v_pk <= 0.0 {
-        return 0.0;
-    }
-    let u = v_eq / v_pk;
-    let u = u - u.floor();
-    if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
-        if v_pw >= v_pk {
-            return 0.0;
-        }
-        let u_pw = (v_pw / v_pk).clamp(0.01, 0.99);
-        let e = eps.min(0.45 * u_pw).min(0.45 * (1.0 - u_pw));
-        let p = if u < e {
-            u / e
-        } else if u < u_pw {
-            1.0
-        } else if u < u_pw + e {
-            1.0 - (u - u_pw) / e
-        } else {
-            0.0
-        };
-        (p - u_pw) / u_pw.max(1.0 - u_pw)
-    } else {
-        let s = if u < 1.0 - eps {
-            shaper.eval_fast(u * v_pk)
-        } else {
-            let s_hi = shaper.eval_fast((1.0 - eps) * v_pk);
-            let s_lo = shaper.eval_fast(0.0);
-            let f = (u - (1.0 - eps)) / eps;
-            f.mul_add(s_lo - s_hi, s_hi)
-        };
-        let (mean, inv_dev) = shaper_norm_params(v_pk, v_peak, v_zero);
-        ((s - mean) * inv_dev).clamp(-1.0, 1.0)
-    }
+/// Converter A's oscillator state.
+#[derive(Debug, Clone)]
+struct OscState {
+    /// Phase, cycles (a running core: in `[0, 1)`; the plain converter: since the last
+    /// reset).
+    theta: f64,
+    /// The output wire (one pole, [`osc::WIRE_TAU`]).
+    q: f64,
+    /// Whether `q` holds the wire's state (else it starts settled on the drive).
+    wire_set: bool,
+    timer_high: bool,
+    was_engaged: bool,
+    prev: Option<Wave>,
+    drive_hist: [f64; 3],
+    beta_prev: f64,
+    ring: osc::Ring,
+    align: osc::Align,
+    scratch: osc::Scratch,
+    net1: Option<Box<osc::Net<1, 2>>>,
+    net2: Option<Box<osc::Net<2, 4>>>,
 }
 
-/// Zero-delay, sample-rate-invariant 2-stage Picard-averaged self-PM phase offset
-/// (cycles). Single-valued and chaos-free for all `|beta| <= 0.45`, tracks pitch cleanly
-/// across all octaves (no 6 kHz LP dulling), and telescopes to exact zero pitch drift.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn self_pm_offset(
-    v_eq: f64,
-    v_pk: f64,
-    beta: f64,
-    shaper: &Shaper,
-    ea: f64,
-    v_pw: f64,
-    v_peak: f64,
-    v_zero: f64,
-) -> f64 {
-    if !v_pk.is_finite() || v_pk <= 0.0 || beta == 0.0 {
-        return 0.0;
-    }
-    let s0 = instant_mod_out(v_eq, v_pk, shaper, ea, v_pw, v_peak, v_zero);
-    let v1 = (0.5 * beta * s0).mul_add(v_pk, v_eq);
-    let s1 = instant_mod_out(v1, v_pk, shaper, ea, v_pw, v_peak, v_zero);
-    0.5 * beta * (s0 + s1)
-}
-
-/// Evaluates an unmodulated converter's continuous ramp voltage at sub-sample time
-/// `t_rel ∈ [0, h]` for sub-stepped one-way cross-voice TZFM at 2×/4× OS.
-#[inline]
-fn unmodulated_v_eq(prep: &PreparedConverter, v_pk: f64, h: f64, t_rel: f64) -> f64 {
-    let v0 = prep.drive.v_ref;
-    let v1 = prep.ct_dco;
-    if prep.n_rises == 0 {
-        let f = (t_rel / h).clamp(0.0, 1.0);
-        if prep.drive.resetting || v1 < v0 {
-            // Reset straddling the sample start: the wrap is completing to `v1`, never
-            // sweep backwards from `v0` through the triangle peak (`v_peak`).
-            f * v1
-        } else {
-            f.mul_add(v1 - v0, v0)
-        }
-    } else {
-        let tr = prep.rises[0];
-        let slope = (prep.drive.i0 + prep.drive.i_os) / prep.drive.c_t.max(1e-12);
-        if t_rel < tr {
-            (v0 + slope * t_rel).clamp(0.0, v_pk.max(v0))
-        } else {
-            let rem = (h - tr).max(1e-12);
-            let f = ((t_rel - tr) / rem).clamp(0.0, 1.0);
-            f * v1
+impl OscState {
+    fn new() -> Self {
+        Self {
+            theta: 0.0,
+            q: 0.0,
+            wire_set: false,
+            timer_high: false,
+            was_engaged: false,
+            prev: None,
+            drive_hist: [0.0; 3],
+            beta_prev: 0.0,
+            ring: osc::Ring::new(),
+            align: osc::Align::new(),
+            scratch: osc::Scratch::default(),
+            net1: None,
+            net2: None,
         }
     }
-}
-
-/// Evaluates a converter's normalised bipolar modulator output over an interval of
-/// duration `dt` from its `Moments`, removing duty-cycle DC in pulse mode.
-#[inline]
-fn moments_mod_out(m: &Moments, inv_dt: f64, ea: f64, v_pw: f64, v_zero: f64) -> f64 {
-    if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
-        let duty = (v_pw / v_zero).clamp(0.01, 0.99);
-        let p_frac = m.pulse[0] * inv_dt;
-        (p_frac - duty) / duty.max(1.0 - duty)
-    } else {
-        (m.slope[0] * inv_dt).mul_add(2.0, -1.0)
-    }
-}
-
-/// The causal cubic of a stream inside a sample, at the fraction `f` of it: through the
-/// stream's values `hist` at the ends of the three previous samples (oldest first) and
-/// `x` at this one's end, as [`crate::tzfm`]'s intra-sample FM rate takes its input
-/// (no look-ahead). Written about the last end so that a held stream stays exact.
-#[inline]
-fn causal_cubic_at(hist: [f64; 3], x: f64, f: f64) -> f64 {
-    let [x3, x2, x1] = hist;
-    // Lagrange weights of the nodes −3, −2, 0 (sample ends, in samples) at `u = f − 1`.
-    let u = f - 1.0;
-    let l3 = -(u + 2.0) * (u + 1.0) * u / 6.0;
-    let l2 = 0.5 * (u + 3.0) * (u + 1.0) * u;
-    let l0 = (u + 3.0) * (u + 2.0) * (u + 1.0) / 6.0;
-    l0.mul_add(x - x1, l3.mul_add(x3 - x1, l2 * (x2 - x1))) + x1
-}
-
-/// Accumulates sub-step moments on `[0, dt]` shifted by `t_s` into full-sample `[0, h]`
-/// moments (`∫ w`, `∫ t·w`, `∫ t²·w`, `∫ t³·w`), preserving exact cubic anti-aliasing.
-#[inline]
-fn accumulate_shifted_moments(tot: &mut Moments, sub: &Moments, t_s: f64) {
-    let t2 = t_s * t_s;
-    let two_t = 2.0 * t_s;
-    tot.slope[0] += sub.slope[0];
-    tot.slope[1] += t_s.mul_add(sub.slope[0], sub.slope[1]);
-    tot.slope[2] += two_t.mul_add(sub.slope[1], t2.mul_add(sub.slope[0], sub.slope[2]));
-    tot.slope[3] += t_s.mul_add(
-        t_s.mul_add(
-            t_s.mul_add(sub.slope[0], 3.0 * sub.slope[1]),
-            3.0 * sub.slope[2],
-        ),
-        sub.slope[3],
-    );
-    tot.pulse[0] += sub.pulse[0];
-    tot.pulse[1] += t_s.mul_add(sub.pulse[0], sub.pulse[1]);
-    tot.pulse[2] += two_t.mul_add(sub.pulse[1], t2.mul_add(sub.pulse[0], sub.pulse[2]));
-    tot.pulse[3] += t_s.mul_add(
-        t_s.mul_add(
-            t_s.mul_add(sub.pulse[0], 3.0 * sub.pulse[1]),
-            3.0 * sub.pulse[2],
-        ),
-        sub.pulse[3],
-    );
-}
-
-/// Solves a cross-modulated pair of analog thru-zero oscillators (one-way, mutual or
-/// self-modulated) jointly in sub-steps of ~1.3–2.6 µs (`COUPLED_TARGET_HZ`,
-/// `COUPLED_BASE_HZ`) with exact shifted B-spline moment accumulation. Inside each
-/// sub-step the two cross paths are integrated jointly ([`cross_path_pair_step`]), each
-/// running core followed by its own walker; each core then steps at the mean of the rate
-/// the path gave it. The result does not depend on the sub-step or the oversampling:
-/// both only sample a trajectory that is integrated where its edges fall.
-///
-/// `ref_sub` (from [`OscQuality::Reference`]) fixes the sub-steps per sample instead:
-/// every sample is cut into that many, each a single point of the cross paths, and the
-/// FM input stream is read on its causal cubic ([`causal_cubic_at`]) at each sub-step.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn process_pair_coupled(
-    voices: [&mut Voice; 2],
-    n: usize,
-    inputs: [&VoiceInputs<'_>; 2],
-    tz: [&TzfmInputs<'_>; 2],
-    cur: &mut [Cursor; 2],
-    osc_a_out: [&mut Vec<f64>; 2],
-    ref_sub: Option<usize>,
-) {
-    let [vl, vr] = voices;
-    let [osc_a_l, osc_a_r] = osc_a_out;
-    let h = vl.h;
-    let (sub_max, sub_mid) = if let Some(m) = ref_sub {
-        (m, m)
-    } else {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let sub_max = (COUPLED_TARGET_HZ / vl.fs).round().clamp(1.0, 8.0) as usize;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let sub_mid = (COUPLED_BASE_HZ / vl.fs).round().clamp(1.0, sub_max as f64) as usize;
-        (sub_max, sub_mid)
-    };
-    // The cross paths' points per sub-step: a reference sub-step is already shorter than
-    // a standard point.
-    let points = if ref_sub.is_some() {
-        1
-    } else {
-        CROSS_PATH_POINTS
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let dt_max = h / sub_max as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let dt_mid = h / sub_mid as f64;
-    let self_alpha_max = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_max).det_exp();
-    let self_alpha_mid = 1.0 - (-std::f64::consts::TAU * 6_000.0 * dt_mid).det_exp();
-    let self_alpha_1 = vl.self_fb_alpha;
-
-    let mut self_fb = [vl.last_self_fb, vr.last_self_fb];
-    let mut self_ph = [vl.last_self_phase, vr.last_self_phase];
-    let mut last = [vl.last_mod, vr.last_mod];
-    let mut cy = [vl.cross_y, vr.cross_y];
-    let mut live = [vl.cross_live, vr.cross_live];
-    let v_peak = [vl.conv_a.params().v_peak, vr.conv_a.params().v_peak];
-    let v_zero = [vl.conv_a.params().v_zero, vr.conv_a.params().v_zero];
-
-    let sample_mod_weights = |t: &TzfmInputs<'_>, i: usize| -> (f64, f64, f64, f64, Option<f64>) {
-        let depth = t.depth.at(i);
-        let (samp, other_w, own_w) = match t.modulator {
-            Modulator::Samples(s) => (s.at(i), 0.0, 0.0),
-            Modulator::OtherVoice => (0.0, 1.0, 0.0),
-            Modulator::Mix { samples, other } => (samples.at(i), other.at(i), 0.0),
-            Modulator::MixWithSelf {
-                samples,
-                other,
-                own,
-            } => (samples.at(i), other.at(i), own.at(i)),
-        };
-        let f0 = t.f0.map(|f| f.at(i));
-        (depth, samp, other_w, own_w, f0)
-    };
-
-    let lerp_w = |w0: (f64, f64, f64, f64, Option<f64>),
-                  w1: (f64, f64, f64, f64, Option<f64>),
-                  frac: f64| {
-        let depth = frac.mul_add(w1.0 - w0.0, w0.0);
-        let samp = frac.mul_add(w1.1 - w0.1, w0.1);
-        let other_w = frac.mul_add(w1.2 - w0.2, w0.2);
-        let own_w = frac.mul_add(w1.3 - w0.3, w0.3);
-        let f0 = match (w0.4, w1.4) {
-            (Some(a), Some(b)) if a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0 => {
-                Some(frac.mul_add(b - a, a))
-            }
-            (_, Some(b)) if b.is_finite() && b > 0.0 => Some(b),
-            (Some(a), _) if a.is_finite() && a > 0.0 => Some(a),
-            (_, b) => b,
-        };
-        (depth, samp, other_w, own_w, f0)
-    };
-
-    let fresh = [vl.coupled_prev_w.is_none(), vr.coupled_prev_w.is_none()];
-    let mut prev_w = [
-        vl.coupled_prev_w.unwrap_or_else(|| {
-            if n > 0 {
-                sample_mod_weights(tz[0], 0)
-            } else {
-                (0.0, 0.0, 0.0, 0.0, None)
-            }
-        }),
-        vr.coupled_prev_w.unwrap_or_else(|| {
-            if n > 0 {
-                sample_mod_weights(tz[1], 0)
-            } else {
-                (0.0, 0.0, 0.0, 0.0, None)
-            }
-        }),
-    ];
-
-    // The FM input stream's history for its causal cubic (held before a fresh start).
-    let mut samp_hist = [
-        if fresh[0] {
-            [prev_w[0].1; 3]
-        } else {
-            vl.coupled_samp_hist
-        },
-        if fresh[1] {
-            [prev_w[1].1; 3]
-        } else {
-            vr.coupled_samp_hist
-        },
-    ];
-
-    // Block-level peak envelope of external (`samples`) modulators so substep promotion
-    // never toggles mid-waveform at audio rate as a digital modulator crosses zero.
-    let samp_peak = [0, 1].map(|k| match tz[k].modulator {
-        Modulator::OtherVoice => 0.0,
-        Modulator::Samples(s)
-        | Modulator::Mix { samples: s, .. }
-        | Modulator::MixWithSelf { samples: s, .. } => match s {
-            Signal::Const(v) => v.abs(),
-            Signal::Samples(xs) => xs[..n.min(xs.len())]
-                .iter()
-                .fold(0.0_f64, |acc, &x| acc.max(x.abs())),
-        },
-    });
-
-    for i in 0..n {
-        let cur_w = [sample_mod_weights(tz[0], i), sample_mod_weights(tz[1], i)];
-        let skip_dco = [
-            vl.tz.as_deref().is_some_and(|t| {
-                prev_w[0].0 > 0.0
-                    && cur_w[0].0 > 0.0
-                    && t.will_stay_engaged(prev_w[0].0, prev_w[0].4)
-                    && t.will_stay_engaged(cur_w[0].0, cur_w[0].4)
-            }),
-            vr.tz.as_deref().is_some_and(|t| {
-                prev_w[1].0 > 0.0
-                    && cur_w[1].0 > 0.0
-                    && t.will_stay_engaged(prev_w[1].0, prev_w[1].4)
-                    && t.will_stay_engaged(cur_w[1].0, cur_w[1].4)
-            }),
-        ];
-        let prep = [
-            vl.prepare_converter_sample(i, inputs[0], &mut cur[0], tz[0], skip_dco[0]),
-            vr.prepare_converter_sample(i, inputs[1], &mut cur[1], tz[1], skip_dco[1]),
-        ];
-        let v_active = [
-            vl.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[0].0 != 0.0 || cur_w[0].0 != 0.0,
-            vr.tz.as_deref().is_some_and(Tzfm::engaged) || prev_w[1].0 != 0.0 || cur_w[1].0 != 0.0,
-        ];
-        let coupling_active = v_active[0]
-            && v_active[1]
-            && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0)
-            && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0);
-        let has_self =
-            prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0 || prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0;
-        let self_active = (v_active[0] && (prev_w[0].3 != 0.0 || cur_w[0].3 != 0.0))
-            || (v_active[1] && (prev_w[1].3 != 0.0 || cur_w[1].3 != 0.0));
-        let one_way_active = !coupling_active
-            && ((v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0))
-                || (v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0)));
-        let need_mod_from = [
-            v_active[1] && (prev_w[1].2 != 0.0 || cur_w[1].2 != 0.0),
-            v_active[0] && (prev_w[0].2 != 0.0 || cur_w[0].2 != 0.0),
-        ];
-        let f0_fallback = [
-            (vl.measured_period > 0.0 && vl.measured_period.is_finite())
-                .then_some(1.0 / vl.measured_period),
-            (vr.measured_period > 0.0 && vr.measured_period.is_finite())
-                .then_some(1.0 / vr.measured_period),
-        ];
-        let (sub, dt, self_alpha) = if ref_sub.is_some() {
-            (sub_max, dt_max, self_alpha_max)
-        } else if coupling_active || one_way_active || self_active {
-            let est_peak = |active: bool,
-                            tz_opt: Option<&Tzfm>,
-                            fallback_f0: Option<f64>,
-                            ext_peak: f64,
-                            w0: (f64, f64, f64, f64, Option<f64>),
-                            w1: (f64, f64, f64, f64, Option<f64>)|
-             -> f64 {
-                if !active {
-                    return 0.0;
-                }
-                let f0 =
-                    w1.4.filter(|f| f.is_finite() && *f > 0.0)
-                        .or_else(|| {
-                            let p = tz_opt.map_or(f64::NAN, Tzfm::measured_period);
-                            (p.is_finite() && p > 0.0).then_some(1.0 / p)
-                        })
-                        .or(fallback_f0)
-                        .unwrap_or(COUPLED_HIGH_FREQ_HZ);
-                let d_max = (w0.0 * (w0.2.abs() + ext_peak))
-                    .abs()
-                    .max((w1.0 * (w1.2.abs() + ext_peak)).abs());
-                let self_boost = 4.0 * w0.3.abs().max(w1.3.abs());
-                f0 * (1.0 + 4.0 * d_max + self_boost)
-            };
-            let peak_hz = est_peak(
-                v_active[0] || need_mod_from[0],
-                vl.tz.as_deref(),
-                f0_fallback[0],
-                samp_peak[0],
-                prev_w[0],
-                cur_w[0],
-            )
-            .max(est_peak(
-                v_active[1] || need_mod_from[1],
-                vr.tz.as_deref(),
-                f0_fallback[1],
-                samp_peak[1],
-                prev_w[1],
-                cur_w[1],
-            ));
-            if peak_hz > COUPLED_HIGH_FREQ_HZ {
-                (sub_max, dt_max, self_alpha_max)
-            } else {
-                (sub_mid, dt_mid, self_alpha_mid)
-            }
-        } else {
-            (1, h, self_alpha_1)
-        };
-        let inv_dt = 1.0 / dt;
-        #[allow(clippy::cast_precision_loss)]
-        let inv_sub = 1.0 / sub as f64;
-        let const_f0 = [
-            prev_w[0].4.map(f64::to_bits) == cur_w[0].4.map(f64::to_bits),
-            prev_w[1].4.map(f64::to_bits) == cur_w[1].4.map(f64::to_bits),
-        ];
-        let mut v_pk_dirty = [!const_f0[0], !const_f0[1]];
-        let mut cached_v_pk = [
-            vl.tz
-                .as_deref()
-                .expect("tz checked above")
-                .v_pk(&prep[0].drive, cur_w[0].4.or(f0_fallback[0])),
-            vr.tz
-                .as_deref()
-                .expect("tz checked above")
-                .v_pk(&prep[1].drive, cur_w[1].4.or(f0_fallback[1])),
-        ];
-
-        let mut ma_tot = [Moments::default(), Moments::default()];
-        let mut used_tz = [false; 2];
-        // Each voice reads the other through the cross path's pole (`cy`, see
-        // [`CROSS_PATH_TAU`]), one-way or mutual alike. While a voice's output drives
-        // nothing its pole is idle; when it is read again it starts from the waveform.
-        for k in 0..2 {
-            if !need_mod_from[k] {
-                live[k] = false;
-            }
-        }
-        // The ramp each modulating voice runs on: a running core's own span, or the
-        // converter's.
-        let conv_ramp = [vl.converter_ramp(None), vr.converter_ramp(None)];
-        let core_g = [vl.core_curvature(), vr.core_curvature()];
-
-        for s in 0..sub {
-            #[allow(clippy::cast_precision_loss)]
-            let t_s = s as f64 * dt;
-            #[allow(clippy::cast_precision_loss)]
-            let t_e = if s + 1 == sub { h } else { (s + 1) as f64 * dt };
-            #[allow(clippy::cast_precision_loss)]
-            let frac_start = s as f64 * inv_sub;
-            #[allow(clippy::cast_precision_loss)]
-            let frac_mid = (s as f64 + 0.5) * inv_sub;
-
-            let ws = [
-                lerp_w(prev_w[0], cur_w[0], frac_start),
-                lerp_w(prev_w[1], cur_w[1], frac_start),
-            ];
-            let mut wm = [
-                lerp_w(prev_w[0], cur_w[0], frac_mid),
-                lerp_w(prev_w[1], cur_w[1], frac_mid),
-            ];
-            if ref_sub.is_some() {
-                for k in 0..2 {
-                    wm[k].1 = causal_cubic_at(samp_hist[k], cur_w[k].1, frac_mid);
-                }
-            }
-
-            // Where each ramp stands at t_s (the self modulation reads it there).
-            if v_pk_dirty[0] || !const_f0[0] {
-                cached_v_pk[0] = vl
-                    .tz
-                    .as_deref()
-                    .expect("tz checked above")
-                    .v_pk(&prep[0].drive, ws[0].4.or(f0_fallback[0]));
-                v_pk_dirty[0] = false;
-            }
-            if v_pk_dirty[1] || !const_f0[1] {
-                cached_v_pk[1] = vr
-                    .tz
-                    .as_deref()
-                    .expect("tz checked above")
-                    .v_pk(&prep[1].drive, ws[1].4.or(f0_fallback[1]));
-                v_pk_dirty[1] = false;
-            }
-            let v_pk = cached_v_pk;
-            let mut self_rate = [0.0_f64; 2];
-            let v_now = [
-                if need_mod_from[0] || has_self && wm[0].3 != 0.0 {
-                    if v_active[0] {
-                        vl.tz
-                            .as_deref()
-                            .expect("tz checked above")
-                            .current_v_eq(&prep[0].drive, v_pk[0])
-                    } else {
-                        unmodulated_v_eq(&prep[0], v_pk[0], h, t_s)
-                    }
-                } else {
-                    0.0
-                },
-                if need_mod_from[1] || has_self && wm[1].3 != 0.0 {
-                    if v_active[1] {
-                        vr.tz
-                            .as_deref()
-                            .expect("tz checked above")
-                            .current_v_eq(&prep[1].drive, v_pk[1])
-                    } else {
-                        unmodulated_v_eq(&prep[1], v_pk[1], h, t_s)
-                    }
-                } else {
-                    0.0
-                },
-            ];
-            if has_self {
-                for k in 0..2 {
-                    if !v_active[k] {
-                        self_ph[k] = 0.0;
-                    } else if wm[k].3 != 0.0 {
-                        let beta = SELF_PM_CYCLES * wm[k].3;
-                        let pulse_mode =
-                            prep[k].ea < 0.5 && prep[k].v_pw > 0.01 && prep[k].v_pw < v_zero[k];
-                        let next_ph = if pulse_mode {
-                            // Pulse self-PM: hard comparator edges violate |d(self_pm)/du| < 1
-                            // on the zero-lag RK2 feedback loop and trigger period-4 subharmonic
-                            // bifurcation at full depth; use the substepped 6 kHz LP feedback.
-                            beta * self_fb[k]
-                        } else {
-                            let sh = if k == 0 { &vl.shaper_a } else { &vr.shaper_a };
-                            self_pm_offset(
-                                v_now[k],
-                                v_pk[k],
-                                beta,
-                                sh,
-                                prep[k].ea,
-                                prep[k].v_pw,
-                                v_peak[k],
-                                v_zero[k],
-                            )
-                        };
-                        self_rate[k] = (next_ph - self_ph[k]) * inv_dt;
-                        self_ph[k] = next_ph;
-                    } else if self_ph[k] != 0.0 {
-                        self_rate[k] = -self_ph[k] * inv_dt;
-                        self_ph[k] = 0.0;
-                    }
-                }
-            } else {
-                self_ph = [0.0; 2];
-            }
-            let span = [0, 1].map(|k| {
-                if v_active[k] {
-                    Ramp {
-                        top: v_pk[k],
-                        g: core_g[k],
-                    }
-                } else {
-                    conv_ramp[k]
-                }
-            });
-            for k in 0..2 {
-                if need_mod_from[k] && !live[k] {
-                    // The path follows the waveform within microseconds: start it there.
-                    let (v, p) = if k == 0 {
-                        (&*vl, &prep[0])
-                    } else {
-                        (&*vr, &prep[1])
-                    };
-                    cy[k] = wire_value(v_now[k], &v.shaper_a, p.ea, p.v_pw, v_zero[k], span[k]);
-                    live[k] = true;
-                }
-            }
-            let track = [0, 1].map(|k| {
-                let v = if k == 0 { &*vl } else { &*vr };
-                let period = wm[k].4.or(f0_fallback[k]).map_or(f64::NAN, |f| 1.0 / f);
-                v.tz.as_deref()
-                    .and_then(|c| c.track(&prep[k].drive, v_pk[k], period))
-            });
-            // Only voices whose output modulates the other voice run their path (skips the
-            // unmodulated carrier side during one-way FM and both sides during standalone
-            // self-PM).
-            let sides = [0, 1].map(|k| {
-                if !need_mod_from[k] {
-                    return None;
-                }
-                let (v, p) = if k == 0 {
-                    (&*vl, &prep[0])
-                } else {
-                    (&*vr, &prep[1])
-                };
-                Some(PathSide {
-                    ramp: match (v_active[k], track[k]) {
-                        (true, Some(t)) => SubRamp::Core(t),
-                        _ => SubRamp::Converter {
-                            prep: p,
-                            h,
-                            t_s,
-                            span: span[k].top,
-                        },
-                    },
-                    shaper: &v.shaper_a,
-                    ea: p.ea,
-                    v_pw: p.v_pw,
-                    v_zero: v_zero[k],
-                    span: span[k],
-                })
-            });
-            let laws = [0, 1].map(|k| {
-                if !v_active[k] {
-                    return None;
-                }
-                let v = if k == 0 { &*vl } else { &*vr };
-                let core = v.tz.as_deref().expect("tz checked above");
-                let period = wm[k].4.or(f0_fallback[k]).map_or(f64::NAN, |f| 1.0 / f);
-                Some(CoreLaw {
-                    core,
-                    depth: wm[k].0,
-                    samples: wm[k].1,
-                    other_w: if need_mod_from[1 - k] { wm[k].2 } else { 0.0 },
-                    self_rate: self_rate[k],
-                    period,
-                })
-            });
-            let rate_scale = cross_path_pair_step(&mut cy, sides, laws, dt, points);
-
-            // Advance active TZFM cores over [t_s, t_s + dt] at the mean rate the paths
-            // gave them (constant over the sub-step, no lag) with exact analytical moment
-            // accumulation; unmodulated one-way modulators reuse exact `ma_dco`.
-            for k in 0..2 {
-                if !v_active[k] {
-                    continue;
-                }
-                let (depth, samp, _, _, f0) = wm[k];
-
-                let mut sr = [0.0_f64; 4];
-                let mut nsr = 0;
-                if prep[k].n_rises != 0 {
-                    for &tau in &prep[k].rises[..prep[k].n_rises] {
-                        if tau >= t_s && (tau < t_e || s + 1 == sub) && nsr < sr.len() {
-                            sr[nsr] = tau - t_s;
-                            nsr += 1;
-                        }
-                    }
-                }
-                let mut ss = [0.0_f64; 4];
-                let mut nss = 0;
-                if prep[k].n_syncs != 0 {
-                    for &tau in &prep[k].syncs[..prep[k].n_syncs] {
-                        if tau >= t_s && (tau < t_e || s + 1 == sub) && nss < ss.len() {
-                            ss[nss] = tau - t_s;
-                            nss += 1;
-                        }
-                    }
-                }
-
-                let v = if k == 0 { &mut *vl } else { &mut *vr };
-                let core = v.tz.as_deref_mut().expect("tz checked above");
-                let known_v_pk = if const_f0[k] && nsr == 0 {
-                    Some(v_pk[k])
-                } else {
-                    None
-                };
-                // The comparator's level from the sub-step's start.
-                let drive = TzDrive {
-                    v_pw: prep[k].drive.v_pw.shifted(t_s),
-                    ..prep[k].drive
-                };
-                if let Some(mt) = core.step_constant_rate(
-                    prep[k].t0 + t_s,
-                    dt,
-                    &drive,
-                    &v.shaper_a,
-                    &sr[..nsr],
-                    &ss[..nss],
-                    depth,
-                    depth * samp,
-                    self_rate[k],
-                    f0,
-                    known_v_pk,
-                    Some(rate_scale[k]),
-                    s == 0,
-                    s + 1 == sub,
-                ) {
-                    used_tz[k] = true;
-                    accumulate_shifted_moments(&mut ma_tot[k], &mt, t_s);
-                    if has_self {
-                        let sm = moments_mod_out(&mt, inv_dt, prep[k].ea, prep[k].v_pw, v_zero[k]);
-                        self_fb[k] += self_alpha * (sm - self_fb[k]);
-                    }
-                } else {
-                    let s_avg = prep[k].ma_dco.slope[0] * v.inv_h;
-                    let p_avg = prep[k].ma_dco.pulse[0] * v.inv_h;
-                    let dt2 = dt * dt;
-                    let (d0, d1, d2, d3) = (dt, 0.5 * dt2, dt2 * dt / 3.0, 0.25 * dt2 * dt2);
-                    let fallback = Moments {
-                        slope: [s_avg * d0, s_avg * d1, s_avg * d2, s_avg * d3],
-                        pulse: [p_avg * d0, p_avg * d1, p_avg * d2, p_avg * d3],
-                    };
-                    accumulate_shifted_moments(&mut ma_tot[k], &fallback, t_s);
-                    if has_self {
-                        let sm = moments_mod_out(
-                            &prep[k].ma_dco,
-                            v.inv_h,
-                            prep[k].ea,
-                            prep[k].v_pw,
-                            v_zero[k],
-                        );
-                        self_fb[k] += self_alpha * (sm - self_fb[k]);
-                    }
-                }
-                if f0.is_none() && nsr > 0 {
-                    v_pk_dirty[k] = true;
-                }
-            }
-        }
-
-        prev_w = cur_w;
-        for k in 0..2 {
-            samp_hist[k] = [samp_hist[k][1], samp_hist[k][2], cur_w[k].1];
-        }
-        for k in 0..2 {
-            let v = if k == 0 { &mut *vl } else { &mut *vr };
-            let osc_a_vec = if k == 0 { &mut *osc_a_l } else { &mut *osc_a_r };
-            let (ma, ct) = if used_tz[k] {
-                let ct = match v.tz.as_deref() {
-                    Some(tz) if tz.engaged() => tz.v_eq(),
-                    _ => prep[k].ct_dco,
-                };
-                (ma_tot[k], ct)
-            } else {
-                (prep[k].ma_dco, prep[k].ct_dco)
-            };
-            last[k] = v.finish_converter_sample(
-                i,
-                inputs[k],
-                &cur[k],
-                ma,
-                ct,
-                prep[k].ea,
-                prep[k].eb,
-                prep[k].v_pw,
-                if used_tz[k] {
-                    Ramp {
-                        top: cached_v_pk[k],
-                        g: core_g[k],
-                    }
-                } else {
-                    conv_ramp[k]
-                },
-                osc_a_vec,
-            );
-            if !(has_self && v_active[k]) {
-                self_fb[k] += v.self_fb_alpha * (last[k] - self_fb[k]);
-            }
-        }
-    }
-
-    if n > 0 {
-        vl.coupled_prev_w = Some(prev_w[0]);
-        vr.coupled_prev_w = Some(prev_w[1]);
-        vl.coupled_samp_hist = samp_hist[0];
-        vr.coupled_samp_hist = samp_hist[1];
-    }
-
-    vl.last_mod = last[0];
-    vr.last_mod = last[1];
-    vl.cross_y = cy[0];
-    vr.cross_y = cy[1];
-    vl.cross_live = live[0];
-    vr.cross_live = live[1];
-    vl.last_self_fb = self_fb[0];
-    vr.last_self_fb = self_fb[1];
-    vl.last_self_phase = self_ph[0];
-    vr.last_self_phase = self_ph[1];
 }
 
 /// Slim converter-side results of one sample for the filter pass (32 bytes).
@@ -2034,10 +913,7 @@ impl Voice {
             t_ambient,
             t_chip,
             four_pole: false,
-            kernel_buf: [[0.0; 2]; 5],
             s_b,
-            hf_trim_en: fs < 120_000.0 && params.kernel == AntiAliasKernel::CubicSf3,
-            hf_trim_z: [0.0; 2],
             rng_dco: Rng::stream(params.seed, "noise.dco"),
             rng_vcf: Rng::stream(params.seed, "noise.vcf"),
             sigma_pin15: 0.0,
@@ -2050,19 +926,11 @@ impl Voice {
             stage_vcf: Vec::new(),
             stage_probes: Vec::new(),
             tz: None,
-            last_mod: 0.0,
-            cross_y: 0.0,
-            cross_live: false,
-            last_self_fb: 0.0,
-            self_fb_alpha: 1.0 - (-std::f64::consts::TAU * 6_000.0 * h).det_exp(),
-            last_self_phase: 0.0,
-            coupled_prev_w: None,
-            coupled_samp_hist: [0.0; 3],
+            osc: Box::new(OscState::new()),
             last_rise_t: f64::NAN,
             measured_period: f64::NAN,
             pw_prev: f64::NAN,
             pw_end: f64::NAN,
-            shaper_a: Shaper::new(&converter_a),
             gate: gate_for(params.vca_gate, fs),
             phase: params
                 .vca_gate
@@ -2071,10 +939,6 @@ impl Voice {
             phase_edges: Vec::new(),
             phase_sync: Vec::new(),
             inv_h: fs,
-            inv_h2: fs * fs,
-            inv_h3: fs * fs * fs,
-            inv_h4: fs * fs * fs * fs,
-            norm_h3: 0.5 * fs * fs * fs,
             wsel_key: u64::MAX,
             wsel_v: f64::NAN,
             wsel_ea: 0.0,
@@ -2310,29 +1174,24 @@ impl Voice {
             None => inputs,
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
-        self.last_self_phase = 0.0;
-        self.coupled_prev_w = None;
-        self.cross_live = false;
         for i in 0..n {
-            let out_m = self.converter_sample(i, inputs, &mut cur, None, &mut out.osc_a);
-            self.last_mod = out_m;
-            self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
+            let p = self.osc_prepare(i, inputs, &mut cur, None);
+            let o = self.osc_open(&p, 1);
+            self.osc_finish(i, inputs, &cur, &p, &o, &mut out.osc_a);
         }
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
     }
 
     /// Processes `n` samples with the thru-zero FM add-on (see [`crate::tzfm`]); the
-    /// modulator must be a sample stream (cross-voice modulation runs through
+    /// modulator must not read the other voice (cross-voice modulation runs through
     /// [`process_pair`]). Without a configured add-on, or at depth 0, the output is
-    /// bit-identical to [`Voice::process`]. It steps the oscillator the standard way
-    /// ([`OscQuality::Standard`]); the reference stepping runs through
-    /// [`process_pair_with`].
+    /// identical to [`Voice::process`]. Steps the oscillator at
+    /// [`OscQuality::Standard`].
     ///
     /// # Panics
     ///
-    /// Panics if a stream is shorter than `n` or the modulator is
-    /// [`Modulator::OtherVoice`].
+    /// Panics if a stream is shorter than `n` or the modulator reads the other voice.
     pub fn process_tzfm(
         &mut self,
         n: usize,
@@ -2360,44 +1219,15 @@ impl Voice {
             None => (inputs, tz),
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
-        self.coupled_prev_w = None;
-        self.cross_live = false;
-        match tz.modulator {
-            Modulator::Samples(ms) => {
-                self.last_self_phase = 0.0;
-                for i in 0..n {
-                    let out_m = self.converter_sample(
-                        i,
-                        inputs,
-                        &mut cur,
-                        Some((tz, ms.at(i), 0.0)),
-                        &mut out.osc_a,
-                    );
-                    self.last_mod = out_m;
-                    self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
-                }
-            }
-            Modulator::MixWithSelf { samples, own, .. } => {
-                for i in 0..n {
-                    let beta = SELF_PM_CYCLES * own.at(i);
-                    let next_ph =
-                        self.compute_self_pm_phase(i, inputs, tz, beta, self.last_self_fb);
-                    let rate = (next_ph - self.last_self_phase) * self.inv_h;
-                    self.last_self_phase = next_ph;
-                    let out_m = self.converter_sample(
-                        i,
-                        inputs,
-                        &mut cur,
-                        Some((tz, samples.at(i), rate)),
-                        &mut out.osc_a,
-                    );
-                    self.last_mod = out_m;
-                    self.last_self_fb += self.self_fb_alpha * (out_m - self.last_self_fb);
-                }
-            }
-            Modulator::OtherVoice | Modulator::Mix { .. } => {
-                unreachable!("uses_other_voice checked above");
-            }
+        let network = modulator_uses_self(&tz.modulator);
+        for i in 0..n {
+            let p = self.osc_prepare(i, inputs, &mut cur, Some((tz, Self::tz_in(tz, i))));
+            let o = if network {
+                self.osc_self(&p, OscQuality::Standard)
+            } else {
+                self.osc_open(&p, 1)
+            };
+            self.osc_finish(i, inputs, &cur, &p, &o, &mut out.osc_a);
         }
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
@@ -2406,9 +1236,6 @@ impl Voice {
     /// Enables (or with `None` removes) the thru-zero FM add-on on converter A.
     pub fn set_tzfm(&mut self, cfg: Option<TzfmConfig>) {
         self.tz = cfg.map(|c| Box::new(Tzfm::new(c)));
-        self.coupled_prev_w = None;
-        self.cross_live = false;
-        self.cross_y = 0.0;
     }
 
     /// Toggles thru-zero frequency reversal on the active TZFM add-on without resetting
@@ -2562,61 +1389,39 @@ impl Voice {
         }
     }
 
-    /// Computes the zero-delay 2-stage Picard self-PM phase offset (cycles) for sample `i`,
-    /// falling back to `beta * self_fb` when no TZFM core is configured.
-    #[inline]
-    fn compute_self_pm_phase(
-        &mut self,
-        i: usize,
-        inputs: &VoiceInputs<'_>,
-        tz: &TzfmInputs<'_>,
-        beta: f64,
-        self_fb: f64,
-    ) -> f64 {
-        if beta != 0.0 && self.tz.is_some() {
-            let (ea, _) = self.select(inputs.cv.wave_select.at(i));
-            let pa = self.conv_a.params();
-            let v_pw = inputs.cv.pulse_width_a.at(i) + pa.pw_offset;
-            let v_peak = pa.v_peak;
-            let v_zero = pa.v_zero;
-            if ea < 0.5 && v_pw > 0.01 && v_pw < v_zero {
-                return beta * self_fb;
-            }
-            let drive = TzDrive {
-                i0: self.conv_a.charge_current(),
-                i_os: pa.i_offset,
-                v_a: pa.mirror_va,
-                c_t: pa.ct + pa.c_stray,
-                v_ref: self.conv_a.ct_voltage(),
-                resetting: self.conv_a.resetting(),
-                v_pw: Threshold::constant(v_pw),
-            };
-            let f0 = tz.f0.map(|f| f.at(i));
-            let tz_core = self.tz.as_deref().expect("tz checked above");
-            let v_pk = tz_core.v_pk(&drive, f0);
-            let v_eq = tz_core.current_v_eq(&drive, v_pk);
-            self_pm_offset(v_eq, v_pk, beta, &self.shaper_a, ea, v_pw, v_peak, v_zero)
-        } else {
-            beta * self_fb
+    /// The thru-zero FM inputs of sample `i`.
+    fn tz_in(t: &TzfmInputs<'_>, i: usize) -> TzIn {
+        let (samples, other, own) = match t.modulator {
+            Modulator::Samples(s) => (s.at(i), 0.0, 0.0),
+            Modulator::OtherVoice => (0.0, 1.0, 0.0),
+            Modulator::Mix { samples, other } => (samples.at(i), other.at(i), 0.0),
+            Modulator::MixWithSelf {
+                samples,
+                other,
+                own,
+            } => (samples.at(i), other.at(i), own.at(i)),
+        };
+        TzIn {
+            depth: t.depth.at(i),
+            samples,
+            other,
+            own,
+            f0: t.f0.map(|f| f.at(i)),
         }
     }
 
-    /// The converter, mixer and filter-control part of sample `i`; returns converter A's
-    /// normalised sloped waveform over the sample (the cross-voice modulator).
-    // One call site per loop; inlining keeps the per-sample state in registers.
-    #[inline(always)]
-    #[allow(clippy::too_many_lines, clippy::inline_always)]
-    fn converter_sample(
+    /// Converter A's set-up for sample `i`: its events (timer, range, sync), the
+    /// waveform, the rate law and the mixer's selection.
+    #[allow(clippy::too_many_lines)]
+    fn osc_prepare(
         &mut self,
         i: usize,
         inputs: &VoiceInputs<'_>,
         cur: &mut Cursor,
-        tz: Option<(&TzfmInputs<'_>, f64, f64)>,
-        osc_a_out: &mut Vec<f64>,
-    ) -> f64 {
+        tz: Option<(&TzfmInputs<'_>, TzIn)>,
+    ) -> Prep {
         let h = self.h;
         let cv = &inputs.cv;
-        let noise = cur.noise;
         let t0 = (self.sample + i as u64) as f64 * h;
         let t1 = t0 + h;
         // Converter events inside this sample, merged in time order.
@@ -2651,236 +1456,264 @@ impl Voice {
             cur.fi += 1;
         }
         let v_ws_a = cv.wave_shape_a.at(i);
-        let v_pw_a = cv.pulse_width_a.at(i);
-        let pw_knots = self.pw_knots(v_pw_a);
-        let v_wsel = cv.wave_select.at(i);
-
-        // Converter A over the sample, converter B with its CT pin grounded.
-        let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
-        let skip_dco_moments = v_ws_a > self.conv_a.params().vi_offset + 0.05
-            && tz.is_some_and(|(tzi, _, _)| {
-                self.tz.as_deref().is_some_and(|core| {
-                    core.will_stay_engaged(tzi.depth.at(i), tzi.f0.map(|f| f.at(i)))
-                })
+        let pw_knots = self.pw_knots(cv.pulse_width_a.at(i));
+        let v_pw = cv.pulse_width_a.at(i) + self.conv_a.params().pw_offset;
+        self.conv_a.set_drive(v_ws_a, &self.events);
+        let tzi = tz.map(|(_, t)| t).unwrap_or_default();
+        // f₀: the board's, else the measured timer period (as measured before this sample)
+        let f0 = tz
+            .and_then(|(_, t)| t.f0)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .or_else(|| {
+                (self.measured_period.is_finite() && self.measured_period > 0.0)
+                    .then(|| 1.0 / self.measured_period)
             });
-        let mut ma: Moments = if skip_dco_moments {
-            self.conv_a.advance_state_only(h, v_ws_a, &self.events);
-            Moments::default()
-        } else {
-            self.conv_a.advance_pw(h, v_ws_a, pw_knots, &self.events)
-        };
-        if noise {
-            self.conv_a.add_shot_noise(h, self.noise_dco[i]);
-        }
+        let engaged = tz.is_some() && self.tz.is_some() && tzi.depth != 0.0 && f0.is_some();
+        let mut evs = [(0.0, Event::Reset); 8];
+        let mut ne = 0;
+        let hold = !engaged && self.osc.timer_high;
         for &(tau, ev) in &self.events {
-            if ev == ConverterEvent::Timer(true) {
-                let tr = t0 + tau;
-                if self.last_rise_t.is_finite() {
-                    let p = tr - self.last_rise_t;
-                    if p > 1e-6 && p < 1.0 {
-                        self.measured_period = p;
+            if let ConverterEvent::Timer(high) = ev {
+                if high {
+                    let tr = t0 + tau;
+                    if self.last_rise_t.is_finite() {
+                        let p = tr - self.last_rise_t;
+                        // Not the 5 µs hard-sync restart pair: the plain converter's
+                        // ramp is normalised to this period and bounded at 64 of them.
+                        if p > MIN_TIMER_PERIOD && p < 1.0 {
+                            self.measured_period = p;
+                        }
+                    }
+                    self.last_rise_t = tr;
+                }
+                self.osc.timer_high = high;
+                if !engaged && ne + 2 <= evs.len() {
+                    let u = (tau * self.inv_h).clamp(0.0, 1.0);
+                    if high {
+                        evs[ne] = (u, Event::Reset);
+                        evs[ne + 1] = (u, Event::HoldOn);
+                        ne += 2;
+                    } else {
+                        evs[ne] = (u, Event::HoldOff);
+                        ne += 1;
                     }
                 }
-                self.last_rise_t = tr;
             }
         }
-        let mut ct = self.conv_a.ct_voltage();
-        if let Some((tzi, m, self_phase_rate)) = tz
-            && let Some(mt) = self.tz_sample(
-                i,
-                t0,
-                tzi,
-                m,
-                self_phase_rate,
-                cur,
-                v_ref,
-                resetting,
-                pw_knots,
-            )
-        {
-            ma = mt;
-            ct = self.tz.as_deref().map_or(ct, Tzfm::v_eq);
-        }
-        let (ea, eb) = self.select(v_wsel);
-        let v_pw = v_pw_a + self.conv_a.params().pw_offset;
-        let ramp = self.converter_ramp(tz.and_then(|(tzi, _, _)| tzi.f0.map(|f| f.at(i))));
-        self.finish_converter_sample(i, inputs, cur, ma, ct, ea, eb, v_pw, ramp, osc_a_out)
-    }
-
-    /// The add-on's part of sample `i`: its moments when engaged.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn tz_sample(
-        &mut self,
-        i: usize,
-        t0: f64,
-        tzi: &TzfmInputs<'_>,
-        m: f64,
-        self_phase_rate: f64,
-        cur: &mut Cursor,
-        v_ref: f64,
-        resetting: bool,
-        pw_knots: [f64; 2],
-    ) -> Option<Moments> {
-        let h = self.h;
-        let t1 = t0 + h;
-        let core = self.tz.as_deref_mut()?;
-        let mut rises = [0.0f64; 4];
-        let mut nr = 0;
-        for &(tau, ev) in &self.events {
-            if ev == ConverterEvent::Timer(true) && nr < rises.len() {
-                rises[nr] = tau;
-                nr += 1;
+        if let Some((t, _)) = tz {
+            while let Some(&ts) = t.sync.get(cur.si).filter(|&&ts| ts < t1) {
+                if ne < evs.len() {
+                    evs[ne] = (((ts - t0) * self.inv_h).clamp(0.0, 1.0), Event::Reset);
+                    ne += 1;
+                }
+                cur.si += 1;
             }
         }
-        let mut syncs = [0.0f64; 4];
-        let mut ns = 0;
-        while let Some(&ts) = tzi.sync.get(cur.si).filter(|&&ts| ts < t1) {
-            if ns < syncs.len() {
-                syncs[ns] = (ts - t0).max(0.0);
-                ns += 1;
-            }
-            cur.si += 1;
-        }
-        let pa = self.conv_a.params();
-        let drive = TzDrive {
-            i0: self.conv_a.charge_current(),
-            i_os: pa.i_offset,
-            v_a: pa.mirror_va,
-            c_t: pa.ct + pa.c_stray,
-            v_ref,
-            resetting,
-            v_pw: Threshold::ramp(pw_knots[0] + pa.pw_offset, pw_knots[1] + pa.pw_offset, h),
+        evs[..ne].sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The ramp: α + β·V charges C_T; the span is what it reaches in one period.
+        let pa = *self.conv_a.params();
+        let i0 = self.conv_a.charge_current();
+        let c_t = pa.ct + pa.c_stray;
+        let alpha = (i0 + pa.i_offset).max(1e-15);
+        let beta = i0.max(0.0) / pa.mirror_va;
+        // The plain converter's ramp does not depend on the period it is normalised to
+        // (`V(t)` is exact for any); it takes the measured one, so that an add-on at depth
+        // 0 changes nothing.
+        let measured = (self.measured_period.is_finite() && self.measured_period > 0.0)
+            .then_some(self.measured_period);
+        let period = match f0 {
+            Some(f) if engaged => 1.0 / f,
+            _ => measured.unwrap_or(c_t * pa.v_zero / alpha),
         };
-        let depth = tzi.depth.at(i);
-        core.step(
-            t0,
-            h,
-            &drive,
-            &self.shaper_a,
-            &rises[..nr],
-            &syncs[..ns],
-            depth,
-            depth * m,
-            self_phase_rate,
-            tzi.f0.map(|f| f.at(i)),
-        )
+        let core = self.tz.as_deref();
+        let (curved, c_ratio) = match core {
+            Some(c) if engaged => (c.early(), c.c_ratio()),
+            _ => (true, 1.0),
+        };
+        let kappa = if curved { beta * period / c_t } else { 0.0 };
+        let v_pk = alpha * period / c_t * exprel(kappa);
+        let (ea, eb) = self.select(cv.wave_select.at(i));
+        let pulse_mode = ea < 0.5 && v_pw > 0.01 && v_pw < pa.v_zero;
+        let wave = Wave::new(
+            engaged,
+            v_pk,
+            kappa,
+            pa.v_peak,
+            pa.v_zero,
+            [pw_knots[0] + pa.pw_offset, pw_knots[1] + pa.pw_offset],
+            pulse_mode,
+            osc::edge_width(SELF_PM_CYCLES * tzi.own),
+        );
+        // Continuity: a running core keeps its phase; the plain converter keeps its
+        // ramp voltage when the span changes.
+        let st = &mut self.osc;
+        if engaged {
+            st.theta -= st.theta.floor();
+        } else if let Some(prev) = st.prev.filter(|_| !st.was_engaged) {
+            st.theta = wave.x_of(prev.v_of(st.theta)).max(0.0);
+        }
+        st.was_engaged = engaged;
+        st.prev = Some(wave);
+        let x_now = tzi.depth * tzi.samples;
+        let drive = [st.drive_hist[0], st.drive_hist[1], st.drive_hist[2], x_now];
+        st.drive_hist = [st.drive_hist[1], st.drive_hist[2], x_now];
+        let b_now = SELF_PM_CYCLES * tzi.own;
+        let b = [st.beta_prev, b_now];
+        st.beta_prev = b_now;
+        if let Some(c) = self.tz.as_deref_mut() {
+            c.set_state(engaged, self.measured_period);
+        }
+        Prep {
+            wave,
+            omega: h / (period * c_ratio),
+            engaged,
+            drive,
+            cross: tzi.depth * tzi.other,
+            beta: b,
+            hold,
+            events: evs,
+            n_events: ne,
+            ea,
+            eb,
+        }
     }
 
-    /// Runs the reference converter A and extracts timer/sync edges for sample `i`
-    /// ahead of coupled TZFM sub-stepping in [`process_pair_coupled`].
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    fn prepare_converter_sample(
+    /// The engine's view of a prepared sample.
+    fn tick(&self, p: &Prep) -> Tick<'_> {
+        Tick {
+            wave: p.wave,
+            law: Law {
+                omega: p.omega,
+                core: if p.engaged { self.tz.as_deref() } else { None },
+                drive: p.drive,
+                cross: p.cross,
+                beta: p.beta,
+            },
+            hold: p.hold,
+            events: p.events,
+            n_events: p.n_events,
+        }
+    }
+
+    /// The open-loop tick of a prepared sample ([`osc::tick_open`]).
+    fn osc_open(&mut self, p: &Prep, n_sub: usize) -> TickOut {
+        let t = Tick {
+            wave: p.wave,
+            law: Law {
+                omega: p.omega,
+                core: if p.engaged { self.tz.as_deref() } else { None },
+                drive: p.drive,
+                cross: 0.0,
+                beta: [0.0; 2],
+            },
+            hold: p.hold,
+            events: p.events,
+            n_events: p.n_events,
+        };
+        let mut th = self.osc.theta;
+        let o = osc::tick_open(&t, &mut th, n_sub, &mut self.osc.scratch);
+        self.osc.theta = th;
+        // the wire, for a later network tick
+        self.osc.q = p.wave.mod_out(o.mu_s[0], o.mu_p[0]);
+        self.osc.wire_set = true;
+        o
+    }
+
+    /// The wire's state for a network tick: settled on the drive at the phase if no tick
+    /// has set it yet.
+    fn wire(&mut self, p: &Prep) -> f64 {
+        if !self.osc.wire_set {
+            self.osc.wire_set = true;
+            self.osc.q = p.wave.m_at(self.osc.theta);
+        }
+        self.osc.q
+    }
+
+    /// The mixer, the band limit, pin 15 and the filter's control for sample `i` from the
+    /// tick's moments; returns the sample's modulator (the tick's mean).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn osc_finish(
         &mut self,
         i: usize,
         inputs: &VoiceInputs<'_>,
-        cur: &mut Cursor,
-        tzi: &TzfmInputs<'_>,
-        skip_dco_moments: bool,
-    ) -> PreparedConverter {
-        let h = self.h;
+        cur: &Cursor,
+        p: &Prep,
+        o: &TickOut,
+        osc_a_out: &mut Vec<f64>,
+    ) -> f64 {
         let cv = &inputs.cv;
-        let t0 = (self.sample + i as u64) as f64 * h;
-        let t1 = t0 + h;
-        self.events.clear();
-        loop {
-            let r = inputs.reset.get(cur.ri).filter(|e| e.time < t1);
-            let g = inputs.range.get(cur.gi).filter(|e| e.time < t1);
-            let (e, ev) = match (r, g) {
-                (Some(r), Some(g)) if g.time < r.time => {
-                    cur.gi += 1;
-                    (g, ConverterEvent::Range(g.high))
-                }
-                (Some(r), _) => {
-                    cur.ri += 1;
-                    (r, ConverterEvent::Timer(r.high))
-                }
-                (None, Some(g)) => {
-                    cur.gi += 1;
-                    (g, ConverterEvent::Range(g.high))
-                }
-                (None, None) => break,
-            };
-            debug_assert!(e.time >= t0 - h, "edge before the block start");
-            self.events.push(((e.time - t0).max(0.0), ev));
-        }
-        while let Some(e) = inputs
-            .four_pole
-            .get(cur.fi)
-            .filter(|e| e.time < t0 + 0.5 * h)
-        {
-            self.four_pole = e.high;
-            cur.fi += 1;
-        }
-        let v_ws_a = cv.wave_shape_a.at(i);
-        let v_pw_a = cv.pulse_width_a.at(i);
-        let pw_knots = self.pw_knots(v_pw_a);
-        let v_wsel = cv.wave_select.at(i);
-
-        let (v_ref, resetting) = (self.conv_a.ct_voltage(), self.conv_a.resetting());
-        let ma_dco = if skip_dco_moments && v_ws_a > self.conv_a.params().vi_offset + 0.05 {
-            self.conv_a.advance_state_only(h, v_ws_a, &self.events);
-            Moments::default()
+        let mx = self.comp.mixer;
+        let v_pw_b = cv.pulse_width_b.at(i);
+        let v_bal = cv.balance.at(i);
+        let (ea, eb) = (p.ea, p.eb);
+        let b = &self.comp.converter_b;
+        let s_b = self.s_b;
+        let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
+        let ga = self.balance_gain(v_bal);
+        let gb = 1.0 - ga;
+        let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
+        let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
+        let ka = ga * ea;
+        let kp = ga * mx.pulse_gain[0];
+        let mut mu: Moments = std::array::from_fn(|d| ka.mul_add(o.mu_s[d], kp * o.mu_p[d]));
+        mu[0] += level_b;
+        let mix = self.osc.ring.push(&mu);
+        let (mean_s, mean_p) = (o.mu_s[0], o.mu_p[0]);
+        let mod_out = p.wave.mod_out(mean_s, mean_p);
+        let [fm, osc_a] = self
+            .osc
+            .align
+            .push([mean_s.mul_add(2.0, -1.0), mod_out.clamp(-1.0, 1.0)]);
+        osc_a_out.push(osc_a);
+        let i_n15 = if cur.pin15_noise {
+            self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
         } else {
-            self.conv_a.advance_pw(h, v_ws_a, pw_knots, &self.events)
+            0.0
         };
-        if cur.noise {
-            self.conv_a.add_shot_noise(h, self.noise_dco[i]);
+        let bl = self.band_limit.step(mix);
+        let v15 = if self.params.precision == Precision::Fast {
+            self.filter.pin15_fast(bl, inputs.dac2.at(i), i_n15)
+        } else {
+            self.filter.pin15(bl, inputs.dac2.at(i), i_n15)
+        };
+        let control = self.filter.control(
+            cv.frequency.at(i),
+            cv.resonance.at(i),
+            cv.filter_mod.at(i),
+            fm,
+        );
+        self.stage.push(Staged {
+            v15,
+            control,
+            four_pole: self.four_pole,
+        });
+        if cur.record_probes {
+            let th = self.osc.theta;
+            let x = if p.wave.wrap { th - th.floor() } else { th };
+            self.stage_probes.push(ProbeStage {
+                ct: p.wave.v_of(x),
+                mix,
+                slope: fm,
+            });
         }
-        let ct_dco = self.conv_a.ct_voltage();
+        mod_out
+    }
 
-        let mut rises = [0.0f64; 4];
-        let mut n_rises = 0;
-        for &(tau, ev) in &self.events {
-            if ev == ConverterEvent::Timer(true) {
-                let tr = t0 + tau;
-                if self.last_rise_t.is_finite() {
-                    let p = tr - self.last_rise_t;
-                    if p > 1e-6 && p < 1.0 {
-                        self.measured_period = p;
-                    }
-                }
-                self.last_rise_t = tr;
-                if n_rises < rises.len() {
-                    rises[n_rises] = tau;
-                    n_rises += 1;
-                }
-            }
-        }
-        let mut syncs = [0.0f64; 4];
-        let mut n_syncs = 0;
-        while let Some(&ts) = tzi.sync.get(cur.si).filter(|&&ts| ts < t1) {
-            if n_syncs < syncs.len() {
-                syncs[n_syncs] = (ts - t0).max(0.0);
-                n_syncs += 1;
-            }
-            cur.si += 1;
-        }
-        let pa = self.conv_a.params();
-        let v_pw = v_pw_a + pa.pw_offset;
-        let drive = TzDrive {
-            i0: self.conv_a.charge_current(),
-            i_os: pa.i_offset,
-            v_a: pa.mirror_va,
-            c_t: pa.ct + pa.c_stray,
-            v_ref,
-            resetting,
-            v_pw: Threshold::ramp(pw_knots[0] + pa.pw_offset, pw_knots[1] + pa.pw_offset, h),
+    /// One sample of a voice whose rate law reads its own output (self modulation
+    /// without the other voice): the network of one oscillator.
+    fn osc_self(&mut self, p: &Prep, quality: OscQuality) -> TickOut {
+        let mut net = self.osc.net1.take().unwrap_or_default();
+        quality.configure(&mut net);
+        let tau = osc::WIRE_TAU * self.fs;
+        let mut y = [self.osc.theta, self.wire(p)];
+        let o = {
+            let t = [self.tick(p)];
+            net.tick(&t, &mut y, tau)
         };
-        let (ea, eb) = self.select(v_wsel);
-        PreparedConverter {
-            t0,
-            ma_dco,
-            ct_dco,
-            drive,
-            rises,
-            n_rises,
-            syncs,
-            n_syncs,
-            ea,
-            eb,
-            v_pw,
-        }
+        [self.osc.theta, self.osc.q] = y;
+        self.osc.net1 = Some(net);
+        o[0]
     }
 
     /// The pulse-width pin's level at the start and end of this sample, from its
@@ -2904,353 +1737,6 @@ impl Voice {
         self.pw_prev = v_pw;
         self.pw_end = end;
         [start, end]
-    }
-
-    /// Converter A's own ramp ([`Ramp`]): what the chip's mirror charges `C_T` to in one
-    /// timer period (`α·T/C_T` raised by its Early effect), or the running TZFM core's
-    /// span at `f0` (its measured period without one). Unknown until a period is.
-    fn converter_ramp(&self, f0: Option<f64>) -> Ramp {
-        let pa = self.conv_a.params();
-        let i0 = self.conv_a.charge_current();
-        let (alpha, c_t) = (i0 + pa.i_offset, pa.ct + pa.c_stray);
-        if let Some(core) = self.tz.as_deref().filter(|t| t.engaged()) {
-            let drive = TzDrive {
-                i0,
-                i_os: pa.i_offset,
-                v_a: pa.mirror_va,
-                c_t,
-                v_ref: 0.0,
-                resetting: false,
-                v_pw: Threshold::constant(0.0),
-            };
-            return Ramp {
-                top: core.v_pk(&drive, f0),
-                g: self.core_curvature(),
-            };
-        }
-        let t = self.measured_period;
-        if !(t.is_finite() && t > 0.0) {
-            return Ramp::UNKNOWN;
-        }
-        let beta = i0 / pa.mirror_va;
-        Ramp {
-            top: alpha * t / c_t * exprel(beta * t / c_t),
-            g: beta / alpha,
-        }
-    }
-
-    /// The curvature `g` ([`Ramp`]) of the TZFM core's ramp: the converter's, where the
-    /// circuit core's current has the mirror's Early effect; 0 (linear) otherwise.
-    fn core_curvature(&self) -> f64 {
-        let Some(core) = self.tz.as_deref() else {
-            return 0.0;
-        };
-        let cfg = core.config();
-        if cfg.core != TzCore::Circuit || !cfg.params.early {
-            return 0.0;
-        }
-        let pa = self.conv_a.params();
-        let i0 = self.conv_a.charge_current();
-        i0 / pa.mirror_va / (i0 + pa.i_offset)
-    }
-
-    /// Completes mixer anti-aliasing projection, band-limiting, pin-15 summing, and
-    /// filter-control staging for sample `i` (shared by both single-voice and coupled paths).
-    #[inline(always)]
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        clippy::inline_always
-    )]
-    fn finish_converter_sample(
-        &mut self,
-        i: usize,
-        inputs: &VoiceInputs<'_>,
-        cur: &Cursor,
-        ma: Moments,
-        ct: f64,
-        ea: f64,
-        eb: f64,
-        v_pw: f64,
-        ramp: Ramp,
-        osc_a_out: &mut Vec<f64>,
-    ) -> f64 {
-        let h = self.h;
-        let cv = &inputs.cv;
-        let mx = self.comp.mixer;
-        let v_pw_b = cv.pulse_width_b.at(i);
-        let v_bal = cv.balance.at(i);
-
-        let b = &self.comp.converter_b;
-        let s_b = self.s_b;
-        let p_b = f64::from(u8::from(0.0 < v_pw_b + b.pw_offset));
-        let ga = self.balance_gain(v_bal);
-        let gb = 1.0 - ga;
-        let dc = mx.select_ft[0] * ea + mx.select_ft[1] * eb + mx.bal_ft * ga.mul_add(2.0, -1.0);
-        let level_b = gb * eb.mul_add(s_b, mx.pulse_gain[1] * p_b) + dc;
-        let ka = ga * ea;
-        let kp = ga * mx.pulse_gain[0];
-        let fast = self.params.precision == Precision::Fast;
-        let v_zero = self.conv_a.params().v_zero;
-        let pulse_mode = ea < 0.5 && v_pw > 0.01 && v_pw < v_zero;
-        let src = if pulse_mode { &ma.pulse } else { &ma.slope };
-
-        let (mix, aa) = if self.params.kernel == AntiAliasKernel::CubicSf3 {
-            let (q0_m, q1_m, q2_m, q3_m) = if fast {
-                (
-                    ka.mul_add(ma.slope[0], kp * ma.pulse[0])
-                        .mul_add(self.inv_h, level_b),
-                    ka.mul_add(ma.slope[1], kp * ma.pulse[1])
-                        .mul_add(self.inv_h2, 0.5 * level_b),
-                    ka.mul_add(ma.slope[2], kp * ma.pulse[2])
-                        .mul_add(self.inv_h3, (1.0 / 3.0) * level_b),
-                    ka.mul_add(ma.slope[3], kp * ma.pulse[3])
-                        .mul_add(self.inv_h4, 0.25 * level_b),
-                )
-            } else {
-                let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
-                let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-                let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-                let b3 =
-                    ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
-                (
-                    b0 * self.inv_h,
-                    b1 * self.inv_h2,
-                    b2 * self.inv_h3,
-                    b3 * self.inv_h4,
-                )
-            };
-            self.step_cubic_sf3_pair(
-                [q0_m, src[0] * self.inv_h],
-                [q1_m, src[1] * self.inv_h2],
-                [q2_m, src[2] * self.inv_h3],
-                [q3_m, src[3] * self.inv_h4],
-            )
-        } else {
-            let b0 = ka.mul_add(ma.slope[0], kp * ma.pulse[0]) + level_b * h;
-            let b1 = ka.mul_add(ma.slope[1], kp * ma.pulse[1]) + level_b * 0.5 * h * h;
-            let b2 = ka.mul_add(ma.slope[2], kp * ma.pulse[2]) + level_b * (h * h * h / 3.0);
-            let b3 = ka.mul_add(ma.slope[3], kp * ma.pulse[3]) + level_b * (0.25 * h * h * h * h);
-            let mix = self.step_kernel_legacy(b0, b1, b2, b3, fast);
-            let aa = self.step_osc_a_sf3(src);
-            (mix, aa)
-        };
-
-        let i_n15 = if cur.pin15_noise {
-            self.sigma_pin15 * self.noise_vcf[i * cur.vcf_per_sample]
-        } else {
-            0.0
-        };
-        let bl = self.band_limit.step(mix);
-        let v15 = if fast {
-            self.filter.pin15_fast(bl, inputs.dac2.at(i), i_n15)
-        } else {
-            self.filter.pin15(bl, inputs.dac2.at(i), i_n15)
-        };
-        let fm = if fast {
-            (ma.slope[0] * self.inv_h).mul_add(2.0, -1.0)
-        } else {
-            (ma.slope[0] / h).mul_add(2.0, -1.0)
-        };
-        let (mod_out, osc_a) = if pulse_mode {
-            let duty = pulse_duty(v_pw, ramp, v_zero);
-            let inv_dev = 1.0 / duty.max(1.0 - duty);
-            let p_frac = if fast {
-                ma.pulse[0] * self.inv_h
-            } else {
-                ma.pulse[0] / h
-            };
-            (
-                (p_frac - duty) * inv_dev,
-                ((aa - duty) * inv_dev).clamp(-1.0, 1.0),
-            )
-        } else {
-            (fm, aa.mul_add(2.0, -1.0).clamp(-1.0, 1.0))
-        };
-        osc_a_out.push(osc_a);
-        let control = self.filter.control(
-            cv.frequency.at(i),
-            cv.resonance.at(i),
-            cv.filter_mod.at(i),
-            fm,
-        );
-        self.stage.push(Staged {
-            v15,
-            control,
-            four_pole: self.four_pole,
-        });
-        if cur.record_probes {
-            self.stage_probes.push(ProbeStage { ct, mix, slope: fm });
-        }
-        mod_out
-    }
-
-    /// Fused 2-lane `CubicSf3` projection for `[mix, osc_a]`, executing both 6-tap
-    /// Strang–Fix cubic filters in one `float64x2_t` NEON pass on `aarch64`.
-    #[inline]
-    fn step_cubic_sf3_pair(
-        &mut self,
-        q0: [f64; 2],
-        q1: [f64; 2],
-        q2: [f64; 2],
-        q3: [f64; 2],
-    ) -> (f64, f64) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::{
-                vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_n_f64,
-                vnegq_f64, vst1q_f64, vsubq_f64,
-            };
-            // SAFETY: NEON (`float64x2_t`) is mandatory on aarch64; `q0..q3` and each row
-            // of `self.kernel_buf` are `[f64; 2]`.
-            unsafe {
-                let vq0 = vld1q_f64(q0.as_ptr());
-                let vq1 = vld1q_f64(q1.as_ptr());
-                let vq2 = vld1q_f64(q2.as_ptr());
-                let vq3 = vld1q_f64(q3.as_ptr());
-                let a0 = vmulq_n_f64(vq0, -25.0);
-                let a1 = vmulq_n_f64(vq0, 84.0);
-                let p1 = vmulq_n_f64(vq1, 51.0);
-                let p2 = vmulq_n_f64(vq1, 358.0);
-                let r1 = vmulq_n_f64(vq3, 89.0);
-                let r2 = vmulq_n_f64(vq3, 262.0);
-                let c0 = vaddq_f64(vfmaq_f64(vaddq_f64(a0, p1), vdupq_n_f64(-27.0), vq2), vq3);
-                let c1 = vsubq_f64(vfmaq_f64(vsubq_f64(a1, p2), vdupq_n_f64(338.0), vq2), r1);
-                let c2 = vfmaq_f64(
-                    vfmaq_f64(r2, vdupq_n_f64(-572.0), vq2),
-                    vdupq_n_f64(394.0),
-                    vq0,
-                );
-                let c3 = vsubq_f64(vfmaq_f64(vaddq_f64(a1, p2), vdupq_n_f64(214.0), vq2), r2);
-                let c4 = vaddq_f64(vfmaq_f64(vsubq_f64(a0, p1), vdupq_n_f64(71.0), vq2), r1);
-                let c5 = vfmaq_f64(vnegq_f64(vq3), vdupq_n_f64(-24.0), vq2);
-                let b0 = vld1q_f64(self.kernel_buf[0].as_ptr());
-                let b1 = vld1q_f64(self.kernel_buf[1].as_ptr());
-                let b2 = vld1q_f64(self.kernel_buf[2].as_ptr());
-                let b3 = vld1q_f64(self.kernel_buf[3].as_ptr());
-                let b4 = vld1q_f64(self.kernel_buf[4].as_ptr());
-                let out = vmulq_n_f64(vaddq_f64(b0, c0), 1.0 / 512.0);
-                vst1q_f64(self.kernel_buf[0].as_mut_ptr(), vaddq_f64(b1, c1));
-                vst1q_f64(self.kernel_buf[1].as_mut_ptr(), vaddq_f64(b2, c2));
-                vst1q_f64(self.kernel_buf[2].as_mut_ptr(), vaddq_f64(b3, c3));
-                vst1q_f64(self.kernel_buf[3].as_mut_ptr(), vaddq_f64(b4, c4));
-                vst1q_f64(self.kernel_buf[4].as_mut_ptr(), c5);
-                (vgetq_lane_f64::<0>(out), vgetq_lane_f64::<1>(out))
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let mut out = [0.0; 2];
-            for lane in 0..2 {
-                let (q0, q1, q2, q3) = (q0[lane], q1[lane], q2[lane], q3[lane]);
-                let a0 = -25.0 * q0;
-                let a1 = 84.0 * q0;
-                let p1 = 51.0 * q1;
-                let p2 = 358.0 * q1;
-                let r1 = 89.0 * q3;
-                let r2 = 262.0 * q3;
-                let c0 = (-27.0f64).mul_add(q2, a0 + p1) + q3;
-                let c1 = 338.0f64.mul_add(q2, a1 - p2) - r1;
-                let c2 = 394.0f64.mul_add(q0, (-572.0f64).mul_add(q2, r2));
-                let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
-                let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
-                let c5 = (-24.0f64).mul_add(q2, -q3);
-                out[lane] = (self.kernel_buf[0][lane] + c0) * (1.0 / 512.0);
-                self.kernel_buf[0][lane] = self.kernel_buf[1][lane] + c1;
-                self.kernel_buf[1][lane] = self.kernel_buf[2][lane] + c2;
-                self.kernel_buf[2][lane] = self.kernel_buf[3][lane] + c3;
-                self.kernel_buf[3][lane] = self.kernel_buf[4][lane] + c4;
-                self.kernel_buf[4][lane] = c5;
-            }
-            (out[0], out[1])
-        }
-    }
-
-    /// Projects per-sample continuous-time moments through the non-default B-spline
-    /// anti-aliasing kernels (lane 0 of `kernel_buf`).
-    #[inline]
-    fn step_kernel_legacy(&mut self, b0: f64, b1: f64, b2: f64, b3: f64, fast: bool) -> f64 {
-        match self.params.kernel {
-            AntiAliasKernel::QuadraticBSpline => {
-                let h = self.h;
-                let hb1 = h * b1;
-                let hhb0 = h * h * b0;
-                let here = (-2.0f64).mul_add(hb1, hhb0) + b2;
-                let next = 2.0f64.mul_add(hb1, hhb0) - 2.0 * b2;
-                let norm = if fast {
-                    self.norm_h3
-                } else {
-                    0.5 / (h * h * h)
-                };
-                let mix = (self.kernel_buf[0][0] + here) * norm;
-                self.kernel_buf[0][0] = self.kernel_buf[1][0] + next;
-                self.kernel_buf[1][0] = b2;
-                mix
-            }
-            AntiAliasKernel::CubicBSpline => {
-                let q0 = b0 * self.inv_h;
-                let q1 = b1 * self.inv_h2;
-                let q2 = b2 * self.inv_h3;
-                let q3 = b3 * self.inv_h4;
-                let t1 = 3.0 * q1;
-                let t2 = 3.0 * q2;
-                let t3 = 3.0 * q3;
-                let c0 = (q0 - t1) + (t2 - q3);
-                let c1 = 4.0f64.mul_add(q0, (-2.0f64).mul_add(t2, t3));
-                let c2 = (q0 + t1) + (t2 - t3);
-                let mix = (self.kernel_buf[0][0] + c0) * (1.0 / 6.0);
-                self.kernel_buf[0][0] = self.kernel_buf[1][0] + c1;
-                self.kernel_buf[1][0] = self.kernel_buf[2][0] + c2;
-                self.kernel_buf[2][0] = q3;
-                mix
-            }
-            AntiAliasKernel::CubicSf3 => unreachable!("handled by step_cubic_sf3_pair"),
-        }
-    }
-
-    /// Projects converter A's moments through `CubicSf3` for the `osc_a` tap (lane 1 of
-    /// `kernel_buf`) when a legacy mix kernel is selected.
-    #[inline]
-    fn step_osc_a_sf3(&mut self, src: &[f64; 4]) -> f64 {
-        let q0 = src[0] * self.inv_h;
-        let q1 = src[1] * self.inv_h2;
-        let q2 = src[2] * self.inv_h3;
-        let q3 = src[3] * self.inv_h4;
-        let a0 = -25.0 * q0;
-        let a1 = 84.0 * q0;
-        let p1 = 51.0 * q1;
-        let p2 = 358.0 * q1;
-        let r1 = 89.0 * q3;
-        let r2 = 262.0 * q3;
-        let c0 = (-27.0f64).mul_add(q2, a0 + p1) + q3;
-        let c1 = 338.0f64.mul_add(q2, a1 - p2) - r1;
-        let c2 = 394.0f64.mul_add(q0, (-572.0f64).mul_add(q2, r2));
-        let c3 = 214.0f64.mul_add(q2, a1 + p2) - r2;
-        let c4 = 71.0f64.mul_add(q2, a0 - p1) + r1;
-        let c5 = (-24.0f64).mul_add(q2, -q3);
-        let aa = (self.kernel_buf[0][1] + c0) * (1.0 / 512.0);
-        self.kernel_buf[0][1] = self.kernel_buf[1][1] + c1;
-        self.kernel_buf[1][1] = self.kernel_buf[2][1] + c2;
-        self.kernel_buf[2][1] = self.kernel_buf[3][1] + c3;
-        self.kernel_buf[3][1] = self.kernel_buf[4][1] + c4;
-        self.kernel_buf[4][1] = c5;
-        aa
-    }
-
-    /// Applies the 2×-OS 3-tap post-VCF HF tilt trim `[-a, 1+2a, -a]` (`a = 30/512`) to
-    /// `x`, flattening 20 kHz droop at 96 kHz from −0.73 dB to ±0.05 dB (exact unity DC;
-    /// no-op at 4×/8×/16× OS).
-    #[inline]
-    fn apply_hf_trim(en: bool, z: &mut [f64; 2], x: f64) -> f64 {
-        const A: f64 = 30.0 / 512.0;
-        const B: f64 = 1.0 + 2.0 * A;
-        if !en {
-            return x;
-        }
-        let y = B.mul_add(z[0], -A * (x + z[1]));
-        z[1] = z[0];
-        z[0] = x;
-        y
     }
 
     /// Completes a block staged by [`stage_pair_split`]: runs the filter, VCA and return
@@ -3327,7 +1813,7 @@ impl Voice {
                 };
                 let vo = self.vca.step(vcf, cv.gain.at(i), cv.pan.at(i), zv);
                 let o = self.out.step(-vo.left);
-                let adc = Self::apply_hf_trim(self.hf_trim_en, &mut self.hf_trim_z, o.adc_diff);
+                let adc = o.adc_diff;
                 out.adc1.push(adc);
                 out.iv_out.push(o.v_iv);
             }
@@ -3355,7 +1841,7 @@ impl Voice {
                 // upward spike at pin 23, and only an upward excursion of the I/V output can
                 // trip the comparator (bias 2.25 V, threshold 2.5 V on the average).
                 let o = self.out.step(-vo.left);
-                let adc = Self::apply_hf_trim(self.hf_trim_en, &mut self.hf_trim_z, o.adc_diff);
+                let adc = o.adc_diff;
                 out.adc1.push(adc);
                 out.iv_out.push(o.v_iv);
                 if let Some(p) = probes.as_deref_mut() {

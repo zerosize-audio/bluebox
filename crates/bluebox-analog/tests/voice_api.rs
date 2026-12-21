@@ -157,7 +157,7 @@ fn tzfm_at_depth_zero_is_bit_identical_to_plain_processing() {
         f0: Some(Signal::Const(400.0)),
         sync: &[],
     };
-    for core in [TzCore::Circuit, TzCore::Ideal, TzCore::Naive] {
+    for core in [TzCore::Circuit, TzCore::Ideal] {
         let mut a = quiet(2);
         let mut b = quiet(2);
         b.set_tzfm(Some(tz_cfg(core)));
@@ -203,29 +203,21 @@ fn engaged(core: TzCore, syncs: &[f64]) -> (Vec<f64>, Vec<f64>, bool) {
 #[test]
 fn engaged_cores_run_and_differ() {
     let (a_ideal, s_ideal, e_ideal) = engaged(TzCore::Ideal, &[]);
-    let (a_naive, s_naive, e_naive) = engaged(TzCore::Naive, &[]);
     let (a_circ, s_circ, e_circ) = engaged(TzCore::Circuit, &[]);
-    assert!(e_ideal && e_naive && e_circ, "depth 0.5 engages the add-on");
-    for s in [&s_ideal, &s_naive, &s_circ] {
+    assert!(e_ideal && e_circ, "depth 0.5 engages the add-on");
+    for s in [&s_ideal, &s_circ] {
         assert!(s.iter().all(|x| x.is_finite() && x.abs() <= 1.0 + 1e-9));
     }
-    for a in [&a_ideal, &a_naive, &a_circ] {
+    for a in [&a_ideal, &a_circ] {
         assert!(a.iter().all(|x| x.is_finite()));
     }
-    // The ideal parts make the circuit core equal to the ideal one (to rounding of the
-    // reconstruction); the naive core is point-sampled and so differs visibly.
+    // The ideal parts make the circuit core equal to the ideal one.
     let d_circ = s_ideal
         .iter()
         .zip(&s_circ)
         .map(|(x, y)| (x - y).abs())
         .fold(0.0, f64::max);
-    let d_naive = s_ideal
-        .iter()
-        .zip(&s_naive)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f64::max);
     assert!(d_circ < 1e-6, "{d_circ}");
-    assert!(d_naive > 1e-3, "{d_naive}");
     // Deterministic.
     assert_eq!(engaged(TzCore::Circuit, &[]).0, a_circ);
 }
@@ -233,7 +225,7 @@ fn engaged_cores_run_and_differ() {
 #[test]
 fn sync_instants_restart_every_core() {
     let syncs = [400.5 / DEFAULT_SAMPLE_RATE, 900.25 / DEFAULT_SAMPLE_RATE];
-    for core in [TzCore::Ideal, TzCore::Naive, TzCore::Circuit] {
+    for core in [TzCore::Ideal, TzCore::Circuit] {
         let (_, free, _) = engaged(core, &[]);
         let (_, synced, _) = engaged(core, &syncs);
         assert_eq!(
@@ -311,11 +303,18 @@ fn pair_entry_matches_single_voices_and_cross_modulates() {
         assert_eq!(ol.adc1.len(), n);
         assert_eq!(pl.slope_a.len(), n);
         assert!(ol.adc1.iter().all(|x| x.is_finite()));
-        // The unmodulated voice runs as it would alone.
+        // The unmodulated voice runs as it would alone, to rounding (the pair's network
+        // integrates it alongside the modulated one).
         let mut alone = mk(2);
         let mut o = VoiceOutput::default();
         alone.process(n, &inp, &mut o, None);
-        assert_eq!(or, o);
+        assert_eq!(or.adc1.len(), o.adc1.len());
+        let worst = or
+            .adc1
+            .iter()
+            .zip(&o.adc1)
+            .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 1e-9, "unmodulated voice departs by {worst:e} V");
         // The modulated one differs from the sample-stream-only run.
         assert_ne!(ol.adc1, solo[0].adc1);
     }

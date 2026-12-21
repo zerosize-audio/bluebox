@@ -3,10 +3,10 @@
 //! by the AD1836's own decimation filter, as 24-bit stereo WAV files.
 //!
 //! ```text
-//! cargo run --release -p bluebox-analog --example tzfm_demo -- OUT_DIR [circuit|ideal|naive|all]
+//! cargo run --release -p bluebox-analog --example tzfm_demo -- OUT_DIR [circuit|ideal|all]
 //! ```
 //!
-//! Per core (`circuit`, `ideal`; `naive` renders only the saw sweep):
+//! Per core (`circuit`, `ideal`):
 //!
 //! * `<core>_saw_sweeps.wav` — saw at 220 Hz modulated by a sine digital oscillator
 //!   (`bluebox_mathosc::band_limited`, computed at the voice rate), depth swept 0 → 1 over
@@ -203,7 +203,7 @@ fn voice(seed: u64, core: TzCore) -> Voice {
     });
     let params = match core {
         TzCore::Circuit => TzfmParams::draw(seed, Tolerances::typical()),
-        _ => TzfmParams::ideal(),
+        TzCore::Ideal => TzfmParams::ideal(),
     };
     v.set_tzfm(Some(TzfmConfig {
         core,
@@ -410,23 +410,16 @@ fn main() {
     std::fs::create_dir_all(&dir).expect("output directory");
     let which = args.next().unwrap_or_else(|| "all".into());
     bluebox_mathosc::prepare();
-    let cores: Vec<(&str, TzCore)> = [
-        ("circuit", TzCore::Circuit),
-        ("ideal", TzCore::Ideal),
-        ("naive", TzCore::Naive),
-    ]
-    .into_iter()
-    .filter(|(n, _)| which == "all" || which == *n)
-    .collect();
+    let cores: Vec<(&str, TzCore)> = [("circuit", TzCore::Circuit), ("ideal", TzCore::Ideal)]
+        .into_iter()
+        .filter(|(n, _)| which == "all" || which == *n)
+        .collect();
     for (name, core) in cores {
         write(
             &dir,
             &format!("{name}_saw_sweeps.wav"),
             &render(core, &sweeps(20.0, RATIOS, Box::new(|_| Wave::Saw))),
         );
-        if core == TzCore::Naive {
-            continue;
-        }
         let slot = 11.0;
         let tri_pulse = Score {
             seconds: 2.0 * slot * 3.0,

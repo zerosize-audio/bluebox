@@ -6,6 +6,11 @@
 # release, which creates the `v<version>` tag; pushes without a version bump release
 # nothing. The release notes come from .github/release-notes/v<version>.md.
 #
+# Pre-releases: on the test branch osc/cb-spmp, a SemVer pre-release version (one with a
+# `-`, e.g. 0.2.0-beta.1) not yet tagged is published, after the same gates, as a GitHub
+# pre-release (not marked latest). Main never publishes a pre-release version, and the
+# test branch never publishes anything else.
+#
 # The tests that need the instrument's OS files get them from Sequential at run time
 # (.github/scripts/fetch-os-files.sh). They are never committed or uploaded: the os-files job
 # downloads them once on macOS (Sequential's site keeps refusing the Linux runners) into the
@@ -151,11 +156,12 @@ jobs:
               || { echo "::error::$k differs from the committed receipt: run proofs/verify.sh and commit proofs/anneal/receipt.json"; exit 1; }
           done
 
-  # Mathlib layer: machine-checked aliasing bounds for the shipped anti-aliasing kernels
-  # (proofs/alias). The pinned Lean release is checked against its SHA-256 (the same as the
-  # Anneal image's); Mathlib's prebuilt oleans come from its cache, kept between runs.
-  alias-proofs:
-    name: formal proofs (Lean 4 + Mathlib alias bounds)
+  # Mathlib layer: the CB-SPMP oscillator-engine identities that OSC 1/2 rely on
+  # (proofs/cbspmp, taken from github.com/zerosize-audio/cb-spmp at the pinned rev). The
+  # pinned Lean release is checked against its SHA-256 (the same as the Anneal image's);
+  # Mathlib's prebuilt oleans come from its cache, kept between runs.
+  cbspmp-proofs:
+    name: formal proofs (Lean 4 + Mathlib CB-SPMP engine)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -176,16 +182,16 @@ jobs:
         with:
           path: |
             ~/.cache/mathlib
-            proofs/alias/.lake/packages
-            !proofs/alias/.lake/packages/*/.lake
-          key: mathlib-v4.35.0-${{ hashFiles('proofs/alias/lake-manifest.json', 'proofs/alias/lean-toolchain') }}
+            proofs/cbspmp/.lake/packages
+            !proofs/cbspmp/.lake/packages/*/.lake
+          key: mathlib-v4.35.0-${{ hashFiles('proofs/cbspmp/lake-manifest.json', 'proofs/cbspmp/lean-toolchain') }}
 
-      - name: Check the alias proofs
-        run: proofs/alias/check.sh
+      - name: Check the CB-SPMP proofs
+        run: proofs/cbspmp/check.sh
 
   package:
     name: package (${{ matrix.name }})
-    needs: [test, proofs, alias-proofs]
+    needs: [test, proofs, cbspmp-proofs]
     strategy:
       fail-fast: false
       matrix:
@@ -256,14 +262,16 @@ jobs:
           name: release-${{ matrix.name }}
           path: dist/*.zip
 
-  # Whether this commit should be released: on main, with a version not yet tagged.
+  # Whether this commit should be released: on main, with a release version not yet
+  # tagged; on the pre-release branch, with a pre-release version not yet tagged.
   plan:
     needs: package
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/osc/cb-spmp'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -272,7 +280,15 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/bluebox/Cargo.toml | head -1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" > /dev/null 2>&1; then
+          if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/heads/main && "$prerelease" == true ]]; then
+            echo "::warning::v$version is a pre-release version: main does not publish it"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" != refs/heads/main && "$prerelease" != true ]]; then
+            echo "v$version is not a pre-release version: only main publishes it"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" > /dev/null 2>&1; then
             echo "v$version is already released"
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
@@ -304,6 +320,9 @@ jobs:
             set -- --notes-file "$notes"
           else
             set -- --generate-notes
+          fi
+          if [[ "${{ needs.plan.outputs.prerelease }}" == true ]]; then
+            set -- "$@" --prerelease --latest=false
           fi
           gh release create "v$version" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Bluebox $version" "$@"

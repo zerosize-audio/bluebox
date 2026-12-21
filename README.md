@@ -10,11 +10,11 @@ It emulates the hardware, not the sound. The instrument's own firmware runs unmo
 - the AD1836 codec between them and the analog board.
 
 The analog voices (oscillator cores, filter, VCA, output stage) are modelled at component
-level. The oscillators use an unusual design of our own, **EMP-oscillators** (exact-event
-moment projection): they solve the oscillator circuit in continuous time, place every edge
-and corner at its exact sub-sample time, and band-limit the waveform by integrating it
-exactly, with no BLEP tables or wavetables. [docs/oscillators.md](docs/oscillators.md)
-describes them in detail. The filter's OTA cells are solved with Newton iteration around
+level. Oscillators 1 and 2 run on [CB-SPMP](https://github.com/zerosize-audio/cb-spmp):
+it solves each oscillator's phase in continuous time (and the two oscillators together
+when they modulate each other or themselves), places every edge and corner at its exact
+sub-sample time, and band-limits the waveform by integrating it exactly, with no BLEP
+tables or wavetables. [docs/oscillators.md](docs/oscillators.md) describes them in detail. The filter's OTA cells are solved with Newton iteration around
 the whole resonance loop on a stiffness-adaptive trapezoidal/backward-Euler integrator.
 
 ### Beyond the hardware
@@ -28,7 +28,7 @@ model is chosen on the FILTER page, where the stock filter is the default.
   tables or (OSC 3/4: MATH) from closed-form waveforms that morph continuously, with the
   firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
   hardware does not have, is added on top, with a choice of a circuit-level or ideal core.
-  The oscillators are band-limited [EMP-oscillators](docs/oscillators.md), and thru-zero
+  Oscillators 1 and 2 are band-limited by [CB-SPMP](docs/oscillators.md), and thru-zero
   FM is modelled on the analog circuit, with no shortcuts for particular modulation sources.
 - **Additional filters.** Besides the stock 2/4-pole low-pass, the FILTER page offers
   pole-mixed high-pass, band-pass, notch and phaser responses of the same chip, plus a
@@ -183,7 +183,7 @@ plays its stock low-pass whatever the filter model; the status line counts what 
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
-  both are band-limited by the same exact integration.
+  both are band-limited by the same exact integration (CB-SPMP).
 - **Math oscillators:** osc 3/4 play band-limited, morphing waveform families computed
   from phase instead of wavetables.
 - **VCA gate:** a zero-cross VCA gate. In x-gate mode it also restarts all four
@@ -238,7 +238,7 @@ HOME=$(mktemp -d) BLUEBOX_OS_DIR=/path/to/os/files \
 | [`adsp219x`](crates/adsp219x) | ADSP-219x instruction decoder, disassembler and core |
 | [`adsp2191`](crates/adsp2191) | The ADSP-2191's peripherals: clock, interrupts, timers, SPI, SPORT, DMA, boot ROM |
 | [`ad1836`](crates/ad1836) | AD1836A codec: SPI control port, serial ports, and the converters' filters, noise and full scale |
-| [`bluebox-analog`](crates/bluebox-analog) | Component-level analog voice: oscillator cores, OTA-cascade filter, current-mode VCA, output stage, autotune comparator |
+| [`bluebox-analog`](crates/bluebox-analog) | Component-level analog voice: oscillator cores (on [CB-SPMP](https://github.com/zerosize-audio/cb-spmp)), OTA-cascade filter, current-mode VCA, output stage, autotune comparator |
 | [`bluebox-mathosc`](crates/bluebox-mathosc) | Math waveform generators for the digital oscillators |
 | [`bluebox-os`](crates/bluebox-os) | Decoders for the instrument's SysEx OS and program dumps |
 | [`bluebox-board`](crates/bluebox-board) | The whole board on one deterministic timebase: glue logic, boot flash, CV path, panel and MIDI |

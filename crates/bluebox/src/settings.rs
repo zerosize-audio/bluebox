@@ -90,7 +90,8 @@ impl OversamplingMode {
 }
 
 /// How finely the analog oscillators (osc 1 and osc 2) and the modulation between them
-/// are stepped: the realtime stepping, or "reference" at 256 × 48 kHz. Only the
+/// are solved: the realtime setting, or "reference", the most accurate setting of the
+/// CB-SPMP engine (see `bluebox_analog::voice::OscQuality::Reference`). Only the
 /// oscillators change; the filter, VCA, codec and firmware keep their rates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
@@ -98,8 +99,9 @@ pub enum OscillatorQuality {
     /// The realtime stepping (always used for realtime playback).
     #[default]
     Standard = 0,
-    /// Reference: oscillators and every modulation between them at 256 × 48 kHz, for
-    /// offline renders (many times slower than real time).
+    /// Reference: each oscillator's phase in 16 collocation pieces per voice sample, and
+    /// self-FM and cross-FM solved to a rounding-level collocation defect (up to 128
+    /// pieces per sample), for offline renders (many times slower than real time).
     Reference = 1,
 }
 

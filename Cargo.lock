@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "bluebox"
-version = "0.1.4"
+version = "0.2.0-beta.1"
 dependencies = [
  "ad1836",
  "bluebox-analog",
@@ -456,6 +456,7 @@ dependencies = [
  "bluebox-math",
  "bluebox-mathosc",
  "bluebox-mod-core",
+ "cb-spmp-handover",
 ]
 
 [[package]]
@@ -585,6 +586,11 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "cb-spmp-handover"
+version = "2.2.0"
+source = "git+https://github.com/zerosize-audio/cb-spmp?rev=5b5bfe32e15f5b8c85408b2357b349dce110f402#5b5bfe32e15f5b8c85408b2357b349dce110f402"
 
 [[package]]
 name = "cc"

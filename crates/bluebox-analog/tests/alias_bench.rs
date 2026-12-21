@@ -24,7 +24,7 @@ use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
 use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
-use bluebox_analog::voice::{AntiAliasKernel, Probes, Thermal, Voice, VoiceOutput, VoiceParams};
+use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 use common::lattice::{HALF_LOBE, fir_decimate, hq_filter, pick_fc, power_spectrum, split};
 
 const N48: usize = 1 << 18;
@@ -57,7 +57,6 @@ struct Tz {
 #[derive(Debug, Clone, Copy)]
 struct Spec {
     os: usize,
-    kernel: AntiAliasKernel,
     precision: Precision,
     wave: Wave,
     /// Converter (timer) frequency, Hz.
@@ -75,7 +74,6 @@ impl Spec {
     fn plain(os: usize, wave: Wave, f0: f64) -> Self {
         Self {
             os,
-            kernel: AntiAliasKernel::default(),
             precision: Precision::Reference,
             wave,
             f0,
@@ -105,7 +103,6 @@ fn render(s: &Spec, n: usize) -> Vec<f64> {
         noise: false,
         thermal: Thermal::off(),
         precision: s.precision,
-        kernel: s.kernel,
         ..VoiceParams::default()
     });
     if let Some(tz) = s.tz {
@@ -436,45 +433,36 @@ fn zz_method_floor() {
     }
 }
 
-/// Attribution: kernel and oversampling sweeps of selected hard cases.
+/// Attribution: oversampling sweeps of selected hard cases.
 #[test]
 #[ignore = "scratch measurement"]
 fn zz_attribution() {
     let mut jobs: Vec<(String, Spec)> = Vec::new();
     for os in [2usize, 4, 8, 16] {
-        for (kn, k) in [
-            ("B2", AntiAliasKernel::QuadraticBSpline),
-            ("B3", AntiAliasKernel::CubicBSpline),
-            ("SF3", AntiAliasKernel::CubicSf3),
-        ] {
+        {
+            let kn = "v3";
             let f0 = pick_fc(5000.0, 1.0, os);
-            let mut s = Spec::plain(os, Wave::Saw, f0);
-            s.kernel = k;
+            let s = Spec::plain(os, Wave::Saw, f0);
             jobs.push((format!("{os:>2}x {kn:<3} static saw 5k"), s));
-            let mut s = Spec::plain(os, Wave::Pulse, f0);
-            s.kernel = k;
+            let s = Spec::plain(os, Wave::Pulse, f0);
             jobs.push((format!("{os:>2}x {kn:<3} static pulse10% 5k"), s));
             let fc = pick_fc(5000.0, 100.0, os);
             let mut s = Spec::plain(os, Wave::Saw, fc);
-            s.kernel = k;
             s.spacing = fc / 100.0;
             s.tz = Some(ideal_tz(1.0, 1.41 * fc));
             jobs.push((format!("{os:>2}x {kn:<3} TZFM ideal saw 5k 1.41"), s));
             let fc = pick_fc(2000.0, 100.0, os);
             let mut s = Spec::plain(os, Wave::Saw, fc);
-            s.kernel = k;
             s.spacing = fc / 100.0;
             s.tz = Some(ideal_tz(1.0, 1.41 * fc));
             jobs.push((format!("{os:>2}x {kn:<3} TZFM ideal saw 2k 1.41"), s));
             let f0 = pick_fc(5000.0, 37.0, os);
             let mut s = Spec::plain(os, Wave::Pulse, f0);
-            s.kernel = k;
             s.spacing = f0 / 37.0;
             s.pw = Pw::Sine(f0 / 3.7);
             jobs.push((format!("{os:>2}x {kn:<3} PWM 5k"), s));
             let fm = pick_fc(2000.0, 1.0, os);
             let mut s = Spec::plain(os, Wave::Saw, 7.7 * fm);
-            s.kernel = k;
             s.spacing = fm;
             s.master = Some(fm);
             jobs.push((

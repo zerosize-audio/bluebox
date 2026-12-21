@@ -1,8 +1,8 @@
 //! The reference oscillator stepping ([`OscQuality::Reference`]): the standard stepping
-//! is untouched by it, it converges as its sub-step shrinks (far closer to a four times
-//! finer stepping than the standard one is), it equals the standard stepping where
-//! nothing inside the board modulates the oscillators, and it stays deterministic and
-//! finite under deep self and thru-zero cross modulation.
+//! is untouched by it, it is far closer than the standard stepping to a fixed fine
+//! stepping (64 pieces per sample) wherever the oscillators are modulated, it equals the
+//! standard stepping to rounding where nothing modulates them, and it stays
+//! deterministic and finite under deep self and thru-zero cross modulation.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -20,7 +20,7 @@ use bluebox_analog::voice::{
 };
 use common::reset_train;
 
-/// Voice rate: 2× (the realtime default), where the reference takes 128 sub-steps.
+/// Voice rate: 2× (the realtime default).
 const OS: usize = 2;
 const BLOCK: usize = 64 * OS;
 
@@ -65,7 +65,7 @@ fn voice(seed: u64, fs: f64, core: TzCore) -> Voice {
     });
     let params = match core {
         TzCore::Circuit => TzfmParams::draw(seed, v.params().tolerances),
-        _ => TzfmParams::ideal(),
+        TzCore::Ideal => TzfmParams::ideal(),
     };
     v.set_tzfm(Some(TzfmConfig {
         core,
@@ -211,11 +211,8 @@ fn rel(a: &[f64], b: &[f64], skip: usize) -> f64 {
     (d / r.max(1e-300)).sqrt()
 }
 
-fn m_ref() -> u32 {
-    OscQuality::Reference
-        .substeps(48_000.0 * OS as f64)
-        .unwrap() as u32
-}
+/// Pieces per sample of the fine stepping the others are measured against.
+const FINE: u32 = 64;
 
 /// The standard stepping through the `_with` entry points is the standard stepping.
 #[test]
@@ -254,13 +251,15 @@ fn standard_through_the_quality_entry_is_bit_identical() {
     }
 }
 
-/// Reference with `M` and `4·M` sub-steps agree far more closely than the standard
-/// stepping agrees with `4·M`, for self modulation, thru-zero cross modulation (mutual
-/// and one-way) and FM from outside the board.
+/// The reference stepping agrees with a fixed fine stepping ([`FINE`] pieces per sample)
+/// far more closely than the standard stepping does, for self modulation, thru-zero
+/// cross modulation (mutual and one-way) and FM from outside the board.
 #[test]
 fn reference_converges_where_modulation_is_coupled() {
-    let m = m_ref();
-    assert_eq!(m, 128, "128 sub-steps per sample at 2×");
+    assert_eq!(
+        OscQuality::Reference.substeps(48_000.0 * OS as f64),
+        Some(16)
+    );
     let dur = 0.06;
     let skip = 96;
     let cases = [
@@ -295,19 +294,12 @@ fn reference_converges_where_modulation_is_coupled() {
     for (name, patch, shapes) in cases {
         let core = TzCore::Circuit;
         let std = run(patch, shapes, core, OscQuality::Standard, true, dur);
-        let r1 = run(
-            patch,
-            shapes,
-            core,
-            OscQuality::ReferenceSubsteps(m),
-            false,
-            dur,
-        );
+        let r1 = run(patch, shapes, core, OscQuality::Reference, false, dur);
         let r4 = run(
             patch,
             shapes,
             core,
-            OscQuality::ReferenceSubsteps(4 * m),
+            OscQuality::ReferenceSubsteps(FINE),
             false,
             dur,
         );
@@ -317,7 +309,7 @@ fn reference_converges_where_modulation_is_coupled() {
         let a_std = rel(&std.adc[k], &r4.adc[k], skip);
         let a_ref = rel(&r1.adc[k], &r4.adc[k], skip);
         println!(
-            "{name}: osc 1 vs reference 4M: standard {:.1} dB, reference M {:.1} dB \
+            "{name}: osc 1 vs fine: standard {:.1} dB, reference {:.1} dB \
              (voice out: {:.1} dB, {:.1} dB)",
             20.0 * e_std.log10(),
             20.0 * e_ref.log10(),
@@ -325,15 +317,15 @@ fn reference_converges_where_modulation_is_coupled() {
             20.0 * a_ref.log10(),
         );
         assert!(
-            e_ref < 0.25 * e_std,
-            "{name}: reference M is {e_ref:.2e} from 4M, standard {e_std:.2e}"
+            e_ref < 0.25 * e_std || e_ref < 1e-9,
+            "{name}: reference is {e_ref:.2e} from the fine stepping, standard {e_std:.2e}"
         );
     }
 }
 
 /// Where nothing inside the board modulates the oscillators, the reference stepping is
-/// the standard one: bit for bit without thru-zero inputs, and to rounding with a core
-/// running unmodulated (the sub-steps' moments assemble the sample's exactly).
+/// the standard one to rounding, without thru-zero inputs and with a core running
+/// unmodulated (the pieces' exact moments assemble the sample's).
 #[test]
 fn reference_equals_standard_for_a_static_oscillator() {
     let shapes = [Shape::Saw, Shape::Pulse(0.3)];
@@ -354,11 +346,13 @@ fn reference_equals_standard_for_a_static_oscillator() {
         0.03,
     );
     for k in 0..2 {
+        let (e, a) = (
+            rel(&rf.osc[k], &std.osc[k], 0),
+            rel(&rf.adc[k], &std.adc[k], 0),
+        );
+        println!("no thru-zero inputs, voice {k}: osc {e:.1e}, voice out {a:.1e}");
         assert!(
-            std.adc[k]
-                .iter()
-                .zip(&rf.adc[k])
-                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            e < 1e-9 && a < 1e-9,
             "no thru-zero inputs: voice {k} differs"
         );
     }

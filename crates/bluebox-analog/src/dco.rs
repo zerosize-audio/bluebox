@@ -765,6 +765,19 @@ impl WaveConverter {
         self.i0 = self.p.mirror_gain * i;
     }
 
+    /// Sets the charging current for wave-shape CV `v_ws`, with the range switch
+    /// following the range edges among `events` (the oscillator engine of
+    /// [`crate::osc`] integrates the ramp; this converter only supplies its current).
+    pub(crate) fn set_drive(&mut self, v_ws: f64, events: &[(f64, ConverterEvent)]) {
+        for &(_, ev) in events {
+            if let ConverterEvent::Range(level) = ev {
+                self.range = level;
+                self.v_ws = f64::NAN;
+            }
+        }
+        self.update_current(v_ws);
+    }
+
     /// Advances one sample of length `h` with wave-shape CV `v_ws`, pulse-width CV
     /// `v_pw` and the sorted `events` (offsets within the sample, seconds).
     pub fn advance(
@@ -834,60 +847,6 @@ impl WaveConverter {
             }
         }
         m
-    }
-
-    /// Advances the converter state by one sample of length `h` without computing
-    /// waveform/pulse moments (used when the TZFM core drives the shaper for the entire
-    /// sample so `conv_a`'s moments would be discarded). Leaves all internal converter
-    /// state identical to [`Self::advance`].
-    pub(crate) fn advance_state_only(
-        &mut self,
-        h: f64,
-        v_ws: f64,
-        events: &[(f64, ConverterEvent)],
-    ) {
-        let i_before = self.i0;
-        self.update_current(v_ws);
-        if self.i0.to_bits() != i_before.to_bits() {
-            self.current_changed(0.0);
-        }
-        let mut t = 0.0;
-        for &(te, ev) in events {
-            let te = te.clamp(t, h);
-            self.integrate_state_only(t, te);
-            t = te;
-            match ev {
-                ConverterEvent::Timer(level) => self.timer(te, level),
-                ConverterEvent::Range(level) => {
-                    if self.precision != Precision::Fast {
-                        self.switch_to_direct(te);
-                    }
-                    self.range = level;
-                    self.v_ws = f64::NAN;
-                    self.update_current(v_ws);
-                    self.current_changed(te);
-                }
-            }
-        }
-        self.integrate_state_only(t, h);
-        if let Some(r) = &mut self.reset {
-            self.v = match &mut r.mode {
-                ResetMode::Table(plan) => plan.v_at(h - r.t_rise),
-                ResetMode::FastAnalytic { v0, v_sat, t_dis } => {
-                    let tau = (h - r.t_rise).max(0.0);
-                    if *t_dis > 0.0 && tau < *t_dis {
-                        *v0 - (*v0 - *v_sat) * (tau / *t_dis)
-                    } else {
-                        *v_sat
-                    }
-                }
-                ResetMode::Direct { x, .. } => x.v,
-            };
-            r.t_rise -= h;
-            if let Some(f) = &mut r.t_fall {
-                *f -= h;
-            }
-        }
     }
 
     /// Adds shot noise of the charging current over a step `h` (charge variance 2qIh).
@@ -1090,133 +1049,6 @@ impl WaveConverter {
         if t < b {
             self.integrate_free(t, b, v_pw, m);
         }
-    }
-
-    fn integrate_state_only(&mut self, a: f64, b: f64) {
-        let mut t = a;
-        while self.reset.is_some() && t < b {
-            t = self.integrate_reset_state_only(t, b);
-        }
-        if t < b {
-            self.integrate_free_state_only(t, b);
-        }
-    }
-
-    fn integrate_reset_state_only(&mut self, a: f64, b: f64) -> f64 {
-        enum Next {
-            Continue(f64),
-            Handoff(f64, f64),
-            Direct(f64),
-        }
-        let net = self.net;
-        let Some(r) = &mut self.reset else { return a };
-        let t_rise = r.t_rise;
-        let next = match &mut r.mode {
-            ResetMode::Direct { x, dt, tol } => {
-                let th = r.t_fall.map(|f| f + T_HOLD);
-                let end = th.map_or(b, |th| b.min(th));
-                let tol = *tol;
-                net.integrate_oracle(self.i0, self.drive, x, a, end, dt, &tol, |_| true);
-                if th.is_some_and(|th| end >= th) {
-                    Next::Handoff(end, net.handoff(*x))
-                } else {
-                    Next::Continue(end)
-                }
-            }
-            ResetMode::FastAnalytic { v_sat, .. } => {
-                let v_sat = *v_sat;
-                let th = r.t_fall.map(|f| f + FAST_T_HOLD);
-                let end = th.map_or(b, |th| b.min(th));
-                if th.is_some_and(|th| end >= th) {
-                    Next::Handoff(end, v_sat)
-                } else {
-                    Next::Continue(end)
-                }
-            }
-            ResetMode::Table(plan) => {
-                let w_tab = plan.width();
-                let (th, horizon) = r.t_fall.map_or(
-                    (t_rise + w_tab + T_HOLD, t_rise + w_tab + 0.5 * W_QUANTUM),
-                    |f| (f + T_HOLD, f + T_HOLD),
-                );
-                let end = b.min(th).min(horizon);
-                if r.t_fall.is_some() && end >= th {
-                    let vh = plan.v_handoff(th - T_HOLD - t_rise);
-                    let tau_h = th - t_rise;
-                    let gain = net.i_src(1.0, vh).0 - net.i_src(0.0, vh).0;
-                    let mut dq = 0.0;
-                    for k in 1..r.n_i {
-                        let (s, i) = r.i_steps[k];
-                        if s < tau_h {
-                            let di = i - r.i_steps[k - 1].1;
-                            dq += di * (tau_h - s).mul_add(gain, plan.current_response(s));
-                        }
-                    }
-                    Next::Handoff(th, vh + dq / net.collector_charge(vh).1)
-                } else if end < b && end >= horizon {
-                    Next::Direct(end)
-                } else {
-                    Next::Continue(end)
-                }
-            }
-        };
-        match next {
-            Next::Continue(t) => t,
-            Next::Handoff(t, v) => {
-                self.reset = None;
-                self.set_v(v);
-                t
-            }
-            Next::Direct(t) => {
-                self.switch_to_direct(t);
-                t
-            }
-        }
-    }
-
-    fn integrate_free_state_only(&mut self, a: f64, b: f64) {
-        let fast = self.precision == Precision::Fast;
-        let alpha = self.i0 + self.p.i_offset;
-        let (beta, k, slope0) = if fast {
-            let beta = self.i0 * self.inv_mirror_va;
-            let inv_c = self.inv_c_ct;
-            (beta, beta * inv_c, beta.mul_add(self.v, alpha) * inv_c)
-        } else {
-            let c = self.c_ct;
-            let beta = self.i0 / self.p.mirror_va;
-            (beta, beta / c, beta.mul_add(self.v, alpha) / c)
-        };
-        let v0 = self.v;
-        let dt = b - a;
-        let x = k * dt;
-        let er = if fast && x.abs() < 1e-2 {
-            x.mul_add(x.mul_add(1.0 / 6.0, 0.5), 1.0)
-        } else {
-            exprel_fast(x)
-        };
-        let v_end = v0 + slope0 * dt * er;
-        if v_end.max(v0) > self.p.v_compliance - 2.0 {
-            let mut m = Moments::default();
-            self.integrate_numeric(a, b, Threshold::constant(0.0), &mut m);
-            return;
-        }
-        let er2 = if fast && x.abs() < 1e-2 {
-            x.mul_add(x.mul_add(1.0 / 24.0, 1.0 / 6.0), 0.5)
-        } else {
-            exprel2(x)
-        };
-        let q_end = self.q_ct + alpha * dt + beta * dt * (slope0 * dt).mul_add(er2, v0);
-        let (qg, cg) = self.collector_charge(v_end);
-        let (v1, inv_cg) = if fast {
-            let inv_cg = self.inv_c_ct * (-cg).mul_add(self.inv_c_ct, 2.0);
-            (v_end - (qg - q_end) * inv_cg, inv_cg)
-        } else {
-            (v_end - (qg - q_end) / cg, 1.0 / cg)
-        };
-        self.v = v1;
-        self.q_ct = q_end;
-        self.c_ct = cg;
-        self.inv_c_ct = inv_cg;
     }
 
     /// Advances a reset from `a` towards `b`; returns the time reached (`b`, the
@@ -1885,37 +1717,6 @@ mod tests {
         }
         assert!(!c.resetting());
         assert!(c.ct_voltage() > 0.0);
-    }
-
-    #[test]
-    fn advance_state_only_matches_advance() {
-        for precision in [Precision::Reference, Precision::Fast] {
-            let mut a = conv();
-            let mut b = conv();
-            a.set_precision(precision);
-            b.set_precision(precision);
-            let h = 1.0 / 96_000.0;
-            for step in 0..80 {
-                let v_ws = if step < 40 { 3.2 } else { 4.8 };
-                let ev: &[(f64, ConverterEvent)] = match step {
-                    20 => &[
-                        (0.25 * h, ConverterEvent::Timer(true)),
-                        (0.25 * h + 2e-6, ConverterEvent::Timer(false)),
-                    ],
-                    40 => &[(0.5 * h, ConverterEvent::Range(true))],
-                    60 => &[
-                        (0.7 * h, ConverterEvent::Timer(true)),
-                        (0.7 * h + 2e-6, ConverterEvent::Timer(false)),
-                    ],
-                    _ => &[],
-                };
-                a.advance(h, v_ws, 2.5, ev);
-                b.advance_state_only(h, v_ws, ev);
-                assert_eq!(a.ct_voltage().to_bits(), b.ct_voltage().to_bits());
-                assert_eq!(a.charge_current().to_bits(), b.charge_current().to_bits());
-                assert_eq!(a.resetting(), b.resetting());
-            }
-        }
     }
 
     /// Runs `n` samples of a 2 kHz converter at 96 kHz whose pulse-width level sweeps

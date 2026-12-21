@@ -205,6 +205,8 @@ fn short_quiet_render_is_reproducible() {
     let n = 800;
     let d = tone(n);
     let inp = inputs(&d);
+    // the scalar CB-SPMP kernels, the same on every machine (see `tests/golden.rs`)
+    cb_spmp_handover::simd::set_force_scalar(true);
     let render = || {
         let mut board = AnalogBoard::new(quiet(7));
         let mut out = BoardOutput::default();
@@ -216,8 +218,8 @@ fn short_quiet_render_is_reproducible() {
     let h = fnv(a.adc1.iter().flatten().copied());
     assert_eq!(h, fnv(b.adc1.iter().flatten().copied()));
     // Pinned: any change to the voice model's numerics shows up here (re-recorded when the
-    // maths functions moved to `bluebox-math`).
-    assert_eq!(h, 0xbf4e_a3f3_170e_4b9a, "render checksum {h:#018x}");
+    // oscillators moved to CB-SPMP).
+    assert_eq!(h, 0xe494_ea1f_1601_9803, "render checksum {h:#018x}");
     assert!(
         a.adc1
             .iter()

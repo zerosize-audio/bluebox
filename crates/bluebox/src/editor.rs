@@ -3422,7 +3422,7 @@ impl Gui {
         cx.text(
             pos2(700.0, 480.0),
             Align2::LEFT_TOP,
-            "OFFLINE OSC: REFERENCE runs osc 1 and 2 and every\nmodulation between them (self-FM, cross-FM, sync, PWM)\nat 256 × 48 kHz, for the most exact offline bounce.\nIt applies to offline renders only and renders many\ntimes slower than real time; realtime playback always\nuses STANDARD. The filter and VCA keep their rate.",
+            "OFFLINE OSC: REFERENCE solves osc 1 and 2 in 16\npieces per sample, and self/cross-FM to rounding level\n(up to 128 pieces), for the most exact offline bounce.\nIt applies to offline renders only and renders many\ntimes slower than real time; realtime playback always\nuses STANDARD. The filter and VCA keep their rate.",
             BODY,
             SKIN.ink_2(),
         );
@@ -5357,7 +5357,8 @@ mod tests {
     // and SEQ's destinations and MOD's sixteen pickers), and the analyzer's scale marks
     // come with the R meter, before its readout. PROGRAMS adds EXPORT's target under its
     // buttons (EXPORT TO, the EDIT BUFFER / BANK SLOT segment and what the edit buffer
-    // does) before its note, whose wording follows the save dialog.
+    // does) before its note, whose wording follows the save dialog. SETUP describes
+    // OFFLINE OSC: REFERENCE as the CB-SPMP oscillators' most accurate settings.
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
         ("PROGRAMS", 10_697_554_885_265_077_257),
@@ -5368,7 +5369,7 @@ mod tests {
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 16_737_647_125_653_088_129),
+        ("SETUP", 9_473_788_786_080_961_272),
     ];
 
     #[test]

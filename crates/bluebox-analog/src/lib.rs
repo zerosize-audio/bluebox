@@ -55,29 +55,34 @@
 //!
 //! # Numerics
 //!
-//! * The timing capacitor is integrated in closed form while the reset transistor is
-//!   off (exact charge balance with the mirror's Early effect and the reset
-//!   transistor's collector junction); breakpoints of the shaper and pulse comparator
-//!   are located analytically. A reset (rising timer edge to a fixed hand-off 2 µs after
-//!   the falling edge) is a pure function of the capacitor voltage, the charging current
-//!   and the pulse width. It is taken from lazily built, process-wide tables of
-//!   converged Radau IIA (order 5) integrations of the charge-form Gummel–Poon
+//! * In a voice, oscillators 1 and 2 run on the CB-SPMP v3 engine
+//!   (<https://github.com/zerosize-audio/cb-spmp>, [`osc`]): each voice sample is one
+//!   engine tick, over which the phase is a collocation polynomial (CB-SPMP's
+//!   `PhaseClock`, or its Gauss–Legendre collocation network when self modulation or the
+//!   cross path between the two oscillators makes the rate depend on the outputs). The
+//!   timing capacitor's ramp (with the mirror's Early effect) is a function of the phase;
+//!   every event (wrap, timer reset, hard sync, shaper corner, pulse edge against a
+//!   pulse-width level moving linearly over the sample) is located on that polynomial,
+//!   and the 16 Legendre moments of the exact piecewise waveform go through the v3
+//!   projection ring (a 32-tick Kaiser-windowed sinc), which band-limits it with a delay
+//!   of [`osc::OSC_DELAY`] samples. In the voice the timer reset is an instant reset to
+//!   0 V held for the timer pulse; the transistor-level discharge below is kept in
+//!   [`dco::WaveConverter`] (component tests and the converter API) but no longer shapes
+//!   the voice's waveform.
+//! * [`dco::WaveConverter`] integrates the timing capacitor in closed form while the
+//!   reset transistor is off (exact charge balance with the mirror's Early effect and
+//!   the reset transistor's collector junction); breakpoints of the shaper and pulse
+//!   comparator are located analytically. A reset (rising timer edge to a fixed hand-off
+//!   2 µs after the falling edge) is a pure function of the capacitor voltage, the
+//!   charging current and the pulse width. It is taken from lazily built, process-wide
+//!   tables of converged Radau IIA (order 5) integrations of the charge-form Gummel–Poon
 //!   equations, interpolated by tensor Chebyshev series, so the result is converged
 //!   (below −170 dBFS at ADC1 against the integrations, which agree among themselves
 //!   to −150…−178 dBFS) and a smooth function of every input and parameter. Resets
 //!   outside the tables fall back to the same integrator. The depletion charges use a
 //!   smooth (analytic) continuation into forward bias instead of SPICE's kinked one.
-//!   Timer edges carry sub-sample time stamps; a reset delayed by 0.37 sample shifts
-//!   the ramp by 0.37 sample. The pulse-width pin's level is continuous (linear in each
-//!   sample between end values extrapolated from its per-sample averages, without lag)
-//!   and the comparator's edge is where the ramp meets that moving level, so
-//!   pulse-width modulation is placed as exactly as a static pulse.
-//! * The converter output is integrated against a quadratic B-spline kernel (three
-//!   samples wide, sinc³ response) from the per-sample moments (∫w, ∫t·w, ∫t²·w) of the
-//!   exact waveform, so discontinuities are band-limited without oversampling inside
-//!   the converter; its alias sits below −98 dBc in the audio band. The path from the mixer
-//!   to pin 15 is band-limited at 60 kHz (fourth-order Butterworth,
-//!   [`voice::MIX_BANDWIDTH_HZ`]), so the waveform's ultrasonic content does not
+//! * The mixer output's path to pin 15 is band-limited at 60 kHz (fourth-order
+//!   Butterworth, [`voice::MIX_BANDWIDTH_HZ`]), so the waveform's ultrasonic content does not
 //!   intermodulate in the filter cells into products above the model's Nyquist
 //!   frequency, which would fold into the audio band.
 //! * The filter is advanced with a stiffness-adaptive θ-method (trapezoidal where the
@@ -206,6 +211,7 @@ pub mod dco;
 pub mod filter;
 pub mod filter_models;
 pub mod linalg;
+pub mod osc;
 pub mod output;
 pub mod phase_reset;
 pub mod physics;

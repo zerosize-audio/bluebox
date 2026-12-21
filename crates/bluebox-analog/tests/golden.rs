@@ -71,6 +71,10 @@ const SEGMENTS: [Segment; 4] = [
 
 /// Runs `seconds_per_segment` of every segment through `voice` and hashes the outputs.
 fn run(voice: &mut Voice, seconds_per_segment: f64) -> u64 {
+    // CB-SPMP picks its SIMD kernels at run time (AVX2 + FMA, NEON or scalar), and they
+    // sum in different orders; the hash is taken on the scalar kernels, the same on every
+    // machine.
+    cb_spmp_handover::simd::set_force_scalar(true);
     let blocks_per_seg = (seconds_per_segment * FS / BLOCK as f64) as usize;
     let mut hash = Fnv(0xCBF2_9CE4_8422_2325);
     let mut out = VoiceOutput::default();
@@ -267,11 +271,15 @@ fn stock_headroom_run_is_bit_exact() {
 /// edges move. One solver meets every level, moving or not, and a constant pulse width
 /// is bit for bit unchanged (its first guess, the trajectory's exact inverse, is the
 /// root). PWM alias at 2× OS drops by 28–41 dB (5 kHz −32.2 → −65.7 dBc).
+///
+/// Re-recorded when the oscillators moved to CB-SPMP (exact-moment projection through its
+/// v3 ring, phase pieces and collocation network in place of the EMP solver), on
+/// CB-SPMP's scalar kernels (see [`run`]).
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0x2153_e7e6_b76f_610a,
-    stock_quiet: 0xee74_0f73_8d5e_506e,
-    analog: 0xd020_8d92_d6fb_4d9e,
-    analog_quiet: 0x20ff_cf0b_436c_2785,
+    stock: 0xec97_0a28_7f2f_871a,
+    stock_quiet: 0x02b4_59ac_2fd0_e050,
+    analog: 0x8840_a746_baa7_8a41,
+    analog_quiet: 0x346b_4f44_f3cf_05f1,
 });
 
 /// The golden hashes.

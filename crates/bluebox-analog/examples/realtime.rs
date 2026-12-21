@@ -225,7 +225,6 @@ fn options() -> Options {
             "--tzfm" => {
                 o.tzfm = match args.next().as_deref() {
                     Some("ideal") => Some(TzCore::Ideal),
-                    Some("naive") => Some(TzCore::Naive),
                     _ => Some(TzCore::Circuit),
                 }
             }
