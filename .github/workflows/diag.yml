@@ -1,4 +1,4 @@
-# Temporary: how macOS judges the published 0.2.0 plugins (issue 1). Never merged.
+# Temporary: the Audio Unit wrapper, old against new, around the published 0.2.0 plugin.
 name: diag mac hosts
 on:
   push:
@@ -6,41 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
-  diag:
+  wrap:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [macos-15-intel, macos-latest]
+        wrapper: [v0.9.1, v0.18.0]
+    name: ${{ matrix.wrapper }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - name: Diagnose
+      - uses: actions/checkout@v4
+      - name: Wrap and check
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           set +e
-          sw_vers; uname -m
           gh release download v0.2.0 -R "$GITHUB_REPOSITORY" -p '*macos*' -O m.zip
-          unzip -q m.zip; cd Bluebox-*
-          for b in Bluebox.vst3 Bluebox.component Bluebox.clap; do
-            echo "=== $b"; codesign -dvvv "$b" 2>&1
-            codesign --verify --deep --strict --verbose=4 "$b"; echo "verify=$?"
-            spctl -a -vv -t install "$b"
-            plutil -lint "$b/Contents/Info.plist"
-          done
-          mkdir -p ~/Library/Audio/Plug-Ins/{Components,VST3}
-          cp -R Bluebox.component ~/Library/Audio/Plug-Ins/Components/
-          cp -R Bluebox.vst3 ~/Library/Audio/Plug-Ins/VST3/
+          unzip -q m.zip; mkdir -p target/bundled; cp -R Bluebox-*/Bluebox.{clap,vst3} target/bundled/
+          sed -i '' 's/GIT_TAG v0.18.0/GIT_TAG ${{ matrix.wrapper }}/' packaging/auv2/CMakeLists.txt
+          cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" > cfg.log 2>&1 || tail -40 cfg.log
+          cmake --build target/auv2 --target Bluebox_auv2 edit_check > build.log 2>&1; echo "build=$?"; grep -E "error|warning" build.log | head -30
+          c=target/auv2/Bluebox.component
+          codesign --verify --deep --strict --verbose=2 $c; echo "verify=$?"
+          lipo -archs $c/Contents/MacOS/Bluebox; plutil -p $c/Contents/Info.plist; find $c -type f
+          mkdir -p ~/Library/Audio/Plug-Ins/Components; cp -R $c ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar; sleep 3
-          echo "=== auval list"; auval -a | grep -i -E "blbx|bluebox"
-          echo "=== auval"; time auval -strict -v aumu Evlv Blbx; echo "auval=$?"
-          cd "$RUNNER_TEMP"
-          curl -fsSLo pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip && unzip -q pv.zip
-          for p in ~/Library/Audio/Plug-Ins/VST3/Bluebox.vst3 ~/Library/Audio/Plug-Ins/Components/Bluebox.component; do
-            echo "=== pluginval $p"
-            pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --timeout-ms 120000 --validate "$p" > pv.log 2>&1; echo "pluginval=$?"; tail -150 pv.log
-          done
-          sleep 5; ls ~/Library/Logs/DiagnosticReports
-          for f in ~/Library/Logs/DiagnosticReports/*.ips; do echo "== $f"; head -c 6000 "$f"; done
-          log show --last 15m --predicate 'eventMessage CONTAINS[c] "bluebox"' --style compact | tail -60
+          auval -strict -v aumu Evlv Blbx > auval.log 2>&1; echo "auval=$?"; grep -E "FAIL|ERROR|WARN|VALIDATION" auval.log
+          target/auv2/edit_check > edit.log 2>&1; echo "edit_check=$?"; grep -vE "clap-wrapper\]" edit.log | tail -60
           exit 0
