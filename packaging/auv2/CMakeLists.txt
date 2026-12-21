@@ -63,5 +63,4 @@ add_custom_command(TARGET Bluebox_auv2 POST_BUILD
 
 # The host-side check CI runs on the finished Audio Unit (see edit_check.mm).
 add_executable(edit_check EXCLUDE_FROM_ALL edit_check.mm)
-target_link_libraries(edit_check PRIVATE "-framework AppKit" "-framework AudioToolbox"
-    "-framework CoreAudioKit")
+target_link_libraries(edit_check PRIVATE "-framework AppKit" "-framework AudioToolbox")
