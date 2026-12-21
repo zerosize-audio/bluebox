@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "bluebox"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "ad1836",
  "bluebox-analog",
@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "cb-spmp-handover"
 version = "2.2.0"
-source = "git+https://github.com/zerosize-audio/cb-spmp?rev=5b5bfe32e15f5b8c85408b2357b349dce110f402#5b5bfe32e15f5b8c85408b2357b349dce110f402"
+source = "git+https://github.com/zerosize-audio/cb-spmp?rev=3271776ae111a0c9007a68003482c13c4c147191#3271776ae111a0c9007a68003482c13c4c147191"
 
 [[package]]
 name = "cc"

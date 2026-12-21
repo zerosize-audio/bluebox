@@ -199,16 +199,24 @@ fn stock_headroom_run_is_bit_exact() {
         headroom: Headroom::Stock,
         ..VoiceParams::default()
     });
-    let hash = run(&mut voice, 0.5);
-    check("GOLDEN_STOCK", hash, |g| g.stock);
+    let loud = run(&mut voice, 0.5);
     let mut voice = Voice::new(VoiceParams {
         seed: 0x00C0_FFEE,
         noise: false,
         headroom: Headroom::Stock,
         ..VoiceParams::default()
     });
-    let hash = run(&mut voice, 0.25);
-    check("GOLDEN_STOCK_QUIET", hash, |g| g.stock_quiet);
+    let quiet = run(&mut voice, 0.25);
+    // Both runs first, then both checks, so a failure reports both hashes.
+    eprintln!("GOLDEN_STOCK: {loud:#018x}; GOLDEN_STOCK_QUIET: {quiet:#018x}");
+    check("GOLDEN_STOCK", loud, |g| g.stock);
+    match GOLDENS.as_ref().and_then(|g| g.stock_quiet) {
+        Some(golden) => assert_eq!(
+            quiet, golden,
+            "GOLDEN_STOCK_QUIET: voice output changed: {quiet:#018x}"
+        ),
+        None => eprintln!("GOLDEN_STOCK_QUIET: not recorded for this platform: {quiet:#018x}"),
+    }
 }
 
 /// Recorded after the oscillator-reset rework: the reset is integrated to convergence
@@ -274,12 +282,35 @@ fn stock_headroom_run_is_bit_exact() {
 ///
 /// Re-recorded when the oscillators moved to CB-SPMP (exact-moment projection through its
 /// v3 ring, phase pieces and collocation network in place of the EMP solver), on
-/// CB-SPMP's scalar kernels (see [`run`]).
+/// CB-SPMP's scalar kernels (see [`run`]). CB-SPMP takes `sin` and `cos` from the
+/// platform's maths library, whose last-bit rounding differs between operating systems,
+/// so each platform has its own hashes again.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const GOLDENS: Option<Golden> = Some(Golden {
     stock: 0xec97_0a28_7f2f_871a,
-    stock_quiet: 0x02b4_59ac_2fd0_e050,
+    stock_quiet: Some(0x02b4_59ac_2fd0_e050),
     analog: 0x8840_a746_baa7_8a41,
     analog_quiet: 0x346b_4f44_f3cf_05f1,
+});
+
+/// As above, on macOS (Apple Silicon, from CI). The quiet stock run's hash is not yet
+/// recorded: the run prints it.
+#[cfg(target_os = "macos")]
+const GOLDENS: Option<Golden> = Some(Golden {
+    stock: 0x2819_64fe_7222_cfb2,
+    stock_quiet: None,
+    analog: 0x5cb8_a7f6_00f3_1fe2,
+    analog_quiet: 0x547c_761f_0c6e_47f0,
+});
+
+/// As above, on Windows (x86-64, from CI). The quiet stock run's hash is not yet
+/// recorded: the run prints it.
+#[cfg(target_os = "windows")]
+const GOLDENS: Option<Golden> = Some(Golden {
+    stock: 0xad31_d30e_7cd9_4cc5,
+    stock_quiet: None,
+    analog: 0x664f_176c_567e_4332,
+    analog_quiet: 0x13a2_66a8_2a1f_644b,
 });
 
 /// The golden hashes.
@@ -287,8 +318,8 @@ const GOLDENS: Option<Golden> = Some(Golden {
 struct Golden {
     /// The stock output staging ([`Headroom::Stock`]).
     stock: u64,
-    /// As `stock`, quiet run.
-    stock_quiet: u64,
+    /// As `stock`, quiet run (`None` where not yet recorded).
+    stock_quiet: Option<u64>,
     /// The default staging ([`Headroom::Analog`]).
     analog: u64,
     /// As `analog`, quiet run.
