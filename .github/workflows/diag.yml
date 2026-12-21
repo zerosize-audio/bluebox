@@ -1,0 +1,46 @@
+# Temporary: how macOS judges the published 0.2.0 plugins (issue 1). Never merged.
+name: diag mac hosts
+on:
+  push:
+    branches: ['diag/mac-hosts']
+permissions:
+  contents: read
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Diagnose
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          sw_vers; uname -m
+          gh release download v0.2.0 -R "$GITHUB_REPOSITORY" -p '*macos*' -O m.zip
+          unzip -q m.zip; cd Bluebox-*
+          for b in Bluebox.vst3 Bluebox.component Bluebox.clap; do
+            echo "=== $b"; codesign -dvvv "$b" 2>&1
+            codesign --verify --deep --strict --verbose=4 "$b"; echo "verify=$?"
+            spctl -a -vv -t install "$b"
+            plutil -lint "$b/Contents/Info.plist"
+          done
+          mkdir -p ~/Library/Audio/Plug-Ins/{Components,VST3}
+          cp -R Bluebox.component ~/Library/Audio/Plug-Ins/Components/
+          cp -R Bluebox.vst3 ~/Library/Audio/Plug-Ins/VST3/
+          killall -9 AudioComponentRegistrar; sleep 3
+          echo "=== auval list"; auval -a | grep -i -E "blbx|bluebox"
+          echo "=== auval"; time auval -strict -v aumu Evlv Blbx; echo "auval=$?"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip && unzip -q pv.zip
+          for p in ~/Library/Audio/Plug-Ins/VST3/Bluebox.vst3 ~/Library/Audio/Plug-Ins/Components/Bluebox.component; do
+            echo "=== pluginval $p"
+            pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --timeout-ms 120000 --validate "$p" > pv.log 2>&1; echo "pluginval=$?"; tail -150 pv.log
+          done
+          sleep 5; ls ~/Library/Logs/DiagnosticReports
+          for f in ~/Library/Logs/DiagnosticReports/*.ips; do echo "== $f"; head -c 6000 "$f"; done
+          log show --last 15m --predicate 'eventMessage CONTAINS[c] "bluebox"' --style compact | tail -60
+          exit 0
