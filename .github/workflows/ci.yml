@@ -256,8 +256,24 @@ jobs:
         run: |
           cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-          cmake --build target/auv2
+          cmake --build target/auv2 --target Bluebox_auv2 edit_check
           cp -R target/auv2/Bluebox.component target/bundled/
+
+      # As macOS and its hosts judge them: every signature valid on both architectures, the
+      # Audio Unit past Apple's validator, and parameter changes that hold in a host that is
+      # not rendering (packaging/auv2/edit_check.mm).
+      - name: Check the macOS plugins
+        if: runner.os == 'macOS'
+        run: |
+          for plugin in Bluebox.clap Bluebox.vst3 Bluebox.component; do
+            codesign --verify --deep --strict --verbose=2 "target/bundled/$plugin"
+          done
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R target/bundled/Bluebox.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 3
+          auval -strict -v aumu Evlv Blbx
+          target/auv2/edit_check
 
       - uses: actions/upload-artifact@v4
         with:

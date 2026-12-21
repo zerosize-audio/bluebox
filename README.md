@@ -95,7 +95,17 @@ needs no administrator rights, and it shows when an update is out. Its
 unsigned-app warning on first launch.
 
 To install by hand, copy `Bluebox.vst3` and `Bluebox.clap` (and `Bluebox.component` on
-macOS) from a build (see [Building](#building)) into your plugin folders.
+macOS) from a [release](https://github.com/zerosize-audio/bluebox/releases/latest) or a build
+(see [Building](#building)) into your plugin folders. On macOS, a downloaded copy also needs
+its quarantine flag cleared, because the plugins are not notarized; until then a host may not
+list them, or say that it finds no compatible plugin:
+
+```bash
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Bluebox.vst3 ~/Library/Audio/Plug-Ins/CLAP/Bluebox.clap ~/Library/Audio/Plug-Ins/Components/Bluebox.component
+```
+
+Then rescan the plugins in the host. In Ableton Live, that is Settings → Plug-Ins → Rescan,
+with "Use Audio Units" and "Use VST3 Plug-In System Folders" switched on.
 
 Either way, Bluebox needs the OS files before it makes a sound: see below.
 

@@ -11,7 +11,12 @@
 
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
-project(bluebox-auv2 VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+# The Audio Unit carries the plugin's own version: hosts cache what they learn about a
+# plugin by version, so a fixed one would keep them on what an old build told them.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/bluebox/Cargo.toml" BLUEBOX_VERSION
+    REGEX "^version = " LIMIT_COUNT 1)
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" BLUEBOX_VERSION "${BLUEBOX_VERSION}")
+project(bluebox-auv2 VERSION ${BLUEBOX_VERSION} LANGUAGES C CXX OBJC OBJCXX)
 
 set(BLUEBOX_CLAP "${CMAKE_CURRENT_SOURCE_DIR}/../../target/bundled/Bluebox.clap"
     CACHE PATH "The Bluebox.clap bundle to wrap")
@@ -30,7 +35,9 @@ set(CLAP_WRAPPER_DONT_ADD_TARGETS ON CACHE BOOL "" FORCE)
 include(FetchContent)
 FetchContent_Declare(clap-wrapper
     GIT_REPOSITORY https://github.com/free-audio/clap-wrapper.git
-    GIT_TAG v0.9.1
+    # 0.17 is the first release that carries the editor's parameter changes to the plugin
+    # while the host is not rendering; before it, controls snapped back in a stopped host.
+    GIT_TAG v0.18.0
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(clap-wrapper)
 
@@ -44,5 +51,16 @@ target_add_auv2_wrapper(
     MANUFACTURER_CODE "Blbx"
     SUBTYPE_CODE "Evlv"
     INSTRUMENT_TYPE "aumu"
+    PREFER_CMAKE_AUV2_CONFIGURATION TRUE
     MACOS_EMBEDDED_CLAP_LOCATION "${BLUEBOX_CLAP}"
 )
+
+# Seal the finished bundle, with the CLAP inside it. The linker signs only the arm64 half
+# of the wrapper and seals nothing, which macOS reports as an invalid signature.
+add_custom_command(TARGET Bluebox_auv2 POST_BUILD
+    COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:Bluebox_auv2>"
+    VERBATIM)
+
+# The host-side check CI runs on the finished Audio Unit (see edit_check.mm).
+add_executable(edit_check EXCLUDE_FROM_ALL edit_check.mm)
+target_link_libraries(edit_check PRIVATE "-framework AppKit" "-framework AudioToolbox")
