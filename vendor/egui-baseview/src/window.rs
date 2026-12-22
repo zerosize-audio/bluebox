@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use baseview::{
     Event, EventStatus, PhySize, Window, WindowHandle, WindowHandler, WindowOpenOptions,
@@ -366,11 +366,11 @@ where
         }
 
         let now = Instant::now();
-        let do_repaint_now = if let Some(t) = self.repaint_after {
-            now >= t || viewport_output.repaint_delay.is_zero()
-        } else {
-            viewport_output.repaint_delay.is_zero()
-        };
+        let do_repaint_now = must_paint(
+            self.repaint_after.is_some_and(|t| now >= t),
+            viewport_output.repaint_delay,
+            &full_output.textures_delta,
+        );
 
         if do_repaint_now {
             self.renderer.render(
@@ -649,6 +649,13 @@ where
 
         EventStatus::Captured
     }
+}
+
+/// Whether a pass is painted: when a repaint is `due`, when egui asks for one at once, and
+/// whenever the pass changes a texture. egui reports a change (the font atlas growing, or made
+/// anew for another scale) in that one pass only, so an unpainted one would be lost.
+pub fn must_paint(due: bool, repaint_delay: Duration, textures: &egui::TexturesDelta) -> bool {
+    due || repaint_delay.is_zero() || !textures.is_empty()
 }
 
 fn is_cut_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -> bool {

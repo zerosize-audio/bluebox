@@ -4071,6 +4071,7 @@ pub mod snapshot {
 mod tests {
     use super::*;
     use nih_plug::prelude::{GuiContext, Param, ParamPtr, PluginApi, PluginState};
+    use nih_plug_egui::must_paint;
 
     /// A host that records parameter changes and otherwise ignores requests.
     #[derive(Default)]
@@ -5245,6 +5246,55 @@ mod tests {
         assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Edited"));
         h.gui.loaded = None;
         assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Edited"));
+    }
+
+    #[test]
+    fn a_reopened_window_paints_with_the_font_atlas_it_was_laid_out_for() {
+        let mut h = Harness::new();
+        h.show(Page::Programs);
+        // Let the background's camera settle: from then on not every pass is painted.
+        let start = Instant::now();
+        while h.gui.bg3d.is_transitioning() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            h.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.gui.last_interaction = None;
+        h.gui.last_pointer_pos = None;
+        // The host opens the window again: the editor's state stays, egui starts afresh.
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let window = h.params.editor_state.size();
+        let window = vec2(window.0 as f32, window.1 as f32);
+        let mut uploaded = [0, 0];
+        let mut scale = 0.0;
+        let mut idle = false;
+        for n in 0..8 {
+            let points = window / ctx.zoom_factor();
+            ctx.begin_pass(egui::RawInput {
+                time: Some(f64::from(n) * 0.015),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
+                ..Default::default()
+            });
+            h.gui.frame(&ctx, &ParamSetter::new(&h.host));
+            let out = ctx.end_pass();
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            idle |= !delay.is_zero();
+            if !must_paint(n == 0, delay, &out.textures_delta) {
+                continue;
+            }
+            scale = out.pixels_per_point;
+            for (id, delta) in &out.textures_delta.set {
+                if *id == egui::TextureId::default() && delta.is_whole() {
+                    uploaded = delta.image.size();
+                }
+            }
+        }
+        // Passes were left unpainted, yet the window shows the layout at its own scale, with
+        // the atlas its text points into.
+        assert!(idle);
+        assert!((scale - ctx.pixels_per_point()).abs() < 1e-6);
+        assert_eq!(uploaded, ctx.fonts(egui::text::Fonts::font_image_size));
     }
 
     // ------------------------------------------------------------ rendering
