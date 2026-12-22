@@ -36,3 +36,7 @@ are given to egui in zoomed points, and the frame is drawn at egui's own pixels 
 A pass that changes a texture is also always painted. egui reports a change to its font atlas
 in one pass only, and upstream drops it when that pass is not painted: the text then samples
 the wrong parts of the atlas and turns into slices of other letters.
+
+A repaint asked for after a delay is counted from the last painted pass. Every frame runs a
+pass that asks anew, and upstream starts the delay over each time, so on a display faster than
+the delay the repaint never comes and an idle animation stands still.

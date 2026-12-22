@@ -371,6 +371,12 @@ where
             viewport_output.repaint_delay,
             &full_output.textures_delta,
         );
+        self.repaint_after = next_repaint(
+            self.repaint_after,
+            do_repaint_now,
+            now,
+            viewport_output.repaint_delay,
+        );
 
         if do_repaint_now {
             self.renderer.render(
@@ -382,11 +388,6 @@ where
                 &mut self.egui_ctx,
                 &mut full_output,
             );
-
-            self.repaint_after = None;
-        } else if let Some(repaint_after) = now.checked_add(viewport_output.repaint_delay) {
-            // Schedule to repaint after the requested time has elapsed.
-            self.repaint_after = Some(repaint_after);
         }
 
         for command in full_output.platform_output.commands {
@@ -656,6 +657,23 @@ where
 /// anew for another scale) in that one pass only, so an unpainted one would be lost.
 pub fn must_paint(due: bool, repaint_delay: Duration, textures: &egui::TexturesDelta) -> bool {
     due || repaint_delay.is_zero() || !textures.is_empty()
+}
+
+/// When the next repaint is due, given the one already `pending` and the `delay` this pass asked
+/// for. Counted from the last painted pass: every frame runs a pass that asks anew, so starting
+/// over each time would keep moving the repaint out of reach, and an animation would stand still.
+pub fn next_repaint(
+    pending: Option<Instant>,
+    painted: bool,
+    now: Instant,
+    delay: Duration,
+) -> Option<Instant> {
+    let asked = now.checked_add(delay);
+    if painted {
+        asked
+    } else {
+        pending.into_iter().chain(asked).min()
+    }
 }
 
 fn is_cut_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -> bool {

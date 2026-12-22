@@ -4624,7 +4624,7 @@ mod tests {
     use nih_plug::prelude::{
         GuiContext, Param, ParamPtr, ParentWindowHandle, PluginApi, PluginState,
     };
-    use nih_plug_egui::must_paint;
+    use nih_plug_egui::{must_paint, next_repaint};
 
     /// A host that records parameter changes and otherwise ignores requests.
     #[derive(Default)]
@@ -6815,6 +6815,25 @@ mod tests {
         // Active pointer movement requests immediate full-rate repaint.
         let active_delay = run_frame(&mut h, vec![egui::Event::PointerMoved(pos2(200.0, 200.0))]);
         assert_eq!(active_delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn idle_background_keeps_painting_on_fast_displays() {
+        // Each frame runs a pass that asks for a repaint in 33 ms, however short the frame is.
+        for frame_ms in [4, 7, 15, 16] {
+            let start = Instant::now();
+            let (mut due, mut painted) = (Some(start), 0);
+            for ms in (0..2000).step_by(frame_ms) {
+                let now = start + Duration::from_millis(ms);
+                let paint = due.is_some_and(|t| now >= t);
+                painted += i32::from(paint);
+                due = next_repaint(due, paint, now, AMBIENT_BG_REPAINT_INTERVAL);
+            }
+            assert!(
+                (40..=61).contains(&painted),
+                "{painted} in 2 s at {frame_ms} ms"
+            );
+        }
     }
 
     #[test]
