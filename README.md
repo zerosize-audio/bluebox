@@ -105,7 +105,9 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Bluebox.vst3 ~/Libr
 ```
 
 Then rescan the plugins in the host. In Ableton Live, that is Settings → Plug-Ins → Rescan,
-with "Use Audio Units" and "Use VST3 Plug-In System Folders" switched on.
+with "Use Audio Units v2" and "Use VST3 Plug-In System Folders" switched on. Bluebox's Audio
+Unit is a v2 one: with that switch off, Live does not list it, and "Use Audio Units v3" has no
+effect on it.
 
 Either way, Bluebox needs the OS files before it makes a sound: see below.
 
