@@ -3121,7 +3121,6 @@ impl Gui {
         let (
             mut gate,
             mut tzfm,
-            mut ideal_tz_core,
             mut math_osc,
             mut hq_dsp_fx,
             mut oversampling,
@@ -3132,7 +3131,6 @@ impl Gui {
             (
                 s.gate,
                 s.tzfm,
-                s.ideal_tz_core,
                 s.math_osc,
                 s.hq_dsp_fx,
                 s.oversampling,
@@ -3241,20 +3239,9 @@ impl Gui {
             tzfm = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(2.0) - 8.0), "TZFM CORE*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(2.0) - 8.0), "OSC 3/4*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(2.0)),
-            &["CIRCUIT", "IDEAL"],
-            usize::from(ideal_tz_core),
-            Type::SEGMENT,
-            "s-core",
-        ) {
-            ideal_tz_core = i == 1;
-            settings_dirty = true;
-        }
-        cx.caption(pos2(48.0, row(3.0) - 8.0), "OSC 3/4*", SKIN.ink_2());
-        if let Some(i) = cx.selector(
-            pos2(300.0, row(3.0)),
             &["STOCK", "MATH"],
             usize::from(math_osc),
             Type::SEGMENT,
@@ -3263,9 +3250,9 @@ impl Gui {
             math_osc = i == 1;
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(4.0) - 8.0), "DSP FX*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(3.0) - 8.0), "DSP FX*", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(4.0)),
+            pos2(300.0, row(3.0)),
             &["STOCK", "HQ"],
             usize::from(hq_dsp_fx),
             Type::SEGMENT,
@@ -3280,9 +3267,9 @@ impl Gui {
             OversamplingMode::X8,
             OversamplingMode::X16,
         ];
-        cx.caption(pos2(48.0, row(5.0) - 8.0), "REALTIME OS*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(4.0) - 8.0), "REALTIME OS*", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(5.0)),
+            pos2(300.0, row(4.0)),
             &["2×", "4×", "8×", "16×"],
             oversampling as usize,
             Type::SEGMENT,
@@ -3291,9 +3278,9 @@ impl Gui {
             oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(6.0) - 8.0), "OFFLINE OS*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(5.0) - 8.0), "OFFLINE OS*", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(6.0)),
+            pos2(300.0, row(5.0)),
             &["2×", "4×", "8×", "16×"],
             offline_oversampling as usize,
             Type::SEGMENT,
@@ -3302,9 +3289,9 @@ impl Gui {
             offline_oversampling = os_modes[i];
             settings_dirty = true;
         }
-        cx.caption(pos2(48.0, row(7.0) - 8.0), "HOST CLOCK", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(6.0) - 8.0), "HOST CLOCK", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(7.0)),
+            pos2(300.0, row(6.0)),
             &["OFF", "SYNC"],
             usize::from(host_sync),
             Type::SEGMENT,
@@ -3315,9 +3302,9 @@ impl Gui {
         }
         let poly_modes = [PolyphonyMode::Off, PolyphonyMode::X4, PolyphonyMode::X8];
         let poly = self.params.polyphony();
-        cx.caption(pos2(48.0, row(8.0) - 8.0), "POLYPHONY*", SKIN.ink_2());
+        cx.caption(pos2(48.0, row(7.0) - 8.0), "POLYPHONY*", SKIN.ink_2());
         if let Some(i) = cx.selector(
-            pos2(300.0, row(8.0)),
+            pos2(300.0, row(7.0)),
             &["OFF", "4×", "8×"],
             poly as usize,
             Type::SEGMENT,
@@ -3326,7 +3313,7 @@ impl Gui {
             self.params.set_polyphony(poly_modes[i]);
         }
         let poly_now = self.params.polyphony();
-        let mut next_row = 9.0;
+        let mut next_row = 8.0;
         if poly_now != PolyphonyMode::Off {
             let y = row(next_row);
             cx.caption(pos2(48.0, y - 8.0), "VOICE SPREAD*", SKIN.ink_2());
@@ -3399,7 +3386,7 @@ impl Gui {
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, the core, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.",
+            "Thru-zero FM, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.",
             BODY,
             SKIN.ink_2(),
         );
@@ -3414,7 +3401,6 @@ impl Gui {
             let mut settings = self.params.settings();
             settings.gate = gate;
             settings.tzfm = tzfm;
-            settings.ideal_tz_core = ideal_tz_core;
             settings.math_osc = math_osc;
             settings.hq_dsp_fx = hq_dsp_fx;
             settings.oversampling = oversampling;
@@ -5331,7 +5317,8 @@ mod tests {
     // buttons (EXPORT TO, the EDIT BUFFER / BANK SLOT segment and what the edit buffer
     // does) before its note, whose wording follows the save dialog. SETUP no longer has
     // the OFFLINE OSC row, its note or the REFERENCE OSC mark in the engine line (offline
-    // renders always use the standard oscillator stepping).
+    // renders always use the standard oscillator stepping), nor the TZFM CORE row and its
+    // mention in the restart note (thru-zero FM always runs on the linear phase core).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
         ("PROGRAMS", 10_697_554_885_265_077_257),
@@ -5342,7 +5329,7 @@ mod tests {
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 3_666_280_995_935_545_662),
+        ("SETUP", 10_602_950_717_478_997_188),
     ];
 
     #[test]

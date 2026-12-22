@@ -135,8 +135,6 @@ pub struct Settings {
     pub gate: GateMode,
     /// Thru-zero FM destinations in the mod matrix.
     pub tzfm: bool,
-    /// The ideal linear TZFM core instead of the circuit model.
-    pub ideal_tz_core: bool,
     /// Band-limited math oscillators for osc 3/4.
     pub math_osc: bool,
     /// High-quality 48 kHz DSP FX (fractional Tuned Feedback, cubic `f32` delay, anti-aliased
@@ -161,7 +159,6 @@ impl Default for Settings {
             firmware_dir: None,
             gate: GateMode::Off,
             tzfm: true,
-            ideal_tz_core: false,
             math_osc: true,
             hq_dsp_fx: false,
             host_sync: true,
@@ -223,7 +220,6 @@ impl Settings {
     pub fn needs_restart(&self, other: &Self) -> bool {
         self.firmware_dir != other.firmware_dir
             || self.tzfm != other.tzfm
-            || self.ideal_tz_core != other.ideal_tz_core
             || self.math_osc != other.math_osc
             || self.hq_dsp_fx != other.hq_dsp_fx
             || self.oversampling != other.oversampling
@@ -381,7 +377,6 @@ pub(crate) mod tests {
         assert_eq!(s.gate, GateMode::Off);
         assert_eq!(GateMode::default(), GateMode::Off);
         assert!(s.tzfm);
-        assert!(!s.ideal_tz_core);
         assert!(s.math_osc);
         assert!(!s.hq_dsp_fx);
         assert!(s.host_sync);
@@ -407,10 +402,6 @@ pub(crate) mod tests {
             },
             Settings {
                 tzfm: false,
-                ..base.clone()
-            },
-            Settings {
-                ideal_tz_core: true,
                 ..base.clone()
             },
             Settings {
@@ -468,7 +459,6 @@ pub(crate) mod tests {
             firmware_dir: Some(PathBuf::from("/os")),
             gate: GateMode::ZeroCross,
             tzfm: false,
-            ideal_tz_core: true,
             math_osc: false,
             hq_dsp_fx: false,
             host_sync: true,
@@ -479,11 +469,11 @@ pub(crate) mod tests {
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":true,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"ideal_tz_core":false,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
         );
         // Files from before program names still load, and so do
         // files from when the sequencer mode was a global setting (it is saved with the patch
@@ -506,6 +496,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(old, s);
+        // Files from when SETUP had the TZFM CORE option (removed: thru-zero FM always runs on
+        // the linear phase core) still load with either choice, and the old field is ignored.
+        for core in ["false", "true"] {
+            let file = format!(
+                r#"{{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"ideal_tz_core":{core},"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{{"0123456789abcdef":"Big Pad"}}}}"#
+            );
+            assert_eq!(serde_json::from_str::<Settings>(&file).unwrap(), s);
+        }
         for (g, name) in [
             (GateMode::Off, "\"Off\""),
             (GateMode::ZeroCross, "\"ZeroCross\""),
@@ -636,7 +634,6 @@ pub(crate) mod tests {
         assert_eq!(Settings::load(), Settings::default());
         let s = Settings {
             gate: GateMode::ZeroCross,
-            ideal_tz_core: true,
             ..Settings::default()
         };
         s.save().unwrap();

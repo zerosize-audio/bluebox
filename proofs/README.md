@@ -13,7 +13,7 @@ Lean 4.35.0 kernel (the third adds Mathlib):
 1. **Production Rust → MIR → Lean 4 (`proofs/anneal/` + `crates/bluebox-mod-core/`):**
    - Whole-crate **Profile v1** `Trusted.MirSemantics.CrateTheorem` (universally refined
      against `lean-miri`) over the production `#![no_std]` crate `bluebox-mod-core`, which
-     is called directly by `bluebox-board/src/tzfm.rs` and `bluebox-analog/src/tzfm.rs`.
+     is called directly by `bluebox-board/src/tzfm.rs` and `mathosc.rs`.
    - Proves **UB-freedom, panic-freedom, and termination across all bit-patterns** for all
      8 functions (`osc_freq_redirect_mask`, `classify_dispatch_dest`, `clamp_mod_depth`,
      `apply_mod_amount_delta`, `combine_bipolar_acc`, `slot_keep_alive_mask`,
@@ -25,7 +25,9 @@ Lean 4.35.0 kernel (the third adds Mathlib):
        stock PIC destinations `69..=75`, and shifts mod-slot amount targets to `76..=80`).
      - Symmetric `[-32767, 32767]` bipolar clamping, extreme `i32`/`i16` overflow freedom,
        and commutative bipolar accumulation.
-     - Analog Osc 1 / Osc 2 timer keep-alive coverage and `FmGainLut` bin-index bounds.
+     - Analog Osc 1 / Osc 2 timer keep-alive coverage and `lut_bin_index` bounds (the
+       function has had no caller since the thru-zero FM circuit core and its `FmGainLut`
+       were removed; it stays because it is part of the verified crate).
    - Emits an untainted canonical Receipt Schema v3 (`proofs/anneal/receipt.json`,
      `crate_verified`, `0 sorry`, axioms `[propext]`) under Linux Tier 2
      `linux_landlock_seccomp` (`ExecSeal`) containment.
@@ -35,7 +37,8 @@ Lean 4.35.0 kernel (the third adds Mathlib):
      - Pulse-width modulator normalization boundedness (`[-1, 1]`) and zero DC mean
        (`osc.rs`: `inv_dev = 1 / max(duty, 1 − duty)`, `mod_out`).
      - Non-thru-zero `unipolar_scale` positive linear floor and C¹ join (`tzfm.rs`).
-     - Cubic-Hermite Horner evaluator exactness on all cubic polynomials (`FmGainLut::eval`).
+     - Cubic-Hermite Horner evaluator exactness on all cubic polynomials (written for the
+       `FmGainLut::eval` table of the thru-zero FM circuit core, since removed).
      - OSC 3/4 (`bluebox-board`): `K_flat` ring-mod PolyBLAMP DC and moments, `DepthRamp`
        smoothstep, Picard self-PM bound, `TzUpsampler` unity DC.
 

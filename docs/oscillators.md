@@ -61,7 +61,10 @@ by the phase increment.
   path for one-way versus mutual modulation, or for modulated versus unmodulated
   oscillators.
 - **Thru-zero FM** uses the law `f = f₀(1 + 4·depth·m)`, so the rate can cross zero and
-  run backwards. External modulators are followed through the tick on a causal cubic.
+  run backwards. While it is applied the oscillator is a linear phase core: the ramp the
+  waveshaper sees is straight (`κ = 0`, `V_pk = αT/C_T`). At depth 0 the converter's own
+  ramp, Early effect included, plays, exactly as without thru-zero FM. External modulators
+  are followed through the tick on a causal cubic.
 - **Self-FM and cross-FM** between osc 1 and 2 are one collocation network: each
   oscillator reads the other's (or its own) output wire continuously through the tick,
   with no one-sample delay.

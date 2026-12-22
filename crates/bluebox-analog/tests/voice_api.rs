@@ -1,5 +1,5 @@
 //! The voice's public API: defaults, accessors, the VCA gate switch, the TZFM entry
-//! points (bypass identity, the three cores, sync, the pair entry, panics), and the
+//! points (bypass identity, engagement, sync, the pair entry, panics), and the
 //! input-length checks. Renders are short and use no timer resets, so no reset table
 //! has to be built.
 
@@ -13,7 +13,7 @@ use bluebox_analog::cv::CvPin;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::{GateCounts, VcaGate};
 use bluebox_analog::voice::{
@@ -139,14 +139,6 @@ fn x_gate_voice_runs_and_counts_onsets() {
     assert_eq!(v.phase_reset().unwrap().resets(), 1);
 }
 
-fn tz_cfg(core: TzCore) -> TzfmConfig {
-    TzfmConfig {
-        core,
-        params: TzfmParams::ideal(),
-        thru_zero: true,
-    }
-}
-
 #[test]
 fn tzfm_at_depth_zero_is_bit_identical_to_plain_processing() {
     let n = 700;
@@ -157,17 +149,15 @@ fn tzfm_at_depth_zero_is_bit_identical_to_plain_processing() {
         f0: Some(Signal::Const(400.0)),
         sync: &[],
     };
-    for core in [TzCore::Circuit, TzCore::Ideal] {
-        let mut a = quiet(2);
-        let mut b = quiet(2);
-        b.set_tzfm(Some(tz_cfg(core)));
-        assert_eq!(b.tzfm().unwrap().config().core, core);
-        let plain = run(&mut a, n);
-        let mut out = VoiceOutput::default();
-        b.process_tzfm(n, &inputs(), &tz, &mut out, None);
-        assert_eq!(plain, out, "{core:?}");
-        assert!(!b.tzfm().unwrap().engaged());
-    }
+    let mut a = quiet(2);
+    let mut b = quiet(2);
+    b.set_tzfm(Some(TzfmConfig::default()));
+    assert_eq!(*b.tzfm().unwrap().config(), TzfmConfig::default());
+    let plain = run(&mut a, n);
+    let mut out = VoiceOutput::default();
+    b.process_tzfm(n, &inputs(), &tz, &mut out, None);
+    assert_eq!(plain, out);
+    assert!(!b.tzfm().unwrap().engaged());
     // No add-on configured: also identical.
     let mut a = quiet(2);
     let mut b = quiet(2);
@@ -175,13 +165,13 @@ fn tzfm_at_depth_zero_is_bit_identical_to_plain_processing() {
     b.process_tzfm(n, &inputs(), &tz, &mut out, None);
     assert_eq!(run(&mut a, n), out);
     // Removing the add-on.
-    b.set_tzfm(Some(tz_cfg(TzCore::Ideal)));
+    b.set_tzfm(Some(TzfmConfig::default()));
     b.set_tzfm(None);
     assert!(b.tzfm().is_none());
 }
 
 /// A short engaged TZFM render: `(adc1, slope_a)` of the voice.
-fn engaged(core: TzCore, syncs: &[f64]) -> (Vec<f64>, Vec<f64>, bool) {
+fn engaged(syncs: &[f64]) -> (Vec<f64>, Vec<f64>, bool) {
     let n = 1500;
     let m: Vec<f64> = (0..n)
         .map(|i| (std::f64::consts::TAU * 900.0 * i as f64 / DEFAULT_SAMPLE_RATE).sin())
@@ -193,7 +183,7 @@ fn engaged(core: TzCore, syncs: &[f64]) -> (Vec<f64>, Vec<f64>, bool) {
         sync: syncs,
     };
     let mut v = quiet(6);
-    v.set_tzfm(Some(tz_cfg(core)));
+    v.set_tzfm(Some(TzfmConfig::default()));
     let mut out = VoiceOutput::default();
     let mut probes = Probes::default();
     v.process_tzfm(n, &inputs(), &tz, &mut out, Some(&mut probes));
@@ -201,43 +191,24 @@ fn engaged(core: TzCore, syncs: &[f64]) -> (Vec<f64>, Vec<f64>, bool) {
 }
 
 #[test]
-fn engaged_cores_run_and_differ() {
-    let (a_ideal, s_ideal, e_ideal) = engaged(TzCore::Ideal, &[]);
-    let (a_circ, s_circ, e_circ) = engaged(TzCore::Circuit, &[]);
-    assert!(e_ideal && e_circ, "depth 0.5 engages the add-on");
-    for s in [&s_ideal, &s_circ] {
-        assert!(s.iter().all(|x| x.is_finite() && x.abs() <= 1.0 + 1e-9));
-    }
-    for a in [&a_ideal, &a_circ] {
-        assert!(a.iter().all(|x| x.is_finite()));
-    }
-    // The ideal parts make the circuit core equal to the ideal one.
-    let d_circ = s_ideal
-        .iter()
-        .zip(&s_circ)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f64::max);
-    assert!(d_circ < 1e-6, "{d_circ}");
-    // Deterministic.
-    assert_eq!(engaged(TzCore::Circuit, &[]).0, a_circ);
+fn an_engaged_core_runs_and_is_deterministic() {
+    let (a, s, e) = engaged(&[]);
+    assert!(e, "depth 0.5 engages the add-on");
+    assert!(s.iter().all(|x| x.is_finite() && x.abs() <= 1.0 + 1e-9));
+    assert!(a.iter().all(|x| x.is_finite()));
+    assert_eq!(engaged(&[]).0, a);
 }
 
 #[test]
-fn sync_instants_restart_every_core() {
+fn sync_instants_restart_the_core() {
     let syncs = [400.5 / DEFAULT_SAMPLE_RATE, 900.25 / DEFAULT_SAMPLE_RATE];
-    for core in [TzCore::Ideal, TzCore::Circuit] {
-        let (_, free, _) = engaged(core, &[]);
-        let (_, synced, _) = engaged(core, &syncs);
-        assert_eq!(
-            free[..400],
-            synced[..400],
-            "{core:?}: before the first sync"
-        );
-        assert!(
-            free[401..].iter().zip(&synced[401..]).any(|(a, b)| a != b),
-            "{core:?}: the sync changes the waveform"
-        );
-    }
+    let (_, free, _) = engaged(&[]);
+    let (_, synced, _) = engaged(&syncs);
+    assert_eq!(free[..400], synced[..400], "before the first sync");
+    assert!(
+        free[401..].iter().zip(&synced[401..]).any(|(a, b)| a != b),
+        "the sync changes the waveform"
+    );
 }
 
 #[test]
@@ -252,7 +223,7 @@ fn pair_entry_matches_single_voices_and_cross_modulates() {
     };
     let mk = |seed| {
         let mut v = quiet(seed);
-        v.set_tzfm(Some(tz_cfg(TzCore::Ideal)));
+        v.set_tzfm(Some(TzfmConfig::default()));
         v
     };
     // Sample-stream modulators: the pair gives what each voice gives alone.

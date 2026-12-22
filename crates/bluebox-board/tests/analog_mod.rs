@@ -1156,8 +1156,11 @@ fn lfo_modulating_tzfm_and_osc_levels_has_no_click_artifacts() {
         // (main: 1.90). The peak recurs once per cycle of the modulated oscillator, as the
         // ringing of the v3 projection's windowed sinc at the waveform's edges (flatter to
         // 20 kHz than the earlier cubic kernel); no click spikes are detected.
+        // The ratio also depends on how much of each LFO half falls in the window: over 25 note
+        // starts and LFO rates, LFO_SQR->OSC1_LVL spans 1.96 to 3.91, its steepest step being
+        // the triangle's reset, as steep with no FM and no LFO.
         assert!(
-            ratio < 3.7,
+            ratio < 4.2,
             "{name}: transient discontinuity too sharp (ratio={ratio:.1}x)"
         );
     }
@@ -1254,19 +1257,17 @@ fn tonality_and_periodicity(x: &[f64], fs: f64) -> (f64, f64, f64) {
 
 /// Mutual cross-TZFM (`Osc 1 -> Osc 2 FREQ` and `Osc 2 -> Osc 1 FREQ`) with mod amount
 /// driven by an envelope (`Env 3 -> MOD ALL AMT` and `MOD 1/2 AMT`) must stay as tonal as
-/// the analog circuit, over a second of sound, across waveforms, cores and 2×/8×
+/// the analog circuit, over a second of sound, across waveforms and 2×/8×
 /// oversampling.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
     use ad1836::dsp::Oversampling;
-    use bluebox_analog::tzfm::TzCore;
 
-    for &(label, os, core, shape, o2_off, o2_fine, sus, wait_ms) in &[
+    for &(label, os, shape, o2_off, o2_fine, sus, wait_ms) in &[
         (
-            "SAW +7st full depth X2 Circuit",
+            "SAW +7st full depth X2",
             Oversampling::X2,
-            TzCore::Circuit,
             0u8,
             31u8,
             50u8,
@@ -1274,9 +1275,8 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
             200.0,
         ),
         (
-            "SAW +7st full depth X8 Circuit",
+            "SAW +7st full depth X8",
             Oversampling::X8,
-            TzCore::Circuit,
             0,
             31,
             50,
@@ -1284,19 +1284,8 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
             200.0,
         ),
         (
-            "SAW +7st full depth X2 Ideal",
+            "SAW unison+3c d=0.55 X2",
             Oversampling::X2,
-            TzCore::Ideal,
-            0,
-            31,
-            50,
-            100,
-            200.0,
-        ),
-        (
-            "SAW unison+3c d=0.55 X2 Circuit",
-            Oversampling::X2,
-            TzCore::Circuit,
             0,
             24,
             53,
@@ -1304,9 +1293,8 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
             200.0,
         ),
         (
-            "TRI +7st full depth X2 Circuit",
+            "TRI +7st full depth X2",
             Oversampling::X2,
-            TzCore::Circuit,
             1,
             31,
             50,
@@ -1314,9 +1302,8 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
             200.0,
         ),
         (
-            "PLS 50% +7st d=1.0 X2 Circuit",
+            "PLS 50% +7st d=1.0 X2",
             Oversampling::X2,
-            TzCore::Circuit,
             50,
             31,
             50,
@@ -1326,7 +1313,6 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
         (
             "SAW +7st active decay sweep X2",
             Oversampling::X2,
-            TzCore::Circuit,
             0,
             31,
             50,
@@ -1347,7 +1333,6 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
         };
         let mut link = VoiceLinkParams::default();
         link.analog.precision = bluebox_analog::precision::Precision::Fast;
-        link.tz_core = core;
         b.connect_voices(link);
         b.run_until(Time::from_ms(1500.0));
 
@@ -1410,8 +1395,8 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
         let p2f_db = wins[wins.len() / 2];
         // Floors from the analog reference of the pair (bluebox-analog `tests/tzfm.rs`,
         // `circuit_wave` and `analog_reference_pair`) at these pitches: a full-depth saw
-        // pair is only moderately tonal in the circuit too (the board's two units, their
-        // drawn parts and the firmware's 2.59 V and 2.54 V spans: 25–27 dB at the
+        // pair is only moderately tonal in the circuit too (measured with the former circuit
+        // core: the board's two units, their drawn parts and the firmware's 2.59 V and 2.54 V spans: 25–27 dB at the
         // converters; detuned 3 cents at d=0.55, 28 dB), the triangle pair more (42 dB, and
         // up to 56 with a few mV more or less DC on either unit), pulse more again. A
         // decaying depth stays cleaner.
@@ -1438,7 +1423,6 @@ fn mutual_cross_tzfm_with_env_mod_amount_stays_tonal() {
 #[test]
 fn direct_fm_cross_mod_with_tzfm_off_does_not_stall() {
     use ad1836::dsp::Oversampling;
-    use bluebox_analog::tzfm::TzCore;
 
     for amt in [149u8, 198] {
         let mut params = BoardParams {
@@ -1456,7 +1440,6 @@ fn direct_fm_cross_mod_with_tzfm_off_does_not_stall() {
         }
         let mut link = VoiceLinkParams::default();
         link.analog.precision = bluebox_analog::precision::Precision::Fast;
-        link.tz_core = TzCore::Circuit;
         link.tz_thru_zero = false;
         b.connect_voices(link);
         b.run_until(Time::from_ms(1500.0));
@@ -1508,7 +1491,6 @@ fn direct_fm_cross_mod_with_tzfm_off_does_not_stall() {
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
     use ad1836::dsp::Oversampling;
-    use bluebox_analog::tzfm::TzCore;
 
     let mut params = BoardParams {
         engine: bluebox_board::Engine::Fast,
@@ -1523,7 +1505,6 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
     };
     let mut link = VoiceLinkParams::default();
     link.analog.precision = bluebox_analog::precision::Precision::Fast;
-    link.tz_core = TzCore::Circuit;
     b.connect_voices(link);
     b.run_until(Time::from_ms(1500.0));
 
@@ -1710,8 +1691,9 @@ fn mutual_cross_tzfm_mod_slots_2_and_3_sweep_stays_tonal_and_unlocked() {
                 "{label} mod3=+{mod3}: sub-50 Hz motorboating dominated spectrum (sub_frac={sub_frac:.2})"
             );
             // Chatter is bright and noisy. A bright orbit that stays near-periodic is the
-            // circuit's own: the pulse → saw-tri pair has one from about +78 to +90 (bluebox-analog
-            // `tests/tzfm.rs`, `board_pulse_saw_tri_pair_picks_the_circuit_orbit`).
+            // circuit's own: the pulse → saw-tri pair has one over a narrow range of depths
+            // (measured in bluebox-analog's `tests/tzfm.rs`,
+            // `board_pulse_saw_tri_pair_picks_the_circuit_orbit`).
             let bright = peak_hz >= 2500.0 || hi_frac >= 0.50 || centroid >= 3000.0;
             assert!(
                 !bright || p2f8 > 50.0,

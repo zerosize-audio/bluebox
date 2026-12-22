@@ -5,7 +5,7 @@
 //! cargo run --release -p bluebox-board --example render -- \
 //!     <program> <phrase> <out.wav> [--tail <seconds>] [--no-voices] [--velocity <1-127>]
 //!     [--exact] [--no-jit] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] [--sine-wave <w>]
-//!     [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom]
+//!     [--no-tz] [--no-math-osc] [--stock-headroom]
 //!     [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] [--dac2-wav <dac2.wav>] [--no-noise]
 //!     [--zero-cross-gate] [--x-gate] [--reference-osc] [--osc-substeps <n>]
 //! ```
@@ -33,7 +33,6 @@
 //!   69–74 then cannot be set).
 //! * `--no-math-osc`: osc 3/4 play the firmware's wavetables (silent: the flash has
 //!   none) instead of the math oscillators; with `--no-tz` this is the stock board.
-//! * `--tz-core`: the TZFM add-on's oscillator core (default `circuit`).
 //! * `--stock-headroom`: the voices' stock output staging, where a hot voice clips the
 //!   codec's ADC1 (default: the soft analog limit below full scale, see
 //!   `bluebox_analog::vca`).
@@ -69,7 +68,6 @@ use std::time::Instant;
 use ad1836::dsp::{Decimator, Oversampling};
 use bluebox_analog::phase_reset::PhaseReset;
 use bluebox_analog::precision::Precision;
-use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca::Headroom;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_analog::voice::OscQuality;
@@ -99,7 +97,6 @@ struct Args {
     sine_wave: Option<usize>,
     tzfm: bool,
     math_osc: bool,
-    tz_core: TzCore,
     headroom: Headroom,
     voice_wav: Option<PathBuf>,
     voice_raw: Option<PathBuf>,
@@ -114,7 +111,7 @@ struct Args {
 fn usage() -> String {
     "usage: render <bank-number | index> <note:ms,...> <out.wav> [--tail <s>] [--no-voices] \
      [--velocity <1-127>] [--exact] [--no-jit] [--fast] [--set <n>=<v>]... [--sweep <n>=<from>:<to>] \
-     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--tz-core circuit|ideal] [--stock-headroom] \
+     [--sine-wave <w>] [--no-tz] [--no-math-osc] [--stock-headroom] \
      [--voice-wav <voice.wav>] [--voice-raw <voice.f64>] \
      [--dac2-wav <dac2.wav>] [--no-noise] [--zero-cross-gate] [--x-gate] [--reference-osc] \
      [--osc-substeps <n>]"
@@ -198,7 +195,6 @@ fn parse_args() -> Result<Args, String> {
     let mut sine_wave = None;
     let mut tzfm = true;
     let mut math_osc = true;
-    let mut tz_core = TzCore::Circuit;
     let mut headroom = Headroom::Analog;
     let mut voice_wav = None;
     let mut voice_raw = None;
@@ -244,13 +240,6 @@ fn parse_args() -> Result<Args, String> {
             "--x-gate" => vca_gate = VcaGate::XGate,
             "--dac2-wav" => dac2_wav = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--voice-raw" => voice_raw = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
-            "--tz-core" => {
-                tz_core = match it.next().as_deref() {
-                    Some("circuit") => TzCore::Circuit,
-                    Some("ideal") => TzCore::Ideal,
-                    _ => return Err(usage()),
-                };
-            }
             "--os" => {
                 os = match it.next().as_deref() {
                     Some("2") => Oversampling::X2,
@@ -289,7 +278,6 @@ fn parse_args() -> Result<Args, String> {
         sine_wave,
         tzfm,
         math_osc,
-        tz_core,
         headroom,
         voice_wav,
         voice_raw,
@@ -429,7 +417,6 @@ fn run(a: &Args) -> Result<(), String> {
     if a.voices {
         let link = VoiceLinkParams::default();
         b.connect_voices(VoiceLinkParams {
-            tz_core: a.tz_core,
             analog: AnalogParams {
                 headroom: a.headroom,
                 noise: a.noise,

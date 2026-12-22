@@ -4,8 +4,7 @@
 //! continuous-time anti-aliasing kernel (default `CubicSf3`) at the internal rate,
 //! before the mixer band limit, filter and VCA — as in the alias audit
 //! (`bluebox-analog/tests/alias_bench.rs`). Settings: nominal tolerances, noise and
-//! self-heating off, `Precision::Reference`, the **ideal** TZFM core (a pure phase
-//! oscillator; the drawn circuit core measures within 0.5 dB of it).
+//! self-heating off, `Precision::Reference`.
 //!
 //! How the scenario's signals reach the voice:
 //!
@@ -26,7 +25,7 @@ use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 
 use crate::FS48;
@@ -56,11 +55,7 @@ pub fn voice(os: usize, tz: bool) -> Voice {
         ..VoiceParams::default()
     });
     if tz {
-        v.set_tzfm(Some(TzfmConfig {
-            core: TzCore::Ideal,
-            params: TzfmParams::ideal(),
-            thru_zero: true,
-        }));
+        v.set_tzfm(Some(TzfmConfig::default()));
     }
     v
 }

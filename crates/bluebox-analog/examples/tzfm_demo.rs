@@ -3,19 +3,19 @@
 //! by the AD1836's own decimation filter, as 24-bit stereo WAV files.
 //!
 //! ```text
-//! cargo run --release -p bluebox-analog --example tzfm_demo -- OUT_DIR [circuit|ideal|all]
+//! cargo run --release -p bluebox-analog --example tzfm_demo -- OUT_DIR
 //! ```
 //!
-//! Per core (`circuit`, `ideal`):
+//! It writes:
 //!
-//! * `<core>_saw_sweeps.wav` — saw at 220 Hz modulated by a sine digital oscillator
+//! * `saw_sweeps.wav` — saw at 220 Hz modulated by a sine digital oscillator
 //!   (`bluebox_mathosc::band_limited`, computed at the voice rate), depth swept 0 → 1 over
 //!   20 s at carrier:modulator 1:1, 1:2 and 3.7:1;
-//! * `<core>_tri_pulse_sweeps.wav` — the same three sweeps (10 s each) with the
+//! * `tri_pulse_sweeps.wav` — the same three sweeps (10 s each) with the
 //!   triangle, then with a 25 % pulse;
-//! * `<core>_cross.wav` — oscillator 2 of the other voice (saw) modulating oscillator 1,
+//! * `cross.wav` — oscillator 2 of the other voice (saw) modulating oscillator 1,
 //!   both voices processed in lock-step: 1:1.003, 1:1.5 and 3.7:1, 20 s sweeps each;
-//! * `<core>_phrase.wav` — a short phrase with a per-note depth envelope and a moving
+//! * `phrase.wav` — a short phrase with a per-note depth envelope and a moving
 //!   filter.
 //!
 //! The first 0.25 s (power-up settling) are dropped and each file is normalised to a
@@ -32,8 +32,7 @@ use std::path::{Path, PathBuf};
 use ad1836::dsp::{Decimator, Oversampling};
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{Voice, VoiceOutput, VoiceParams, process_pair};
 use bluebox_mathosc::{BandLimit, MAX_HARMONIC, band_limited_with};
 
@@ -196,26 +195,18 @@ impl TzStreams {
     }
 }
 
-fn voice(seed: u64, core: TzCore) -> Voice {
+fn voice(seed: u64) -> Voice {
     let mut v = Voice::new(VoiceParams {
         seed,
         ..VoiceParams::default()
     });
-    let params = match core {
-        TzCore::Circuit => TzfmParams::draw(seed, Tolerances::typical()),
-        TzCore::Ideal => TzfmParams::ideal(),
-    };
-    v.set_tzfm(Some(TzfmConfig {
-        core,
-        params,
-        thru_zero: true,
-    }));
+    v.set_tzfm(Some(TzfmConfig::default()));
     v
 }
 
 /// Renders a score with the digital oscillator as modulator; returns ADC1 at 384 kHz.
-fn render(core: TzCore, score: &Score) -> Vec<f64> {
-    let mut v = voice(1, core);
+fn render(score: &Score) -> Vec<f64> {
+    let mut v = voice(1);
     let mut osc = Osc::new();
     let mut tz = TzStreams::default();
     let mut out = VoiceOutput::default();
@@ -239,9 +230,9 @@ fn render(core: TzCore, score: &Score) -> Vec<f64> {
 
 /// Renders voice 1 cross-modulated by voice 2 (pitch `mod_freq`, saw); returns voice 1's
 /// ADC1 at 384 kHz.
-fn render_cross(core: TzCore, score: &Score) -> Vec<f64> {
+fn render_cross(score: &Score) -> Vec<f64> {
     #[allow(clippy::large_stack_arrays)]
-    let mut voices = [voice(1, core), voice(2, core)];
+    let mut voices = [voice(1), voice(2)];
     voices[1].set_tzfm(None);
     let [mut o1, mut o2] = [Osc::new(), Osc::new()];
     let mut tz = TzStreams::default();
@@ -406,54 +397,35 @@ fn phrase() -> Score {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().expect("usage: tzfm_demo OUT_DIR [core]"));
+    let dir = PathBuf::from(args.next().expect("usage: tzfm_demo OUT_DIR"));
     std::fs::create_dir_all(&dir).expect("output directory");
-    let which = args.next().unwrap_or_else(|| "all".into());
     bluebox_mathosc::prepare();
-    let cores: Vec<(&str, TzCore)> = [("circuit", TzCore::Circuit), ("ideal", TzCore::Ideal)]
-        .into_iter()
-        .filter(|(n, _)| which == "all" || which == *n)
-        .collect();
-    for (name, core) in cores {
-        write(
-            &dir,
-            &format!("{name}_saw_sweeps.wav"),
-            &render(core, &sweeps(20.0, RATIOS, Box::new(|_| Wave::Saw))),
-        );
-        let slot = 11.0;
-        let tri_pulse = Score {
-            seconds: 2.0 * slot * 3.0,
-            ..sweeps(
-                10.0,
-                &[1.0, 0.5, 3.7, 1.0, 0.5, 3.7],
-                Box::new(move |t| {
-                    if t < 3.0 * slot {
-                        Wave::Tri
-                    } else {
-                        Wave::Pulse(0.25)
-                    }
-                }),
-            )
-        };
-        write(
-            &dir,
-            &format!("{name}_tri_pulse_sweeps.wav"),
-            &render(core, &tri_pulse),
-        );
-        let cross = sweeps(
-            20.0,
-            &[1.0 / 1.003, 1.0 / 1.5, 3.7],
-            Box::new(|_| Wave::Saw),
-        );
-        write(
-            &dir,
-            &format!("{name}_cross.wav"),
-            &render_cross(core, &cross),
-        );
-        write(
-            &dir,
-            &format!("{name}_phrase.wav"),
-            &render(core, &phrase()),
-        );
-    }
+    write(
+        &dir,
+        "saw_sweeps.wav",
+        &render(&sweeps(20.0, RATIOS, Box::new(|_| Wave::Saw))),
+    );
+    let slot = 11.0;
+    let tri_pulse = Score {
+        seconds: 2.0 * slot * 3.0,
+        ..sweeps(
+            10.0,
+            &[1.0, 0.5, 3.7, 1.0, 0.5, 3.7],
+            Box::new(move |t| {
+                if t < 3.0 * slot {
+                    Wave::Tri
+                } else {
+                    Wave::Pulse(0.25)
+                }
+            }),
+        )
+    };
+    write(&dir, "tri_pulse_sweeps.wav", &render(&tri_pulse));
+    let cross = sweeps(
+        20.0,
+        &[1.0 / 1.003, 1.0 / 1.5, 3.7],
+        Box::new(|_| Wave::Saw),
+    );
+    write(&dir, "cross.wav", &render_cross(&cross));
+    write(&dir, "phrase.wav", &render(&phrase()));
 }

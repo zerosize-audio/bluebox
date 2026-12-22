@@ -455,7 +455,6 @@ dependencies = [
  "ad1836",
  "bluebox-math",
  "bluebox-mathosc",
- "bluebox-mod-core",
  "cb-spmp-handover",
 ]
 
