@@ -80,6 +80,7 @@ use std::time::Duration;
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
 use super::descriptor::PluginDescriptor;
 use super::util::ClapPtr;
+use crate::editor::spawn_editor;
 use crate::event_loop::{BackgroundThread, EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY};
 use crate::midi::MidiResult;
 use crate::prelude::{
@@ -2780,17 +2781,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                 };
 
                 // This extension is only exposed when we have an editor
-                *editor_handle = Some(
-                    wrapper
-                        .editor
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .lock()
-                        .spawn(parent_handle, wrapper.clone().make_gui_context()),
+                *editor_handle = spawn_editor(
+                    &**wrapper.editor.borrow().as_ref().unwrap().lock(),
+                    parent_handle,
+                    wrapper.clone().make_gui_context(),
                 );
 
-                true
+                editor_handle.is_some()
             } else {
                 nih_debug_assert_failure!(
                     "Host tried to attach editor while the editor is already attached"

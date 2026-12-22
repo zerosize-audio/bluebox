@@ -3,6 +3,7 @@
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
 use std::any::Any;
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -84,6 +85,27 @@ pub trait Editor: Send {
     //       tick function. If it does not, then the Editor implementation must handle this by
     //       itself. This would also need an associated `PREFERRED_FRAME_RATE` constant.
     // TODO: Host->Plugin resizing
+}
+
+/// Opens `editor` in the host's window, or returns `None` when that fails.
+///
+/// The window library panics when it cannot create the window or its OpenGL context (a missing or
+/// broken graphics driver, some remote desktops). The host calls this through a C function, where
+/// a panic aborts the whole process, so it stops here: only the editor does not open.
+pub fn spawn_editor(
+    editor: &dyn Editor,
+    parent: ParentWindowHandle,
+    context: Arc<dyn GuiContext>,
+) -> Option<Box<dyn Any + Send>> {
+    let spawn = AssertUnwindSafe(|| editor.spawn(parent, context));
+    match catch_unwind(spawn) {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            // The panic hook has logged the reason.
+            crate::nih_error!("The editor window could not be opened");
+            None
+        }
+    }
 }
 
 /// A raw window handle for platform and GUI framework agnostic editors. This implements

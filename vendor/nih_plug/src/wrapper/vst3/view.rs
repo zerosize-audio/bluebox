@@ -16,7 +16,7 @@ use vst3_sys::VST3;
 use super::inner::{Task, WrapperInner};
 use super::util::{ObjectPtr, VstPtr};
 use crate::plugin::vst3::Vst3Plugin;
-use crate::editor::{BridgeKey, BridgeKeyEvent};
+use crate::editor::{spawn_editor, BridgeKey, BridgeKeyEvent};
 use crate::prelude::{Editor, ParentWindowHandle};
 
 // Alias needed for the VST3 attribute macro
@@ -333,11 +333,14 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
                 }
             };
 
-            *editor_handle = Some(
-                self.editor
-                    .lock()
-                    .spawn(parent_handle, self.inner.clone().make_gui_context()),
-            );
+            let Some(handle) = spawn_editor(
+                &**self.editor.lock(),
+                parent_handle,
+                self.inner.clone().make_gui_context(),
+            ) else {
+                return kResultFalse;
+            };
+            *editor_handle = Some(handle);
             *self.inner.plug_view.write() = Some(ObjectPtr::from(self));
 
             kResultOk

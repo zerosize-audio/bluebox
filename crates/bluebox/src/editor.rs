@@ -4620,7 +4620,10 @@ pub mod snapshot {
 mod tests {
     use super::*;
     use crate::banks::{name_text, parse_programs};
-    use nih_plug::prelude::{GuiContext, Param, ParamPtr, PluginApi, PluginState};
+    use nih_plug::editor::spawn_editor;
+    use nih_plug::prelude::{
+        GuiContext, Param, ParamPtr, ParentWindowHandle, PluginApi, PluginState,
+    };
     use nih_plug_egui::must_paint;
 
     /// A host that records parameter changes and otherwise ignores requests.
@@ -6070,6 +6073,35 @@ mod tests {
         assert!(idle);
         assert!((scale - ctx.pixels_per_point()).abs() < 1e-6);
         assert_eq!(uploaded, ctx.fonts(egui::text::Fonts::font_image_size));
+    }
+
+    /// An editor whose window library finds no OpenGL.
+    struct NoOpenGl;
+
+    impl Editor for NoOpenGl {
+        fn spawn(
+            &self,
+            _: ParentWindowHandle,
+            _: Arc<dyn GuiContext>,
+        ) -> Box<dyn std::any::Any + Send> {
+            panic!("no OpenGL")
+        }
+        fn size(&self) -> (u32, u32) {
+            (1280, 960)
+        }
+        fn set_scale_factor(&self, _: f32) -> bool {
+            false
+        }
+        fn param_value_changed(&self, _: &str, _: f32) {}
+        fn param_modulation_changed(&self, _: &str, _: f32) {}
+        fn param_values_changed(&self) {}
+    }
+
+    #[test]
+    fn an_editor_that_cannot_open_does_not_take_the_host_down() {
+        let parent = ParentWindowHandle::X11Window(0);
+        let host = Arc::new(Recorder::default());
+        assert!(spawn_editor(&NoOpenGl, parent, host).is_none());
     }
 
     // ------------------------------------------------------------ rendering

@@ -16,6 +16,11 @@ It also accepts parameter changes that carry the parameter's index instead of it
 (`resolve_param_id()` in `src/wrapper/vst3/inner.rs`). VSTHost sends the editor's own edits
 back that way, so without it loading a program or turning a knob did nothing there.
 
+An editor that cannot open no longer takes the host down (`spawn_editor()` in `src/editor.rs`):
+the window library panics when there is no OpenGL context, and a panic in the C function the
+host called aborts the process. CLAP and VST3 now report to the host that the editor did not
+open.
+
 It also drops the redundant `pub(crate) use unsafe_clap_call;` in
 `src/wrapper/clap/util.rs` (the macro is already in scope through `#[macro_use]`), which
 newer compilers report as an unused import; CI builds with warnings as errors.
