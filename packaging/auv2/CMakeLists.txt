@@ -47,7 +47,7 @@ target_add_auv2_wrapper(
     OUTPUT_NAME "Bluebox"
     BUNDLE_IDENTIFIER "audio.bluebox.synth.auv2"
     BUNDLE_VERSION "${PROJECT_VERSION}"
-    MANUFACTURER_NAME "Bluebox"
+    MANUFACTURER_NAME "Zerosize Audio"
     MANUFACTURER_CODE "Blbx"
     SUBTYPE_CODE "Evlv"
     INSTRUMENT_TYPE "aumu"

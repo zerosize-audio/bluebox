@@ -707,7 +707,7 @@ fn pull_offline(e: &mut Engine, shared: &Shared) -> [f32; 2] {
 
 impl Plugin for Bluebox {
     const NAME: &'static str = "Bluebox";
-    const VENDOR: &'static str = "Bluebox";
+    const VENDOR: &'static str = "Zerosize Audio";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -991,7 +991,7 @@ mod tests {
     fn plugin_identity_is_unchanged() {
         // Hosts identify the plugin (and find saved projects' instances) by these.
         assert_eq!(Bluebox::NAME, "Bluebox");
-        assert_eq!(Bluebox::VENDOR, "Bluebox");
+        assert_eq!(Bluebox::VENDOR, "Zerosize Audio");
         assert_eq!(Bluebox::VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(Bluebox::CLAP_ID, "audio.bluebox.synth");
         assert_eq!(
