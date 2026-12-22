@@ -42,6 +42,7 @@ use zerosize_ui::{
     SignalChain, Skin, Slider, Spread, Step, StepBar, Stepper, TabBar, TableRow, Type, entry, text,
 };
 
+use crate::banks::{self, Bank};
 use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
@@ -200,12 +201,21 @@ impl Rng {
     }
 }
 
-/// A factory program read from the user's programs file.
-pub(crate) struct Factory {
-    bank: u8,
+/// What PROGRAMS lists: a bank's programs, or the banks themselves (MANAGE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    Programs,
+    Banks,
+}
+
+/// A program of the library, in the list of all banks' programs one after another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Program {
+    /// Its bank's place in the library.
+    bank: usize,
     prog: u8,
     params: [u8; 192],
-    /// The name the file gives the program, if it carries name messages.
+    /// The name its file gives it, if any.
     name: Option<String>,
 }
 
@@ -255,9 +265,25 @@ struct Gui {
     seq_hist: Vec<[u8; 192]>,
     /// The program the knobs compare against (changed knobs show orange).
     reference: [u8; 192],
-    factory: Option<Vec<Factory>>,
+    /// The banks of the library, and their programs (`None`: not read yet).
+    banks: Vec<Bank>,
+    programs: Option<Vec<Program>>,
+    /// How many factory banks were taken out of the library.
+    factory_removed: usize,
+    /// [`banks::changes`] when the library was read.
+    banks_seen: u64,
+    /// The bank shown on PROGRAMS, or selected in its bank list.
     bank: usize,
     list_page: usize,
+    /// What PROGRAMS lists.
+    listing: Listing,
+    bank_page: usize,
+    /// The bank name being typed (`None`: not renaming).
+    bank_renaming: Option<String>,
+    /// The bank whose removal waits for an answer.
+    bank_removing: Option<banks::Id>,
+    /// The instrument's bank (0–3) a bank is exported to, and the bank it was taken from.
+    bank_export: (u8, Option<banks::Id>),
     selected: usize,
     loaded: Option<usize>,
     /// The name being typed on PROGRAMS (`None`: not renaming).
@@ -267,6 +293,10 @@ struct Gui {
     pick: Arc<Mutex<Option<PickFuture>>>,
     /// The outcome of the last OS file import.
     import_msg: Option<String>,
+    /// The open dialog for `.syx` files to import into the banks, polled once per frame.
+    pick_banks: Arc<Mutex<Option<PickFuture>>>,
+    /// The outcome of the last import into the banks.
+    banks_msg: String,
     /// Where EXPORT sends the program.
     export_to: ExportTo,
     /// The bank and program (0-based, as on the wire) EXPORT stores into.
@@ -329,15 +359,25 @@ impl Gui {
             seq_mode: 0,
             seq_hist: Vec::new(),
             reference,
-            factory: None,
+            banks: Vec::new(),
+            programs: None,
+            factory_removed: 0,
+            banks_seen: 0,
             bank: 0,
             list_page: 0,
+            listing: Listing::Programs,
+            bank_page: 0,
+            bank_renaming: None,
+            bank_removing: None,
+            bank_export: (0, None),
             selected: 0,
             loaded: None,
             renaming: None,
             fw_text,
             pick: Arc::default(),
             import_msg: None,
+            pick_banks: Arc::default(),
+            banks_msg: String::new(),
             export_to: ExportTo::EditBuffer,
             export_slot: (0, 0),
             export_slot_of: None,
@@ -836,6 +876,7 @@ impl Gui {
                 );
                 self.header(&mut cx);
                 self.poll_pick(&cx);
+                self.poll_pick_banks(&cx);
                 self.poll_save(&cx);
                 let needs_os = self.shared.status() == Status::NoFirmware;
                 match self.page {
@@ -878,7 +919,7 @@ impl Gui {
     fn header(&mut self, cx: &mut Cx) {
         let prog = self
             .loaded
-            .and_then(|i| self.factory.as_ref()?.get(i))
+            .and_then(|i| self.programs.as_ref()?.get(i))
             .map_or_else(
                 || "EDIT".to_owned(),
                 |f| format!("{}·{:03}", f.bank + 1, f.prog + 1),
@@ -1742,7 +1783,7 @@ impl Gui {
                     settings.firmware_dir = None;
                     self.fw_text.clear();
                     let restarted = self.apply_settings(settings.clone());
-                    self.factory = None;
+                    self.banks_seen = STALE;
                     if !restarted {
                         self.shared.send(Control::Restart(Box::new(settings)));
                     }
@@ -1751,10 +1792,218 @@ impl Gui {
         }
     }
 
+    /// Opens the dialog for `.syx` files to import into the banks.
+    fn choose_banks(&self) {
+        let busy = self
+            .pick_banks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if busy {
+            return;
+        }
+        open_dialog(&self.pick_banks, || {
+            Box::pin(
+                rfd::AsyncFileDialog::new()
+                    .set_title("Import programs")
+                    .add_filter("SysEx", &["syx"])
+                    .pick_files(),
+            )
+        });
+    }
+
+    /// Polls the open import dialog without blocking; the files chosen go into the banks.
+    fn poll_pick_banks(&mut self, cx: &Cx) {
+        let mut slot = self
+            .pick_banks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(future) = slot.as_mut() else {
+            return;
+        };
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => cx
+                .ui
+                .ctx()
+                .request_repaint_after(Duration::from_millis(100)),
+            Poll::Ready(picked) => {
+                *slot = None;
+                drop(slot);
+                let Some(handles) = picked else { return };
+                let paths: Vec<PathBuf> = handles.iter().map(|h| h.path().to_path_buf()).collect();
+                self.import_banks(cx, &paths);
+            }
+        }
+    }
+
+    /// Imports the `.syx` files at `paths`: their programs into the library, showing the
+    /// first, and an edit-buffer dump into the edit buffer.
+    fn import_banks(&mut self, cx: &Cx, paths: &[PathBuf]) {
+        let Some(place) = self.place() else {
+            NO_DATA_FOLDER.clone_into(&mut self.banks_msg);
+            return;
+        };
+        let report = place.import(paths);
+        self.banks_msg = report.summary();
+        self.read_banks();
+        if let Some((id, prog)) = report.show {
+            self.show_program(id, prog);
+        }
+        if let Some(p) = report.edit_buffer {
+            self.remember(cx);
+            Self::set_program(cx, &p);
+            self.reference = p;
+            self.loaded = None;
+            self.seq_hist.clear();
+        }
+    }
+
+    /// Where the library is; `None` on a system without a data folder.
+    fn place(&self) -> Option<banks::Place> {
+        Some(banks::Place {
+            programs_file: self
+                .read_settings(engine::firmware_dir)
+                .map(|d| d.join(bluebox_board::files::PROGRAMS_SYX)),
+            data: crate::settings::data_dir()?,
+        })
+    }
+
+    /// Changes the library with `change` and shows it as it then is; `done` is the status.
+    fn change_banks(
+        &mut self,
+        done: String,
+        change: impl FnOnce(&banks::Place) -> std::io::Result<()>,
+    ) {
+        let Some(place) = self.place() else {
+            NO_DATA_FOLDER.clone_into(&mut self.banks_msg);
+            return;
+        };
+        self.banks_msg = match change(&place) {
+            Ok(()) => done,
+            Err(e) => format!("FAILED: {e}"),
+        };
+        self.read_banks();
+    }
+
+    /// Reads the library if it has not been, or has changed since.
+    fn load_banks(&mut self) {
+        if self.programs.is_none() || self.banks_seen != banks::changes() {
+            self.read_banks();
+        }
+    }
+
+    /// Reads the library. The bank and program selected stay selected while they are there,
+    /// and the loaded program stays loaded only if its slot still holds it.
+    fn read_banks(&mut self) {
+        let old_banks = std::mem::take(&mut self.banks);
+        let old = self.programs.take().unwrap_or_default();
+        self.banks_seen = banks::changes();
+        let library = self.place().map(|p| p.load()).unwrap_or_default();
+        self.factory_removed = library.factory_removed();
+        self.banks = library.banks;
+        let list: Vec<Program> = self
+            .banks
+            .iter()
+            .enumerate()
+            .flat_map(|(bank, b)| {
+                b.programs.iter().map(move |p| Program {
+                    bank,
+                    prog: p.prog,
+                    params: p.params,
+                    name: p.name.clone(),
+                })
+            })
+            .collect();
+        let bank_now = |i: usize| {
+            let id = old_banks.get(i)?.id;
+            self.banks.iter().position(|b| b.id == id)
+        };
+        let now = |i: usize| {
+            let p = old.get(i)?;
+            let bank = bank_now(p.bank)?;
+            list.iter().position(|q| (q.bank, q.prog) == (bank, p.prog))
+        };
+        self.loaded = self
+            .loaded
+            .and_then(|i| now(i).filter(|&j| list[j].params == old[i].params));
+        // With its bank gone, the one now in its place (or the last) is selected.
+        let last = self.banks.len().saturating_sub(1);
+        let bank = bank_now(self.bank);
+        self.bank = bank.unwrap_or(self.bank).min(last);
+        if bank.is_none() {
+            self.list_page = 0;
+        }
+        self.selected = now(self.selected)
+            .or_else(|| list.iter().position(|p| p.bank == self.bank))
+            .unwrap_or(0);
+        self.programs = Some(list);
+        self.renaming = None;
+        self.bank_renaming = None;
+        self.bank_removing = None;
+        self.export_slot_of = None;
+    }
+
+    /// Shows program `prog` of bank `id` in the list, selected.
+    fn show_program(&mut self, id: banks::Id, prog: u8) {
+        let Some(bank) = self.banks.iter().position(|b| b.id == id) else {
+            return;
+        };
+        self.bank = bank;
+        self.bank_page = bank / BANKS_PER_PAGE;
+        let list = self.programs.as_deref().unwrap_or_default();
+        let before = list.iter().filter(|p| p.bank == bank && p.prog < prog);
+        self.list_page = before.count() / PROGRAMS_PER_PAGE;
+        if let Some(i) = list.iter().position(|p| (p.bank, p.prog) == (bank, prog)) {
+            self.selected = i;
+        }
+    }
+
+    /// The name of bank `i` of the library.
+    fn bank_name(&self, i: usize) -> String {
+        self.banks
+            .get(i)
+            .map_or_else(String::new, |b| b.name.clone())
+    }
+
+    /// Makes bank `i` ready for the instrument's bank `slot` and opens the save dialog.
+    fn export_bank(&mut self, i: usize, slot: u8) {
+        let mut export = Export {
+            bytes: Vec::new(),
+            lowered: 0,
+        };
+        for p in self.programs.iter().flatten().filter(|p| p.bank == i) {
+            let target = ExportTarget::Slot {
+                bank: slot,
+                prog: p.prog,
+            };
+            let name = self.program_name(p);
+            let one = export_program(&p.params, FilterType::Cem3396, target, name.as_deref());
+            export.bytes.extend(one.bytes);
+            export.lowered += one.lowered;
+        }
+        let name = self.bank_name(i);
+        self.save_export(export, "Export the bank", Some(&name));
+    }
+
     /// Makes the edit buffer ready for the instrument and opens the save dialog for it, in
     /// the exports folder, named after the program. Nothing is written until a file is
     /// chosen ([`Gui::poll_save`]).
     fn export(&mut self, cx: &Cx) {
+        let name = self.export_name(&cx.params.program());
+        let export = export_program(
+            &cx.params.program(),
+            cx.params.filter_type(),
+            self.export_target_chosen(),
+            name.as_deref(),
+        );
+        self.save_export(export, "Export the program", name.as_deref());
+    }
+
+    /// Opens the save dialog for `export`, offering `name` as the file's; one at a time.
+    fn save_export(&mut self, export: Export, title: &'static str, name: Option<&str>) {
         if self
             .save
             .lock()
@@ -1763,18 +2012,12 @@ impl Gui {
         {
             return;
         }
-        let name = self.export_name(&cx.params.program());
-        self.pending_export = Some(export_program(
-            &cx.params.program(),
-            cx.params.filter_type(),
-            self.export_target_chosen(),
-            name.as_deref(),
-        ));
-        let file = export_file_name(name.as_deref(), unix_time());
+        self.pending_export = Some(export);
+        let file = export_file_name(name, unix_time());
         let dir = exports_dir();
         open_dialog(&self.save, move || {
             let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title("Export the program")
+                .set_title(title)
                 .add_filter("SysEx", &["syx"])
                 .set_file_name(file)
                 .set_can_create_directories(true);
@@ -1800,7 +2043,7 @@ impl Gui {
     fn export_name(&self, program: &[u8; 192]) -> Option<String> {
         self.read_settings(|s| s.program_name(program).map(str::to_owned))
             .or_else(|| {
-                let f = self.factory.as_ref()?.get(self.loaded?)?;
+                let f = self.programs.as_ref()?.get(self.loaded?)?;
                 self.program_name(f)
             })
     }
@@ -1881,34 +2124,21 @@ impl Gui {
     }
 
     /// The name shown for a factory program: the user's own, else the file's.
-    fn program_name(&self, f: &Factory) -> Option<String> {
+    fn program_name(&self, f: &Program) -> Option<String> {
         self.read_settings(|s| s.program_name(&f.params).map(str::to_owned))
             .or_else(|| f.name.clone())
-    }
-
-    fn load_factory(&mut self) {
-        if self.factory.is_some() {
-            return;
-        }
-        let dir = self.read_settings(engine::firmware_dir);
-        let list = dir
-            .map(|d| d.join(bluebox_board::files::PROGRAMS_SYX))
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|bytes| parse_programs(&bytes))
-            .unwrap_or_default();
-        self.factory = Some(list);
     }
 
     // ------------------------------------------------------------------ screens
 
     fn home(&mut self, cx: &mut Cx) {
-        self.load_factory();
+        self.load_banks();
         let (bank_line, number) = self
             .loaded
-            .and_then(|i| self.factory.as_ref()?.get(i))
+            .and_then(|i| self.programs.as_ref()?.get(i))
             .map_or_else(
                 || ("EDIT BUFFER".to_owned(), "---".to_owned()),
-                |f| (format!("BANK {}", f.bank + 1), format!("{:03}", f.prog + 1)),
+                |f| (self.bank_name(f.bank), format!("{:03}", f.prog + 1)),
             );
         // The program number, centred in its block, between the kit's previous / next chevrons.
         let (cxm, cym) = (250.0, 226.0);
@@ -1931,7 +2161,7 @@ impl Gui {
             egui::Layout::top_down(egui::Align::Center),
             |ui| zerosize_ui::patch_stepper(ui, &number, size),
         );
-        let count = self.factory.as_ref().map_or(0, Vec::len);
+        let count = self.programs.as_ref().map_or(0, Vec::len);
         if count > 0
             && let Some(step) = stepped
         {
@@ -1945,10 +2175,11 @@ impl Gui {
         }
 
         let x = 500.0;
-        let title = match self.loaded.and_then(|i| self.factory.as_ref()?.get(i)) {
-            Some(f) => self
-                .program_name(f)
-                .unwrap_or_else(|| "FACTORY PROGRAM".to_owned()),
+        let title = match self.loaded.and_then(|i| self.programs.as_ref()?.get(i)) {
+            Some(f) => self.program_name(f).unwrap_or_else(|| {
+                let source = self.banks.get(f.bank).map_or("", bank_source);
+                format!("{source} PROGRAM")
+            }),
             None => "BLUEBOX".to_owned(),
         };
         cx.text(pos2(x, 120.0), Align2::LEFT_TOP, &title, TITLE, SKIN.ink);
@@ -2065,15 +2296,19 @@ impl Gui {
         self.renaming = None;
     }
 
+    /// Puts the edit buffer on HOME's undo list.
+    fn remember(&mut self, cx: &Cx) {
+        self.hist
+            .push((cx.params.program(), cx.params.filter_type()));
+        if self.hist.len() > 20 {
+            self.hist.remove(0);
+        }
+    }
+
     fn init_patch(&mut self, cx: &Cx) {
-        let before = cx.params.program();
-        let before_ft = cx.params.filter_type();
         let init = table::init_program();
-        if before != init || before_ft != FilterType::Cem3396 {
-            self.hist.push((before, before_ft));
-            if self.hist.len() > 20 {
-                self.hist.remove(0);
-            }
+        if cx.params.program() != init || cx.params.filter_type() != FilterType::Cem3396 {
+            self.remember(cx);
         }
         Self::set_program(cx, &init);
         cx.set_filter_type(FilterType::Cem3396);
@@ -2085,7 +2320,7 @@ impl Gui {
 
     fn load_selected(&mut self, cx: &Cx) {
         let Some(p) = self
-            .factory
+            .programs
             .as_ref()
             .and_then(|f| f.get(self.selected))
             .map(|f| f.params)
@@ -2100,25 +2335,19 @@ impl Gui {
     }
 
     fn programs(&mut self, cx: &mut Cx) {
-        self.load_factory();
-        cx.caption(pos2(48.0, 90.0), "BANK", SKIN.ink_2());
-        if let Some(b) = cx.selector(
-            pos2(120.0, 98.0),
-            &["1", "2", "3", "4"],
-            self.bank,
-            Type::TAB,
-            "bank",
-        ) {
-            self.bank = b;
-            self.list_page = 0;
+        self.load_banks();
+        self.bank_bar(cx);
+        if self.listing == Listing::Banks {
+            self.bank_list(cx);
+            return;
         }
         let list: Vec<usize> = self
-            .factory
+            .programs
             .as_ref()
             .map(|f| {
                 f.iter()
                     .enumerate()
-                    .filter(|(_, p)| usize::from(p.bank) == self.bank)
+                    .filter(|(_, p)| p.bank == self.bank)
                     .map(|(i, _)| i)
                     .collect()
             })
@@ -2128,52 +2357,22 @@ impl Gui {
                 pos2(48.0, 200.0),
                 Align2::LEFT_TOP,
                 &format!(
-                    "No factory programs found. Put {} in the OS folder (see Setup).",
+                    "No banks. IMPORT .SYX adds them, or put {} in the OS folder (see Setup).",
                     bluebox_board::files::PROGRAMS_SYX
                 ),
                 BODY,
                 SKIN.ink_2(),
             );
         }
-        let pages = list.len().div_ceil(28).max(1);
+        let pages = list.len().div_ceil(PROGRAMS_PER_PAGE).max(1);
         self.list_page = self.list_page.min(pages - 1);
-        let label = format!("PAGE {} OF {}", self.list_page + 1, pages);
-        let r = cx.text(
-            pos2(808.0, 150.0),
-            Align2::RIGHT_CENTER,
-            &label,
-            Type::STATUS,
-            SKIN.ink_2(),
-        );
-        let prev = cx.text(
-            pos2(r.min.x - 16.0, 150.0),
-            Align2::RIGHT_CENTER,
-            "‹",
-            BODY.sized(22.0),
-            SKIN.ink_2(),
-        );
-        let next = cx.text(
-            pos2(812.0 + 10.0, 150.0),
-            Align2::LEFT_CENTER,
-            "›",
-            BODY.sized(22.0),
-            SKIN.ink_2(),
-        );
-        if cx
-            .ui
-            .interact(prev.expand(8.0), egui::Id::new("pg-prev"), Sense::click())
-            .clicked()
+        pager(cx, &mut self.list_page, pages);
+        for (slot, &i) in list
+            .iter()
+            .skip(self.list_page * PROGRAMS_PER_PAGE)
+            .take(PROGRAMS_PER_PAGE)
+            .enumerate()
         {
-            self.list_page = self.list_page.saturating_sub(1);
-        }
-        if cx
-            .ui
-            .interact(next.expand(8.0), egui::Id::new("pg-next"), Sense::click())
-            .clicked()
-        {
-            self.list_page = (self.list_page + 1).min(pages - 1);
-        }
-        for (slot, &i) in list.iter().skip(self.list_page * 28).take(28).enumerate() {
             let col = slot / 14;
             let row = slot % 14;
             let rect = Rect::from_min_size(
@@ -2181,7 +2380,7 @@ impl Gui {
                 vec2(364.0, 46.0),
             );
             let sel = i == self.selected;
-            let f = &self.factory.as_ref().expect("loaded")[i];
+            let f = &self.programs.as_ref().expect("loaded")[i];
             let index = format!("{:03}", f.prog + 1);
             let desc = describe(&f.params);
             let name = self.program_name(f);
@@ -2215,14 +2414,17 @@ impl Gui {
         );
         let x = 880.0;
         let chosen = self
-            .factory
+            .programs
             .as_ref()
             .and_then(|l| l.get(self.selected))
-            .map(|f| (f.bank, f.prog, f.params, self.program_name(f)));
-        if let Some((bank, prog, params, name)) = &chosen {
+            .map(|f| {
+                let slot = self.banks.get(f.bank).map_or(0, |b| b.slot);
+                (slot, f.prog, f.params, self.program_name(f), f.bank)
+            });
+        if let Some((_, prog, params, name, bank)) = &chosen {
             cx.caption(
                 pos2(x, 96.0),
-                &format!("BANK {} · PROGRAM", bank + 1),
+                &format!("{} · PROGRAM", self.bank_name(*bank)),
                 SKIN.ink_2(),
             );
             cx.text(
@@ -2235,26 +2437,10 @@ impl Gui {
             let desc = describe(params);
             if let Some(buf) = self.renaming.as_mut() {
                 let field = Rect::from_min_size(pos2(x, 252.0), vec2(352.0, 34.0));
-                let resp = at(cx.ui, field, "rename", egui::Layout::default(), |ui| {
-                    ui.add(
-                        Field::editable(buf)
-                            .font(text::sans(22.0))
-                            .hint(&desc)
-                            .char_limit(crate::settings::NAME_LEN)
-                            .width(field.width())
-                            .height(field.height()),
-                    )
-                });
-                if !resp.has_focus() && !resp.lost_focus() {
-                    resp.request_focus();
-                }
-                let enter = resp.lost_focus() && cx.ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let escape = cx.ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if enter {
-                    let typed = buf.clone();
-                    self.save_name(params, &typed);
-                } else if escape {
-                    self.renaming = None;
+                match name_field(cx, field, buf, &desc, crate::settings::NAME_LEN) {
+                    Typed::Done(name) => self.save_name(params, &name),
+                    Typed::Cancelled => self.renaming = None,
+                    Typed::Open => {}
                 }
             } else {
                 cx.text(
@@ -2275,9 +2461,6 @@ impl Gui {
         if cx.button(b(0.0, 0.0), "LOAD", true, "p-load") {
             self.load_selected(cx);
         }
-        if cx.button(b(0.0, 1.0), "INIT", false, "p-init") {
-            self.init_patch(cx);
-        }
         if cx.button(b(1.0, 0.0), "REVERT", false, "p-revert") {
             let r = self.reference;
             Self::set_program(cx, &r);
@@ -2285,10 +2468,10 @@ impl Gui {
         if cx.button(b(1.0, 1.0), "EXPORT .SYX", false, "p-export") {
             self.export(cx);
         }
-        if let Some((_, _, params, name)) = &chosen {
+        if let Some((_, _, params, name, _)) = &chosen {
             let editing = self.renaming.is_some();
             if cx.button(
-                b(2.0, 0.0),
+                b(0.0, 1.0),
                 if editing { "SAVE NAME" } else { "RENAME" },
                 editing,
                 "p-rename",
@@ -2307,8 +2490,8 @@ impl Gui {
                 self.save_name(params, "");
             }
         }
-        self.export_target(cx, x, chosen.map(|(bank, prog, ..)| (bank, prog)));
-        cx.text(pos2(x, 650.0), Align2::LEFT_TOP, "Programs are read from your own SysEx file.\nEdits live in the plugin state; EXPORT\nsaves the edit buffer as a .syx the\ninstrument loads. Names stay on this machine.", BODY, SKIN.ink_2());
+        self.export_target(cx, x, chosen.map(|(slot, prog, ..)| (slot, prog)));
+        cx.text(pos2(x, 650.0), Align2::LEFT_TOP, "Programs are read from your own SysEx files.\nEdits live in the plugin state; EXPORT\nsaves the edit buffer as a .syx the\ninstrument loads. Names stay on this machine.", BODY, SKIN.ink_2());
         cx.text(
             pos2(x, 750.0),
             Align2::LEFT_TOP,
@@ -2316,6 +2499,322 @@ impl Gui {
             Type::STATUS,
             SKIN.accent,
         );
+    }
+
+    /// The top of PROGRAMS: the bank shown, MANAGE and IMPORT, and what the last change to
+    /// the library did.
+    fn bank_bar(&mut self, cx: &mut Cx) {
+        let button = |i: f32| Rect::from_min_size(pos2(638.0 - i * 182.0, 77.0), vec2(170.0, 42.0));
+        if cx.button(button(0.0), "IMPORT .SYX", false, "p-import") {
+            self.choose_banks();
+        }
+        let managing = self.listing == Listing::Banks;
+        let label = if managing { "DONE" } else { "MANAGE" };
+        if cx.button(button(1.0), label, managing, "p-manage") {
+            self.listing = if managing {
+                Listing::Programs
+            } else {
+                Listing::Banks
+            };
+            self.bank_page = self.bank / BANKS_PER_PAGE;
+            self.renaming = None;
+            self.bank_renaming = None;
+            self.bank_removing = None;
+            self.banks_msg.clear();
+        }
+        cx.text(
+            pos2(48.0, 150.0),
+            Align2::LEFT_CENTER,
+            &self.banks_msg,
+            Type::STATUS,
+            SKIN.accent,
+        );
+        if self.listing == Listing::Banks || self.banks.is_empty() {
+            cx.caption(pos2(48.0, 90.0), "BANKS", SKIN.ink_2());
+            return;
+        }
+        cx.caption(pos2(48.0, 90.0), "BANK", SKIN.ink_2());
+        let last = i32::try_from(self.banks.len() - 1).unwrap_or(0);
+        let mut v = i32::try_from(self.bank).unwrap_or(0);
+        let name = |v: i32| self.bank_name(usize::try_from(v).unwrap_or(0));
+        // A bank is typed by its name or its place in the list.
+        let read = |t: &str| {
+            let t = t.trim();
+            (0..=last)
+                .find(|&v| name(v).eq_ignore_ascii_case(t))
+                .or_else(|| {
+                    let place: i32 = t.parse().ok()?;
+                    (1..=last + 1).contains(&place).then_some(place - 1)
+                })
+        };
+        let h = stepper_height(14.0);
+        at(
+            cx.ui,
+            Rect::from_min_max(pos2(108.0, 98.0 - h / 2.0), pos2(450.0, 98.0 + h / 2.0)),
+            "bank",
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut v, 0..=last)
+                        .format(&name)
+                        .parse(&read)
+                        .style(mono(14.0, 1.0))
+                        .chevron_size(chevron_size(14.0))
+                        .height(h)
+                        .fit_value(true)
+                        .list(PopupList::ROWS)
+                        .list_within(list_bounds())
+                        .id_salt("bank"),
+                )
+            },
+        );
+        let v = usize::try_from(v).unwrap_or(0);
+        if v != self.bank {
+            self.bank = v;
+            self.list_page = 0;
+        }
+    }
+
+    /// The banks of the library, in place of the programs: open, rename, reorder, export and
+    /// remove them.
+    fn bank_list(&mut self, cx: &mut Cx) {
+        let pages = self.banks.len().div_ceil(BANKS_PER_PAGE).max(1);
+        self.bank_page = self.bank_page.min(pages - 1);
+        if pages > 1 {
+            pager(cx, &mut self.bank_page, pages);
+        }
+        let playing = self
+            .loaded
+            .and_then(|i| Some(self.programs.as_ref()?.get(i)?.bank));
+        let (mut open, mut moved) = (false, None);
+        let count = self.banks.len();
+        let first = self.bank_page * BANKS_PER_PAGE;
+        for (row, (i, bank)) in self
+            .banks
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(BANKS_PER_PAGE)
+            .enumerate()
+        {
+            let rect =
+                Rect::from_min_size(pos2(48.0, 184.0 + row as f32 * 46.0), vec2(760.0, 46.0));
+            let index = (i + 1).to_string();
+            let programs = program_count(bank.programs.len());
+            let cells = [&bank.name[..], &programs, bank_source(bank)];
+            let event = at(
+                cx.ui,
+                rect,
+                ("bank-row", i),
+                egui::Layout::default(),
+                |ui| {
+                    TableRow::new(&index, &cells, BANK_COLUMNS)
+                        .height(rect.height())
+                        .style(BODY)
+                        .small_from(1)
+                        .selected(i == self.bank)
+                        .marked(playing == Some(i))
+                        .reorder(i > 0, i + 1 < count)
+                        .show(ui)
+                },
+            );
+            if (event.clicked || event.double_clicked) && self.bank != i {
+                self.bank = i;
+                self.list_page = 0;
+                self.bank_renaming = None;
+                self.bank_removing = None;
+            }
+            open |= event.double_clicked;
+            if let Some(d) = event.moved {
+                moved = Some((bank.id, d < 0));
+            }
+        }
+        cx.painter().line_segment(
+            [pos2(840.0, 76.0), pos2(840.0, H - 100.0)],
+            st(1.0, SKIN.line()),
+        );
+        let x = 880.0;
+        let button = |i: f32, j: f32| {
+            Rect::from_min_size(pos2(x + j * 182.0, 214.0 + i * 54.0), vec2(170.0, 42.0))
+        };
+        if let Some(bank) = self.banks.get(self.bank).cloned() {
+            open |= self.bank_panel(cx, x, &bank, button);
+        }
+        if self.factory_removed > 0
+            && self.bank_removing.is_none()
+            && cx.button(
+                Rect::from_min_size(pos2(x, 430.0), vec2(352.0, 42.0)),
+                "RESTORE FACTORY BANKS",
+                false,
+                "b-restore",
+            )
+        {
+            self.change_banks(
+                "FACTORY BANKS RESTORED".to_owned(),
+                banks::Place::restore_factory,
+            );
+        }
+        cx.text(
+            pos2(x, 650.0),
+            Align2::LEFT_TOP,
+            "Imported banks are kept on this machine and\nare there in every project. Removing a bank\nchanges no sound that is playing or saved\nin a project.",
+            BODY,
+            SKIN.ink_2(),
+        );
+        cx.text(
+            pos2(x, 750.0),
+            Align2::LEFT_TOP,
+            &self.last,
+            Type::STATUS,
+            SKIN.accent,
+        );
+        if let Some((id, up)) = moved {
+            self.change_banks(String::new(), |p| p.shift(id, up));
+        }
+        if open {
+            self.listing = Listing::Programs;
+            self.banks_msg.clear();
+            if let Some((id, prog)) = self
+                .banks
+                .get(self.bank)
+                .and_then(|b| Some((b.id, b.programs.first()?.prog)))
+            {
+                self.show_program(id, prog);
+            }
+        }
+    }
+
+    /// What can be done with `bank`, the one selected in the bank list, from `x`; `button`
+    /// gives its buttons' places. Returns whether to open it.
+    fn bank_panel(
+        &mut self,
+        cx: &mut Cx,
+        x: f32,
+        bank: &Bank,
+        button: impl Fn(f32, f32) -> Rect,
+    ) -> bool {
+        cx.caption(
+            pos2(x, 96.0),
+            &format!("BANK {} OF {}", self.bank + 1, self.banks.len()),
+            SKIN.ink_2(),
+        );
+        let id = bank.id;
+        if let Some(buf) = self.bank_renaming.as_mut() {
+            let field = Rect::from_min_size(pos2(x, 122.0), vec2(352.0, 34.0));
+            match name_field(cx, field, buf, &bank.name, banks::NAME_LEN) {
+                Typed::Done(name) => self.change_banks(String::new(), |p| p.rename(id, &name)),
+                Typed::Cancelled => self.bank_renaming = None,
+                Typed::Open => {}
+            }
+        } else {
+            cx.text(
+                pos2(x, 126.0),
+                Align2::LEFT_TOP,
+                &bank.name,
+                BODY.sized(22.0),
+                SKIN.ink,
+            );
+        }
+        let programs = program_count(bank.programs.len());
+        cx.caption(
+            pos2(x, 168.0),
+            &format!("{programs} · {}", bank_source(bank)),
+            SKIN.ink_2(),
+        );
+        if self.bank_removing == Some(id) {
+            self.confirm_removal(cx, x, bank, &programs);
+            return false;
+        }
+        let open = cx.button(button(0.0, 0.0), "OPEN", true, "b-open");
+        if self.bank_renaming.is_some() {
+            if cx.button(button(0.0, 1.0), "SAVE NAME", true, "b-rename")
+                && let Some(name) = self.bank_renaming.take()
+            {
+                self.change_banks(String::new(), |p| p.rename(id, &name));
+            }
+        } else if cx.button(button(0.0, 1.0), "RENAME", false, "b-rename") {
+            self.bank_renaming = Some(bank.name.clone());
+        }
+        if cx.button(button(1.0, 0.0), "EXPORT .SYX", false, "b-export") {
+            self.export_bank(self.bank, self.bank_export.0);
+        }
+        if cx.button(button(1.0, 1.0), "REMOVE", false, "b-remove") {
+            self.bank_renaming = None;
+            self.bank_removing = Some(id);
+        }
+        // The instrument's bank an export goes to starts at the one the bank came from.
+        if self.bank_export.1 != Some(id) {
+            self.bank_export = (bank.slot, Some(id));
+        }
+        let mut slot = i32::from(self.bank_export.0);
+        let text = |v: i32| (v + 1).to_string();
+        let read = |t: &str| t.trim().parse::<i32>().ok().map(|v| v - 1);
+        let h = metrics::ROW_H;
+        at(
+            cx.ui,
+            Rect::from_min_max(pos2(x, 366.0 - h / 2.0), pos2(W, 366.0 + h / 2.0)),
+            "bank-export",
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    Stepper::new(&mut slot, 0..=3)
+                        .caption("EXPORT TO HARDWARE BANK")
+                        .format(&text)
+                        .parse(&read)
+                        .default(i32::from(bank.slot))
+                        .id_salt("bank-export"),
+                )
+            },
+        );
+        self.bank_export.0 = slot.clamp(0, 3) as u8;
+        open
+    }
+
+    /// Asks before `bank` goes, in place of its buttons. Escape is CANCEL.
+    fn confirm_removal(&mut self, cx: &mut Cx, x: f32, bank: &Bank, programs: &str) {
+        let factory = matches!(bank.id, banks::Id::Factory(_));
+        let (question, note, label) = if factory {
+            (
+                "Remove this factory bank from the list?".to_owned(),
+                "RESTORE FACTORY BANKS puts it back.",
+                "REMOVE BANK",
+            )
+        } else {
+            (
+                format!("Delete this bank and its {}?", programs.to_lowercase()),
+                "This cannot be undone.",
+                "DELETE BANK",
+            )
+        };
+        // A factory bank comes back, so only deleting one is drawn as a danger.
+        let color = if factory { SKIN.ink } else { SKIN.danger };
+        cx.painter().rect_stroke(
+            Rect::from_min_size(pos2(x - 14.0, 206.0), vec2(380.0, 138.0)),
+            3.0,
+            st(1.0, color),
+            egui::StrokeKind::Inside,
+        );
+        let x = x + 4.0;
+        cx.text(pos2(x, 222.0), Align2::LEFT_TOP, &question, BODY, SKIN.ink);
+        cx.text(pos2(x, 248.0), Align2::LEFT_TOP, note, BODY, color);
+        let button = |j: f32| Rect::from_min_size(pos2(x + j * 176.0, 286.0), vec2(168.0, 42.0));
+        // The kit's button takes its colours from the skin in place.
+        Skin::new(SKIN.ground, color, SKIN.accent).install(cx.ui.ctx());
+        let confirmed = cx.button(button(0.0), label, false, "b-confirm");
+        SKIN.install(cx.ui.ctx());
+        if confirmed {
+            let id = bank.id;
+            let done = format!(
+                "{} {}",
+                if factory { "REMOVED" } else { "DELETED" },
+                bank.name
+            );
+            self.change_banks(done, |p| p.remove(id));
+        } else if cx.button(button(1.0), "CANCEL", true, "b-cancel")
+            || cx.ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.bank_removing = None;
+        }
     }
 
     /// Where EXPORT sends the program, under the buttons from `x`: the edit buffer, or a
@@ -3170,7 +3669,7 @@ impl Gui {
             } else {
                 Some(PathBuf::from(t))
             };
-            self.factory = None;
+            self.banks_seen = STALE;
             let restarted = self.apply_settings(settings.clone());
             if !restarted {
                 self.shared.send(Control::Restart(Box::new(settings)));
@@ -3182,7 +3681,7 @@ impl Gui {
             false,
             "fw-reload",
         ) {
-            self.factory = None;
+            self.banks_seen = STALE;
             let settings = self.params.settings();
             self.shared.send(Control::Restart(Box::new(settings)));
         }
@@ -3756,6 +4255,105 @@ impl Backdrop for Bg3d {
 /// The analyzer meters' scale marks, in dBFS.
 const METER_TICKS: [f32; 6] = [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0];
 
+/// Programs on a page of the list, and banks on a page of theirs.
+const PROGRAMS_PER_PAGE: usize = 28;
+const BANKS_PER_PAGE: usize = 14;
+
+/// [`Gui::banks_seen`] when the library must be read again whatever has changed.
+const STALE: u64 = u64::MAX;
+
+/// The status of a change to the library on a system without a data folder.
+const NO_DATA_FOLDER: &str = "NO DATA FOLDER ON THIS SYSTEM";
+
+/// The columns of a bank row: its place, name, number of programs and where it came from.
+const BANK_COLUMNS: &[(&str, f32)] = &[("", 10.0), ("", 66.0), ("", 420.0), ("", 570.0)];
+
+/// Where `bank` came from.
+const fn bank_source(bank: &Bank) -> &'static str {
+    match bank.id {
+        banks::Id::Factory(_) => "FACTORY",
+        banks::Id::Imported(_) => "IMPORTED",
+    }
+}
+
+/// `n` programs, in words.
+fn program_count(n: usize) -> String {
+    format!("{n} PROGRAM{}", if n == 1 { "" } else { "S" })
+}
+
+/// `‹ PAGE n OF m ›` over a list on PROGRAMS, stepping `page` (0-based).
+fn pager(cx: &mut Cx, page: &mut usize, pages: usize) {
+    let label = format!("PAGE {} OF {}", *page + 1, pages);
+    let r = cx.text(
+        pos2(808.0, 150.0),
+        Align2::RIGHT_CENTER,
+        &label,
+        Type::STATUS,
+        SKIN.ink_2(),
+    );
+    let prev = cx.text(
+        pos2(r.min.x - 16.0, 150.0),
+        Align2::RIGHT_CENTER,
+        "‹",
+        BODY.sized(22.0),
+        SKIN.ink_2(),
+    );
+    let next = cx.text(
+        pos2(812.0 + 10.0, 150.0),
+        Align2::LEFT_CENTER,
+        "›",
+        BODY.sized(22.0),
+        SKIN.ink_2(),
+    );
+    if cx
+        .ui
+        .interact(prev.expand(8.0), egui::Id::new("pg-prev"), Sense::click())
+        .clicked()
+    {
+        *page = page.saturating_sub(1);
+    }
+    if cx
+        .ui
+        .interact(next.expand(8.0), egui::Id::new("pg-next"), Sense::click())
+        .clicked()
+    {
+        *page = (*page + 1).min(pages - 1);
+    }
+}
+
+/// What a [`name_field`] reports.
+enum Typed {
+    Open,
+    /// Enter: the text typed.
+    Done(String),
+    /// Escape.
+    Cancelled,
+}
+
+/// The kit's field for a name in `rect`, of up to `len` characters, with the keyboard.
+fn name_field(cx: &mut Cx, rect: Rect, buf: &mut String, hint: &str, len: usize) -> Typed {
+    let resp = at(cx.ui, rect, "rename", egui::Layout::default(), |ui| {
+        ui.add(
+            Field::editable(buf)
+                .font(text::sans(22.0))
+                .hint(hint)
+                .char_limit(len)
+                .width(rect.width())
+                .height(rect.height()),
+        )
+    });
+    if !resp.has_focus() && !resp.lost_focus() {
+        resp.request_focus();
+    }
+    if resp.lost_focus() && cx.ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        Typed::Done(buf.clone())
+    } else if cx.ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        Typed::Cancelled
+    } else {
+        Typed::Open
+    }
+}
+
 /// The columns of a program row: its number, then its name (or description).
 const PROGRAM_COLUMNS: &[(&str, f32)] = &[("", 10.0), ("", 66.0)];
 
@@ -3805,55 +4403,6 @@ fn open_dialog<T: 'static>(
     make: impl FnOnce() -> DialogFuture<T> + Send + 'static,
 ) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(make());
-}
-
-/// Splits the user's programs file into program dumps, with the names of any program
-/// name messages in the same file (command 0x11: bank, program, 16 ASCII characters).
-pub(crate) fn parse_programs(bytes: &[u8]) -> Vec<Factory> {
-    let messages: Vec<&[u8]> = bytes
-        .split_inclusive(|&b| b == 0xF7)
-        .filter_map(|m| {
-            let start = m.iter().position(|&b| b == 0xF0)?;
-            let m = &m[start..];
-            (m.len() >= 8 && m[1..4] == [0x01, 0x20, 0x01] && m[m.len() - 1] == 0xF7).then_some(m)
-        })
-        .collect();
-    let names: std::collections::HashMap<(u8, u8), String> = messages
-        .iter()
-        .filter(|m| m[4] == 0x11)
-        .filter_map(|m| Some(((m[5], m[6]), program_name_text(&m[7..m.len() - 1])?)))
-        .collect();
-    messages
-        .iter()
-        .filter(|m| m[4] == 0x02)
-        .filter_map(|m| {
-            let data = bluebox_os::unpack_8to7(&m[7..m.len() - 1]);
-            let params: [u8; 192] = data.get(..192)?.try_into().ok()?;
-            Some(Factory {
-                bank: m[5],
-                prog: m[6],
-                params,
-                name: names.get(&(m[5], m[6])).cloned(),
-            })
-        })
-        .collect()
-}
-
-/// The text of a program name message: printable ASCII, trailing blanks trimmed.
-/// `None` for an empty name.
-fn program_name_text(raw: &[u8]) -> Option<String> {
-    let text: String = raw
-        .iter()
-        .map(|&c| {
-            if (0x20..0x7F).contains(&c) {
-                char::from(c)
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// The choice of target on PROGRAMS, in the order its segment shows them.
@@ -4070,6 +4619,7 @@ pub mod snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::banks::{name_text, parse_programs};
     use nih_plug::prelude::{GuiContext, Param, ParamPtr, PluginApi, PluginState};
     use nih_plug_egui::must_paint;
 
@@ -4180,10 +4730,10 @@ mod tests {
     }
 
     /// A small synthetic program list, so the pages do not depend on the user's files.
-    fn factory() -> Vec<Factory> {
+    fn factory() -> Vec<Program> {
         (0..3u8)
-            .map(|i| Factory {
-                bank: i / 2,
+            .map(|i| Program {
+                bank: usize::from(i / 2),
                 prog: i,
                 params: {
                     let mut p = table::init_program();
@@ -4196,6 +4746,24 @@ mod tests {
             .collect()
     }
 
+    /// The banks of [`factory`].
+    fn factory_banks() -> Vec<Bank> {
+        let dumps: Vec<Vec<u8>> = factory()
+            .iter()
+            .map(|p| dump(p.bank as u8, p.prog, &p.params))
+            .collect();
+        let file = crate::settings::data_dir().unwrap().join("fixture.syx");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, dumps.concat()).unwrap();
+        let place = banks::Place {
+            programs_file: Some(file.clone()),
+            data: file.with_file_name("no-library"),
+        };
+        let banks = place.load().banks;
+        std::fs::remove_file(file).unwrap();
+        banks
+    }
+
     impl Harness {
         fn new() -> Self {
             let shared = engine::shared();
@@ -4203,7 +4771,8 @@ mod tests {
             let ctx = egui::Context::default();
             setup(&ctx);
             let mut gui = Gui::new(params.clone(), shared.clone());
-            gui.factory = Some(factory());
+            gui.programs = Some(factory());
+            gui.banks = factory_banks();
             Self {
                 gui,
                 ctx,
@@ -4559,12 +5128,12 @@ mod tests {
         assert_eq!(list[0].params, a);
         assert_eq!((list[1].bank, list[1].prog), (2, 127));
         assert_eq!(list[1].params, b);
-        assert!(parse_programs(&[]).is_empty());
-        assert!(parse_programs(&[0xF0, 0xF7]).is_empty());
+        assert_eq!(parse_programs(&[]), []);
+        assert_eq!(parse_programs(&[0xF0, 0xF7]), []);
         // Another device's dump is not ours.
         let mut other = dump(0, 0, &a);
         other[2] = 0x21;
-        assert!(parse_programs(&other).is_empty());
+        assert_eq!(parse_programs(&other), []);
     }
 
     /// A program name message: command 0x11, bank, program, 16 ASCII characters.
@@ -4602,11 +5171,8 @@ mod tests {
         // Names may come after the dumps; control bytes read as blanks and are trimmed.
         let bytes = [dump(1, 5, &a), name_message(1, 5, "Pad\u{7}\u{1}")].concat();
         assert_eq!(parse_programs(&bytes)[0].name.as_deref(), Some("Pad"));
-        assert_eq!(
-            program_name_text(b"  Sync Lead     "),
-            Some("Sync Lead".into())
-        );
-        assert_eq!(program_name_text(b"                "), None);
+        assert_eq!(name_text(b"  Sync Lead     "), Some("Sync Lead".into()));
+        assert_eq!(name_text(b"                "), None);
     }
 
     #[test]
@@ -4834,7 +5400,7 @@ mod tests {
     fn renaming_a_program_keeps_the_name_on_this_machine() {
         let mut h = Harness::new();
         h.show(Page::Programs);
-        let params = h.gui.factory.as_ref().unwrap()[0].params;
+        let params = h.gui.programs.as_ref().unwrap()[0].params;
         h.click_text("RENAME");
         let t = h.settle();
         assert!(has(&t, "SAVE NAME") && has(&t, "CANCEL"));
@@ -4862,7 +5428,7 @@ mod tests {
         h.frame(vec![key(egui::Key::Escape)]);
         let t = h.settle();
         assert!(has(&t, "Glass Bells") && has(&t, "RENAME"));
-        let named = h.gui.factory.as_ref().unwrap()[1].params;
+        let named = h.gui.programs.as_ref().unwrap()[1].params;
         assert_eq!(h.params.settings().program_name(&named), None);
     }
 
@@ -4946,7 +5512,8 @@ mod tests {
         let ctx = egui::Context::default();
         setup(&ctx);
         let mut gui = Gui::new(params.clone(), shared.clone());
-        gui.factory = Some(factory());
+        gui.programs = Some(factory());
+        gui.banks = factory_banks();
         gui.loaded = Some(1);
         gui.reference = modified;
         let mut h = Harness {
@@ -5248,6 +5815,214 @@ mod tests {
         assert_eq!(h.gui.export_name(&edit).as_deref(), Some("Edited"));
     }
 
+    /// ⌘A or Ctrl+A.
+    fn select_all() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    /// A program told from others by `v`, and the message that stores it.
+    fn sound(bank: u8, prog: u8, v: u8) -> Vec<u8> {
+        let mut p = table::init_program();
+        p[16] = v;
+        engine::program_dump_message(bank, prog, &p)
+    }
+
+    /// This test's data folder, empty.
+    fn empty_data() -> PathBuf {
+        let data = crate::settings::data_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        data
+    }
+
+    impl Harness {
+        /// Imports a file of `dumps` named `name`, as the dialog hands a choice over.
+        fn import(&mut self, name: &str, dumps: &[Vec<u8>]) -> Vec<Drawn> {
+            let file = crate::settings::data_dir().unwrap().join(name);
+            std::fs::write(&file, dumps.concat()).unwrap();
+            let picked = Some(vec![rfd::FileHandle::from(file)]);
+            *self.gui.pick_banks.lock().unwrap() = Some(Box::pin(std::future::ready(picked)));
+            self.settle()
+        }
+
+        fn bank_names(&self) -> Vec<&str> {
+            self.gui.banks.iter().map(|b| b.name.as_str()).collect()
+        }
+    }
+
+    /// The imported banks of the library in this test's data folder.
+    fn imports(h: &Harness) -> Vec<&str> {
+        let names = h.bank_names();
+        names
+            .into_iter()
+            .filter(|n| !n.starts_with("FACTORY "))
+            .collect()
+    }
+
+    #[test]
+    fn importing_adds_a_bank_and_shows_it() {
+        let data = empty_data();
+        let mut h = Harness::new();
+        let t = h.show(Page::Programs);
+        assert!(has(&t, "IMPORT .SYX") && has(&t, "MANAGE") && has(&t, "FACTORY 1"));
+        let named = [
+            sound(2, 40, 98),
+            sound(2, 41, 99),
+            engine::program_name_message(2, 40, "Night Bus"),
+        ];
+        let t = h.import("Night_Set.syx", &named);
+        assert!(has(&t, "ADDED Night Set"));
+        assert!(has(&t, "Night Set · PROGRAM"));
+        assert!(has(&t, "Night Bus"));
+        // The sound playing is untouched, and another instance finds the bank there.
+        assert_eq!(h.sets(), []);
+        assert_eq!(imports(&h), ["Night Set"]);
+        let mut other = Harness::new();
+        other.gui.banks_seen = STALE;
+        other.show(Page::Programs);
+        assert_eq!(imports(&other), ["Night Set"]);
+        // An edit-buffer dump plays at once, and HOME can undo it.
+        let mut p = table::init_program();
+        p[16] = 99;
+        let t = h.import("edit.syx", &[engine::program_message(&p)]);
+        assert!(has(&t, "LOADED THE EDIT BUFFER"));
+        assert!(h.sets().contains(&(16, 99)));
+        assert_eq!(h.gui.reference, p);
+        assert_eq!(h.gui.loaded, None);
+        assert_eq!(h.gui.hist.len(), 1);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn removing_an_imported_bank_asks_and_then_deletes_it() {
+        let data = empty_data();
+        let mut h = Harness::new();
+        h.show(Page::Programs);
+        h.import("Set.syx", &[sound(0, 0, 10), sound(0, 1, 11)]);
+        h.import("Other.syx", &[sound(0, 0, 20), sound(0, 1, 21)]);
+        let files = || {
+            let dir = std::fs::read_dir(data.join("banks")).unwrap();
+            let names = dir.map(|e| e.unwrap().file_name().into_string().unwrap());
+            names.filter(|n| n.starts_with("bank-")).count()
+        };
+        assert_eq!(files(), 2);
+        // The program playing comes from the bank that goes.
+        h.gui.bank = h.gui.banks.iter().position(|b| b.name == "Set").unwrap();
+        let bank = h.gui.bank;
+        h.gui.loaded = h.gui.programs.iter().flatten().position(|p| p.bank == bank);
+        h.click_text("MANAGE");
+        let t = h.click_text("REMOVE");
+        assert!(has(&t, "Delete this bank and its 2 programs?"));
+        assert!(has(&t, "This cannot be undone."));
+        assert!(!has(&t, "REMOVE") && !has(&t, "OPEN"));
+        // CANCEL, Escape and choosing another bank all keep it.
+        h.click_text("CANCEL");
+        h.click_text("REMOVE");
+        h.frame(vec![key(egui::Key::Escape)]);
+        assert!(has(&h.settle(), "REMOVE"));
+        h.click_text("REMOVE");
+        let t = h.click_text("Other");
+        assert!(has(&t, "REMOVE") && !has(&t, "DELETE BANK"));
+        assert_eq!(files(), 2);
+        h.click_text("Set");
+        h.click_text("REMOVE");
+        let t = h.click_text("DELETE BANK");
+        assert!(has(&t, "DELETED Set"));
+        assert_eq!(imports(&h), ["Other"]);
+        assert_eq!(files(), 1);
+        // The sound goes on; it only has no slot any more.
+        assert_eq!(h.sets(), []);
+        assert_eq!(h.gui.loaded, None);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_factory_bank_is_hidden_and_restored() {
+        let data = empty_data();
+        std::fs::write(
+            data.join(bluebox_board::files::PROGRAMS_SYX),
+            [sound(0, 0, 1), sound(1, 0, 2)].concat(),
+        )
+        .unwrap();
+        // The programs are read from the folder that has the OS files.
+        for file in [bluebox_board::files::PIC_HEX, bluebox_board::files::DSP_SYX] {
+            std::fs::write(data.join(file), []).unwrap();
+        }
+        let mut h = Harness::new();
+        h.gui.banks_seen = STALE;
+        h.show(Page::Programs);
+        assert_eq!(h.bank_names(), ["FACTORY 1", "FACTORY 2"]);
+        let t = h.click_text("MANAGE");
+        assert!(!has(&t, "RESTORE FACTORY BANKS"));
+        let t = h.click_text("REMOVE");
+        assert!(has(&t, "RESTORE FACTORY BANKS puts it back."));
+        h.click_text("REMOVE BANK");
+        assert_eq!(h.bank_names(), ["FACTORY 2"]);
+        h.click_text("RESTORE FACTORY BANKS");
+        assert_eq!(h.bank_names(), ["FACTORY 1", "FACTORY 2"]);
+        assert!(!has(&h.settle(), "RESTORE FACTORY BANKS"));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn banks_are_opened_renamed_and_moved() {
+        let data = empty_data();
+        let mut h = Harness::new();
+        h.show(Page::Programs);
+        h.import("A.syx", &[sound(0, 0, 10), sound(0, 1, 11)]);
+        h.import("B.syx", &[sound(0, 5, 20), sound(0, 6, 21)]);
+        h.click_text("MANAGE");
+        // The bank shown is the one selected; its name is typed over.
+        h.click_text("RENAME");
+        h.settle();
+        h.frame(vec![select_all()]);
+        h.frame(vec![egui::Event::Text("Deep Space".into())]);
+        h.frame(vec![key(egui::Key::Enter)]);
+        let t = h.settle();
+        assert!(has(&t, "Deep Space"));
+        assert_eq!(imports(&h), ["A", "Deep Space"]);
+        // The row's arrows move it, and it stays selected.
+        let row = find(&t, "Deep Space").rect.center().y;
+        let up = pos2(808.0 - 40.0, row);
+        h.click(up);
+        h.settle();
+        assert_eq!(imports(&h), ["Deep Space", "A"]);
+        assert_eq!(h.gui.banks[h.gui.bank].name, "Deep Space");
+        // OPEN shows its programs.
+        let t = h.click_text("OPEN");
+        assert!(has(&t, "Deep Space · PROGRAM") && has(&t, "MANAGE"));
+        let chosen = &h.gui.programs.as_ref().unwrap()[h.gui.selected];
+        assert_eq!((chosen.prog, chosen.params[16]), (5, 20));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_bank_exports_for_a_hardware_bank_and_imports_back() {
+        let data = empty_data();
+        let mut h = Harness::new();
+        h.show(Page::Programs);
+        let name = engine::program_name_message(1, 7, "Pad");
+        h.import("Set.syx", &[sound(1, 7, 30), name, sound(1, 9, 31)]);
+        let bank = h.gui.bank;
+        h.gui.export_bank(bank, 3);
+        let export = h.gui.pending_export.take().unwrap();
+        *h.gui.save.lock().unwrap() = None;
+        let list = parse_programs(&export.bytes);
+        let slots: Vec<_> = list
+            .iter()
+            .map(|p| (p.bank, p.prog, p.params[16]))
+            .collect();
+        assert_eq!(slots, [(3, 7, 30), (3, 9, 31)]);
+        assert_eq!(list[0].name.as_deref(), Some("Pad"));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn a_reopened_window_paints_with_the_font_atlas_it_was_laid_out_for() {
         let mut h = Harness::new();
@@ -5365,13 +6140,14 @@ mod tests {
     // and SEQ's destinations and MOD's sixteen pickers), and the analyzer's scale marks
     // come with the R meter, before its readout. PROGRAMS adds EXPORT's target under its
     // buttons (EXPORT TO, the EDIT BUFFER / BANK SLOT segment and what the edit buffer
-    // does) before its note, whose wording follows the save dialog. SETUP no longer has
+    // does) before its note, whose wording follows the save dialog, and IMPORT .SYX by the
+    // banks. SETUP no longer has
     // the OFFLINE OSC row, its note or the REFERENCE OSC mark in the engine line (offline
     // renders always use the standard oscillator stepping), nor the TZFM CORE row and its
     // mention in the restart note (thru-zero FM always runs on the linear phase core).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
-        ("PROGRAMS", 10_697_554_885_265_077_257),
+        ("PROGRAMS", 1_368_831_646_162_304_107),
         ("OSC", 12_941_324_717_485_088_592),
         ("FILTER", 1_208_664_252_862_810_216),
         ("AMP", 3_221_320_830_086_135_393),
@@ -5480,7 +6256,7 @@ mod tests {
         h.gui.loaded = Some(2);
         let t = h.show(Page::Home);
         assert!(has(&t, "2·003"), "{:?}", strings(&t));
-        assert!(has(&t, "BANK 2"));
+        assert!(has(&t, "FACTORY 2"));
         assert!(has(&t, "003"));
         assert!(has(&t, "FACTORY PROGRAM"));
     }

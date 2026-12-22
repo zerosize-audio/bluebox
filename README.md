@@ -67,7 +67,7 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 
 | | |
 |---|---|
-| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file, named or described; load, rename, revert, export `.syx` to the edit buffer or a slot | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file and imported `.syx` files, named or described; manage banks; load, rename, revert, export `.syx` to the edit buffer or a slot | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks, destinations picked from a list, with their own randomiser |
 | ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: spectrum (FFT or third-octave), L/R meters, triggered scope, correlation of the output |
@@ -179,6 +179,19 @@ These are not on the hardware. Each one can be switched off on SETUP. On screen,
 setting, modulation destination or source that the hardware does not have ends in `*`
 (for example `TZFM*`, `MODEL*`, `CEM HIGH-PASS*`, `FM 3→1*`, `OSC 1*`); the `*` is
 optional when you type a value.
+
+**IMPORT .SYX** on PROGRAMS adds Evolver program dumps from one or more `.syx` files to your
+banks. An import never replaces anything: each bank in a file becomes a new bank named after
+the file, programs saved one to a file collect in a bank called SINGLES, and what you already
+have is skipped. Imported banks are kept in the data folder and are there in every project
+until you delete them. A dump of the edit buffer plays at once instead, and UNDO on HOME
+brings the previous sound back.
+
+**MANAGE** lists the banks. The arrows on a row change the order, which is also the order of
+HOME's previous and next. The bank selected can be opened, renamed, exported as one `.syx`
+for a bank of the instrument, or removed. Removing an imported bank asks first and then
+deletes it for good; a factory bank is only hidden, and **RESTORE FACTORY BANKS** puts it
+back. The sound playing and the sounds saved in your projects do not change.
 
 **EXPORT .SYX** on PROGRAMS saves the edit buffer as a program the original instrument can
 load. A save dialog opens in the `exports` folder of the data folder, with the program's

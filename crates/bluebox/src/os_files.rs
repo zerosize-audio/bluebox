@@ -41,7 +41,7 @@ pub fn classify(bytes: &[u8]) -> Option<Kind> {
         Some(Kind::Main)
     } else if bluebox_os::DspOs::parse(bytes).is_ok() {
         Some(Kind::Dsp)
-    } else if !crate::editor::parse_programs(bytes).is_empty() {
+    } else if !crate::banks::parse_programs(bytes).is_empty() {
         Some(Kind::Programs)
     } else {
         None

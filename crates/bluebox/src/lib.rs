@@ -5,6 +5,7 @@
 //! choose (or the standard data folder) and stays silent until it finds them.
 
 pub mod analyzer;
+mod banks;
 pub mod bg3d;
 pub mod editor;
 pub mod engine;
