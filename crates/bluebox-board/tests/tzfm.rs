@@ -509,7 +509,7 @@ fn hard_sync_with_tzfm_on_osc1() {
 /// The level compared is the median RMS of the free-running 100 ms blocks, not the RMS of
 /// the whole capture: this low (33 Hz / 49 Hz) mutual pair is multistable, as the analog
 /// circuit is.
-/// Both cores can lock into a reversing orbit short of their wraps (Osc 1 near the bottom
+/// Both oscillators can lock into a reversing orbit short of their wraps (Osc 1 near the bottom
 /// of its saw, Osc 2 past its triangle peak) and stay there until the LFO frees them. An
 /// RK4 integration of the circuit ODE enters that orbit from about 15% of start phases,
 /// and over 0.35 s its RMS spreads 0.51..0.86 with the start phase alone. 2× and 8× round
@@ -582,7 +582,6 @@ fn envelope_modulated_cross_tzfm_2x_and_8x_regression_guard() {
         let mut link = VoiceLinkParams::default();
         link.analog.precision = bluebox_analog::precision::Precision::Fast;
         link.analog.noise = false;
-        link.tz_core = bluebox_analog::tzfm::TzCore::Ideal;
         link.tz_thru_zero = true;
         link.parallel = false;
         b.connect_voices(link);

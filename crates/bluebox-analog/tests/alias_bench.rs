@@ -23,7 +23,7 @@ use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 use common::lattice::{HALF_LOBE, fir_decimate, hq_filter, pick_fc, power_spectrum, split};
 
@@ -47,8 +47,6 @@ enum Pw {
 
 #[derive(Debug, Clone, Copy)]
 struct Tz {
-    core: TzCore,
-    params: TzfmParams,
     depth: f64,
     /// Sine modulator frequency (0: none).
     fm: f64,
@@ -105,12 +103,8 @@ fn render(s: &Spec, n: usize) -> Vec<f64> {
         precision: s.precision,
         ..VoiceParams::default()
     });
-    if let Some(tz) = s.tz {
-        v.set_tzfm(Some(TzfmConfig {
-            core: tz.core,
-            params: tz.params,
-            thru_zero: true,
-        }));
+    if s.tz.is_some() {
+        v.set_tzfm(Some(TzfmConfig::default()));
     }
     let p = v.components().converter_a;
     let sp = span(s.wave);
@@ -281,23 +275,8 @@ fn par<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     v.into_iter().map(|r| r.1).collect()
 }
 
-fn drawn() -> TzfmParams {
-    TzfmParams {
-        c_ratio: 1.0,
-        thr_lo: 0.0,
-        thr_hi: 0.0,
-        ota_offset: 0.0,
-        ..TzfmParams::draw(11, Tolerances::typical())
-    }
-}
-
-fn ideal_tz(depth: f64, fm: f64) -> Tz {
-    Tz {
-        core: TzCore::Ideal,
-        params: TzfmParams::ideal(),
-        depth,
-        fm,
-    }
+const fn tz(depth: f64, fm: f64) -> Tz {
+    Tz { depth, fm }
 }
 
 /// The baseline table.
@@ -314,27 +293,16 @@ fn baseline_specs() -> Vec<(String, Spec)> {
                 ));
             }
         }
-        // (b) TZFM, sine modulator, full depth, ideal and drawn circuit core.
+        // (b) TZFM, sine modulator, full depth.
         for (rn, ratio, q) in [("fm=1.41fc", 1.41, 100.0), ("fm=fc/3.7", 1.0 / 3.7, 37.0)] {
             for target in [500.0, 2000.0, 5000.0, 10_000.0] {
-                for (cn, core, params) in [
-                    ("ideal", TzCore::Ideal, TzfmParams::ideal()),
-                    ("circuit", TzCore::Circuit, drawn()),
-                ] {
-                    for wave in [Wave::Saw, Wave::Pulse] {
-                        let fc = pick_fc(target, q, os);
-                        // The drawn OTA saturates past x_max·depth ≈ 1: full depth = 1.
-                        let mut s = Spec::plain(os, wave, fc);
-                        s.spacing = fc / q;
-                        s.pw = Pw::Const(0.5);
-                        s.tz = Some(Tz {
-                            core,
-                            params,
-                            depth: 1.0,
-                            fm: ratio * fc,
-                        });
-                        v.push((format!("b {os}x TZFM {cn} {wave:?} fc {fc:.0} {rn}"), s));
-                    }
+                for wave in [Wave::Saw, Wave::Pulse] {
+                    let fc = pick_fc(target, q, os);
+                    let mut s = Spec::plain(os, wave, fc);
+                    s.spacing = fc / q;
+                    s.pw = Pw::Const(0.5);
+                    s.tz = Some(tz(1.0, ratio * fc));
+                    v.push((format!("b {os}x TZFM {wave:?} fc {fc:.0} {rn}"), s));
                 }
             }
         }
@@ -349,7 +317,7 @@ fn baseline_specs() -> Vec<(String, Spec)> {
                     format!("c {os}x timer-sync saw master {fmst:.0} x{ratio}"),
                     s,
                 ));
-                s.tz = Some(ideal_tz(1.0, 0.0));
+                s.tz = Some(tz(1.0, 0.0));
                 v.push((format!("c {os}x TZ-sync saw master {fmst:.0} x{ratio}"), s));
             }
         }
@@ -364,22 +332,12 @@ fn baseline_specs() -> Vec<(String, Spec)> {
         // (e) TZFM + sync + PWM: master F, slave 3.3F, fm 1.41F, fp 0.37F.
         for target in [1000.0, 2000.0] {
             let f = pick_fc(target, 100.0, os);
-            for (cn, core, params) in [
-                ("ideal", TzCore::Ideal, TzfmParams::ideal()),
-                ("circuit", TzCore::Circuit, drawn()),
-            ] {
-                let mut s = Spec::plain(os, Wave::Pulse, 3.3 * f);
-                s.spacing = f / 100.0;
-                s.master = Some(f);
-                s.pw = Pw::Sine(0.37 * f);
-                s.tz = Some(Tz {
-                    core,
-                    params,
-                    depth: 1.0,
-                    fm: 1.41 * f,
-                });
-                v.push((format!("e {os}x TZFM+sync+PWM {cn} F {f:.0}"), s));
-            }
+            let mut s = Spec::plain(os, Wave::Pulse, 3.3 * f);
+            s.spacing = f / 100.0;
+            s.master = Some(f);
+            s.pw = Pw::Sine(0.37 * f);
+            s.tz = Some(tz(1.0, 1.41 * f));
+            v.push((format!("e {os}x TZFM+sync+PWM F {f:.0}"), s));
         }
     }
     v
@@ -449,13 +407,13 @@ fn zz_attribution() {
             let fc = pick_fc(5000.0, 100.0, os);
             let mut s = Spec::plain(os, Wave::Saw, fc);
             s.spacing = fc / 100.0;
-            s.tz = Some(ideal_tz(1.0, 1.41 * fc));
-            jobs.push((format!("{os:>2}x {kn:<3} TZFM ideal saw 5k 1.41"), s));
+            s.tz = Some(tz(1.0, 1.41 * fc));
+            jobs.push((format!("{os:>2}x {kn:<3} TZFM saw 5k 1.41"), s));
             let fc = pick_fc(2000.0, 100.0, os);
             let mut s = Spec::plain(os, Wave::Saw, fc);
             s.spacing = fc / 100.0;
-            s.tz = Some(ideal_tz(1.0, 1.41 * fc));
-            jobs.push((format!("{os:>2}x {kn:<3} TZFM ideal saw 2k 1.41"), s));
+            s.tz = Some(tz(1.0, 1.41 * fc));
+            jobs.push((format!("{os:>2}x {kn:<3} TZFM saw 2k 1.41"), s));
             let f0 = pick_fc(5000.0, 37.0, os);
             let mut s = Spec::plain(os, Wave::Pulse, f0);
             s.spacing = f0 / 37.0;
@@ -469,7 +427,7 @@ fn zz_attribution() {
                 format!("{os:>2}x {kn:<3} timer-sync 2k x7.7"),
                 s.clone_with_tz(None),
             ));
-            s.tz = Some(ideal_tz(1.0, 0.0));
+            s.tz = Some(tz(1.0, 0.0));
             jobs.push((format!("{os:>2}x {kn:<3} TZ-sync 2k x7.7"), s));
         }
     }
@@ -498,8 +456,8 @@ fn zz_on_lattice_error() {
     for os in [2usize, 4, 8, 16, 32] {
         let mut s = Spec::plain(os, Wave::Saw, fc);
         s.spacing = fc / 100.0;
-        s.tz = Some(ideal_tz(1.0, 1.41 * fc));
-        jobs.push(("TZFM ideal saw 5k fm 1.41fc", s));
+        s.tz = Some(tz(1.0, 1.41 * fc));
+        jobs.push(("TZFM saw 5k fm 1.41fc", s));
         let mut s = Spec::plain(os, Wave::Pulse, f0p);
         s.spacing = f0p / 37.0;
         s.pw = Pw::Sine(f0p / 3.7);
@@ -507,7 +465,7 @@ fn zz_on_lattice_error() {
     }
     let specs: Vec<Spec> = jobs.iter().map(|j| j.1).collect();
     let spectra = par(&specs, spectrum48);
-    for name in ["TZFM ideal saw 5k fm 1.41fc", "PWM 5k fp f0/3.7"] {
+    for name in ["TZFM saw 5k fm 1.41fc", "PWM 5k fp f0/3.7"] {
         let idx: Vec<usize> = (0..jobs.len()).filter(|&i| jobs[i].0 == name).collect();
         let r = &spectra[*idx.last().unwrap()];
         for &i in &idx {
@@ -533,16 +491,8 @@ fn zz_cpu() {
             let f0 = 2000.0;
             let mut cases = vec![("static saw 2k", Spec::plain(os, Wave::Saw, f0))];
             let mut s = Spec::plain(os, Wave::Saw, f0);
-            s.tz = Some(ideal_tz(1.0, 1.41 * f0));
-            cases.push(("TZFM ideal 2k", s));
-            let mut s = Spec::plain(os, Wave::Saw, f0);
-            s.tz = Some(Tz {
-                core: TzCore::Circuit,
-                params: drawn(),
-                depth: 1.0,
-                fm: 1.41 * f0,
-            });
-            cases.push(("TZFM circuit 2k", s));
+            s.tz = Some(tz(1.0, 1.41 * f0));
+            cases.push(("TZFM 2k", s));
             let mut s = Spec::plain(os, Wave::Pulse, f0);
             s.pw = Pw::Sine(f0 / 3.7);
             cases.push(("PWM 2k", s));
@@ -589,7 +539,7 @@ fn cross_alias(os: usize, fc: f64, fm: f64, spacing: f64, depth: f64) -> (f64, f
     let n = (N48 + 2 * PAD) * os;
     let (mix, ct, v_pk) = cross_render(os, fc, fm, depth, n, 256 * os);
     let h = 1.0 / (48_000.0 * os as f64);
-    // A's mean frequency from its unwrapped phase (ideal core: V_eq = φ·V_pk).
+    // A's mean frequency from its unwrapped phase (V_eq = φ·V_pk).
     let (j0, j1) = (PAD * os, (PAD + N48) * os);
     let mut phase = 0.0;
     for j in j0 + 1..=j1 {
@@ -661,11 +611,7 @@ fn cross_render(
             thermal: Thermal::off(),
             ..VoiceParams::default()
         });
-        v.set_tzfm(Some(TzfmConfig {
-            core: TzCore::Ideal,
-            params: TzfmParams::ideal(),
-            thru_zero: true,
-        }));
+        v.set_tzfm(Some(TzfmConfig::default()));
         v
     };
     let mut voices = [mk(), mk()];

@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "bluebox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ad1836",
  "bluebox-analog",
@@ -455,7 +455,6 @@ dependencies = [
  "ad1836",
  "bluebox-math",
  "bluebox-mathosc",
- "bluebox-mod-core",
  "cb-spmp-handover",
 ]
 

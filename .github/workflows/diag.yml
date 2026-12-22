@@ -1,4 +1,4 @@
-# Temporary: the Audio Unit wrapper, old against new, around the published 0.2.0 plugin.
+# Temporary: the plugin's code generator and its loading under a hardened host.
 name: diag mac hosts
 on:
   push:
@@ -6,33 +6,64 @@ on:
 permissions:
   contents: read
 jobs:
-  wrap:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel]
-        wrapper: [v0.9.1, v0.18.0]
-    name: ${{ matrix.wrapper }} ${{ matrix.os }}
+  live:
+    name: Live entitlements
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - run: |
+          set +e
+          url=$(curl -s https://formulae.brew.sh/api/cask/ableton-live-suite.json | python3 -c 'import json,sys;print(json.load(sys.stdin)["url"])'); echo "$url"
+          curl -sL -o l.dmg "$url"; ls -la l.dmg
+          yes | hdiutil attach l.dmg -nobrowse -mountpoint /tmp/live > /dev/null; ls /tmp/live
+          a=$(ls -d /tmp/live/*.app | head -1)
+          codesign -dv --entitlements - --xml "$a" 2>&1 | head -60
+          find "$a" \( -name '*.xpc' -o -name '*.app' -o -iname '*scan*' -o -iname '*plugin*host*' \) | head -20 | while read -r p; do echo "== $p"; codesign -dv --entitlements - --xml "$p" 2>&1 | grep -E 'flags|<|key' | head -20; done
+  jit:
+    name: code generator, hardened ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [macos-15, macos-15-intel]}}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Wrap and check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
+      - uses: dtolnay/rust-toolchain@1.100
+      - run: |
+          set +e
+          cargo test -p adsp219x --release --locked --all-features --test jit --no-run 2>&1 | tee b.log | tail -3
+          t=$(sed -nE 's/.*\((target[^)]*jit-[^)]*)\).*/\1/p' b.log | head -1); echo "$t"
+          "$t" > r.log 2>&1; echo "plain exit=$?"; grep 'test result' r.log
+          for k in none jit unsigned; do
+            cp "$t" t_$k; codesign -f -s - -o runtime --entitlements diag/$k.plist t_$k 2>/dev/null
+            ./t_$k > r_$k.log 2>&1; echo "== $k exit=$?"; grep -E 'test result|panicked|unable|finalize' -A2 r_$k.log | head -12
+          done
+  load:
+    name: load in a hardened host ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [macos-15, macos-15-intel]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - env: {GH_TOKEN: '${{ github.token }}'}
         run: |
           set +e
-          gh release download v0.2.0 -R "$GITHUB_REPOSITORY" -p '*macos*' -O m.zip
-          unzip -q m.zip; mkdir -p target/bundled; cp -R Bluebox-*/Bluebox.{clap,vst3} target/bundled/
-          sed -i '' 's/GIT_TAG v0.18.0/GIT_TAG ${{ matrix.wrapper }}/' packaging/auv2/CMakeLists.txt
-          cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" > cfg.log 2>&1 || tail -40 cfg.log
-          cmake --build target/auv2 --target Bluebox_auv2 edit_check > build.log 2>&1; echo "build=$?"; grep -E "error|warning" build.log | head -30
-          c=target/auv2/Bluebox.component
-          codesign --verify --deep --strict --verbose=2 $c; echo "verify=$?"
-          lipo -archs $c/Contents/MacOS/Bluebox; plutil -p $c/Contents/Info.plist; find $c -type f
-          mkdir -p ~/Library/Audio/Plug-Ins/Components; cp -R $c ~/Library/Audio/Plug-Ins/Components/
-          killall -9 AudioComponentRegistrar; sleep 3
-          auval -strict -v aumu Evlv Blbx > auval.log 2>&1; echo "auval=$?"; grep -E "FAIL|ERROR|WARN|VALIDATION" auval.log
-          target/auv2/edit_check > edit.log 2>&1; echo "edit_check=$?"; grep -vE "clap-wrapper\]" edit.log | tail -60
+          clang -o load diag/load.c -framework CoreFoundation
+          clang++ -std=c++17 -fobjc-arc -o edit packaging/auv2/edit_check.mm -framework AppKit -framework AudioToolbox || clang++ -std=c++17 -o edit packaging/auv2/edit_check.mm -framework AppKit -framework AudioToolbox
+          for k in none lib lib_jit; do for p in load edit; do cp $p ${p}_$k; codesign -f -s - -o runtime --entitlements diag/$k.plist ${p}_$k 2>/dev/null; done; done
+          d=~/Library/Audio/Plug-Ins; mkdir -p $d/Components $d/VST3
+          for v in 0.2.0 0.2.1; do
+            rm -rf x $d/Components/Bluebox.component $d/VST3/Bluebox.vst3; mkdir x
+            gh release download v$v -R "$GITHUB_REPOSITORY" -p '*macos*' -O x/m.zip; unzip -q x/m.zip -d x
+            cp -R x/Bluebox-*/Bluebox.component $d/Components/; cp -R x/Bluebox-*/Bluebox.vst3 $d/VST3/
+            for q in clean quarantined; do
+              [ $q = quarantined ] && xattr -r -w com.apple.quarantine "0083;00000000;Safari;" $d/Components/Bluebox.component $d/VST3/Bluebox.vst3
+              killall -9 AudioComponentRegistrar 2>/dev/null; sleep 3
+              for k in none lib lib_jit; do
+                echo "=== $v $q host=$k"
+                for p in "load_$k $d/VST3/Bluebox.vst3" "edit_$k"; do
+                  ./$p > o.log 2>&1 & pid=$!; ( sleep 25; kill -9 $pid 2>/dev/null ) & w=$!; wait $pid; echo "${p%% *} exit=$?"; kill $w 2>/dev/null
+                  grep -vE 'Initialized|^$' o.log | cut -c1-300 | tail -6
+                done
+              done
+            done
+          done
           exit 0

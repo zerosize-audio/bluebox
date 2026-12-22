@@ -14,7 +14,7 @@ mod common;
 
 use bluebox_analog::precision::Precision;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{
     OscQuality, Thermal, Voice, VoiceOutput, VoiceParams, process_pair, process_pair_with,
 };
@@ -54,7 +54,7 @@ struct Out {
     adc: [Vec<f64>; 2],
 }
 
-fn voice(seed: u64, fs: f64, core: TzCore) -> Voice {
+fn voice(seed: u64, fs: f64) -> Voice {
     let mut v = Voice::new(VoiceParams {
         sample_rate_hz: fs,
         seed,
@@ -63,15 +63,7 @@ fn voice(seed: u64, fs: f64, core: TzCore) -> Voice {
         precision: Precision::Fast,
         ..VoiceParams::default()
     });
-    let params = match core {
-        TzCore::Circuit => TzfmParams::draw(seed, v.params().tolerances),
-        TzCore::Ideal => TzfmParams::ideal(),
-    };
-    v.set_tzfm(Some(TzfmConfig {
-        core,
-        params,
-        thru_zero: true,
-    }));
+    v.set_tzfm(Some(TzfmConfig::default()));
     v
 }
 
@@ -99,7 +91,6 @@ fn cv(shape: Shape, f: f64, v: &Voice) -> CvInputs<'static> {
 fn run(
     patch: Patch,
     shapes: [Shape; 2],
-    core: TzCore,
     quality: OscQuality,
     standard_entry: bool,
     dur: f64,
@@ -108,7 +99,7 @@ fn run(
     let blocks = (dur * fs) as usize / BLOCK;
     let [f1, f2] = [220.0, 331.0];
     #[allow(clippy::large_stack_arrays)]
-    let mut voices = [voice(31, fs, core), voice(37, fs, core)];
+    let mut voices = [voice(31, fs), voice(37, fs)];
     let r1 = reset_train(0.31 / f1, 1.0 / f1, 2e-6, dur);
     let r2 = reset_train(0.67 / f2, 1.0 / f2, 2e-6, dur);
     let cv1 = cv(shapes[0], f1, &voices[0]);
@@ -223,22 +214,8 @@ fn standard_through_the_quality_entry_is_bit_identical() {
         Patch::External(1.5),
     ] {
         let shapes = [Shape::Saw, Shape::Tri];
-        let a = run(
-            patch,
-            shapes,
-            TzCore::Circuit,
-            OscQuality::Standard,
-            true,
-            0.02,
-        );
-        let b = run(
-            patch,
-            shapes,
-            TzCore::Circuit,
-            OscQuality::Standard,
-            false,
-            0.02,
-        );
+        let a = run(patch, shapes, OscQuality::Standard, true, 0.02);
+        let b = run(patch, shapes, OscQuality::Standard, false, 0.02);
         for k in 0..2 {
             assert!(
                 a.adc[k]
@@ -292,13 +269,11 @@ fn reference_converges_where_modulation_is_coupled() {
         ),
     ];
     for (name, patch, shapes) in cases {
-        let core = TzCore::Circuit;
-        let std = run(patch, shapes, core, OscQuality::Standard, true, dur);
-        let r1 = run(patch, shapes, core, OscQuality::Reference, false, dur);
+        let std = run(patch, shapes, OscQuality::Standard, true, dur);
+        let r1 = run(patch, shapes, OscQuality::Reference, false, dur);
         let r4 = run(
             patch,
             shapes,
-            core,
             OscQuality::ReferenceSubsteps(FINE),
             false,
             dur,
@@ -329,22 +304,8 @@ fn reference_converges_where_modulation_is_coupled() {
 #[test]
 fn reference_equals_standard_for_a_static_oscillator() {
     let shapes = [Shape::Saw, Shape::Pulse(0.3)];
-    let std = run(
-        Patch::Off,
-        shapes,
-        TzCore::Circuit,
-        OscQuality::Standard,
-        true,
-        0.03,
-    );
-    let rf = run(
-        Patch::Off,
-        shapes,
-        TzCore::Circuit,
-        OscQuality::Reference,
-        false,
-        0.03,
-    );
+    let std = run(Patch::Off, shapes, OscQuality::Standard, true, 0.03);
+    let rf = run(Patch::Off, shapes, OscQuality::Reference, false, 0.03);
     for k in 0..2 {
         let (e, a) = (
             rel(&rf.osc[k], &std.osc[k], 0),
@@ -356,37 +317,18 @@ fn reference_equals_standard_for_a_static_oscillator() {
             "no thru-zero inputs: voice {k} differs"
         );
     }
-    for core in [TzCore::Ideal, TzCore::Circuit] {
-        for shape in [Shape::Saw, Shape::Tri, Shape::Pulse(0.3)] {
-            let shapes = [shape, Shape::Tri];
-            let std = run(
-                Patch::Static,
-                shapes,
-                core,
-                OscQuality::Standard,
-                true,
-                0.03,
-            );
-            let rf = run(
-                Patch::Static,
-                shapes,
-                core,
-                OscQuality::Reference,
-                false,
-                0.03,
-            );
-            let e = rel(&rf.osc[0], &std.osc[0], 0);
-            let a = rel(&rf.adc[0], &std.adc[0], 0);
-            println!(
-                "static {core:?} {shape:?}: osc {:.1} dB, voice out {:.1} dB",
-                20.0 * e.log10(),
-                20.0 * a.log10()
-            );
-            assert!(
-                e < 1e-9 && a < 1e-9,
-                "{core:?} {shape:?}: {e:.2e} / {a:.2e}"
-            );
-        }
+    for shape in [Shape::Saw, Shape::Tri, Shape::Pulse(0.3)] {
+        let shapes = [shape, Shape::Tri];
+        let std = run(Patch::Static, shapes, OscQuality::Standard, true, 0.03);
+        let rf = run(Patch::Static, shapes, OscQuality::Reference, false, 0.03);
+        let e = rel(&rf.osc[0], &std.osc[0], 0);
+        let a = rel(&rf.adc[0], &std.adc[0], 0);
+        println!(
+            "static {shape:?}: osc {:.1} dB, voice out {:.1} dB",
+            20.0 * e.log10(),
+            20.0 * a.log10()
+        );
+        assert!(e < 1e-9 && a < 1e-9, "{shape:?}: {e:.2e} / {a:.2e}");
     }
 }
 
@@ -402,26 +344,24 @@ fn reference_is_deterministic_and_finite_under_deep_modulation() {
         (Patch::External(4.0), [Shape::Tri, Shape::Saw]),
     ];
     for (patch, shapes) in cases {
-        for core in [TzCore::Ideal, TzCore::Circuit] {
-            let a = run(patch, shapes, core, OscQuality::Reference, false, 0.03);
-            let b = run(patch, shapes, core, OscQuality::Reference, false, 0.03);
-            for k in 0..2 {
-                assert!(
-                    a.adc[k]
-                        .iter()
-                        .zip(&b.adc[k])
-                        .all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "{patch:?} {shapes:?} {core:?}: voice {k} not deterministic"
-                );
-                assert!(
-                    a.osc[k].iter().all(|x| x.is_finite() && x.abs() <= 1.0),
-                    "{patch:?} {shapes:?} {core:?}: osc {k} out of range"
-                );
-                assert!(
-                    a.adc[k].iter().all(|x| x.is_finite() && x.abs() < 10.0),
-                    "{patch:?} {shapes:?} {core:?}: voice {k} out of range"
-                );
-            }
+        let a = run(patch, shapes, OscQuality::Reference, false, 0.03);
+        let b = run(patch, shapes, OscQuality::Reference, false, 0.03);
+        for k in 0..2 {
+            assert!(
+                a.adc[k]
+                    .iter()
+                    .zip(&b.adc[k])
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{patch:?} {shapes:?}: voice {k} not deterministic"
+            );
+            assert!(
+                a.osc[k].iter().all(|x| x.is_finite() && x.abs() <= 1.0),
+                "{patch:?} {shapes:?}: osc {k} out of range"
+            );
+            assert!(
+                a.adc[k].iter().all(|x| x.is_finite() && x.abs() < 10.0),
+                "{patch:?} {shapes:?}: voice {k} out of range"
+            );
         }
     }
 }

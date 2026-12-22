@@ -18,7 +18,7 @@ use std::f64::consts::TAU;
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 use common::lattice::{fir_decimate, hq_filter, pick_fc, power_spectrum, split};
 
@@ -26,7 +26,7 @@ const N48: usize = 1 << 18;
 const PAD: usize = 2048;
 
 /// Total and worst-line alias (dBc) of a pulse at `f0` (2× OS) whose width sweeps
-/// 10–90 % of the ramp at `fp`, on a lattice of `spacing`; with `tz`, the ideal
+/// 10–90 % of the ramp at `fp`, on a lattice of `spacing`; with `tz`, the
 /// thru-zero core at full depth with a sine modulator at `fm` and hard sync at `master`.
 fn pwm_alias(os: usize, f0: f64, fp: f64, spacing: f64, tz: Option<(f64, f64)>) -> (f64, f64) {
     let fs = 48_000.0 * os as f64;
@@ -41,11 +41,7 @@ fn pwm_alias(os: usize, f0: f64, fp: f64, spacing: f64, tz: Option<(f64, f64)>) 
         ..VoiceParams::default()
     });
     if tz.is_some() {
-        voice.set_tzfm(Some(TzfmConfig {
-            core: TzCore::Ideal,
-            params: TzfmParams::ideal(),
-            thru_zero: true,
-        }));
+        voice.set_tzfm(Some(TzfmConfig::default()));
     }
     let conv = voice.components().converter_a;
     let span = 2.5;

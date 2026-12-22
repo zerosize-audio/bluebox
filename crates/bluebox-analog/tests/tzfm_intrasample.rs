@@ -1,6 +1,6 @@
-//! The thru-zero FM input inside a sample: the core follows the modulator (and the OTA's
-//! curve along it) between the samples it is given. Regression guards at 2× (the
-//! plugin's realtime rate), where the per-sample hold mattered most.
+//! The thru-zero FM input inside a sample: the core follows the modulator between the
+//! samples it is given. Regression guards at 2× (the plugin's realtime rate), where the
+//! per-sample hold mattered most.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -15,7 +15,7 @@ use std::f64::consts::TAU;
 use bluebox_analog::comparator::LogicEdge;
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
 use bluebox_analog::tolerance::Tolerances;
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{Probes, Thermal, Voice, VoiceOutput, VoiceParams};
 use common::lattice::{fir_decimate, hq_filter, pick_fc, power_spectrum, split};
 use common::reset_train;
@@ -27,7 +27,7 @@ const FS: f64 = 48_000.0 * OS as f64;
 const N48: usize = 1 << 15;
 const PAD: usize = 1024;
 
-fn voice(core: TzCore, params: TzfmParams) -> Voice {
+fn voice() -> Voice {
     let mut v = Voice::new(VoiceParams {
         seed: 3,
         tolerances: Tolerances::nominal(),
@@ -36,11 +36,7 @@ fn voice(core: TzCore, params: TzfmParams) -> Voice {
         thermal: Thermal::off(),
         ..VoiceParams::default()
     });
-    v.set_tzfm(Some(TzfmConfig {
-        core,
-        params,
-        thru_zero: true,
-    }));
+    v.set_tzfm(Some(TzfmConfig::default()));
     v
 }
 
@@ -64,17 +60,10 @@ fn cv(w: f64) -> CvInputs<'static> {
 }
 
 /// A saw carrier at `fc` under full-depth TZFM by a sine at `fm` (the modulator as its
-/// value at each sample's end): the probes, and the ideal core's span `V_pk`.
-fn sine_fm(
-    core: TzCore,
-    params: TzfmParams,
-    fc: f64,
-    fm: f64,
-    depth: f64,
-    n: usize,
-) -> (Probes, f64) {
+/// value at each sample's end): the probes, and the core's span `V_pk`.
+fn sine_fm(fc: f64, fm: f64, depth: f64, n: usize) -> (Probes, f64) {
     let h = 1.0 / FS;
-    let mut v = voice(core, params);
+    let mut v = voice();
     let w = ws(&v, fc, 2.5);
     let resets = reset_train(0.5 / fc, 1.0 / fc, 2e-6, n as f64 * h);
     let range_on = [LogicEdge::new(0.0, true)];
@@ -128,13 +117,13 @@ fn alias_dbc(mix: &[f64], spacing: f64) -> f64 {
 
 #[test]
 fn the_core_follows_the_modulator_between_samples() {
-    // Ideal core, so that the phase has a closed form: dφ/dt = f₀(1 + 4·d·sin(2π f_m t)).
+    // The phase has a closed form: dφ/dt = f₀(1 + 4·d·sin(2π f_m t)).
     // A per-sample first-order hold of the modulator loses its curvature inside every
     // sample (a phase error of order f₀·4d·(2π f_m h)²/(12·2π f_m)); the cubic follows
     // it to fourth order, (2π f_m h)² times less again (f_m/f_s = 0.073 here).
     let (fc, fm, depth) = (1000.0, 7000.0, 0.5);
     let n = 9600;
-    let (p, v_pk) = sine_fm(TzCore::Ideal, TzfmParams::ideal(), fc, fm, depth, n);
+    let (p, v_pk) = sine_fm(fc, fm, depth, n);
     let h = 1.0 / FS;
     let exact = |t: f64| fc * t - fc * 4.0 * depth * (TAU * fm * t).cos() / (TAU * fm);
     // From the first engaged sample on (the core starts at the reference ramp).
@@ -160,22 +149,8 @@ fn full_depth_tzfm_at_2x_keeps_alias_low() {
     // −77 with the cubic (the kernel's own limit for this spectrum is below that).
     let fc = pick_fc(5000.0, 100.0, OS);
     let n = (N48 + 2 * PAD) * OS;
-    for (core, params) in [
-        (TzCore::Ideal, TzfmParams::ideal()),
-        (
-            TzCore::Circuit,
-            TzfmParams {
-                c_ratio: 1.0,
-                thr_lo: 0.0,
-                thr_hi: 0.0,
-                ota_offset: 0.0,
-                ..TzfmParams::draw(11, Tolerances::typical())
-            },
-        ),
-    ] {
-        let (p, _) = sine_fm(core, params, fc, 1.41 * fc, 1.0, n);
-        let a = alias_dbc(&p.mix, fc / 100.0);
-        println!("{core:?}: alias {a:.1} dBc");
-        assert!(a < -72.0, "{core:?}: {a}");
-    }
+    let (p, _) = sine_fm(fc, 1.41 * fc, 1.0, n);
+    let a = alias_dbc(&p.mix, fc / 100.0);
+    println!("alias {a:.1} dBc");
+    assert!(a < -72.0, "{a}");
 }

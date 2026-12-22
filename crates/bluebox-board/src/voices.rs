@@ -73,7 +73,7 @@ use bluebox_analog::cv::CvPin;
 use bluebox_analog::linalg::{Discretised, Matrix};
 use bluebox_analog::physics::{fast_exp, fast_exp_m1};
 use bluebox_analog::signal::{CvInputs, Signal, VoiceInputs};
-use bluebox_analog::tzfm::{Modulator, TzCore, TzfmConfig, TzfmInputs, TzfmParams};
+use bluebox_analog::tzfm::{Modulator, TzfmConfig, TzfmInputs};
 use bluebox_analog::voice::{
     OscQuality, Probes, StagedBlock, Supplies, Voice, VoiceOutput, process_pair_split_with,
     stage_pair_split_with,
@@ -96,9 +96,6 @@ pub struct VoiceLinkParams {
     pub analog: AnalogParams,
     /// Most samples handed to the analog model in one call.
     pub block: usize,
-    /// Oscillator core of the FM/TZFM add-on on converter A ([`crate::tzfm`]):
-    /// the component-level circuit (default) or the ideal phase core.
-    pub tz_core: TzCore,
     /// When `true` (default), FM destinations 69–74 run through zero; when `false`,
     /// frequency clamps at 0 Hz (non-thru-zero linear FM).
     pub tz_thru_zero: bool,
@@ -117,7 +114,6 @@ impl Default for VoiceLinkParams {
         Self {
             analog: AnalogParams::default(),
             block: 64,
-            tz_core: TzCore::Circuit,
             tz_thru_zero: true,
             parallel: true,
             osc_quality: OscQuality::Standard,
@@ -1991,10 +1987,7 @@ impl VoiceLink {
         let h = 1.0 / fs;
         let [mut left, mut right] = voices;
         for v in [&mut left, &mut right] {
-            let vp = *v.params();
             v.set_tzfm(Some(TzfmConfig {
-                core: p.tz_core,
-                params: TzfmParams::draw(vp.seed, vp.tolerances),
                 thru_zero: p.tz_thru_zero,
             }));
         }

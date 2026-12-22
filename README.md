@@ -27,9 +27,9 @@ model is chosen on the FILTER page, where the stock filter is the default.
   comparator). Oscillators 3 and 4 run on the DSP's own firmware, from its 128-sample
   tables or (OSC 3/4: MATH) from closed-form waveforms that morph continuously, with the
   firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
-  hardware does not have, is added on top, with a choice of a circuit-level or ideal core.
-  Oscillators 1 and 2 are band-limited by [CB-SPMP](docs/oscillators.md), and thru-zero
-  FM is modelled on the analog circuit, with no shortcuts for particular modulation sources.
+  hardware does not have, is added on top. Oscillators 1 and 2 are band-limited by
+  [CB-SPMP](docs/oscillators.md), and their thru-zero FM runs on a linear phase core, with
+  one modulation path for every source.
 - **Additional filters.** Besides the stock 2/4-pole low-pass, the FILTER page offers
   pole-mixed high-pass, band-pass, notch and phaser responses of the same chip, plus a
   transistor ladder, a 12 dB state-variable filter (low/high-pass and band-pass/notch), a
@@ -95,7 +95,17 @@ needs no administrator rights, and it shows when an update is out. Its
 unsigned-app warning on first launch.
 
 To install by hand, copy `Bluebox.vst3` and `Bluebox.clap` (and `Bluebox.component` on
-macOS) from a build (see [Building](#building)) into your plugin folders.
+macOS) from a [release](https://github.com/zerosize-audio/bluebox/releases/latest) or a build
+(see [Building](#building)) into your plugin folders. On macOS, a downloaded copy also needs
+its quarantine flag cleared, because the plugins are not notarized; until then a host may not
+list them, or say that it finds no compatible plugin:
+
+```bash
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Bluebox.vst3 ~/Library/Audio/Plug-Ins/CLAP/Bluebox.clap ~/Library/Audio/Plug-Ins/Components/Bluebox.component
+```
+
+Then rescan the plugins in the host. In Ableton Live, that is Settings → Plug-Ins → Rescan,
+with "Use Audio Units" and "Use VST3 Plug-In System Folders" switched on.
 
 Either way, Bluebox needs the OS files before it makes a sound: see below.
 
@@ -182,8 +192,8 @@ Routings to a Bluebox destination or from a Bluebox source become OFF, and the i
 plays its stock low-pass whatever the filter model; the status line counts what was lowered.
 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
-  (±4·f₀ at full depth). The analog oscillators use a circuit core or an ideal core, and
-  both are band-limited by the same exact integration (CB-SPMP).
+  (±4·f₀ at full depth). On the analog oscillators it runs on a linear phase core,
+  band-limited by the same exact integration (CB-SPMP) as the rest of the waveform.
 - **Math oscillators:** osc 3/4 play band-limited, morphing waveform families computed
   from phase instead of wavetables.
 - **VCA gate:** a zero-cross VCA gate. In x-gate mode it also restarts all four

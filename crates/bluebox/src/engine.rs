@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use bluebox_analog::filter::FilterType;
 use bluebox_analog::precision::Precision;
-use bluebox_analog::tzfm::TzCore;
 use bluebox_analog::vca_gate::VcaGate;
 use bluebox_board::{
     AudioFrame, BoardParams, Engine as BoardEngine, Extensions, Machine, Time, VoiceLinkParams,
@@ -2080,11 +2079,6 @@ impl Worker {
         }
         let mut link = VoiceLinkParams::default();
         link.analog.precision = Precision::Fast;
-        link.tz_core = if settings.ideal_tz_core {
-            TzCore::Ideal
-        } else {
-            TzCore::Circuit
-        };
         link.tz_thru_zero = settings.tzfm;
         link.parallel = n_voices == 1;
         b.connect_voices(link);

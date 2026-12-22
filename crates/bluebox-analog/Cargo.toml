@@ -8,7 +8,6 @@ description = "Component-level physical model of the instrument analog voice: Cu
 
 [dependencies]
 bluebox-math = { path = "../bluebox-math" }
-bluebox-mod-core = { path = "../bluebox-mod-core" }
 cb-spmp-handover = { git = "https://github.com/zerosize-audio/cb-spmp", rev = "3271776ae111a0c9007a68003482c13c4c147191" }
 
 [dev-dependencies]

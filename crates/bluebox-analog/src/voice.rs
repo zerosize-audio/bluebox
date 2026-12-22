@@ -1525,12 +1525,9 @@ impl Voice {
             Some(f) if engaged => 1.0 / f,
             _ => measured.unwrap_or(c_t * pa.v_zero / alpha),
         };
-        let core = self.tz.as_deref();
-        let (curved, c_ratio) = match core {
-            Some(c) if engaged => (c.early(), c.c_ratio()),
-            _ => (true, 1.0),
-        };
-        let kappa = if curved { beta * period / c_t } else { 0.0 };
+        // The thru-zero core's ramp is straight; the converter's has the mirror's Early
+        // curvature.
+        let kappa = if engaged { 0.0 } else { beta * period / c_t };
         let v_pk = alpha * period / c_t * exprel(kappa);
         let (ea, eb) = self.select(cv.wave_select.at(i));
         let pulse_mode = ea < 0.5 && v_pw > 0.01 && v_pw < pa.v_zero;
@@ -1544,13 +1541,15 @@ impl Voice {
             pulse_mode,
             osc::edge_width(SELF_PM_CYCLES * tzi.own),
         );
-        // Continuity: a running core keeps its phase; the plain converter keeps its
-        // ramp voltage when the span changes.
+        // Continuity: a running thru-zero core keeps its phase. Everything else keeps the
+        // ramp's voltage: the plain converter when its span changes, and the hand-over
+        // between it and the core, whose ramps differ by the Early effect's curvature.
         let st = &mut self.osc;
+        if let Some(prev) = st.prev.filter(|_| !(engaged && st.was_engaged)) {
+            st.theta = wave.x_of(prev.v_of(st.theta)).max(0.0);
+        }
         if engaged {
             st.theta -= st.theta.floor();
-        } else if let Some(prev) = st.prev.filter(|_| !st.was_engaged) {
-            st.theta = wave.x_of(prev.v_of(st.theta)).max(0.0);
         }
         st.was_engaged = engaged;
         st.prev = Some(wave);
@@ -1565,7 +1564,7 @@ impl Voice {
         }
         Prep {
             wave,
-            omega: h / (period * c_ratio),
+            omega: h / period,
             engaged,
             drive,
             cross: tzi.depth * tzi.other,
