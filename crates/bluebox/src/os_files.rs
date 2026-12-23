@@ -32,6 +32,59 @@ impl Kind {
     }
 }
 
+/// How an OS file fits the emulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// The version Bluebox is made for: main firmware 3.0, DSP OS 3.5.
+    Supported,
+    /// A version Bluebox has never been tried with.
+    Untested,
+    /// DSP OS 3.4, for instruments up to serial number 1607. Their hardware differs from the
+    /// one emulated here, where this version plays loud noise.
+    Wrong,
+}
+
+/// Fingerprints of the decoded files, so that line ends and the like do not matter.
+const MAIN_3_0: u64 = 0x8882_5256_A21D_6BEB;
+const DSP_3_5: u64 = 0x9880_74CC_C51C_D2ED;
+const DSP_3_4: u64 = 0x894B_D34D_61B4_BC37;
+
+/// The 64-bit FNV-1a hash of `bytes`.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+/// How the main firmware fits.
+#[must_use]
+pub fn main_fit(image: &pic18::FirmwareImage) -> Fit {
+    match fingerprint(&image.flash) {
+        MAIN_3_0 => Fit::Supported,
+        _ => Fit::Untested,
+    }
+}
+
+/// How the DSP operating system fits.
+#[must_use]
+pub fn dsp_fit(os: &bluebox_os::DspOs) -> Fit {
+    match fingerprint(&os.image) {
+        DSP_3_5 => Fit::Supported,
+        DSP_3_4 => Fit::Wrong,
+        _ => Fit::Untested,
+    }
+}
+
+/// How the file `bytes`, recognised as `kind`, fits. Program banks always do.
+fn fit(kind: Kind, bytes: &[u8]) -> Fit {
+    match kind {
+        Kind::Main => pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(bytes))
+            .map_or(Fit::Untested, |image| main_fit(&image)),
+        Kind::Dsp => bluebox_os::DspOs::parse(bytes).map_or(Fit::Untested, |os| dsp_fit(&os)),
+        Kind::Programs => Fit::Supported,
+    }
+}
+
 /// Recognises an OS file by parsing it.
 #[must_use]
 pub fn classify(bytes: &[u8]) -> Option<Kind> {
@@ -53,6 +106,8 @@ pub fn classify(bytes: &[u8]) -> Option<Kind> {
 pub struct Report {
     /// The kinds written.
     pub imported: Vec<Kind>,
+    /// DSP OS 3.4 was among the files, and no better one: it was not taken.
+    pub wrong_dsp: bool,
     /// Files that are not OS files.
     pub unknown: Vec<PathBuf>,
     /// Errors reading or writing.
@@ -63,9 +118,13 @@ impl Report {
     /// A one-line summary for the UI.
     #[must_use]
     pub fn summary(&self, dest: &Path) -> String {
-        let ready = crate::engine::firmware_in(dest);
         let mut parts = Vec::new();
-        if ready {
+        if self.wrong_dsp {
+            parts.push("DSP OS 3.4 NOT TAKEN, CHOOSE 3.5".to_owned());
+        }
+        if holds_wrong_dsp(dest) {
+            parts.push("STILL MISSING: DSP OS 3.5".to_owned());
+        } else if crate::engine::firmware_in(dest) {
             parts.push("OS FILES READY".to_owned());
         } else {
             let missing: Vec<&str> = [Kind::Main, Kind::Dsp]
@@ -88,7 +147,13 @@ impl Report {
     }
 }
 
-/// Imports `picked` (files, or folders whose files are all considered) into `dest`.
+/// Whether the DSP OS in `dir` is the wrong one.
+fn holds_wrong_dsp(dir: &Path) -> bool {
+    std::fs::read(dir.join(files::DSP_SYX)).is_ok_and(|b| fit(Kind::Dsp, &b) == Fit::Wrong)
+}
+
+/// Imports `picked` (files, or folders whose files are all considered) into `dest`. Of
+/// several files of a kind, the one that fits best is taken.
 #[must_use]
 pub fn import(picked: &[PathBuf], dest: &Path) -> Report {
     let mut report = Report::default();
@@ -112,6 +177,7 @@ pub fn import(picked: &[PathBuf], dest: &Path) -> Report {
             .push(format!("cannot create {}: {e}", dest.display()));
         return report;
     }
+    let mut found: Vec<(Kind, Fit, Vec<u8>)> = Vec::new();
     for path in candidates {
         // The OS files are well under a megabyte; skip anything far larger unread.
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 8 << 20) {
@@ -128,11 +194,25 @@ pub fn import(picked: &[PathBuf], dest: &Path) -> Report {
             }
         };
         match classify(&bytes) {
-            Some(kind) => match std::fs::write(dest.join(kind.file_name()), &bytes) {
-                Ok(()) => report.imported.push(kind),
-                Err(e) => report.errors.push(format!("cannot write: {e}")),
-            },
+            Some(kind) => {
+                let fit = fit(kind, &bytes);
+                match found.iter_mut().find(|(k, ..)| *k == kind) {
+                    Some((_, best, _)) if *best < fit => {}
+                    Some(slot) => *slot = (kind, fit, bytes),
+                    None => found.push((kind, fit, bytes)),
+                }
+            }
             None => report.unknown.push(path),
+        }
+    }
+    for (kind, fit, bytes) in found {
+        if fit == Fit::Wrong {
+            report.wrong_dsp = true;
+            continue;
+        }
+        match std::fs::write(dest.join(kind.file_name()), &bytes) {
+            Ok(()) => report.imported.push(kind),
+            Err(e) => report.errors.push(format!("cannot write: {e}")),
         }
     }
     report
@@ -179,6 +259,77 @@ mod tests {
         assert!(crate::engine::firmware_in(&dest), "{report:?}");
         assert_eq!(report.unknown.len(), 1);
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// The user's OS files: main 3.0, DSP 3.5 and DSP 3.4.
+    fn versions() -> Option<[Vec<u8>; 3]> {
+        let dir = bluebox_os::locate::private_dir();
+        let read = |name| std::fs::read(dir.join(name)).ok();
+        let all = [files::PIC_HEX, files::DSP_SYX, files::DSP_SYX_34].map(read);
+        if all.iter().any(Option::is_none) {
+            eprintln!("skipping: no OS files");
+            return None;
+        }
+        Some(all.map(Option::unwrap_or_default))
+    }
+
+    #[test]
+    fn versions_are_told_apart() {
+        assert_eq!(fingerprint(b""), 0xCBF2_9CE4_8422_2325);
+        assert_eq!(fingerprint(b"a"), 0xAF63_DC4C_8601_EC8C);
+        assert_eq!(fit(Kind::Main, HEX_EOF), Fit::Untested);
+        assert_eq!(fit(Kind::Programs, b""), Fit::Supported);
+        let Some([main, dsp, early]) = versions() else {
+            return;
+        };
+        assert_eq!(fit(Kind::Main, &main), Fit::Supported);
+        // The same firmware with other line ends.
+        let unix = String::from_utf8_lossy(&main).replace('\r', "");
+        assert_eq!(fit(Kind::Main, unix.as_bytes()), Fit::Supported);
+        assert_eq!(fit(Kind::Dsp, &dsp), Fit::Supported);
+        assert_eq!(fit(Kind::Dsp, &early), Fit::Wrong);
+    }
+
+    #[test]
+    fn the_wrong_dsp_os_is_never_imported() {
+        let Some([main, dsp, early]) = versions() else {
+            return;
+        };
+        let tmp = scratch("import-versions");
+        let dest = tmp.join("data");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = tmp.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let main = file("main.hex", &main);
+        let good = file("Evolver_DSP_3.5.syx", &dsp);
+        let bad = file("Evolver_to1607_DSP_3.4.syx", &early);
+        // Alone it is refused.
+        let r = import(&[main.clone(), bad.clone()], &dest);
+        assert!(r.wrong_dsp && r.imported == [Kind::Main], "{r:?}");
+        assert!(!dest.join(files::DSP_SYX).exists());
+        assert_eq!(
+            r.summary(&dest),
+            "DSP OS 3.4 NOT TAKEN, CHOOSE 3.5 · STILL MISSING: DSP OS (.SYX)"
+        );
+        // Beside the right one, in either order, the right one is taken.
+        for picked in [[&good, &bad], [&bad, &good]] {
+            let r = import(&picked.map(Clone::clone), &dest);
+            assert!(!r.wrong_dsp && r.imported == [Kind::Dsp], "{r:?}");
+            assert_eq!(std::fs::read(dest.join(files::DSP_SYX)).unwrap(), dsp);
+            assert_eq!(r.summary(&dest), "OS FILES READY");
+        }
+        // It does not replace the right one.
+        assert!(import(std::slice::from_ref(&bad), &dest).wrong_dsp);
+        assert_eq!(std::fs::read(dest.join(files::DSP_SYX)).unwrap(), dsp);
+        // Copied in by hand, or by an earlier version, it does not count as ready.
+        std::fs::copy(&bad, dest.join(files::DSP_SYX)).unwrap();
+        assert_eq!(
+            Report::default().summary(&dest),
+            "STILL MISSING: DSP OS 3.5"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     /// A unique scratch folder for one test.
@@ -251,6 +402,7 @@ mod tests {
         assert_eq!(r.summary(&dest), "OS FILES READY");
         let r = Report {
             imported: vec![Kind::Main],
+            wrong_dsp: false,
             unknown: vec![PathBuf::from("a"), PathBuf::from("b")],
             errors: vec!["cannot read x: gone".into(), "second".into()],
         };

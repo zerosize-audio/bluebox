@@ -25,6 +25,7 @@ use bluebox_board::{
 };
 use crossbeam_queue::ArrayQueue;
 
+use crate::os_files::{self, Fit};
 use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, voice_pan_position};
 use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 
@@ -128,6 +129,8 @@ pub enum Status {
     NoFirmware = 3,
     /// The firmware files did not load.
     Failed = 4,
+    /// The DSP OS is the one for early hardware, which plays noise here: it is not run.
+    WrongOs = 5,
 }
 
 impl Status {
@@ -137,8 +140,15 @@ impl Status {
             2 => Self::Running,
             3 => Self::NoFirmware,
             4 => Self::Failed,
+            5 => Self::WrongOs,
             _ => Self::Idle,
         }
+    }
+
+    /// Whether the engine stays silent until other OS files are chosen.
+    #[must_use]
+    pub const fn needs_files(self) -> bool {
+        matches!(self, Self::NoFirmware | Self::Failed | Self::WrongOs)
     }
 }
 
@@ -147,6 +157,8 @@ pub struct Shared {
     /// Codec samples the audio thread has consumed.
     pub consumed: AtomicU64,
     status: AtomicU8,
+    /// Whether the OS files are versions Bluebox has not been tried with.
+    pub untested_os: AtomicBool,
     /// Audio blocks the engine could not fill in time.
     pub dropouts: AtomicU32,
     /// Real-time factor × 1000 over the last second.
@@ -199,6 +211,7 @@ impl Shared {
         Self {
             consumed: AtomicU64::new(0),
             status: AtomicU8::new(Status::Idle as u8),
+            untested_os: AtomicBool::new(false),
             dropouts: AtomicU32::new(0),
             speed_milli: AtomicU32::new(0),
             level_milli: AtomicU32::new(0),
@@ -2171,6 +2184,15 @@ impl Worker {
             return;
         };
 
+        let (main, dsp) = (os_files::main_fit(&fw), os_files::dsp_fit(&os));
+        self.shared
+            .untested_os
+            .store(main.max(dsp) == Fit::Untested, Ordering::Relaxed);
+        if dsp == Fit::Wrong {
+            self.shared.set_status(Status::WrongOs);
+            return;
+        }
+
         let n_voices = poly_mode.voices();
         let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
             vec![Self::boot_one(
@@ -2472,6 +2494,7 @@ mod tests {
             Status::Running,
             Status::NoFirmware,
             Status::Failed,
+            Status::WrongOs,
         ] {
             assert_eq!(Status::from_u8(s as u8), s);
         }
@@ -2481,11 +2504,12 @@ mod tests {
                 Status::Booting as u8,
                 Status::Running as u8,
                 Status::NoFirmware as u8,
-                Status::Failed as u8
+                Status::Failed as u8,
+                Status::WrongOs as u8
             ],
-            [0, 1, 2, 3, 4]
+            [0, 1, 2, 3, 4, 5]
         );
-        assert_eq!(Status::from_u8(5), Status::Idle);
+        assert_eq!(Status::from_u8(6), Status::Idle);
         assert_eq!(Status::from_u8(255), Status::Idle);
     }
 
@@ -2653,6 +2677,28 @@ mod tests {
         );
         std::fs::remove_dir_all(d).unwrap();
         std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    #[test]
+    fn the_wrong_dsp_os_is_not_run() {
+        let os = bluebox_os::locate::private_dir();
+        if !os.join(files::DSP_SYX_34).is_file() {
+            eprintln!("skipping: no OS files");
+            return;
+        }
+        let d = scratch("wrong-os");
+        std::fs::copy(os.join(files::PIC_HEX), d.join(files::PIC_HEX)).unwrap();
+        std::fs::copy(os.join(files::DSP_SYX_34), d.join(files::DSP_SYX)).unwrap();
+        let settings = Settings {
+            firmware_dir: Some(d.clone()),
+            ..Settings::default()
+        };
+        let sh = shared();
+        let mut e = Engine::start(sh.clone(), settings, crate::table::init_program());
+        wait_for("wrong OS", || sh.status() == Status::WrongOs);
+        wait_for("silence", || e.audio.pop() == Ok([0.0; 2]));
+        drop(e);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

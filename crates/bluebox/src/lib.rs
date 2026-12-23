@@ -178,7 +178,7 @@ impl Bluebox {
             return false;
         }
         match self.shared.status() {
-            Status::NoFirmware | Status::Failed => false,
+            Status::NoFirmware | Status::Failed | Status::WrongOs => false,
             Status::Idle | Status::Booting => true,
             Status::Running => {
                 self.shared.active_oversampling() != Some(self.shared.desired_oversampling(true))
@@ -230,7 +230,7 @@ impl Bluebox {
         while let Err(rtrb::PushError::Full(returned)) = e.midi.push(ev) {
             ev = returned;
             if e.midi.is_abandoned()
-                || matches!(self.shared.status(), Status::NoFirmware | Status::Failed)
+                || self.shared.status().needs_files()
                 || start.elapsed() >= OFFLINE_WAIT_LIMIT
             {
                 break;
@@ -689,8 +689,7 @@ fn pull_offline(e: &mut Engine, shared: &Shared) -> [f32; 2] {
             shared.consumed.fetch_add(1, Ordering::Release);
             return s;
         }
-        if e.audio.is_abandoned() || matches!(shared.status(), Status::NoFirmware | Status::Failed)
-        {
+        if e.audio.is_abandoned() || shared.status().needs_files() {
             return [0.0; 2];
         }
         if start.elapsed() >= OFFLINE_WAIT_LIMIT {

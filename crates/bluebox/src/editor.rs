@@ -878,7 +878,7 @@ impl Gui {
                 self.poll_pick(&cx);
                 self.poll_pick_banks(&cx);
                 self.poll_save(&cx);
-                let needs_os = self.shared.status() == Status::NoFirmware;
+                let needs_os = matches!(self.shared.status(), Status::NoFirmware | Status::WrongOs);
                 match self.page {
                     _ if needs_os && self.page != Page::Setup => self.firmware_prompt(&mut cx),
                     Page::Home => self.home(&mut cx),
@@ -928,12 +928,16 @@ impl Gui {
         let (status, color) = match self.shared.status() {
             Status::Idle => ("IDLE".to_owned(), SKIN.ink_3()),
             Status::Booting => ("BOOTING".to_owned(), SKIN.ink),
+            Status::Running if self.shared.untested_os.load(Ordering::Relaxed) => {
+                ("UNTESTED OS".to_owned(), SKIN.accent)
+            }
             Status::Running => {
                 let speed = f64::from(self.shared.speed_milli.load(Ordering::Relaxed)) / 1000.0;
                 (format!("RUNNING · {speed:.2}× RT"), SKIN.ink_2())
             }
             Status::NoFirmware => ("NO OS FILES · SEE SETUP".to_owned(), SKIN.accent),
             Status::Failed => ("OS FILES DID NOT LOAD".to_owned(), SKIN.accent),
+            Status::WrongOs => ("WRONG DSP OS".to_owned(), SKIN.accent),
         };
         let mut running = self.shared.seq_running.load(Ordering::Relaxed);
         let mut tzfm = self.read_settings(|s| s.tzfm);
@@ -1777,7 +1781,7 @@ impl Gui {
                 let paths: Vec<PathBuf> = handles.iter().map(|h| h.path().to_path_buf()).collect();
                 let report = crate::os_files::import(&paths, &dest);
                 self.import_msg = Some(report.summary(&dest));
-                if engine::firmware_in(&dest) {
+                if !report.imported.is_empty() && engine::firmware_in(&dest) {
                     // The data folder is now the place to load from.
                     let mut settings = self.params.settings();
                     settings.firmware_dir = None;
@@ -2078,17 +2082,28 @@ impl Gui {
     /// Shown in place of the page while no OS files are found.
     fn firmware_prompt(&mut self, cx: &mut Cx) {
         let x = 160.0;
+        let wrong = self.shared.status() == Status::WrongOs;
         cx.text(
             pos2(x, 200.0),
             Align2::LEFT_TOP,
-            "OS FILES NEEDED",
+            if wrong {
+                "WRONG DSP OS"
+            } else {
+                "OS FILES NEEDED"
+            },
             mono(30.0, 4.0),
             SKIN.ink,
         );
-        let body = "Bluebox runs the original operating system, which is not included.\n\
+        let body = if wrong {
+            "The DSP OS in use is version 3.4, for early instruments (up to serial number 1607).\n\
+            In Bluebox it plays loud noise, so it is not run.\n\n\
+            Choose Evolver_DSP_3.5.syx instead. It is in the same download from Sequential."
+        } else {
+            "Bluebox runs the original operating system, which is not included.\n\
             Choose the official update files from your computer: the main firmware (.hex)\n\
             and the DSP OS (.syx). Add the factory programs (.syx) for the program list.\n\n\
-            The files are copied into Bluebox's data folder, so this is asked only once.";
+            The files are copied into Bluebox's data folder, so this is asked only once."
+        };
         cx.text(pos2(x, 270.0), Align2::LEFT_TOP, body, BODY, SKIN.ink_2());
         let busy = self
             .pick
@@ -3694,10 +3709,24 @@ impl Gui {
             self.choose_os();
         }
         let found = self.read_settings(engine::firmware_dir);
-        let line = match (&found, self.shared.status()) {
+        let status = self.shared.status();
+        let untested = self.shared.untested_os.load(Ordering::Relaxed);
+        let line = match (&found, status) {
+            (Some(d), Status::Running) if untested => {
+                format!(
+                    "NOT MAIN 3.0 AND DSP 3.5, MAY SOUND WRONG · RUNNING FROM {}",
+                    shown(d)
+                )
+            }
             (Some(d), Status::Running) => format!("RUNNING FROM {}", shown(d)),
             (Some(d), Status::Booting) => format!("BOOTING FROM {}", shown(d)),
             (Some(d), Status::Failed) => format!("COULD NOT LOAD THE FILES IN {}", shown(d)),
+            (Some(d), Status::WrongOs) => {
+                format!(
+                    "DSP OS 3.4 IS FOR EARLY HARDWARE, CHOOSE 3.5 · FOUND IN {}",
+                    shown(d)
+                )
+            }
             (Some(d), _) => format!("FOUND IN {}", shown(d)),
             (None, _) => "OS FILES NOT FOUND".to_owned(),
         };
@@ -3706,12 +3735,21 @@ impl Gui {
             Align2::LEFT_TOP,
             &line,
             Type::STATUS,
-            if found.is_some() {
-                SKIN.ink
-            } else {
+            if found.is_none() || status.needs_files() || (untested && status == Status::Running) {
                 SKIN.accent
+            } else {
+                SKIN.ink
             },
         );
+        if let Some(msg) = &self.import_msg {
+            cx.text(
+                pos2(48.0, 252.0),
+                Align2::LEFT_TOP,
+                msg,
+                Type::STATUS,
+                SKIN.accent,
+            );
+        }
 
         cx.hline(280.0);
         cx.caption(pos2(48.0, 298.0), "EXTENSIONS", SKIN.ink);
@@ -6256,6 +6294,7 @@ mod tests {
             (Status::Running, "RUNNING · 1.23× RT"),
             (Status::Failed, "OS FILES DID NOT LOAD"),
             (Status::NoFirmware, "NO OS FILES · SEE SETUP"),
+            (Status::WrongOs, "WRONG DSP OS"),
         ] {
             h.shared.set_status(status);
             h.shared.speed_milli.store(1234, Ordering::Relaxed);
@@ -6280,6 +6319,32 @@ mod tests {
         h.gui.import_msg = Some("STILL MISSING: DSP OS (.SYX)".into());
         let t = h.show(Page::Home);
         assert!(has(&t, "STILL MISSING: DSP OS (.SYX)"));
+    }
+
+    #[test]
+    fn the_wrong_dsp_os_is_explained() {
+        let mut h = Harness::new();
+        h.shared.set_status(Status::WrongOs);
+        for (page, name) in PAGES {
+            let t = h.show(page);
+            assert!(has(&t, "WRONG DSP OS"), "{name}");
+            assert_eq!(has(&t, "CHOOSE OS FILES…"), page != Page::Setup, "{name}");
+            let why = t
+                .iter()
+                .any(|d| d.text.contains("DSP OS 3.4 IS FOR") || d.text.contains("version 3.4"));
+            assert!(why, "{name}: {:?}", strings(&t));
+        }
+    }
+
+    #[test]
+    fn untested_os_files_play_with_a_warning() {
+        let mut h = Harness::new();
+        h.shared.set_status(Status::Running);
+        assert!(!has(&h.show(Page::Home), "UNTESTED OS"));
+        h.shared.untested_os.store(true, Ordering::Relaxed);
+        let t = h.show(Page::Home);
+        assert!(has(&t, "UNTESTED OS"));
+        assert!(!has(&t, "CHOOSE OS FILES…"));
     }
 
     #[test]

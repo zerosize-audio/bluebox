@@ -123,9 +123,9 @@ Instruments) publishes it in two downloads:
 | `Evolver_Programs_All_3-0.syx` | Factory programs, optional (fills the PROGRAMS screen) | Same zip as the DSP OS |
 
 The other files in those zips are not needed: the schematic PDF, `Evolver_to1607_DSP_3.4.syx`
-(the DSP OS for early hardware) and the readmes. `Key_Programs_1.01.syx`, the keyboard
-model's program set, also works as the programs file, and it carries program names. Bluebox
-is developed and tested with DSP 3.5.
+(the DSP OS for early hardware, which plays loud noise in Bluebox) and the readmes.
+`Key_Programs_1.01.syx`, the keyboard model's program set, also works as the programs file,
+and it carries program names. Bluebox is developed and tested with DSP 3.5.
 
 ### Loading them into Bluebox
 
@@ -134,7 +134,8 @@ is developed and tested with DSP 3.5.
 3. Press **CHOOSE OS FILES…** and select `Evolver_Main_3.0.hex`, `Evolver_DSP_3.5.syx` and,
    if you want the program list, `Evolver_Programs_All_3-0.syx`. You can also select the
    unzipped folders. Bluebox recognises the files by their contents, so renamed files work,
-   and it ignores anything that isn't one of them.
+   and it ignores anything that isn't one of them. It refuses DSP OS 3.4 and asks for 3.5;
+   with any other version it plays, but warns that the version is untested.
 4. The emulator boots, which takes about a second, and the status bar shows **RUNNING**.
 
 Bluebox copies the files into its data folder, so every instance and project finds them

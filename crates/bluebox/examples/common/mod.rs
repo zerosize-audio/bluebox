@@ -318,7 +318,7 @@ pub fn boot(shared: &Arc<Shared>, settings: Settings, program: [u8; 192]) -> Eng
         assert!(t0.elapsed() < Duration::from_mins(1), "boot timed out");
         assert!(!matches!(
             shared.status(),
-            Status::Failed | Status::NoFirmware
+            Status::Failed | Status::NoFirmware | Status::WrongOs
         ));
         std::thread::sleep(Duration::from_millis(20));
     }
