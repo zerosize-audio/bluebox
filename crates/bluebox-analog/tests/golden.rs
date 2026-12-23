@@ -285,12 +285,15 @@ fn stock_headroom_run_is_bit_exact() {
 /// CB-SPMP's scalar kernels (see [`run`]). CB-SPMP takes `sin` and `cos` from the
 /// platform's maths library, whose last-bit rounding differs between operating systems,
 /// so each platform has its own hashes again.
+///
+/// Re-recorded when CB-SPMP's four-voice engine took over the ticks without events, four at
+/// once: the same formulas in another order, so only the rounding moves.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0xec97_0a28_7f2f_871a,
-    stock_quiet: Some(0x02b4_59ac_2fd0_e050),
-    analog: 0x8840_a746_baa7_8a41,
-    analog_quiet: 0x346b_4f44_f3cf_05f1,
+    stock: 0x57ca_3a11_5a10_d99d,
+    stock_quiet: Some(0x6aaf_6509_98bd_d763),
+    analog: 0x1a80_3d87_42ea_bb07,
+    analog_quiet: 0xb317_10d7_e529_6e08,
 });
 
 /// As above, on macOS (Apple Silicon, from CI). The quiet stock run's hash is not yet

@@ -58,7 +58,7 @@
 //! * In a voice, oscillators 1 and 2 run on the CB-SPMP v3 engine
 //!   (<https://github.com/zerosize-audio/cb-spmp>, [`osc`]): each voice sample is one
 //!   engine tick, over which the phase is a collocation polynomial (CB-SPMP's
-//!   `PhaseClock`, or its Gauss–Legendre collocation network when self modulation or the
+//!   four-voice `Clock`, four samples at once, or its Gauss–Legendre collocation network when self modulation or the
 //!   cross path between the two oscillators makes the rate depend on the outputs). The
 //!   timing capacitor's ramp (with the mirror's Early effect) is a function of the phase;
 //!   every event (wrap, timer reset, hard sync, shaper corner, pulse edge against a

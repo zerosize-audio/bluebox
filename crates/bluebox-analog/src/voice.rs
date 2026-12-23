@@ -741,6 +741,8 @@ pub fn stage_pair_split_with(
             let b = tz[1].map(|t| (t, Voice::tz_in(t, i)));
             let p0 = vl.osc_prepare(i, inputs[0], &mut cur[0], a);
             let p1 = vr.osc_prepare(i, inputs[1], &mut cur[1], b);
+            vl.carry_phase(&p0);
+            vr.carry_phase(&p1);
             let mut y = [vl.osc.theta, vr.osc.theta, vl.wire(&p0), vr.wire(&p1)];
             let [o0, o1] = {
                 let t = [vl.tick(&p0), vr.tick(&p1)];
@@ -754,12 +756,7 @@ pub fn stage_pair_split_with(
     } else {
         for (k, v) in [&mut *vl, &mut *vr].into_iter().enumerate() {
             let osc_a = if k == 0 { &mut ol.osc_a } else { &mut or.osc_a };
-            for i in 0..n {
-                let t = tz[k].map(|t| (t, Voice::tz_in(t, i)));
-                let p = v.osc_prepare(i, inputs[k], &mut cur[k], t);
-                let o = v.osc_open(&p, n_sub);
-                v.osc_finish(i, inputs[k], &cur[k], &p, &o, osc_a);
-            }
+            v.osc_open_block(n, inputs[k], &mut cur[k], tz[k], n_sub, osc_a);
         }
     }
     let [sl, sr] = scratch;
@@ -801,6 +798,11 @@ struct Prep {
     n_events: usize,
     ea: f64,
     eb: f64,
+    /// The previous sample's waveform where the phase is carried over by the ramp's
+    /// voltage ([`Voice::carry_phase`]).
+    prev: Option<Wave>,
+    /// The pole switch, as the filter's control reads it.
+    four_pole: bool,
 }
 
 /// Converter A's oscillator state.
@@ -821,6 +823,7 @@ struct OscState {
     ring: osc::Ring,
     align: osc::Align,
     scratch: osc::Scratch,
+    group: osc::Group,
     net1: Option<Box<osc::Net<1, 2>>>,
     net2: Option<Box<osc::Net<2, 4>>>,
 }
@@ -839,6 +842,7 @@ impl OscState {
             ring: osc::Ring::new(),
             align: osc::Align::new(),
             scratch: osc::Scratch::default(),
+            group: osc::Group::default(),
             net1: None,
             net2: None,
         }
@@ -1174,11 +1178,7 @@ impl Voice {
             None => inputs,
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
-        for i in 0..n {
-            let p = self.osc_prepare(i, inputs, &mut cur, None);
-            let o = self.osc_open(&p, 1);
-            self.osc_finish(i, inputs, &cur, &p, &o, &mut out.osc_a);
-        }
+        self.osc_open_block(n, inputs, &mut cur, None, 1, &mut out.osc_a);
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
     }
@@ -1219,15 +1219,15 @@ impl Voice {
             None => (inputs, tz),
         };
         let mut cur = self.begin_block(n, inputs, out, probes.as_deref_mut());
-        let network = modulator_uses_self(&tz.modulator);
-        for i in 0..n {
-            let p = self.osc_prepare(i, inputs, &mut cur, Some((tz, Self::tz_in(tz, i))));
-            let o = if network {
-                self.osc_self(&p, OscQuality::Standard)
-            } else {
-                self.osc_open(&p, 1)
-            };
-            self.osc_finish(i, inputs, &cur, &p, &o, &mut out.osc_a);
+        if modulator_uses_self(&tz.modulator) {
+            for i in 0..n {
+                let p = self.osc_prepare(i, inputs, &mut cur, Some((tz, Self::tz_in(tz, i))));
+                self.carry_phase(&p);
+                let o = self.osc_self(&p, OscQuality::Standard);
+                self.osc_finish(i, inputs, &cur, &p, &o, &mut out.osc_a);
+            }
+        } else {
+            self.osc_open_block(n, inputs, &mut cur, Some(tz), 1, &mut out.osc_a);
         }
         self.finish_block(n, inputs, &cur, out, probes);
         self.restore_phase(scratch);
@@ -1545,12 +1545,7 @@ impl Voice {
         // ramp's voltage: the plain converter when its span changes, and the hand-over
         // between it and the core, whose ramps differ by the Early effect's curvature.
         let st = &mut self.osc;
-        if let Some(prev) = st.prev.filter(|_| !(engaged && st.was_engaged)) {
-            st.theta = wave.x_of(prev.v_of(st.theta)).max(0.0);
-        }
-        if engaged {
-            st.theta -= st.theta.floor();
-        }
+        let prev = st.prev.filter(|_| !(engaged && st.was_engaged));
         st.was_engaged = engaged;
         st.prev = Some(wave);
         let x_now = tzi.depth * tzi.samples;
@@ -1574,7 +1569,66 @@ impl Voice {
             n_events: ne,
             ea,
             eb,
+            prev,
+            four_pole: self.four_pole,
         }
+    }
+
+    /// Carries the phase over to a prepared sample's waveform.
+    fn carry_phase(&mut self, p: &Prep) {
+        let st = &mut self.osc;
+        if let Some(prev) = p.prev {
+            st.theta = p.wave.x_of(prev.v_of(st.theta)).max(0.0);
+        }
+        if p.engaged {
+            st.theta -= st.theta.floor();
+        }
+    }
+
+    /// The block's samples when the rate law does not read the oscillators' outputs:
+    /// [`osc::LANES`] of them at a time through [`osc::Group`], and the ones it does not
+    /// take through [`osc::tick_open`], in `n_sub` pieces per span (only the latter for
+    /// `n_sub > 1`).
+    fn osc_open_block(
+        &mut self,
+        n: usize,
+        inputs: &VoiceInputs<'_>,
+        cur: &mut Cursor,
+        tz: Option<&TzfmInputs<'_>>,
+        n_sub: usize,
+        osc_a_out: &mut Vec<f64>,
+    ) {
+        let mut group = std::mem::take(&mut self.osc.group);
+        let mut scratch = std::mem::take(&mut self.osc.scratch);
+        for first in (0..n).step_by(osc::LANES) {
+            let len = osc::LANES.min(n - first);
+            let preps: [Option<Prep>; osc::LANES] = std::array::from_fn(|k| {
+                (k < len).then(|| {
+                    let i = first + k;
+                    self.osc_prepare(i, inputs, cur, tz.map(|t| (t, Self::tz_in(t, i))))
+                })
+            });
+            if n_sub == 1 {
+                group.solve(&preps, |p| self.open_tick(p));
+            }
+            for (k, p) in preps.iter().flatten().enumerate() {
+                self.carry_phase(p);
+                let mut th = self.osc.theta;
+                let t = self.open_tick(p);
+                let o = if n_sub == 1 && osc::Group::fits(&t) {
+                    group.tick(k, &t, &mut th, &mut scratch)
+                } else {
+                    osc::tick_open(&t, &mut th, n_sub, &mut scratch)
+                };
+                self.osc.theta = th;
+                // the wire, for a later network tick
+                self.osc.q = p.wave.mod_out(o.mu_s[0], o.mu_p[0]);
+                self.osc.wire_set = true;
+                self.osc_finish(first + k, inputs, cur, p, &o, osc_a_out);
+            }
+        }
+        self.osc.group = group;
+        self.osc.scratch = scratch;
     }
 
     /// The engine's view of a prepared sample.
@@ -1594,28 +1648,13 @@ impl Voice {
         }
     }
 
-    /// The open-loop tick of a prepared sample ([`osc::tick_open`]).
-    fn osc_open(&mut self, p: &Prep, n_sub: usize) -> TickOut {
-        let t = Tick {
-            wave: p.wave,
-            law: Law {
-                omega: p.omega,
-                core: if p.engaged { self.tz.as_deref() } else { None },
-                drive: p.drive,
-                cross: 0.0,
-                beta: [0.0; 2],
-            },
-            hold: p.hold,
-            events: p.events,
-            n_events: p.n_events,
-        };
-        let mut th = self.osc.theta;
-        let o = osc::tick_open(&t, &mut th, n_sub, &mut self.osc.scratch);
-        self.osc.theta = th;
-        // the wire, for a later network tick
-        self.osc.q = p.wave.mod_out(o.mu_s[0], o.mu_p[0]);
-        self.osc.wire_set = true;
-        o
+    /// The engine's view of a prepared sample whose rate law does not read the
+    /// oscillators' outputs.
+    fn open_tick(&self, p: &Prep) -> Tick<'_> {
+        let mut t = self.tick(p);
+        t.law.cross = 0.0;
+        t.law.beta = [0.0; 2];
+        t
     }
 
     /// The wire's state for a network tick: settled on the drive at the phase if no tick
@@ -1685,7 +1724,7 @@ impl Voice {
         self.stage.push(Staged {
             v15,
             control,
-            four_pole: self.four_pole,
+            four_pole: p.four_pole,
         });
         if cur.record_probes {
             let th = self.osc.theta;

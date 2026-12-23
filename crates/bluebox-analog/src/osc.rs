@@ -3,17 +3,18 @@
 //!
 //! One tick of the engine is one voice sample. Over each tick the oscillator's phase `Θ`
 //! (cycles) is a polynomial of degree ≤ 7 in the tick coordinate `u ∈ [0, 1]`, built by
-//! CB-SPMP's [`PhaseClock`] (Gauss collocation of `Θ' = ω(u)`, exact for laws of degree
-//! ≤ 6) when the rate law does not depend on the oscillators' own outputs, and by its
-//! Gauss–Legendre collocation ([`collocate_warm`], the integrator of its `OdeOsc` network)
-//! when it does (self modulation and the cross path between the two oscillators). Every
-//! event of the waveform — the wrap, the shaper's corners, the pulse comparator's edges
-//! (against a level moving linearly over the tick), hard sync and the timer's resets — is
-//! located on that polynomial, and the tick's 16 Legendre moments of the exact piecewise
-//! waveform are taken in closed form ([`poly_piece`]). The moments go through the v3
-//! projection ring (a 32-tick Kaiser-windowed sinc, cut-off at half the tick rate), whose
-//! output is the band-limited waveform at the voice rate. The ring delays it by
-//! [`OSC_DELAY`] samples.
+//! CB-SPMP in one of two ways. When the rate law does not depend on the oscillators' own
+//! outputs, by Gauss collocation of `Θ' = ω(u)`, exact for laws of degree ≤ 6: four
+//! successive ticks at once, one in every SIMD lane of its four-voice [`Clock`]
+//! (`Group`), and the ticks with resets in them by its [`PhaseClock`]. When it does (self
+//! modulation and the cross path between the two oscillators), by its Gauss–Legendre
+//! collocation ([`collocate_warm`], the integrator of its `OdeOsc` network). Every event of
+//! the waveform — the wrap, the shaper's corners, the pulse comparator's edges (against a
+//! level moving linearly over the tick), hard sync and the timer's resets — is located on
+//! that polynomial, and the tick's 16 Legendre moments of the exact piecewise waveform are
+//! taken in closed form ([`poly_piece`]). The moments go through the v3 projection ring (a
+//! 32-tick Kaiser-windowed sinc, cut-off at half the tick rate), whose output is the
+//! band-limited waveform at the voice rate. The ring delays it by [`OSC_DELAY`] samples.
 //!
 //! # The waveform
 //!
@@ -32,14 +33,16 @@
 //! `(p − duty)/max(duty, 1 − duty)` about its real duty (the cycle fraction below
 //! `v_pw`).
 
+use cb_spmp_handover::bank::{self, Clock, Piece, Span};
 use cb_spmp_handover::exact::{
     COLLOCATION_STAGES, ColWarm, MOMENTS, Moments, PhaseClock, PhasePoly, RING_TICKS, V3Filter,
     collocate_warm, poly_piece,
 };
+use cb_spmp_handover::lanes::{Four, Simd};
 use cb_spmp_handover::simd::ring_dot;
 use cb_spmp_handover::verify_targets::v3_next_level;
 
-use crate::tzfm::Tzfm;
+use crate::tzfm::{DEPTH_LAW, Tzfm, unipolar_scale_lanes};
 use bluebox_math::Det as _;
 
 /// Delay of the oscillator's band-limited output, voice samples: the v3 ring's kernel is
@@ -368,6 +371,64 @@ impl Wave {
         out.push((self.xp0, self.dxp));
     }
 
+    /// The moments of the waveform on the phase `Σ c_k u^k` over a whole tick in which it
+    /// crosses none of its edges and corners, where they are those of one polynomial.
+    /// Returns `false`, with `out` untouched, for any other tick.
+    pub(crate) fn project_whole(&self, c: &[f64; 8], out: &mut TickOut) -> bool {
+        // bounds of the phase on `[0, 1]`
+        let (mut lo, mut hi) = (c[0], c[0]);
+        for &c in &c[1..] {
+            lo += c.min(0.0);
+            hi += c.max(0.0);
+        }
+        let xp1 = self.xp0 + self.dxp;
+        let (p_lo, p_hi) = (self.xp0.min(xp1), self.xp0.max(xp1));
+        let clear = |a: f64, b: f64| hi < a || lo > b;
+        // not `!(a && b)` by De Morgan: a NaN must not pass
+        let inside = lo > 0.0 && (!self.wrap || hi < 1.0) && hi.is_finite();
+        if !(inside && clear(self.x1, self.x1) && clear(self.x2, self.x2) && clear(p_lo, p_hi)) {
+            return false;
+        }
+        if lo > self.x2 {
+            // the flat end of the cycle
+        } else {
+            let mut f = if self.kappa == 0.0 {
+                c.map(|c| c * self.v_pk)
+            } else {
+                // the ramp's exponential over the tick, `z` its exponent's change
+                let z = self.kappa * c[1];
+                if z.abs() > 0.02 {
+                    return false;
+                }
+                let v = self.v_of(c[0]);
+                let mut f = [0.0; 8];
+                let mut term = v + self.v_pk / self.em1;
+                for (k, f) in (1u8..).zip(&mut f[1..]) {
+                    term *= z / f64::from(k);
+                    *f = term;
+                }
+                f[0] = v;
+                f
+            };
+            if hi < self.x1 {
+                for f in &mut f {
+                    *f *= self.inv_v_peak;
+                }
+            } else {
+                f[0] = self.v_zero - f[0];
+                f[0] *= self.inv_fall;
+                for f in &mut f[1..] {
+                    *f *= -self.inv_fall;
+                }
+            }
+            power_moments(&f, &mut out.mu_s);
+        }
+        if hi < p_lo {
+            out.mu_p[0] = 1.0;
+        }
+        true
+    }
+
     /// Adds the moments of the waveform over `[lo, hi]` on the phase piece `p`: the
     /// sloped waveform to `mu_s`, the pulse to `mu_p`. `brk` is scratch.
     #[allow(clippy::too_many_arguments)]
@@ -649,6 +710,145 @@ pub(crate) struct Scratch {
     lv: Vec<(f64, f64)>,
     spans: Vec<(f64, f64)>,
     polys: Vec<PhasePoly>,
+}
+
+/// Ticks solved together by [`Group`], one in every SIMD lane.
+pub(crate) const LANES: usize = 4;
+
+/// The open-loop rate laws of [`LANES`] ticks ([`Law::rate`] without the wires).
+struct Laws {
+    omega: Four,
+    /// The drive at the sample ends, from its value at the previous one: `x₋₃ − x₋₁`,
+    /// `x₋₂ − x₋₁`, `x₋₁`, `x₀ − x₋₁`.
+    drive: [Four; 4],
+    /// Lanes (1 or 0) whose rate is held above zero ([`crate::tzfm::unipolar_scale`]).
+    unipolar: Four,
+}
+
+impl bank::Law for Laws {
+    // inlined into the vector code that calls it, else it is compiled without vectors
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn frequency<S: Simd>(&self, u: S) -> S {
+        let one = S::splat(1.0);
+        let [d3, d2, x1, d0] = self.drive.map(S::new);
+        // the causal cubic of [`Law::drive_at`]
+        let v = u - one;
+        let (v1, v2, v3) = (v + one, v + S::splat(2.0), v + S::splat(3.0));
+        let l3 = S::splat(-1.0 / 6.0) * v2 * v1 * v;
+        let l2 = S::splat(0.5) * v3 * v1 * v;
+        let l0 = S::splat(1.0 / 6.0) * v3 * v2 * v1;
+        let x = l0.mul_add(d0, l3.mul_add(d3, l2 * d2)) + x1;
+        let scale = S::splat(DEPTH_LAW).mul_add(x, one);
+        let unipolar = S::splat(0.5).below(S::new(self.unipolar));
+        S::new(self.omega) * S::pick(unipolar, unipolar_scale_lanes(scale), scale)
+    }
+}
+
+/// `∫₀¹ P_d(2u − 1) u^k du = k!² / ((k − d)! (k + d + 1)!)`, `[k][d]`: the moments of a
+/// polynomial over the whole tick.
+const POWER_MOMENTS: [[f64; 8]; 8] = {
+    let mut t = [[0.0; 8]; 8];
+    let mut k = 0;
+    while k < 8 {
+        #[allow(clippy::cast_precision_loss)]
+        let kf = k as f64;
+        let mut x = 1.0 / (kf + 1.0);
+        let mut d = 0;
+        while d <= k {
+            t[k][d] = x;
+            #[allow(clippy::cast_precision_loss)]
+            let df = d as f64;
+            x = x * (kf - df) / (kf + df + 2.0);
+            d += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Adds the moments of `Σ f_k u^k` over the whole tick to `mu`.
+#[inline]
+fn power_moments(f: &[f64; 8], mu: &mut Moments) {
+    for (f, row) in f.iter().zip(&POWER_MOMENTS) {
+        for (mu, w) in mu.iter_mut().zip(row) {
+            *mu += f * w;
+        }
+    }
+}
+
+/// Successive ticks of one oscillator, solved together: the phases of all of them are
+/// one tick of CB-SPMP's four-voice [`Clock`], a tick in every lane. Each lane starts at
+/// phase 0 (an open-loop increment does not depend on the phase) and the phases are
+/// chained afterwards. A lane does not depend on its neighbours, to the last bit, so the
+/// output does not depend on how a block is cut into groups.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Group {
+    pieces: Vec<Piece>,
+}
+
+impl Group {
+    /// Solves the phases of the ticks that `tick` makes of `preps`. Those that do not fit
+    /// ([`Self::fits`]) are left to [`tick_open`].
+    pub(crate) fn solve<'a, P>(
+        &mut self,
+        preps: &[Option<P>; LANES],
+        tick: impl Fn(&P) -> Tick<'a>,
+    ) {
+        let mut laws = Laws {
+            omega: [0.0; LANES],
+            drive: [[0.0; LANES]; 4],
+            unipolar: [0.0; LANES],
+        };
+        for (k, p) in preps.iter().enumerate() {
+            let Some(t) = p.as_ref().map(&tick).filter(Self::fits) else {
+                continue;
+            };
+            laws.omega[k] = t.law.omega;
+            if let Some(core) = t.law.core {
+                let [x3, x2, x1, x] = t.law.drive;
+                for (lane, d) in laws.drive.iter_mut().zip([x3 - x1, x2 - x1, x1, x - x1]) {
+                    lane[k] = d;
+                }
+                laws.unipolar[k] = f64::from(u8::from(!core.config().thru_zero));
+            }
+        }
+        Clock::default().tick(0.0, &[Span::TICK], &laws, &mut self.pieces);
+    }
+
+    /// Whether the group solves tick `t`: one phase piece covers it.
+    pub(crate) fn fits(t: &Tick<'_>) -> bool {
+        t.n_events == 0 && !t.hold
+    }
+
+    /// The moments of tick `t` in lane `k`, whose phase starts at `theta`.
+    pub(crate) fn tick(
+        &self,
+        k: usize,
+        t: &Tick<'_>,
+        theta: &mut f64,
+        sc: &mut Scratch,
+    ) -> TickOut {
+        let mut c = self.pieces[0].c.map(|c| c[k]);
+        c[0] = *theta;
+        let mut out = TickOut {
+            mu_s: [0.0; MOMENTS],
+            mu_p: [0.0; MOMENTS],
+        };
+        if !t.wave.project_whole(&c, &mut out) {
+            t.wave.project(
+                &PhasePoly::unit(c),
+                0.0,
+                1.0,
+                &mut out.mu_s,
+                &mut out.mu_p,
+                &mut sc.brk,
+                &mut sc.lv,
+            );
+        }
+        *theta = finish_phase(&t.wave, c[1..].iter().rev().sum::<f64>() + c[0]);
+        out
+    }
 }
 
 /// An open-loop tick (the rate law does not read the oscillators' outputs): the phase by
@@ -1070,3 +1270,62 @@ const _: () = assert!(COLLOCATION_STAGES == 7);
 
 /// Refits of one piece (shortened to its cell exit, or after a failed solve).
 const MAX_REFITS: usize = 12;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tzfm::TzfmConfig;
+
+    /// A grouped tick is the tick [`tick_open`] solves by itself, to rounding, for both
+    /// converters, slow and fast, forwards and backwards.
+    #[test]
+    fn grouped_ticks_equal_single_ticks() {
+        let mut seed = 1_u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            f64::from(u32::try_from(seed >> 32).unwrap()) / f64::from(u32::MAX)
+        };
+        let cores = [true, false].map(|thru_zero| Tzfm::new(TzfmConfig { thru_zero }));
+        let (mut group, mut sc) = (Group::default(), Scratch::default());
+        for case in 0..4000 {
+            let core = cores.get(case % 3);
+            let ticks: [Tick<'_>; LANES] = std::array::from_fn(|_| {
+                let v_zero = 4.0 + unit();
+                let v_peak = v_zero * (0.02 + 0.96 * unit());
+                let kappa = if core.is_some() { 0.0 } else { 0.2 * unit() };
+                let v_pw = [unit(), unit()].map(|x| 6.0 * x - 0.5);
+                Tick {
+                    wave: Wave::new(core.is_some(), 5.0, kappa, v_peak, v_zero, v_pw, false, 0.0),
+                    law: Law {
+                        omega: 0.2 * unit().powi(3),
+                        core,
+                        drive: std::array::from_fn(|_| 3.0 * unit() - 1.5),
+                        cross: 0.0,
+                        beta: [0.0; 2],
+                    },
+                    hold: false,
+                    events: [(0.0, Event::Reset); 8],
+                    n_events: 0,
+                }
+            });
+            group.solve(&ticks.each_ref().map(Some), |t| **t);
+            let start = unit();
+            let (mut a, mut b) = (start, start);
+            for (k, t) in ticks.iter().enumerate() {
+                assert!(Group::fits(t));
+                let x = group.tick(k, t, &mut a, &mut sc);
+                let y = tick_open(t, &mut b, 1, &mut sc);
+                let near = |x: f64, y: f64| (x - y).abs() < 1e-12;
+                assert!(near(a, b), "case {case}.{k}: phase {a} for {b}");
+                for (x, y) in [(x.mu_s, y.mu_s), (x.mu_p, y.mu_p)] {
+                    for (d, (x, y)) in x.into_iter().zip(y).enumerate() {
+                        assert!(near(x, y), "case {case}.{k}: moment {d} is {x} for {y}");
+                    }
+                }
+                b = a;
+            }
+        }
+    }
+}

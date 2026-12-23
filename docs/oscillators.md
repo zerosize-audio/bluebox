@@ -33,8 +33,9 @@ by the phase increment.
 
 2. **The phase over each tick** (`crates/bluebox-analog/src/osc.rs`):
    - When nothing inside the board modulates the rate (plain playing, external FM from
-     osc 3/4, LFOs or envelopes), CB-SPMP's `PhaseClock` integrates the rate law by Gauss
-     collocation (exact for laws of degree ≤ 6), split at timer resets and sync events.
+     osc 3/4, LFOs or envelopes), CB-SPMP integrates the rate law by Gauss collocation
+     (exact for laws of degree ≤ 6): four successive samples at once, one in every SIMD
+     lane, and the samples with timer resets or sync events one by one, split at them.
    - When the rate reads an oscillator's own output (self-FM) or the other analog
      oscillator's (cross-FM, in either or both directions), the oscillators concerned
      are solved together by CB-SPMP's Gauss–Legendre collocation network (the integrator

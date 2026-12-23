@@ -54,13 +54,15 @@
 //! presented once per sample (`x[i]`, the value at the sample's end; no look-ahead), and
 //! within a sample it is the causal cubic through `x` at the ends of the last four
 //! samples. The rate law ([`Tzfm::rate_scale`]: `1 + k·x`, bent to the diode clamp's floor
-//! without thru-zero) is applied along that curve by CB-SPMP's `PhaseClock` (7-point
+//! without thru-zero) is applied along that curve by CB-SPMP's phase clocks (7-point
 //! Gauss collocation, exact for a polynomial law of degree ≤ 6, so exact for the
 //! thru-zero law), or, when the law reads an oscillator's output (self modulation, the
 //! other voice), by the Gauss–Legendre collocation of the pair's network. Every event
 //! (wraps, sync, zero frequency, the shaper's corners and the pulse comparator's
 //! crossings against its moving level) is located on the phase polynomial and the
 //! waveform's moments are exact.
+
+use cb_spmp_handover::lanes::Simd;
 
 use crate::signal::Signal;
 
@@ -180,6 +182,17 @@ pub fn unipolar_scale(u: f64) -> f64 {
         let d = U0 - U_MIN;
         U_MIN + (d * d) / (d + (U0 - u))
     }
+}
+
+/// [`unipolar_scale`] of four rates at once.
+// inlined into the vector code that calls it, else it is compiled without vectors
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn unipolar_scale_lanes<S: Simd>(u: S) -> S {
+    let (u0, u_min) = (S::splat(0.15), S::splat(0.05));
+    let d = u0 - u_min;
+    let bent = u_min + (d * d) / (d + (u0 - u));
+    S::pick(u.below(u0), bent, u)
 }
 
 /// The add-on of one voice.
