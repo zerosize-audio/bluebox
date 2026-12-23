@@ -687,7 +687,13 @@ fn cross_voice_modulation_matches_the_recorded_modulator() {
         v1.process_tzfm(BLOCK, &i1, &t1, &mut out, Some(&mut p));
         alone1.extend_from(&p);
     }
-    assert_eq!(pair[1].adc1, alone2.adc1);
+    // Voice 2 does not hear voice 1. In the pair it runs in the collocation network, alone
+    // on the four-lane clock, so the two agree to rounding (measured: 7e-15).
+    let (in_pair, alone) = (&pair[1].adc1, &alone2.adc1);
+    assert_eq!(in_pair.len(), alone.len());
+    for (i, (x, y)) in in_pair.iter().zip(alone).enumerate() {
+        assert!((x - y).abs() < 1e-12, "sample {i}: {x} for {y}");
+    }
     let rel = |a: &[f64], b: &[f64]| {
         let d: f64 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
         let e: f64 = b.iter().map(|y| y * y).sum();

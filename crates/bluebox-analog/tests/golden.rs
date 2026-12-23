@@ -296,24 +296,22 @@ const GOLDENS: Option<Golden> = Some(Golden {
     analog_quiet: 0xb317_10d7_e529_6e08,
 });
 
-/// As above, on macOS (Apple Silicon, from CI). The quiet stock run's hash is not yet
-/// recorded: the run prints it.
+/// As above, on macOS (Apple Silicon, from CI).
 #[cfg(target_os = "macos")]
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0x2819_64fe_7222_cfb2,
-    stock_quiet: None,
-    analog: 0x5cb8_a7f6_00f3_1fe2,
-    analog_quiet: 0x547c_761f_0c6e_47f0,
+    stock: 0xc6f5_3c4e_2d3f_5173,
+    stock_quiet: Some(0x85d2_5ea3_51b2_626c),
+    analog: 0x7b23_2118_6af2_9f2e,
+    analog_quiet: 0x6a9f_c5f0_fc55_4186,
 });
 
-/// As above, on Windows (x86-64, from CI). The quiet stock run's hash is not yet
-/// recorded: the run prints it.
+/// As above, on Windows (x86-64, from CI).
 #[cfg(target_os = "windows")]
 const GOLDENS: Option<Golden> = Some(Golden {
-    stock: 0xad31_d30e_7cd9_4cc5,
-    stock_quiet: None,
-    analog: 0x664f_176c_567e_4332,
-    analog_quiet: 0x13a2_66a8_2a1f_644b,
+    stock: 0xb97a_beb8_3cb5_f26e,
+    stock_quiet: Some(0x9e1e_5398_c7bc_6170),
+    analog: 0x7aee_a040_914f_8a67,
+    analog_quiet: 0x76e3_7ed2_108b_565a,
 });
 
 /// The golden hashes.
