@@ -257,6 +257,28 @@ pub struct Flash {
     last_data: u8,
 }
 
+/// Where the DSP firmware keeps the waves of oscillators 3 and 4.
+const WAVES: usize = 0x1_0000;
+/// How many waves there are.
+pub const WAVE_COUNT: usize = 128;
+/// Bytes of a wave: 128 16-bit samples, low byte first.
+pub const WAVE_LEN: usize = 256;
+
+/// The boot image `image`, erased up to the waves, then `samples` of every wave (0–127).
+/// An image that reaches into the waves is returned as it is.
+#[must_use]
+pub fn with_waves(image: &[u8], samples: impl Fn(u8) -> [i16; WAVE_LEN / 2]) -> Vec<u8> {
+    let mut mem = image.to_vec();
+    if mem.len() > WAVES {
+        return mem;
+    }
+    mem.resize(WAVES, 0xFF);
+    for n in (0u8..).take(WAVE_COUNT) {
+        mem.extend(samples(n).iter().flat_map(|s| s.to_le_bytes()));
+    }
+    mem
+}
+
 impl Flash {
     /// A flash holding `image` from offset 0, erased (0xFF) elsewhere.
     ///

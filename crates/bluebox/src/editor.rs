@@ -49,6 +49,7 @@ use crate::params::BlueboxParams;
 use crate::scale;
 use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
+use crate::waves::Waves;
 
 /// Bluebox's colours: the kit's blueprint skin. Every colour on screen is one of its roles.
 const SKIN: Skin = Skin::BLUEPRINT;
@@ -297,6 +298,8 @@ struct Gui {
     pick_banks: Arc<Mutex<Option<PickFuture>>>,
     /// The outcome of the last import into the banks.
     banks_msg: String,
+    /// The imported waves, and the library's count of changes when they were read.
+    waves: (Option<u64>, Waves),
     /// Where EXPORT sends the program.
     export_to: ExportTo,
     /// The bank and program (0-based, as on the wire) EXPORT stores into.
@@ -378,6 +381,7 @@ impl Gui {
             import_msg: None,
             pick_banks: Arc::default(),
             banks_msg: String::new(),
+            waves: Default::default(),
             export_to: ExportTo::EditBuffer,
             export_slot: (0, 0),
             export_slot_of: None,
@@ -1809,7 +1813,7 @@ impl Gui {
         open_dialog(&self.pick_banks, || {
             Box::pin(
                 rfd::AsyncFileDialog::new()
-                    .set_title("Import programs")
+                    .set_title("Import programs and waves")
                     .add_filter("SysEx", &["syx"])
                     .pick_files(),
             )
@@ -1844,7 +1848,7 @@ impl Gui {
     }
 
     /// Imports the `.syx` files at `paths`: their programs into the library, showing the
-    /// first, and an edit-buffer dump into the edit buffer.
+    /// first, waves into oscillators 3 and 4, and an edit-buffer dump into the edit buffer.
     fn import_banks(&mut self, cx: &Cx, paths: &[PathBuf]) {
         let Some(place) = self.place() else {
             NO_DATA_FOLDER.clone_into(&mut self.banks_msg);
@@ -1856,6 +1860,14 @@ impl Gui {
         if let Some((id, prog)) = report.show {
             self.show_program(id, prog);
         }
+        if report.waves > 0 {
+            // The engine reads the waves when it starts; only STOCK plays them.
+            let mut settings = self.params.settings();
+            settings.math_osc = false;
+            if !self.apply_settings(settings.clone()) {
+                self.shared.send(Control::Restart(Box::new(settings)));
+            }
+        }
         if let Some(p) = report.edit_buffer {
             self.remember(cx);
             Self::set_program(cx, &p);
@@ -1863,6 +1875,17 @@ impl Gui {
             self.loaded = None;
             self.seq_hist.clear();
         }
+    }
+
+    /// The waves of oscillators 3 and 4, read again if they may have changed.
+    fn waves(&mut self) -> &Waves {
+        let now = banks::changes();
+        let (seen, waves) = &mut self.waves;
+        if *seen != Some(now) {
+            *seen = Some(now);
+            *waves = Waves::installed();
+        }
+        waves
     }
 
     /// Where the library is; `None` on a system without a data folder.
@@ -2961,8 +2984,9 @@ impl Gui {
         let shape = cx.value(base + 2);
         let name = format_param(base + 2, shape);
         cx.text(pos2(48.0, 140.0), Align2::LEFT_TOP, &name, TITLE, SKIN.ink);
-        let math_shape = (!analog && math_osc)
-            .then(|| bluebox_mathosc::Shape::from_index(u8::try_from(shape).unwrap_or(0)));
+        let wave_number = u8::try_from(shape).unwrap_or(0);
+        let math_shape =
+            (!analog && math_osc).then(|| bluebox_mathosc::Shape::from_index(wave_number));
         let sub = if analog {
             format!(
                 "OSC {} · ANALOG CORE · FREQ {}",
@@ -2982,18 +3006,18 @@ impl Gui {
                 cx.value(base)
             )
         } else {
-            format!(
-                "OSC {} · DIGITAL WAVESHAPE · FREQ {}",
-                self.osc + 1,
-                cx.value(base)
-            )
+            let from = if self.waves().has(wave_number) {
+                "IMPORTED WAVESHAPE"
+            } else {
+                "BLUEBOX WAVESHAPE (NOT IMPORTED)"
+            };
+            format!("OSC {} · {from} · FREQ {}", self.osc + 1, cx.value(base))
         };
         cx.caption(pos2(48.0, 204.0), &sub, SKIN.ink_2());
-        // Waveform (analog shapes and math-osc digital shapes; stock flash has no tables).
         // Four cycles on the kit's dot graph (points 0..1 across, 0.5 the middle).
         let rect = Rect::from_min_size(pos2(48.0, 250.0), vec2(1184.0, 150.0));
-        let wave: Option<Box<dyn Fn(f32) -> f32>> = if analog {
-            Some(match shape {
+        let wave: Box<dyn Fn(f32) -> f32> = if analog {
+            match shape {
                 0 => Box::new(|t| 1.0 - 2.0 * t),
                 1 => Box::new(|t| 1.0 - 4.0 * (t - 0.5).abs()),
                 2 => Box::new(|t| 0.5 * (1.0 - 2.0 * t) + 0.5 * (1.0 - 4.0 * (t - 0.5).abs())),
@@ -3001,18 +3025,26 @@ impl Gui {
                     let duty = (w - 3) as f32 / 100.0;
                     Box::new(move |t| if t < duty.max(0.01) { 1.0 } else { -1.0 })
                 }
-            })
+            }
+        } else if let Some(ms) = math_shape {
+            Box::new(move |t| bluebox_mathosc::value(ms, f64::from(t)) as f32)
         } else {
-            math_shape.map(|ms| -> Box<dyn Fn(f32) -> f32> {
-                Box::new(move |t| bluebox_mathosc::value(ms, f64::from(t)) as f32)
+            // Straight lines between the samples, as the DSP plays them.
+            let s = self.waves().samples(wave_number);
+            Box::new(move |t| {
+                let x = t * s.len() as f32;
+                let i = x as usize;
+                let at = |i: usize| f32::from(s[i % s.len()]) / 32768.0;
+                egui::lerp(at(i)..=at(i + 1), x.fract())
             })
         };
-        let pts: Vec<[f32; 2]> = wave.as_ref().map_or_else(Vec::new, |f| {
-            let half = 58.0 / (rect.height() - 16.0);
-            (0..=592)
-                .map(|i| [i as f32 / 592.0, 0.5 + half * f((i % 148) as f32 / 148.0)])
-                .collect()
-        });
+        let half = 58.0 / (rect.height() - 16.0);
+        let pts: Vec<[f32; 2]> = (0..=592)
+            .map(|i| {
+                let v = wave((i % 148) as f32 / 148.0);
+                [i as f32 / 592.0, 0.5 + half * v]
+            })
+            .collect();
         at(cx.ui, rect, "osc-wave", egui::Layout::default(), |ui| {
             ui.add(
                 DotGraph::new(&pts)
@@ -3020,15 +3052,6 @@ impl Gui {
                     .rows(4),
             );
         });
-        if wave.is_none() {
-            cx.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                &format!("WAVESHAPE {}", shape + 1),
-                Type::READOUT,
-                SKIN.ink_2(),
-            );
-        }
         let glide = [64, 68, 72, 76][self.osc];
         let mut items: Vec<(usize, &str)> = vec![
             (base, "FREQ"),
@@ -3920,10 +3943,14 @@ impl Gui {
             bg_animation = i == 1;
             settings_dirty = true;
         }
+        let waves = self.waves().len();
         cx.text(
             pos2(700.0, 330.0),
             Align2::LEFT_TOP,
-            "Thru-zero FM, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.",
+            &format!(
+                "Thru-zero FM, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.\n\n\
+                 Osc 3/4 STOCK plays waveshapes as the instrument does.\n{waves} of 128 are imported (IMPORT .SYX on PROGRAMS takes an\nEvolver's wave dumps); Bluebox's own play for the others."
+            ),
             BODY,
             SKIN.ink_2(),
         );
@@ -5583,20 +5610,15 @@ mod tests {
             h.gui.osc = osc;
             let t = h.show(Page::Osc);
             assert!(
-                !has(&t, "WAVESHAPE 1"),
-                "osc {} should plot math-osc curve",
-                osc + 1
-            );
-            assert!(
                 t.iter().any(|d| d.text.contains("MATH OSC · CLASSIC")),
                 "osc {} subtitle should show math family",
                 osc + 1
             );
         }
-        // With MATH OSC off (stock mode), the placeholder label is shown.
+        // With MATH OSC off (stock mode), the wave in the flash is.
         h.click_text("MATH OSC*");
         let t = h.settle();
-        assert!(has(&t, "WAVESHAPE 1"));
+        assert!(t.iter().any(|d| d.text.contains("BLUEBOX WAVESHAPE")));
     }
 
     #[test]
@@ -5904,6 +5926,32 @@ mod tests {
             .into_iter()
             .filter(|n| !n.starts_with("FACTORY "))
             .collect()
+    }
+
+    #[test]
+    fn imported_waves_play_on_osc_3_and_4_at_once() {
+        empty_data();
+        let mut h = Harness::new();
+        let wave = crate::waves::tests::dump;
+        h.gui.osc = 2;
+        let _ = h.show(Page::Programs);
+        assert!(h.gui.params.settings().math_osc);
+        let restarts = |h: &mut Harness| {
+            h.controls()
+                .iter()
+                .filter(|c| matches!(c, Control::Restart(s) if !s.math_osc))
+                .count()
+        };
+        let t = h.import("dumps.syx", &[wave(0, 1), wave(1, 2)]);
+        assert!(has(&t, "ADDED 2 WAVES FOR OSC 3/4 (NOW ON STOCK)"));
+        assert_eq!(restarts(&mut h), 1);
+        let t = h.show(Page::Osc);
+        assert!(t.iter().any(|d| d.text.contains("· IMPORTED WAVESHAPE")));
+        // On STOCK already, new waves restart the engine as well, and known ones do not.
+        h.import("dumps.syx", &[wave(1, 3)]);
+        assert_eq!(restarts(&mut h), 1);
+        h.import("dumps.syx", &[wave(1, 3)]);
+        assert_eq!(restarts(&mut h), 0);
     }
 
     #[test]
@@ -6225,7 +6273,7 @@ mod tests {
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 10_602_950_717_478_997_188),
+        ("SETUP", 8_292_756_744_682_856_945),
     ];
 
     #[test]

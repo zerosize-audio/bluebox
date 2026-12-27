@@ -1,6 +1,6 @@
 //! The math oscillators (osc 3/4) on the whole board: the firmware's pitch, level and
 //! mixing drive them, their output reaches DAC2, runs are deterministic, and with the
-//! extension off osc 3/4 stay silent as on the stock emulated board (no wavetables).
+//! extension off osc 3/4 play the waves in the flash, and are silent when it has none.
 //! Needs the private firmware and skips without it; release-mode tests:
 //!
 //! ```text
@@ -49,14 +49,22 @@ fn osc3_program(prog: &[u8], wave: u8) -> (Vec<u8>, Vec<u8>) {
 
 /// Boots, loads `dump`, holds note 48 and returns DAC2 left (384 kHz) over `secs`.
 fn dac2_left(math_osc: bool, dump: &[u8], secs: f64) -> Option<Vec<f64>> {
-    let mut b = Machine::from_private(BoardParams {
+    let b = Machine::from_private(params(math_osc)).expect("firmware parses")?;
+    Some(play(b, dump, secs))
+}
+
+fn params(math_osc: bool) -> BoardParams {
+    BoardParams {
         extensions: Extensions {
             tzfm: true,
             math_osc,
         },
         ..BoardParams::default()
-    })
-    .expect("firmware parses")?;
+    }
+}
+
+/// [`dac2_left`] on the board `b`.
+fn play(mut b: Machine, dump: &[u8], secs: f64) -> Vec<f64> {
     b.run_until(Time::from_ms(1500.0));
     let end = b.midi_send(dump);
     b.run_until(end + Time::from_ms(300.0));
@@ -64,7 +72,7 @@ fn dac2_left(math_osc: bool, dump: &[u8], secs: f64) -> Option<Vec<f64>> {
     b.run_for(Time::from_ms(300.0));
     let _ = b.take_audio();
     b.run_for(Time::from_secs(secs));
-    Some(b.take_audio().iter().map(|f| f.to_filter[0]).collect())
+    b.take_audio().iter().map(|f| f.to_filter[0]).collect()
 }
 
 /// Frequency from the mean spacing of rising zero crossings (linear interpolation).
@@ -145,4 +153,51 @@ fn without_the_extension_osc3_is_silent() {
         .fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
     println!("DAC2 L without math oscillators: {lo:.6} … {hi:.6} V");
     assert!(hi - lo < 1e-3, "constant (erased wavetable)");
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
+fn without_the_extension_osc3_plays_the_wave_in_the_flash() {
+    let read = bluebox_os::locate::read_private;
+    let (Some(prog), Some(hex), Some(syx)) = (
+        first_program(),
+        read(bluebox_board::files::PIC_HEX),
+        read(bluebox_board::files::DSP_SYX),
+    ) else {
+        return;
+    };
+    let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex)).expect("hex");
+    let os = bluebox_os::DspOs::parse(&syx).expect("syx");
+    // Wave `n` is harmonic `n % 5 + 1` alone, so the pitch heard tells which wave played.
+    let harmonic = |n: u8| n % 5 + 1;
+    let image = bluebox_board::flash::with_waves(&os.image, |n| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        std::array::from_fn(|i| {
+            let phase = f64::from(harmonic(n)) * i as f64 / 128.0;
+            (30_000.0 * (std::f64::consts::TAU * phase).sin()) as i16
+        })
+    });
+    let heard = |n: u8| {
+        let (dump, p) = osc3_program(&prog, n);
+        let x = play(Machine::new(&fw, &image, params(false)), &dump, 0.1);
+        let m = i32::from(p[8]) + 48 + i32::from(p[55]) - 37;
+        let f = 440.0 * 2f64.powf(f64::from(m - 69) / 12.0);
+        (1..=5)
+            .map(|k| amplitude(&x, 384_000.0, f * f64::from(k)))
+            .collect::<Vec<_>>()
+    };
+    std::thread::scope(|s| {
+        let runs = [0u8, 3, 96, 127].map(|n| (n, s.spawn(move || heard(n))));
+        for (n, run) in runs {
+            let a = run.join().expect("run");
+            println!("wave {n}: harmonics {a:.3?} V");
+            for (k, &v) in (1..=5u8).zip(&a) {
+                if k == harmonic(n) {
+                    assert!(v > 0.5, "wave {n} is audible ({v} V)");
+                } else {
+                    assert!(v < 0.02, "wave {n} has harmonic {k} ({v} V)");
+                }
+            }
+        }
+    });
 }

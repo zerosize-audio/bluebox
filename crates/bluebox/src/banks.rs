@@ -12,6 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::engine;
+use crate::waves::Waves;
 
 /// The library's folder in the data folder, and its index there.
 const FOLDER: &str = "banks";
@@ -48,7 +49,7 @@ struct Contents {
 }
 
 /// The complete Evolver messages in `bytes`, from the status byte to the end mark.
-fn messages(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn messages(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split_inclusive(|&b| b == 0xF7)
         .filter_map(|m| {
@@ -332,6 +333,7 @@ impl Place {
     pub fn import(&self, picked: &[PathBuf]) -> Report {
         let mut report = Report::default();
         let mut files = Vec::new();
+        let mut waves = Waves::default();
         for path in picked {
             let read = match std::fs::metadata(path) {
                 Ok(m) if m.len() > MAX_FILE_LEN => Ok(Vec::new()),
@@ -341,9 +343,14 @@ impl Place {
             match read {
                 Ok(bytes) => {
                     let found = parse(&bytes);
-                    if found.programs.is_empty() && found.edit_buffer.is_none() {
+                    let found_waves = Waves::parse(&bytes);
+                    if found.programs.is_empty()
+                        && found.edit_buffer.is_none()
+                        && found_waves.len() == 0
+                    {
                         report.unknown += 1;
                     }
+                    waves.add(found_waves);
                     report.edit_buffer = found.edit_buffer.or(report.edit_buffer);
                     if !found.programs.is_empty() {
                         files.push((file_name(path), by_slot(found.programs)));
@@ -351,6 +358,11 @@ impl Place {
                 }
                 Err(e) => report.error = Some(e.to_string()),
             }
+        }
+        if waves.len() > 0
+            && let Err(e) = self.add_waves(waves, &mut report)
+        {
+            report.error = Some(e.to_string());
         }
         if files.is_empty() {
             return report;
@@ -374,6 +386,21 @@ impl Place {
             report.error = Some(e.to_string());
         }
         report
+    }
+
+    /// Adds `new` to the waves in the data folder, replacing those of the same number.
+    fn add_waves(&self, new: Waves, report: &mut Report) -> std::io::Result<()> {
+        let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = new.len();
+        let mut waves = Waves::load(&self.data);
+        let changed = waves.add(new);
+        if changed > 0 {
+            waves.save(&self.data)?;
+            count::changed();
+        }
+        report.waves = changed;
+        report.known_waves = found - changed;
+        Ok(())
     }
 
     fn add_banks(
@@ -614,7 +641,7 @@ fn syx(programs: &[Dump]) -> Vec<u8> {
 }
 
 /// Writes `path`, making its folder and replacing the file in one step.
-fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -640,7 +667,11 @@ pub struct Report {
     pub show: Option<(Id, u8)>,
     /// A dump for the edit buffer.
     pub edit_buffer: Option<[u8; 192]>,
-    /// Files that hold no programs.
+    /// Waves for oscillators 3 and 4 that are new or replace another.
+    pub waves: usize,
+    /// Waves that were there already.
+    known_waves: usize,
+    /// Files that hold nothing for Bluebox.
     unknown: usize,
     error: Option<String>,
 }
@@ -667,13 +698,24 @@ impl Report {
         if self.edit_buffer.is_some() {
             parts.push("LOADED THE EDIT BUFFER".to_owned());
         }
-        for (n, what) in [(self.known, "BANK"), (self.known_singles, "PROGRAM")] {
+        if self.waves > 0 {
+            let waves = count(self.waves, "WAVE");
+            parts.push(format!("ADDED {waves} FOR OSC 3/4 (NOW ON STOCK)"));
+        }
+        for (n, what) in [
+            (self.known, "BANK"),
+            (self.known_singles, "PROGRAM"),
+            (self.known_waves, "WAVE"),
+        ] {
             if n > 0 {
                 parts.push(format!("{} ALREADY HERE", count(n, what)));
             }
         }
         if self.unknown > 0 {
-            parts.push(format!("{} WITHOUT PROGRAMS", count(self.unknown, "FILE")));
+            parts.push(format!(
+                "{} WITHOUT PROGRAMS OR WAVES",
+                count(self.unknown, "FILE")
+            ));
         }
         parts.join(" · ")
     }
@@ -739,6 +781,26 @@ mod tests {
         fn done(self) {
             std::fs::remove_dir_all(self.data).unwrap();
         }
+    }
+
+    #[test]
+    fn waves_are_kept_and_replace_those_of_their_number() {
+        use crate::waves::tests::dump as wave;
+        let p = place("waves");
+        let got = p.import_file("w.syx", &[wave(0, 1), wave(5, 2)]);
+        assert_eq!(got, "ADDED 2 WAVES FOR OSC 3/4 (NOW ON STOCK)");
+        // Again with one changed, beside a program.
+        let got = p.import_file("w.syx", &[wave(0, 1), wave(5, 3), dump(0, 0, 9)]);
+        assert_eq!(
+            got,
+            "ADDED 1 PROGRAM TO SINGLES · ADDED 1 WAVE FOR OSC 3/4 (NOW ON STOCK) \
+             · 1 WAVE ALREADY HERE"
+        );
+        let waves = Waves::load(&p.data);
+        assert_eq!((waves.len(), waves.samples(5)[0]), (2, 3));
+        // No bank is made for them.
+        assert_eq!(p.names(), ["FACTORY 1", "FACTORY 2", "SINGLES"]);
+        p.done();
     }
 
     #[test]
@@ -905,7 +967,7 @@ mod tests {
         let p = place("none");
         assert_eq!(
             p.import_file("junk.syx", &[b"hello".to_vec()]),
-            "1 FILE WITHOUT PROGRAMS"
+            "1 FILE WITHOUT PROGRAMS OR WAVES"
         );
         // An edit-buffer dump is handed over, and stored nowhere.
         let r = p.import(&[p.file("edit.syx", &[engine::program_message(&params(4))])]);

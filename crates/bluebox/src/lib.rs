@@ -16,6 +16,7 @@ pub mod resampler;
 pub mod scale;
 pub mod settings;
 pub mod table;
+mod waves;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;

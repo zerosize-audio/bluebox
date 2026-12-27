@@ -28,6 +28,7 @@ use crossbeam_queue::ArrayQueue;
 use crate::os_files::{self, Fit};
 use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, voice_pan_position};
 use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
+use crate::waves::Waves;
 
 thread_local! {
     static IN_AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -2193,12 +2194,13 @@ impl Worker {
             return;
         }
 
+        let dsp_image = &Waves::installed().in_flash(&os.image)[..];
         let n_voices = poly_mode.voices();
         let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
             vec![Self::boot_one(
                 &self.shared,
                 &fw,
-                &os.image,
+                dsp_image,
                 settings,
                 program,
                 os_mode,
@@ -2210,11 +2212,10 @@ impl Worker {
                     .map(|_| {
                         let shared = &self.shared;
                         let fw_ref = &fw;
-                        let dsp_ref = os.image.as_slice();
                         s.spawn(move || {
                             bluebox_board::pipeline::promote_thread();
                             Self::boot_one(
-                                shared, fw_ref, dsp_ref, settings, program, os_mode, n_voices,
+                                shared, fw_ref, dsp_image, settings, program, os_mode, n_voices,
                             )
                         })
                     })
