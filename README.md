@@ -69,7 +69,7 @@ The files are peak-normalised to −1 dBFS and otherwise unprocessed.
 
 | | |
 |---|---|
-| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file and imported `.syx` files, named or described; manage banks; load, rename, revert, export `.syx` to the edit buffer or a slot | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, mix and pitch |
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: banks from your programs file and imported `.syx` files, named or described; manage banks; load, rename, revert, export `.syx` to the edit buffer or a slot | ![Oscillators](docs/screenshots/osc.png) **OSC**: four oscillators, what oscillators 3 and 4 play (STOCK, HQ or MATH), mix and pitch |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: 2/4-pole low-pass, highpass, envelope | ![Amp](docs/screenshots/amp.png) **AMP**: VCA envelope, envelope 3, VCA gate |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: four LFOs, four mod slots, controllers | ![Sequencer](docs/screenshots/seq.png) **SEQ**: four 16-step tracks, destinations picked from a list, with their own randomiser |
 | ![Effects](docs/screenshots/fx.png) **FX**: three-tap delay, feedback, distortion, output | ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: spectrum (FFT or third-octave), L/R meters, triggered scope, correlation of the output |
@@ -162,7 +162,8 @@ press APPLY.
 - **Parameters:** all 128 program parameters and 64 sequencer steps are host-automatable.
 - **Window:** resizable from its corner grip (640×480 to 2048×1536), and the size is
   saved with the project.
-- **Settings:** the OS folder, extensions and host clock are global to the machine.
+- **Settings:** the OS folder, extensions (the OSC 3/4 choice too) and host clock are
+  global to the machine.
   They live in `settings.json` in the data folder, shared by every instance and project.
   Projects (and DAW presets) keep the program, the sequence, the window size, the
   polyphony and voice spread, and the sequencer's run mode (NOTE / OFF / ON).
@@ -172,7 +173,8 @@ press APPLY.
   the sound, whatever bank or file it is in.
 - **Randomising:** an amount slider (25% by default) for the whole program or one
   section, with undo. The sequencer has its own randomiser for values, rhythm or both.
-- **Host clock:** the host transport can drive the emulator as MIDI clock.
+- **Host clock:** the host transport can drive the emulator as MIDI clock. With HOST CLOCK off
+  on SETUP, each program plays at its own tempo.
 - **Latency:** 32 ms, reported to the host. MIDI stays sample-accurate.
 - **CPU:** one instance runs at about 1.7× real time on one Apple M-series core.
 
@@ -188,7 +190,8 @@ banks. An import never replaces anything: each bank in a file becomes a new bank
 the file, programs saved one to a file collect in a bank called SINGLES, and what you already
 have is skipped. Imported banks are kept in the data folder and are there in every project
 until you delete them. A dump of the edit buffer plays at once instead, and UNDO on HOME
-brings the previous sound back.
+brings the previous sound back. Wave dumps of the instrument go in the same way: see
+[Waveshapes of oscillators 3 and 4](#waveshapes-of-oscillators-3-and-4).
 
 **MANAGE** lists the banks. The arrows on a row change the order, which is also the order of
 HOME's previous and next. The bank selected can be opened, renamed, exported as one `.syx`
