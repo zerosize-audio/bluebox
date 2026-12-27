@@ -24,10 +24,11 @@ model is chosen on the FILTER page, where the stock filter is the default.
 
 - **Emulated oscillators, with thru-zero FM.** Oscillators 1 and 2 are the analog cores
   modelled at component level (timing capacitor, reset transistor, wave shaper, pulse
-  comparator). Oscillators 3 and 4 run on the DSP's own firmware, from 128-sample
-  waves (OSC 3/4: STOCK, see [waveshapes](#waveshapes-of-oscillators-3-and-4)) or, by
-  default, from closed-form waveforms that morph continuously (OSC 3/4: MATH), with the
-  firmware still in charge of pitch, glide, FM and mixing. Thru-zero FM, which the
+  comparator). Oscillators 3 and 4 play 128
+  [waveshapes](#waveshapes-of-oscillators-3-and-4), by default without the aliasing of
+  the original playback (OSC 3/4: HQ), as the DSP's own firmware plays them (STOCK), or
+  closed-form waveforms that morph continuously instead (MATH). The firmware stays in
+  charge of pitch, glide, FM and mixing. Thru-zero FM, which the
   hardware does not have, is added on top. Oscillators 1 and 2 are band-limited by
   [CB-SPMP](docs/oscillators.md), and their thru-zero FM runs on a linear phase core, with
   one modulation path for every source.
@@ -211,17 +212,23 @@ plays its stock low-pass whatever the filter model; the status line counts what 
 - **Thru-zero FM:** mod destinations 69–72 give linear, thru-zero FM on each oscillator
   (±4·f₀ at full depth). On the analog oscillators it runs on a linear phase core,
   band-limited by the same exact integration (CB-SPMP) as the rest of the waveform.
-- **Math oscillators:** osc 3/4 play band-limited, morphing waveform families computed
-  from phase instead of wavetables. STOCK on SETUP plays waveshapes instead.
+- **Oscillators 3 and 4 in HQ:** the waveshapes at the level and with the tone of the
+  original playback, but without its aliasing, and with thru-zero FM. STOCK leaves them to
+  the firmware (no thru-zero FM into them).
+- **Math oscillators (MATH):** osc 3/4 play band-limited, morphing waveform families computed
+  from phase instead of waveshapes.
 - **VCA gate:** a zero-cross VCA gate. In x-gate mode it also restarts all four
   oscillators at note onset.
 
 ### Waveshapes of oscillators 3 and 4
 
 The 128 waveshapes of oscillators 3 and 4 are in the instrument's memory and not in any of the
-OS or program files. Until you import them, Bluebox plays its own waveforms under the same
-numbers, so **a program that uses oscillators 3 or 4 can sound different from the
-instrument.**
+OS or program files. Bluebox comes with its own set under the same numbers, so programs open
+with a wave of the right kind: a sine, saw or square where the instrument has one, and an
+organ, bell, reed or vowel of our own design where it has one of those. They were designed from
+published names and descriptions, not from the instrument's data, so they are not
+copies: **a program that uses oscillators 3 or 4 is close to the instrument, not identical.**
+The original waves, if you import them, take their place.
 
 If you have an Evolver, it can send its waves as SysEx. The request for a wave is
 `F0 01 20 01 0B nn F7`, with `nn` from `00` (wave 1) to `7F` (wave 128). Send one at a time,
@@ -230,9 +237,9 @@ use **IMPORT .SYX** on PROGRAMS:
 
 - The waves are kept in the data folder (`waves.syx`; delete the file to be rid of them).
   Importing a wave again replaces it. Other open instances use them after a reload.
-- OSC 3/4 on SETUP changes to STOCK, where the firmware plays the waves as the instrument
-  does, aliasing at high notes included. MATH goes back to Bluebox's own.
-- A number you did not import plays Bluebox's waveform. Without an import of their own, the
+- HQ and STOCK both play them; if OSC 3/4 was on MATH, it changes to HQ. STOCK plays them as
+  the instrument does, aliasing at high notes included.
+- A number you did not import plays Bluebox's wave. Without an import of their own, the
   user waves 97–128 play waves 1–32, which is what the instrument ships with.
 
 ## Building

@@ -262,7 +262,49 @@ impl Spectrum {
     /// The exact series of `shape` up to [`MAX_HARMONIC`].
     #[must_use]
     pub fn new(shape: Shape) -> Self {
-        let d = dense(shape);
+        Self::from_dense(&dense(shape))
+    }
+
+    /// The exact series of a cycle of samples joined by straight lines, as a wavetable
+    /// oscillator with linear interpolation plays it: harmonic `k` of the samples' own
+    /// (periodic) spectrum times `sinc²(k / samples)`.
+    ///
+    /// # Panics
+    /// If `samples` is empty.
+    #[must_use]
+    pub fn from_samples(samples: &[f64]) -> Self {
+        let n = samples.len();
+        assert!(n > 0, "a cycle has samples");
+        let turn: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let x = i as f64 / n as f64;
+                (sin_tau(x + 0.25), sin_tau(x))
+            })
+            .collect();
+        // 1/n Σ x·cos and 1/n Σ x·sin at each harmonic below n.
+        let base: Vec<(f64, f64)> = (0..n)
+            .map(|k| {
+                let (mut c, mut s) = (0.0, 0.0);
+                for (i, &x) in samples.iter().enumerate() {
+                    let (cos, sin) = turn[k * i % n];
+                    c += x * cos;
+                    s += x * sin;
+                }
+                (c / n as f64, s / n as f64)
+            })
+            .collect();
+        Self::from_dense(&Dense::from_fn(base[0].0, |k| {
+            // Truncation is exact: k is a small whole number.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (c, s) = base[k as usize % n];
+            let x = k / n as f64;
+            let sinc = sin_pi(x) / (PI * x);
+            let gain = 2.0 * sinc * sinc;
+            (gain * c, gain * s)
+        }))
+    }
+
+    fn from_dense(d: &Dense) -> Self {
         let has_cos = d.cos.iter().any(|c| c.abs() > NEGLIGIBLE);
         let odd_only = (2..=MAX_HARMONIC)
             .step_by(2)

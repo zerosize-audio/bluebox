@@ -673,7 +673,7 @@ fn polyphony_complex_nested_tzfm_and_steal_stress() {
     let settings = Settings {
         firmware_dir: Some(dir),
         tzfm: true,
-        math_osc: true,
+        digital_osc: bluebox::settings::DigitalOsc::Math,
         ..Settings::default()
     };
     let shared = engine::shared();

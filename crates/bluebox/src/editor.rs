@@ -47,7 +47,7 @@ use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
 use crate::engine::{self, Control, Shared, Status};
 use crate::params::BlueboxParams;
 use crate::scale;
-use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
+use crate::settings::{DigitalOsc, GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 use crate::table::{self, Fmt};
 use crate::waves::Waves;
 
@@ -1861,9 +1861,11 @@ impl Gui {
             self.show_program(id, prog);
         }
         if report.waves > 0 {
-            // The engine reads the waves when it starts; only STOCK plays them.
+            // The engine reads the waves when it starts; MATH does not play them.
             let mut settings = self.params.settings();
-            settings.math_osc = false;
+            if settings.digital_osc == DigitalOsc::Math {
+                settings.digital_osc = DigitalOsc::Hq;
+            }
             if !self.apply_settings(settings.clone()) {
                 self.shared.send(Control::Restart(Box::new(settings)));
             }
@@ -2963,30 +2965,32 @@ impl Gui {
         );
         let base = self.osc * 4;
         if cx.capsule(
-            Rect::from_min_size(pos2(940.0, 83.0), vec2(140.0, 30.0)),
+            Rect::from_min_size(pos2(700.0, 83.0), vec2(140.0, 30.0)),
             "SYNC 2→1",
             cx.value(65) != 0,
             "sync",
         ) {
             cx.set(65, 1 - cx.value(65));
         }
-        let math_osc = self.read_settings(|s| s.math_osc);
-        if cx.capsule(
-            Rect::from_min_size(pos2(1092.0, 83.0), vec2(140.0, 30.0)),
-            "MATH OSC*",
-            math_osc,
+        let digital_osc = self.read_settings(|s| s.digital_osc);
+        cx.caption(pos2(894.0, 90.0), "OSC 3/4", SKIN.ink_2());
+        if let Some(i) = cx.selector(
+            pos2(1000.0, 98.0),
+            &["STOCK", "HQ*", "MATH*"],
+            digital_osc as usize,
+            Type::SEGMENT,
             "mathosc",
         ) {
             let mut settings = self.params.settings();
-            settings.math_osc = !math_osc;
+            settings.digital_osc = DIGITAL_OSCS[i];
             self.apply_settings(settings);
         }
         let shape = cx.value(base + 2);
         let name = format_param(base + 2, shape);
         cx.text(pos2(48.0, 140.0), Align2::LEFT_TOP, &name, TITLE, SKIN.ink);
         let wave_number = u8::try_from(shape).unwrap_or(0);
-        let math_shape =
-            (!analog && math_osc).then(|| bluebox_mathosc::Shape::from_index(wave_number));
+        let math_shape = (!analog && digital_osc == DigitalOsc::Math)
+            .then(|| bluebox_mathosc::Shape::from_index(wave_number));
         let sub = if analog {
             format!(
                 "OSC {} · ANALOG CORE · FREQ {}",
@@ -3009,7 +3013,7 @@ impl Gui {
             let from = if self.waves().has(wave_number) {
                 "IMPORTED WAVESHAPE"
             } else {
-                "BLUEBOX WAVESHAPE (NOT IMPORTED)"
+                "BLUEBOX WAVESHAPE"
             };
             format!("OSC {} · {from} · FREQ {}", self.osc + 1, cx.value(base))
         };
@@ -3658,7 +3662,7 @@ impl Gui {
         let (
             mut gate,
             mut tzfm,
-            mut math_osc,
+            mut digital_osc,
             mut hq_dsp_fx,
             mut oversampling,
             mut offline_oversampling,
@@ -3668,7 +3672,7 @@ impl Gui {
             (
                 s.gate,
                 s.tzfm,
-                s.math_osc,
+                s.digital_osc,
                 s.hq_dsp_fx,
                 s.oversampling,
                 s.offline_oversampling,
@@ -3802,12 +3806,12 @@ impl Gui {
         cx.caption(pos2(48.0, row(2.0) - 8.0), "OSC 3/4*", SKIN.ink_2());
         if let Some(i) = cx.selector(
             pos2(300.0, row(2.0)),
-            &["STOCK", "MATH"],
-            usize::from(math_osc),
+            &["STOCK", "HQ", "MATH"],
+            digital_osc as usize,
             Type::SEGMENT,
             "s-math",
         ) {
-            math_osc = i == 1;
+            digital_osc = DIGITAL_OSCS[i];
             settings_dirty = true;
         }
         cx.caption(pos2(48.0, row(3.0) - 8.0), "DSP FX*", SKIN.ink_2());
@@ -3949,7 +3953,7 @@ impl Gui {
             Align2::LEFT_TOP,
             &format!(
                 "Thru-zero FM, osc 3/4, DSP FX and realtime\noversampling restart the emulator (a second or two of\nsilence). Polyphony and voice spread are saved per\nproject; changing polyphony restarts this instance.\nVCA gate, host clock, voice spread and 3D animation\nswitch at once.\n\n\
-                 Osc 3/4 STOCK plays waveshapes as the instrument does.\n{waves} of 128 are imported (IMPORT .SYX on PROGRAMS takes an\nEvolver's wave dumps); Bluebox's own play for the others."
+                 Osc 3/4 HQ plays the waveshapes clean, STOCK as the\ninstrument's DSP does, MATH Bluebox's own morphing waves.\n{waves} of 128 waveshapes are imported (IMPORT .SYX on\nPROGRAMS); Bluebox's versions play for the others."
             ),
             BODY,
             SKIN.ink_2(),
@@ -3965,7 +3969,7 @@ impl Gui {
             let mut settings = self.params.settings();
             settings.gate = gate;
             settings.tzfm = tzfm;
-            settings.math_osc = math_osc;
+            settings.digital_osc = digital_osc;
             settings.hq_dsp_fx = hq_dsp_fx;
             settings.oversampling = oversampling;
             settings.offline_oversampling = offline_oversampling;
@@ -4323,6 +4327,9 @@ const METER_TICKS: [f32; 6] = [-60.0, -40.0, -24.0, -12.0, -6.0, 0.0];
 /// Programs on a page of the list, and banks on a page of theirs.
 const PROGRAMS_PER_PAGE: usize = 28;
 const BANKS_PER_PAGE: usize = 14;
+
+/// The choices for oscillators 3 and 4, in the selectors' order.
+const DIGITAL_OSCS: [DigitalOsc; 3] = [DigitalOsc::Stock, DigitalOsc::Hq, DigitalOsc::Math];
 
 /// [`Gui::banks_seen`] when the library must be read again whatever has changed.
 const STALE: u64 = u64::MAX;
@@ -5604,21 +5611,26 @@ mod tests {
     }
 
     #[test]
-    fn osc_3_and_4_show_math_osc_waveform_when_enabled() {
+    fn osc_3_and_4_show_the_wave_they_play() {
         let mut h = Harness::new();
-        for osc in [2usize, 3] {
-            h.gui.osc = osc;
-            let t = h.show(Page::Osc);
-            assert!(
-                t.iter().any(|d| d.text.contains("MATH OSC · CLASSIC")),
-                "osc {} subtitle should show math family",
-                osc + 1
-            );
+        h.gui.osc = 2;
+        let shows = |t: &[Drawn], what: &str| t.iter().any(|d| d.text.contains(what));
+        // HQ is the default: Bluebox's wave of that number until it is imported.
+        let t = h.show(Page::Osc);
+        assert!(shows(&t, "OSC 3 · BLUEBOX WAVESHAPE"));
+        for (choice, osc, want) in [
+            ("MATH*", DigitalOsc::Math, "MATH OSC · CLASSIC"),
+            ("STOCK", DigitalOsc::Stock, "BLUEBOX WAVESHAPE"),
+            ("HQ*", DigitalOsc::Hq, "BLUEBOX WAVESHAPE"),
+        ] {
+            h.click_text(choice);
+            assert_eq!(h.gui.params.settings().digital_osc, osc);
+            for (i, name) in [(2, "OSC 3 · "), (3, "OSC 4 · ")] {
+                h.gui.osc = i;
+                let t = h.settle();
+                assert!(shows(&t, &format!("{name}{want}")), "{choice} on {name}");
+            }
         }
-        // With MATH OSC off (stock mode), the wave in the flash is.
-        h.click_text("MATH OSC*");
-        let t = h.settle();
-        assert!(t.iter().any(|d| d.text.contains("BLUEBOX WAVESHAPE")));
     }
 
     #[test]
@@ -5935,19 +5947,20 @@ mod tests {
         let wave = crate::waves::tests::dump;
         h.gui.osc = 2;
         let _ = h.show(Page::Programs);
-        assert!(h.gui.params.settings().math_osc);
+        let set = |h: &Harness, to| h.gui.params.settings.write().unwrap().digital_osc = to;
+        set(&h, DigitalOsc::Math);
         let restarts = |h: &mut Harness| {
             h.controls()
                 .iter()
-                .filter(|c| matches!(c, Control::Restart(s) if !s.math_osc))
+                .filter(|c| matches!(c, Control::Restart(s) if s.digital_osc == DigitalOsc::Hq))
                 .count()
         };
         let t = h.import("dumps.syx", &[wave(0, 1), wave(1, 2)]);
-        assert!(has(&t, "ADDED 2 WAVES FOR OSC 3/4 (NOW ON STOCK)"));
+        assert!(has(&t, "ADDED 2 WAVES FOR OSC 3/4"));
         assert_eq!(restarts(&mut h), 1);
         let t = h.show(Page::Osc);
         assert!(t.iter().any(|d| d.text.contains("· IMPORTED WAVESHAPE")));
-        // On STOCK already, new waves restart the engine as well, and known ones do not.
+        // On HQ already, new waves restart the engine as well, and known ones do not.
         h.import("dumps.syx", &[wave(1, 3)]);
         assert_eq!(restarts(&mut h), 1);
         h.import("dumps.syx", &[wave(1, 3)]);
@@ -6263,17 +6276,18 @@ mod tests {
     // the OFFLINE OSC row, its note or the REFERENCE OSC mark in the engine line (offline
     // renders always use the standard oscillator stepping), nor the TZFM CORE row and its
     // mention in the restart note (thru-zero FM always runs on the linear phase core).
+    // OSC and SETUP choose what oscillators 3 and 4 play (STOCK, HQ, MATH).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 541_333_490_395_005_690),
         ("PROGRAMS", 1_368_831_646_162_304_107),
-        ("OSC", 12_941_324_717_485_088_592),
+        ("OSC", 17_969_961_682_687_838_793),
         ("FILTER", 1_208_664_252_862_810_216),
         ("AMP", 3_221_320_830_086_135_393),
         ("MOD", 12_080_639_371_696_352_712),
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 8_292_756_744_682_856_945),
+        ("SETUP", 1_509_687_044_194_748_771),
     ];
 
     #[test]

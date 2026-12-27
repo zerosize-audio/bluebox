@@ -700,7 +700,7 @@ impl Report {
         }
         if self.waves > 0 {
             let waves = count(self.waves, "WAVE");
-            parts.push(format!("ADDED {waves} FOR OSC 3/4 (NOW ON STOCK)"));
+            parts.push(format!("ADDED {waves} FOR OSC 3/4"));
         }
         for (n, what) in [
             (self.known, "BANK"),
@@ -788,12 +788,12 @@ mod tests {
         use crate::waves::tests::dump as wave;
         let p = place("waves");
         let got = p.import_file("w.syx", &[wave(0, 1), wave(5, 2)]);
-        assert_eq!(got, "ADDED 2 WAVES FOR OSC 3/4 (NOW ON STOCK)");
+        assert_eq!(got, "ADDED 2 WAVES FOR OSC 3/4");
         // Again with one changed, beside a program.
         let got = p.import_file("w.syx", &[wave(0, 1), wave(5, 3), dump(0, 0, 9)]);
         assert_eq!(
             got,
-            "ADDED 1 PROGRAM TO SINGLES · ADDED 1 WAVE FOR OSC 3/4 (NOW ON STOCK) \
+            "ADDED 1 PROGRAM TO SINGLES · ADDED 1 WAVE FOR OSC 3/4 \
              · 1 WAVE ALREADY HERE"
         );
         let waves = Waves::load(&p.data);

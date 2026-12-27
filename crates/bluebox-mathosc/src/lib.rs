@@ -68,6 +68,7 @@ use std::f64::consts::TAU;
 use std::sync::{LazyLock, OnceLock};
 
 mod bandlimit;
+pub mod evolver;
 mod simd;
 mod spectrum;
 

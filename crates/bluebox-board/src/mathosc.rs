@@ -43,7 +43,9 @@
 //!   that is frequency- or ring-modulated keeps its harmonics to 80 kHz (fade from
 //!   70 kHz), which the 192 kHz rate holds without folding, so FM and ring-mod sidebands
 //!   of the upper harmonics land where the ideal ones would. Scaled by
-//!   [`bluebox_mathosc::I16_HEADROOM`] (never clips).
+//!   [`bluebox_mathosc::I16_HEADROOM`] (never clips). With a bank of waveshapes
+//!   ([`WavetableBank::waves`]) the waveform is the wave of that number instead, at the
+//!   level the firmware plays it.
 //! * level: `clamp(level + rm·m, 0, 32767)/32768` (the firmware's ring modulation, a
 //!   level modulation clamped at 0). The clamp's kinks have no band limit: at 192 kHz
 //!   what they make above 164 kHz folds into the audio band, −75 dBc for full ring
@@ -67,7 +69,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use adsp219x::core::{Core, HookAction};
 use adsp219x::units::{Acc40, Mstat};
-use bluebox_mathosc::{BandLimit, I16_HEADROOM, MAX_HARMONIC, spectrum};
+use bluebox_mathosc::{BandLimit, I16_HEADROOM, MAX_HARMONIC, Spectrum, spectrum};
 
 use crate::tzfm::{self, DepthRamp, FINGERPRINT_35, TzTap};
 
@@ -160,16 +162,51 @@ const WT_BASE_INC: f64 = 8.0 / 48_000.0;
 const WT_MIPS: usize = 48;
 const WT_WAVES: usize = 128;
 
-/// Process-global lazy mip-mapped wavetable cache shared across all voices, eliminating
-/// redundant per-voice RAM and FFT build stalls across polyphonic voices 2–8.
-static WT_BANK: [OnceLock<Box<[f32; WT_LEN + 4]>>; WT_WAVES * WT_MIPS] =
-    [const { OnceLock::new() }; WT_WAVES * WT_MIPS];
-
-/// Stateless accessor for the shared process-global mip-mapped wavetable cache built
-/// from the exact Fourier [`Spectrum`] coefficients.
-struct WavetableBank;
+/// The 128 waves the oscillators play: their exact Fourier series, and mip-mapped tables
+/// built from them on first use. Voices share a bank (an [`Arc`]), so each table is built
+/// and kept once.
+#[derive(Debug)]
+pub struct WavetableBank {
+    /// `None`: the function generators of [`bluebox_mathosc`].
+    spectra: Option<Vec<Spectrum>>,
+    /// Output level.
+    level: f64,
+    tables: Box<[OnceLock<Box<[f32; WT_LEN + 4]>>]>,
+}
 
 impl WavetableBank {
+    fn with(spectra: Option<Vec<Spectrum>>, level: f64) -> Arc<Self> {
+        Arc::new(Self {
+            spectra,
+            level,
+            tables: std::iter::repeat_with(OnceLock::new)
+                .take(WT_WAVES * WT_MIPS)
+                .collect(),
+        })
+    }
+
+    /// The function generators of [`bluebox_mathosc`], one bank for the whole process.
+    #[must_use]
+    pub fn math() -> Arc<Self> {
+        static MATH: OnceLock<Arc<WavetableBank>> = OnceLock::new();
+        Arc::clone(MATH.get_or_init(|| Self::with(None, I16_HEADROOM)))
+    }
+
+    /// The waveshapes `samples` gives for each number (0–127), at the level the firmware
+    /// plays them and with its linear interpolation, but band-limited.
+    #[must_use]
+    pub fn waves(samples: impl Fn(u8) -> [i16; crate::flash::WAVE_LEN / 2]) -> Arc<Self> {
+        let spectrum = |n| Spectrum::from_samples(&samples(n).map(|s| f64::from(s) / 32768.0));
+        Self::with(Some((0u8..).take(WT_WAVES).map(spectrum).collect()), 1.0)
+    }
+
+    fn spectrum(&self, wave: u8) -> &Spectrum {
+        let n = wave & 0x7F;
+        self.spectra
+            .as_ref()
+            .map_or_else(|| spectrum(n), |s| &s[usize::from(n)])
+    }
+
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn sample_table(tab: &[f32; WT_LEN + 4], phase: f64) -> f64 {
@@ -194,10 +231,10 @@ impl WavetableBank {
         f64::from(((c3 * f + c2) * f + c1) * f + c0)
     }
 
-    fn build_mip(wave: u8, mip: usize) -> Box<[f32; WT_LEN + 4]> {
+    fn build_mip(&self, wave: u8, mip: usize) -> Box<[f32; WT_LEN + 4]> {
         #[allow(clippy::cast_precision_loss)]
         let inc_m = WT_BASE_INC * 2.0_f64.det_powf(mip as f64 / WT_PER_OCT);
-        let sp = spectrum(wave);
+        let sp = self.spectrum(wave);
         let mut re = vec![0.0f64; WT_LEN];
         let mut im = vec![0.0f64; WT_LEN];
         re[0] = sp.dc();
@@ -235,29 +272,29 @@ impl WavetableBank {
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn table(wave: u8, mip: usize) -> &'static [f32; WT_LEN + 4] {
+    fn table(&self, wave: u8, mip: usize) -> &[f32; WT_LEN + 4] {
         let idx = usize::from(wave & 0x7F) * WT_MIPS + mip;
-        if let Some(tab) = WT_BANK[idx].get() {
+        if let Some(tab) = self.tables[idx].get() {
             return tab;
         }
-        Self::build_slot(idx, wave, mip)
+        self.build_slot(idx, wave, mip)
     }
 
     #[cold]
     #[inline(never)]
-    fn build_slot(idx: usize, wave: u8, mip: usize) -> &'static [f32; WT_LEN + 4] {
-        WT_BANK[idx].get_or_init(|| Self::build_mip(wave, mip))
+    fn build_slot(&self, idx: usize, wave: u8, mip: usize) -> &[f32; WT_LEN + 4] {
+        self.tables[idx].get_or_init(|| self.build_mip(wave, mip))
     }
 
     /// Evaluates `wave` at `phase` (`0..1`) band-limited to `NARROW_1X` at fundamental
     /// `abs_inc` cycles/sample (pass `4 * |inc|` for `NARROW` at 4× oversampling).
     #[inline]
-    fn eval(wave: u8, phase: f64, abs_inc: f64) -> f64 {
+    fn eval(&self, wave: u8, phase: f64, abs_inc: f64) -> f64 {
         if abs_inc >= NARROW_1X.stop {
-            return spectrum(wave).dc();
+            return self.spectrum(wave).dc();
         }
         if abs_inc <= WT_BASE_INC {
-            return Self::sample_table(Self::table(wave, 0), phase);
+            return Self::sample_table(self.table(wave, 0), phase);
         }
         // Fast IEEE-754 `log2(abs_inc / WT_BASE_INC)` (cubic minimax on m in [1, 2),
         // max error < 1.5e-4 octaves, zero `libm::log2` calls).
@@ -278,11 +315,11 @@ impl WavetableBank {
         let m1 = (m0 + 1).min(WT_MIPS - 1);
         #[allow(clippy::cast_precision_loss)]
         let frac = (pos - m0 as f64).clamp(0.0, 1.0);
-        let v0 = Self::sample_table(Self::table(wave, m0), phase);
+        let v0 = Self::sample_table(self.table(wave, m0), phase);
         if frac == 0.0 || m0 == m1 {
             return v0;
         }
-        let v1 = Self::sample_table(Self::table(wave, m1), phase);
+        let v1 = Self::sample_table(self.table(wave, m1), phase);
         (v1 - v0).mul_add(frac, v0)
     }
 }
@@ -746,6 +783,8 @@ struct Controls {
 /// The oscillators' state.
 #[derive(Debug)]
 pub struct MathOsc {
+    /// The waves played ([`WavetableBank::math`] at first).
+    pub bank: Arc<WavetableBank>,
     ctl: Controls,
     phase: [f64; 2],
     /// Each oscillator's modulator value (20 kHz) of the last sub-step.
@@ -813,6 +852,7 @@ impl MathOsc {
     #[must_use]
     pub fn new(tap: Option<Arc<TzTap>>) -> Self {
         Self {
+            bank: WavetableBank::math(),
             ctl: Controls::default(),
             phase: [0.0; 2],
             modv: [0.0; 2],
@@ -872,6 +912,7 @@ impl MathOsc {
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn run(&mut self, mem: &[u32]) -> [f64; 4] {
         let c = self.ctl;
+        let wt = &*self.bank;
         let waves = addr::WAVE.map(|a| (mem[a] & 0x7F) as u8);
         // Depths 71/72, self-TZPM 3->3 / 4->4, and analog->digital 1/2->3/4:
         // a 12 kHz period is four samples of four sub-steps.
@@ -935,7 +976,7 @@ impl MathOsc {
                     let inc = base[k] * OS as f64;
                     let ph = self.phase[k] + inc;
                     self.phase[k] = ph - ph.floor();
-                    v[k] = WavetableBank::eval(waves[k], self.phase[k], inc.abs()) * I16_HEADROOM;
+                    v[k] = wt.eval(waves[k], self.phase[k], inc.abs()) * wt.level;
                     self.modv[k] = v[k];
                     self.cross_dc[k] += CROSS_DC_ALPHA_48K * (v[k] - self.cross_dc[k]);
                     self.analog_dc[k] += CROSS_DC_ALPHA_48K * (analog_now[k] - self.analog_dc[k]);
@@ -981,8 +1022,7 @@ impl MathOsc {
                     for k in 0..2 {
                         let p = self.phase[k] - back * base[k];
                         let ph = p - p.floor();
-                        v[k] =
-                            WavetableBank::eval(waves[k], ph, base[k].abs() * 4.0) * I16_HEADROOM;
+                        v[k] = wt.eval(waves[k], ph, base[k].abs() * 4.0) * wt.level;
                         out[k] = v[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
                     }
                     self.dec.push([v[0], v[1], out[0], out[1]]);
@@ -993,7 +1033,7 @@ impl MathOsc {
             }
             self.dec_warm = PRIME_SUBS / OS;
         }
-        let sp = waves.map(spectrum);
+        let sp = waves.map(|w| wt.spectrum(w));
         // An unmodulated oscillator runs first, so that the other one sees its value of
         // the same sub-step; two oscillators modulating each other see each other's
         // value of the previous sub-step.
@@ -1073,11 +1113,11 @@ impl MathOsc {
                     let eval_mod = |p: f64| -> f64 {
                         let pw = p - p.floor();
                         let raw = if self.fast {
-                            WavetableBank::eval(waves[k], pw, fb_inc * 4.0)
+                            wt.eval(waves[k], pw, fb_inc * 4.0)
                         } else {
                             sp[k].eval_with(pw, fb_inc, &NARROW)
                         };
-                        raw * I16_HEADROOM
+                        raw * wt.level
                     };
                     let s0 = eval_mod(self.phase[k]);
                     let ph1 = (0.5 * beta).mul_add(s0, self.phase[k]);
@@ -1099,8 +1139,8 @@ impl MathOsc {
                     let ai = eff_inc.abs();
                     if modulating[k] && modulated[k] {
                         (
-                            WavetableBank::eval(waves[k], eval_ph, ai),
-                            WavetableBank::eval(waves[k], eval_ph, (ai * 4.0).min(0.35)),
+                            wt.eval(waves[k], eval_ph, ai),
+                            wt.eval(waves[k], eval_ph, (ai * 4.0).min(0.35)),
                         )
                     } else {
                         let eff = if modulated[k] {
@@ -1108,7 +1148,7 @@ impl MathOsc {
                         } else {
                             (ai * 4.0).min(0.35)
                         };
-                        let x = WavetableBank::eval(waves[k], eval_ph, eff);
+                        let x = wt.eval(waves[k], eval_ph, eff);
                         (x, x)
                     }
                 } else if modulating[k] && modulated[k] {
@@ -1118,9 +1158,9 @@ impl MathOsc {
                     let x = sp[k].eval_with(eval_ph, eff_inc, limit);
                     (x, x)
                 };
-                v[k] = wide * I16_HEADROOM;
+                v[k] = wide * wt.level;
                 sub_slot[k] = v[k];
-                let nm = narrow * I16_HEADROOM;
+                let nm = narrow * wt.level;
                 out[k] = if need_out[k] {
                     v[k] * 32767.0 * gain_smooth(c.level[k], c.rm[k], mo, &mut self.prev_rm_x[k])
                 } else {
@@ -1159,8 +1199,7 @@ impl MathOsc {
                 let inc = base[k] * OS as f64;
                 let ph = self.xfade_phase[k] + inc;
                 self.xfade_phase[k] = ph - ph.floor();
-                v1x[k] =
-                    WavetableBank::eval(waves[k], self.xfade_phase[k], inc.abs()) * I16_HEADROOM;
+                v1x[k] = wt.eval(waves[k], self.xfade_phase[k], inc.abs()) * wt.level;
                 out1x[k] = v1x[k] * 32767.0 * gain(c.level[k], 0.0, 0.0);
             }
             let ref1x = [v1x[0], v1x[1], out1x[0], out1x[1]];
@@ -2034,7 +2073,8 @@ mod tests {
 
     #[test]
     fn sample_table_handles_boundary_phases_without_exploding() {
-        let tab = WavetableBank::table(0, 0);
+        let bank = WavetableBank::math();
+        let tab = bank.table(0, 0);
         let at_zero = WavetableBank::sample_table(tab, 0.0);
         for ph in [1.0, -1e-17, 1.0 - 1e-16, -1.0, 2.0] {
             let v = WavetableBank::sample_table(tab, ph);

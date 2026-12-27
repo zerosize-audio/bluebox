@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use bluebox_analog::filter::FilterType;
 use bluebox_analog::precision::Precision;
 use bluebox_analog::vca_gate::VcaGate;
+use bluebox_board::mathosc::WavetableBank;
 use bluebox_board::{
     AudioFrame, BoardParams, Engine as BoardEngine, Extensions, Machine, Time, VoiceLinkParams,
     files,
@@ -27,7 +28,7 @@ use crossbeam_queue::ArrayQueue;
 
 use crate::os_files::{self, Fit};
 use crate::poly::{PolyRouter, RoutedMidi, StealEnvelope, voice_pan_position};
-use crate::settings::{GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
+use crate::settings::{DigitalOsc, GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
 use crate::waves::Waves;
 
 thread_local! {
@@ -2059,7 +2060,7 @@ impl Worker {
     fn boot_one(
         shared: &Shared,
         fw: &pic18::FirmwareImage,
-        dsp_image: &[u8],
+        (dsp_image, bank): &(Vec<u8>, Option<Arc<WavetableBank>>),
         settings: &Settings,
         program: &[u8; 192],
         os_mode: OversamplingMode,
@@ -2072,7 +2073,7 @@ impl Worker {
                 // Always keep FM destinations 69–74 active; `settings.tzfm` selects
                 // thru-zero vs non-thru-zero linear FM (and osc->osc freq redirect).
                 tzfm: true,
-                math_osc: settings.math_osc,
+                math_osc: settings.digital_osc != DigitalOsc::Stock,
             },
             inline_pipeline: n_voices > 1,
             dac1_passthrough: true,
@@ -2089,7 +2090,11 @@ impl Worker {
             tap.set_thru_zero(settings.tzfm);
         }
         if let Some(m) = &b.codec().math_osc {
-            m.lock().expect("math osc").fast = true;
+            let mut m = m.lock().expect("math osc");
+            m.fast = true;
+            if let Some(bank) = bank {
+                m.bank = Arc::clone(bank);
+            }
         }
         let mut link = VoiceLinkParams::default();
         link.analog.precision = Precision::Fast;
@@ -2194,13 +2199,13 @@ impl Worker {
             return;
         }
 
-        let dsp_image = &Waves::installed().in_flash(&os.image)[..];
+        let dsp = &Waves::installed().for_engine(&os.image, settings.digital_osc);
         let n_voices = poly_mode.voices();
         let slots: Vec<Option<VoiceSlot>> = if n_voices == 1 {
             vec![Self::boot_one(
                 &self.shared,
                 &fw,
-                dsp_image,
+                dsp,
                 settings,
                 program,
                 os_mode,
@@ -2215,7 +2220,7 @@ impl Worker {
                         s.spawn(move || {
                             bluebox_board::pipeline::promote_thread();
                             Self::boot_one(
-                                shared, fw_ref, dsp_image, settings, program, os_mode, n_voices,
+                                shared, fw_ref, dsp, settings, program, os_mode, n_voices,
                             )
                         })
                     })

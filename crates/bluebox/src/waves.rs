@@ -4,16 +4,22 @@
 //! so the emulated flash has none. An Evolver sends any of them when asked (`F0 01 20 01 0B
 //! <wave> F7`), as a wave dump: command 0x0A, the wave (0–127) and 256 bytes in packed MS
 //! bit format. Imported dumps are kept in `waves.syx` in the data folder and written to the
-//! emulated flash at power-on, where the firmware plays them as the instrument does.
+//! emulated flash at power-on, where the firmware plays them as the instrument does (STOCK);
+//! HQ plays the same waves band-limited.
 //!
-//! A wave that was not imported plays as Bluebox's own waveform of that number, sampled the
-//! same way.
+//! A wave that was not imported plays as the one Bluebox has for that number
+//! ([`bluebox_mathosc::evolver`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use bluebox_board::flash::{WAVE_COUNT, WAVE_LEN};
+use std::sync::Arc;
 
+use bluebox_board::flash::{WAVE_COUNT, WAVE_LEN};
+use bluebox_board::mathosc::WavetableBank;
+use bluebox_mathosc::evolver;
+
+use crate::settings::DigitalOsc;
 use crate::{banks, engine};
 
 /// The file in the data folder.
@@ -100,22 +106,24 @@ impl Waves {
     /// The samples that play as number `n`.
     pub fn samples(&self, n: u8) -> [i16; WAVE_LEN / 2] {
         self.imported(n).map_or_else(
-            || own(n),
+            || evolver::wave(n),
             |w| std::array::from_fn(|i| i16::from_le_bytes([w[2 * i], w[2 * i + 1]])),
         )
     }
 
-    /// `image`, the DSP's boot image, with every wave after it where the firmware looks.
-    pub fn in_flash(&self, image: &[u8]) -> Vec<u8> {
-        bluebox_board::flash::with_waves(image, |n| self.samples(n))
+    /// The flash for the DSP's boot image `image`, every wave in it where the firmware looks,
+    /// and for HQ the waves band-limited.
+    pub fn for_engine(
+        &self,
+        image: &[u8],
+        osc: DigitalOsc,
+    ) -> (Vec<u8>, Option<Arc<WavetableBank>>) {
+        let flash = bluebox_board::flash::with_waves(image, |n| self.samples(n));
+        (
+            flash,
+            (osc == DigitalOsc::Hq).then(|| WavetableBank::waves(|n| self.samples(n))),
+        )
     }
-}
-
-/// Bluebox's own waveform `n` as the instrument would store it.
-fn own(n: u8) -> [i16; WAVE_LEN / 2] {
-    let shape = bluebox_mathosc::Shape::from_index(n);
-    #[allow(clippy::cast_precision_loss)]
-    std::array::from_fn(|i| bluebox_mathosc::sample_i16(shape, i as f64 / (WAVE_LEN / 2) as f64))
 }
 
 #[cfg(test)]
@@ -182,9 +190,11 @@ pub mod tests {
         // The others are Bluebox's own.
         for n in 0..128 {
             let s = w.samples(n);
-            assert!(s.iter().any(|&v| v != s[0]), "wave {n} is silent");
+            // Wave 95 is blank on the instrument as well.
+            assert_eq!(s.iter().all(|&v| v == 0), n == 94, "wave {n}");
         }
-        let flash = w.in_flash(&[1, 2, 3]);
+        let (flash, bank) = w.for_engine(&[1, 2, 3], DigitalOsc::Stock);
+        assert!(bank.is_none());
         assert_eq!(flash[..4], [1, 2, 3, 0xFF]);
         assert_eq!(flash.len(), 0x1_8000);
         assert_eq!(flash[0x1_0200..0x1_0204], [20, 0, 21, 0]);

@@ -124,6 +124,40 @@ impl PolyphonyMode {
     }
 }
 
+/// What oscillators 3 and 4 play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum DigitalOsc {
+    /// The waveshapes, played by the DSP firmware as on the instrument.
+    Stock,
+    /// The same waveshapes, band-limited and with thru-zero FM (default).
+    #[default]
+    Hq,
+    /// Bluebox's own morphing waveforms.
+    Math,
+}
+
+impl<'de> Deserialize<'de> for DigitalOsc {
+    /// Also reads the switch of versions up to 0.2.4 (`math_osc`). On was its default, so it
+    /// becomes today's default.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum File {
+            Switch(bool),
+            Name(String),
+        }
+        Ok(match File::deserialize(d)? {
+            File::Switch(false) => Self::Stock,
+            File::Switch(true) => Self::Hq,
+            File::Name(name) => match name.as_str() {
+                "Stock" => Self::Stock,
+                "Math" => Self::Math,
+                _ => Self::Hq,
+            },
+        })
+    }
+}
+
 /// Settings that are not program parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -135,8 +169,9 @@ pub struct Settings {
     pub gate: GateMode,
     /// Thru-zero FM destinations in the mod matrix.
     pub tzfm: bool,
-    /// Band-limited math oscillators for osc 3/4.
-    pub math_osc: bool,
+    /// What osc 3/4 play.
+    #[serde(alias = "math_osc")]
+    pub digital_osc: DigitalOsc,
     /// High-quality 48 kHz DSP FX (fractional Tuned Feedback, cubic `f32` delay, anti-aliased
     /// Output Distortion & Grunge) in place of stock 16-bit integer DSP FX (`false` = Stock by default).
     pub hq_dsp_fx: bool,
@@ -159,7 +194,7 @@ impl Default for Settings {
             firmware_dir: None,
             gate: GateMode::Off,
             tzfm: true,
-            math_osc: true,
+            digital_osc: DigitalOsc::Hq,
             hq_dsp_fx: false,
             host_sync: true,
             oversampling: OversamplingMode::X2,
@@ -220,7 +255,7 @@ impl Settings {
     pub fn needs_restart(&self, other: &Self) -> bool {
         self.firmware_dir != other.firmware_dir
             || self.tzfm != other.tzfm
-            || self.math_osc != other.math_osc
+            || self.digital_osc != other.digital_osc
             || self.hq_dsp_fx != other.hq_dsp_fx
             || self.oversampling != other.oversampling
     }
@@ -377,7 +412,7 @@ pub(crate) mod tests {
         assert_eq!(s.gate, GateMode::Off);
         assert_eq!(GateMode::default(), GateMode::Off);
         assert!(s.tzfm);
-        assert!(s.math_osc);
+        assert_eq!(s.digital_osc, DigitalOsc::Hq);
         assert!(!s.hq_dsp_fx);
         assert!(s.host_sync);
         assert_eq!(s.oversampling, OversamplingMode::X2);
@@ -405,7 +440,7 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
-                math_osc: false,
+                digital_osc: DigitalOsc::Stock,
                 ..base.clone()
             },
             Settings {
@@ -459,7 +494,7 @@ pub(crate) mod tests {
             firmware_dir: Some(PathBuf::from("/os")),
             gate: GateMode::ZeroCross,
             tzfm: false,
-            math_osc: false,
+            digital_osc: DigitalOsc::Stock,
             hq_dsp_fx: false,
             host_sync: true,
             oversampling: OversamplingMode::X4,
@@ -469,11 +504,11 @@ pub(crate) mod tests {
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"math_osc":false,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"digital_osc":"Stock","hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"math_osc":true,"hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"digital_osc":"Hq","hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
         );
         // Files from before program names still load, and so do
         // files from when the sequencer mode was a global setting (it is saved with the patch
@@ -585,7 +620,7 @@ pub(crate) mod tests {
         let dir = scratch("save");
         let path = dir.join("a/b/settings.json");
         let first = Settings {
-            math_osc: false,
+            digital_osc: DigitalOsc::Stock,
             ..Settings::default()
         };
         first.save_to(&path).unwrap();

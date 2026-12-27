@@ -157,7 +157,7 @@ fn without_the_extension_osc3_is_silent() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
-fn without_the_extension_osc3_plays_the_wave_in_the_flash() {
+fn osc3_plays_the_waveshapes_from_the_flash_and_from_a_bank() {
     let read = bluebox_os::locate::read_private;
     let (Some(prog), Some(hex), Some(syx)) = (
         first_program(),
@@ -170,16 +170,22 @@ fn without_the_extension_osc3_plays_the_wave_in_the_flash() {
     let os = bluebox_os::DspOs::parse(&syx).expect("syx");
     // Wave `n` is harmonic `n % 5 + 1` alone, so the pitch heard tells which wave played.
     let harmonic = |n: u8| n % 5 + 1;
-    let image = bluebox_board::flash::with_waves(&os.image, |n| {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let wave = |n: u8| {
         std::array::from_fn(|i| {
             let phase = f64::from(harmonic(n)) * i as f64 / 128.0;
             (30_000.0 * (std::f64::consts::TAU * phase).sin()) as i16
         })
-    });
-    let heard = |n: u8| {
+    };
+    let image = bluebox_board::flash::with_waves(&os.image, wave);
+    let bank = bluebox_board::mathosc::WavetableBank::waves(wave);
+    let heard = |n: u8, math: bool| {
         let (dump, p) = osc3_program(&prog, n);
-        let x = play(Machine::new(&fw, &image, params(false)), &dump, 0.1);
+        let b = Machine::new(&fw, &image, params(math));
+        if let Some(m) = &b.codec().math_osc {
+            m.lock().expect("math osc").bank = bank.clone();
+        }
+        let x = play(b, &dump, 0.1);
         let m = i32::from(p[8]) + 48 + i32::from(p[55]) - 37;
         let f = 440.0 * 2f64.powf(f64::from(m - 69) / 12.0);
         (1..=5)
@@ -187,15 +193,22 @@ fn without_the_extension_osc3_plays_the_wave_in_the_flash() {
             .collect::<Vec<_>>()
     };
     std::thread::scope(|s| {
-        let runs = [0u8, 3, 96, 127].map(|n| (n, s.spawn(move || heard(n))));
-        for (n, run) in runs {
-            let a = run.join().expect("run");
-            println!("wave {n}: harmonics {a:.3?} V");
-            for (k, &v) in (1..=5u8).zip(&a) {
+        let heard = &heard;
+        let runs =
+            [0u8, 3, 96, 127].map(|n| (n, [false, true].map(|m| s.spawn(move || heard(n, m)))));
+        for (n, both) in runs {
+            let [flash, bank] = both.map(|run| run.join().expect("run"));
+            println!("wave {n}: harmonics {flash:.3?} V, from the bank {bank:.3?} V");
+            for (k, (&v, &w)) in (1..=5u8).zip(flash.iter().zip(&bank)) {
                 if k == harmonic(n) {
                     assert!(v > 0.5, "wave {n} is audible ({v} V)");
+                    // The bank plays it as loud.
+                    assert!((w / v - 1.0).abs() < 0.01, "wave {n}: {w} V for {v} V");
                 } else {
-                    assert!(v < 0.02, "wave {n} has harmonic {k} ({v} V)");
+                    assert!(
+                        v < 0.02 && w < 0.02,
+                        "wave {n} has harmonic {k} ({v}, {w} V)"
+                    );
                 }
             }
         }
