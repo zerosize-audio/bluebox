@@ -511,6 +511,9 @@ pub fn step_message(step: u8, v: u8) -> [u8; 9] {
     [0xF0, 0x01, 0x20, 0x01, 0x08, step, v & 0x0F, v >> 4, 0xF7]
 }
 
+/// The program tempo's parameter number.
+const TEMPO: u8 = 66;
+
 /// The panel's START/STOP button, sent as `SysEx`.
 pub const START_STOP: [u8; 6] = [0xF0, 0x01, 0x20, 0x01, 0x12, 0xF7];
 
@@ -520,6 +523,15 @@ pub fn program_message(p: &[u8; 192]) -> Vec<u8> {
     let mut m = vec![0xF0, 0x01, 0x20, 0x01, 0x03];
     m.extend(pack_7to8(p));
     m.push(0xF7);
+    m
+}
+
+/// The messages that make the engine play program `p`: its edit-buffer dump, then its tempo.
+/// The firmware does not take up the tempo of a dump: its own clock would go on at the tempo
+/// it had. The tempo's own message sets it. With the host's clock it has no effect.
+fn load_messages(p: &[u8; 192]) -> Vec<u8> {
+    let mut m = program_message(p);
+    m.extend(param_message(TEMPO, p[usize::from(TEMPO)]));
     m
 }
 
@@ -782,7 +794,7 @@ impl VoiceSlot {
             Control::Load(p) => {
                 self.pending_controls
                     .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
-                b.midi_send(&program_message(p));
+                b.midi_send(&load_messages(p));
                 None
             }
             Control::StartStop | Control::SeqSet(_) | Control::SeqRestart => {
@@ -1285,7 +1297,7 @@ impl VoicePool {
         if self.dirty_load[voice] || changed > BURST {
             slot.pending_controls
                 .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
-            note_end(slot.board.midi_send(&program_message(sync.program)));
+            note_end(slot.board.midi_send(&load_messages(sync.program)));
         } else if changed > 0 {
             for n in 0..192u8 {
                 if self.dirty_params[voice][usize::from(n)] {
@@ -1372,7 +1384,7 @@ impl VoicePool {
             if dirty_load || changed > BURST {
                 slot.pending_controls
                     .retain(|sc| !matches!(sc.kind, ScheduledControlKind::Param(_, _)));
-                note_end(slot.board.midi_send(&program_message(sync.program)));
+                note_end(slot.board.midi_send(&load_messages(sync.program)));
             } else if changed > 0 {
                 for n in 0..192u8 {
                     if dirty_params[usize::from(n)] {
@@ -2122,7 +2134,7 @@ impl Worker {
         ] {
             b.midi_send(&[0xF0, 0x01, 0x20, 0x01, 0x09, n, v & 0x0F, v >> 4, 0xF7]);
         }
-        let end = b.midi_send(&program_message(program));
+        let end = b.midi_send(&load_messages(program));
         // Drop pre-boot power-up audio, then prime the DC blockers on the 300 ms post-boot
         // settle window so the AD1836 DAC's 55 mV offset starts at 0.
         let mut audio_scratch = Vec::with_capacity(256);
@@ -2904,6 +2916,95 @@ mod tests {
         settle(&mut w, 300.0);
         assert!(!running(&w), "a quick stop after a start must stop it");
         assert!(!sh.seq_running.load(Ordering::Relaxed));
+    }
+
+    /// A program at `tempo` whose sequencer opens the filter on every other eighth note.
+    fn stepping_program(tempo: u8) -> [u8; 192] {
+        let mut p = crate::table::init_program();
+        p[54] = 0; // Trigger Select = ALL
+        p[16] = 20;
+        p[56] = 20; // SEQ 1 DEST = FILTER CUTOFF
+        p[usize::from(TEMPO)] = tempo;
+        p[67] = 2; // Clock Div = 8N
+        for (i, v) in p[128..144].iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 100 } else { 0 };
+        }
+        p
+    }
+
+    /// A worker booted on [`stepping_program`] at 60 BPM, if the OS files are there.
+    fn stepping_worker(host_sync: bool) -> Option<(Worker, Settings)> {
+        let dir = bluebox_os::locate::private_dir();
+        if !firmware_in(&dir) {
+            return None;
+        }
+        let settings = Settings {
+            firmware_dir: Some(dir),
+            host_sync,
+            ..Settings::default()
+        };
+        let (_tx, midi) = rtrb::RingBuffer::new(16);
+        let (audio, _rx) = rtrb::RingBuffer::new(16);
+        let mut w = Worker::new(Arc::new(Shared::new()), midi, audio);
+        w.boot(
+            &settings,
+            &stepping_program(60),
+            OversamplingMode::X2,
+            PolyphonyMode::default(),
+        );
+        Some((w, settings))
+    }
+
+    /// The sequencer steps in three seconds after `start`, with `tick` sent 24 times per
+    /// beat at 120 BPM; then `stop`.
+    fn count_steps(w: &mut Worker, start: &[u8], tick: &[u8], stop: &[u8]) -> u32 {
+        let b = &mut w.pool.as_mut().expect("pool").primary.board;
+        b.midi_send(start);
+        let (mut n, mut open) = (0, None);
+        for i in 0..154 {
+            b.midi_send(tick);
+            b.run_until(b.now() + Time::from_ms(500.0 / 24.0));
+            let now = b.cv_voltage(0, 4, b.now()) < 0.0;
+            // The first ticks are the start's own delay.
+            if i >= 10 {
+                n += u32::from(open.is_some_and(|was| was != now));
+                open = Some(now);
+            }
+        }
+        b.midi_send(stop);
+        b.run_until(b.now() + Time::from_ms(300.0));
+        n
+    }
+
+    /// The sequencer on its own clock runs at the program's tempo, both for the program the
+    /// engine starts with and for one loaded later.
+    #[test]
+    fn a_loaded_program_plays_at_its_own_tempo() {
+        let Some((mut w, settings)) = stepping_worker(false) else {
+            return;
+        };
+        let booted = count_steps(&mut w, &START_STOP, &[], &START_STOP);
+        assert!(booted.abs_diff(6) <= 1, "60 BPM: {booted} steps, not 6");
+        for (tempo, want) in [(200, 20), (60, 6)] {
+            let p = stepping_program(tempo);
+            w.apply(&Control::Load(Box::new(p)), &p, &settings);
+            let n = count_steps(&mut w, &START_STOP, &[], &START_STOP);
+            assert!(n.abs_diff(want) <= 1, "{tempo} BPM: {n} steps, not {want}");
+        }
+    }
+
+    /// On the host's clock (here 120 BPM) the program's tempo changes nothing.
+    #[test]
+    fn the_hosts_clock_overrules_the_programs_tempo() {
+        let Some((mut w, settings)) = stepping_worker(true) else {
+            return;
+        };
+        for tempo in [60, 200] {
+            let p = stepping_program(tempo);
+            w.apply(&Control::Load(Box::new(p)), &p, &settings);
+            let n = count_steps(&mut w, &[0xFA], &[0xF8], &[0xFC]);
+            assert!(n.abs_diff(12) <= 1, "{tempo} BPM: {n} steps, not 12");
+        }
     }
 
     #[test]
