@@ -223,11 +223,11 @@ plays its stock low-pass whatever the filter model; the status line counts what 
 ### Waveshapes of oscillators 3 and 4
 
 The 128 waveshapes of oscillators 3 and 4 are in the instrument's memory and not in any of the
-OS or program files. Bluebox comes with its own set under the same numbers, so programs open
-with a wave of the right kind: a sine, saw or square where the instrument has one, and an
-organ, bell, reed or vowel of our own design where it has one of those. They were designed from
-published names and descriptions, not from the instrument's data, so they are not
-copies: **a program that uses oscillators 3 or 4 is close to the instrument, not identical.**
+OS or program files. Bluebox comes with its own set under the same numbers. Each wave is
+computed from a short recipe in the source code (a slope and a few resonances), tuned until
+its timbre and loudness measured close to the Prophet VS wave that the instrument plays under
+that number. No samples of the originals are included and the waves are not copies, so **a
+program that uses oscillators 3 or 4 is close to the instrument, not identical.**
 The original waves, if you import them, take their place.
 
 If you have an Evolver, it can send its waves as SysEx. The request for a wave is
