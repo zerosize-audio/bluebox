@@ -224,9 +224,9 @@ plays its stock low-pass whatever the filter model; the status line counts what 
 
 The 128 waveshapes of oscillators 3 and 4 are in the instrument's memory and not in any of the
 OS or program files. Bluebox comes with its own set under the same numbers. Each wave is
-computed from a short recipe in the source code (a slope and a few resonances), tuned until
+computed from a short recipe in the source code (a slope, a few resonances, overdrive), tuned until
 its timbre and loudness measured close to the Prophet VS wave that the instrument plays under
-that number. No samples of the originals are included and the waves are not copies, so **a
+that number. No samples of the originals are included and the waveforms are not the same, so **a
 program that uses oscillators 3 or 4 is close to the instrument, not identical.**
 The original waves, if you import them, take their place.
 
