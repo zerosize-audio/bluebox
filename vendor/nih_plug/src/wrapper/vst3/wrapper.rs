@@ -30,7 +30,7 @@ use super::util::{
 use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
 use super::view::WrapperView;
 use crate::prelude::{
-    AuxiliaryBuffers, BufferConfig, MidiConfig, NoteEvent, ParamFlags, ProcessMode, ProcessStatus,
+    AuxiliaryBuffers, BufferConfig, GuiContext, MidiConfig, NoteEvent, ParamFlags, ProcessMode, ProcessStatus,
     SysExMessage, Transport, Vst3Plugin,
 };
 use crate::util::permit_alloc;
@@ -57,6 +57,12 @@ pub struct Wrapper<P: Vst3Plugin> {
 impl<P: Vst3Plugin> Wrapper<P> {
     pub fn new() -> Box<Self> {
         Self::allocate(WrapperInner::new())
+    }
+
+    /// The context the plugin's editor gets, for tests that act as the host.
+    #[doc(hidden)]
+    pub fn gui_context(&self) -> Arc<dyn GuiContext> {
+        self.inner.clone().make_gui_context()
     }
 }
 

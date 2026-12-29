@@ -54,6 +54,21 @@ pub trait GuiContext: Send + Sync + 'static {
     /// mostly marked as unsafe for API reasons.
     unsafe fn raw_end_set_parameter(&self, param: ParamPtr);
 
+    /// Set many parameters in one go, for instance to load a program. Use
+    /// [`ParamSetter::set_parameters()`] instead for a safe, user friendly API. By default this is
+    /// a begin, set and end for every parameter.
+    ///
+    /// # Safety
+    ///
+    /// The same as for [`raw_set_parameter_normalized()`][Self::raw_set_parameter_normalized()].
+    unsafe fn raw_set_parameters_normalized(&self, changes: &[(ParamPtr, f32)]) {
+        for (param, normalized) in changes {
+            self.raw_begin_set_parameter(*param);
+            self.raw_set_parameter_normalized(*param, *normalized);
+            self.raw_end_set_parameter(*param);
+        }
+    }
+
     /// Serialize the plugin's current state to a serde-serializable object. Useful for implementing
     /// preset handling within a plugin's GUI.
     fn get_state(&self) -> PluginState;
@@ -179,5 +194,22 @@ impl<'a> ParamSetter<'a> {
     /// the automation gesture has finished.
     pub fn end_set_parameter<P: Param>(&self, param: &P) {
         unsafe { self.raw_context.raw_end_set_parameter(param.as_ptr()) };
+    }
+
+    /// Set many parameters in one go, for instance to load a program. Don't call
+    /// [`begin_set_parameter()`][Self::begin_set_parameter()] or
+    /// [`end_set_parameter()`][Self::end_set_parameter()] for these. Unlike separate changes, these
+    /// also take effect in a VST3 host that does not pass every one of them back to the plugin.
+    pub fn set_parameters<'p, P: Param + 'p>(
+        &self,
+        changes: impl IntoIterator<Item = (&'p P, P::Plain)>,
+    ) {
+        let changes: Vec<(ParamPtr, f32)> = changes
+            .into_iter()
+            .map(|(param, value)| (param.as_ptr(), param.preview_normalized(value)))
+            .collect();
+        if !changes.is_empty() {
+            unsafe { self.raw_context.raw_set_parameters_normalized(&changes) };
+        }
     }
 }

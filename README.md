@@ -189,7 +189,8 @@ optional when you type a value.
 banks. An import never replaces anything: each bank in a file becomes a new bank named after
 the file, programs saved one to a file collect in a bank called SINGLES, and what you already
 have is skipped. Imported banks are kept in the data folder and are there in every project
-until you delete them. A dump of the edit buffer plays at once instead, and UNDO on HOME
+until you delete them. Importing banks leaves the sound you are playing as it is. A file with
+a single sound (one program, or a dump of the edit buffer) is also loaded, and UNDO on HOME
 brings the previous sound back. Wave dumps of the instrument go in the same way: see
 [Waveshapes of oscillators 3 and 4](#waveshapes-of-oscillators-3-and-4).
 

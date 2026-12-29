@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use vst3_sys::vst::IComponentHandler;
+use vst3_sys::vst::{IComponentHandler, RestartFlags};
 
 use crate::prelude::{
     GuiContext, InitContext, ParamPtr, PluginApi, PluginNoteEvent, PluginState, ProcessContext,
@@ -222,6 +222,42 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
             None => {
                 nih_debug_assert_failure!("raw_end_set_parameter() called with an unknown ParamPtr")
             }
+        }
+    }
+
+    unsafe fn raw_set_parameters_normalized(&self, changes: &[(ParamPtr, f32)]) {
+        // `raw_set_parameter_normalized()` leaves it to the host to hand a change back in the audio
+        // callback. For a whole program that is not enough: the VST3 documentation keeps
+        // `performEdit()` for fewer than ten values, and in a host that does not return all of them
+        // the program does not load. So the values are set here first. That is fine while audio is
+        // processed, parameters are atomics. The host still gets every edit, for its undo history
+        // and automation, and if it hands them back they change nothing.
+        let sample_rate = self
+            .inner
+            .current_buffer_config
+            .load()
+            .map(|c| c.sample_rate);
+        for (param, normalized) in changes {
+            match self.inner.param_ptr_to_hash.get(param) {
+                Some(hash) => {
+                    self.inner
+                        .set_normalized_value_by_hash(*hash, *normalized, sample_rate);
+                }
+                None => nih_debug_assert_failure!("Unknown parameter: {:?}", param),
+            }
+        }
+
+        for (param, normalized) in changes {
+            self.raw_begin_set_parameter(*param);
+            self.raw_set_parameter_normalized(*param, *normalized);
+            self.raw_end_set_parameter(*param);
+        }
+
+        if changes.len() >= 10 {
+            let task_posted = self.inner.schedule_gui(Task::TriggerRestart(
+                RestartFlags::kParamValuesChanged as i32,
+            ));
+            nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
         }
     }
 

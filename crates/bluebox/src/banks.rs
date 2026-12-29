@@ -329,11 +329,14 @@ impl Place {
 
     /// Adds the banks in `picked` to the library. Each bank of a file becomes a bank named
     /// after the file; a file with one program adds it to the singles. Banks and singles the
-    /// library already has are left out.
+    /// library already has are left out. A sound imported on its own is also to be played
+    /// ([`Report::play`]).
     pub fn import(&self, picked: &[PathBuf]) -> Report {
         let mut report = Report::default();
         let mut files = Vec::new();
         let mut waves = Waves::default();
+        let mut banks = false;
+        let mut edit_buffer = None;
         for path in picked {
             let read = match std::fs::metadata(path) {
                 Ok(m) if m.len() > MAX_FILE_LEN => Ok(Vec::new()),
@@ -342,7 +345,7 @@ impl Place {
             };
             match read {
                 Ok(bytes) => {
-                    let found = parse(&bytes);
+                    let mut found = parse(&bytes);
                     let found_waves = Waves::parse(&bytes);
                     if found.programs.is_empty()
                         && found.edit_buffer.is_none()
@@ -351,13 +354,26 @@ impl Place {
                         report.unknown += 1;
                     }
                     waves.add(found_waves);
-                    report.edit_buffer = found.edit_buffer.or(report.edit_buffer);
+                    found.programs = by_slot(found.programs);
+                    // Banks only go into the library, whatever else is in the import; a sound on
+                    // its own is also played.
+                    banks |= found.programs.len() > 1;
+                    if let Some(p) = found.edit_buffer {
+                        edit_buffer = Some(p);
+                    }
                     if !found.programs.is_empty() {
-                        files.push((file_name(path), by_slot(found.programs)));
+                        files.push((file_name(path), found.programs));
                     }
                 }
                 Err(e) => report.error = Some(e.to_string()),
             }
+        }
+        if !banks {
+            report.play = edit_buffer.or(match &files[..] {
+                [(_, programs)] => programs.first().map(|p| p.params),
+                _ => None,
+            });
+            report.edit_buffer = edit_buffer.is_some();
         }
         if waves.len() > 0
             && let Err(e) = self.add_waves(waves, &mut report)
@@ -665,8 +681,11 @@ pub struct Report {
     known_singles: usize,
     /// The first program added: its bank and number.
     pub show: Option<(Id, u8)>,
-    /// A dump for the edit buffer.
-    pub edit_buffer: Option<[u8; 192]>,
+    /// The sound to play: the one the import was made for. `None` when it holds a bank, or
+    /// several programs.
+    pub play: Option<[u8; 192]>,
+    /// That sound is a dump of the edit buffer, which the library does not keep.
+    edit_buffer: bool,
     /// Waves for oscillators 3 and 4 that are new or replace another.
     pub waves: usize,
     /// Waves that were there already.
@@ -695,7 +714,7 @@ impl Report {
                 count(self.singles, "PROGRAM")
             ));
         }
-        if self.edit_buffer.is_some() {
+        if self.edit_buffer {
             parts.push("LOADED THE EDIT BUFFER".to_owned());
         }
         if self.waves > 0 {
@@ -899,6 +918,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_sound_on_its_own_is_played() {
+        let p = place("play");
+        let edit = engine::program_message(&params(9));
+        let bank = [dump(0, 0, 10), dump(0, 1, 11)];
+        let play = |files: &[(&str, &[Vec<u8>])]| {
+            let files: Vec<_> = files.iter().map(|(n, d)| p.file(n, d)).collect();
+            p.import(&files).play
+        };
+        assert_eq!(play(&[("bank.syx", &bank)]), None);
+        // Nor does an edit buffer that comes with a bank, in its file or another.
+        let both = [&bank[..], std::slice::from_ref(&edit)].concat();
+        assert_eq!(play(&[("both.syx", &both)]), None);
+        let edit = std::slice::from_ref(&edit);
+        assert_eq!(play(&[("edit.syx", edit), ("bank.syx", &bank)]), None);
+        // One program plays, also when the library has it already; two do not.
+        let one = ("one.syx", &[dump(1, 5, 30)][..]);
+        assert_eq!(play(&[one]), Some(params(30)));
+        assert_eq!(play(&[one]), Some(params(30)));
+        assert_eq!(play(&[one, ("two.syx", &[dump(1, 6, 31)])]), None);
+        assert_eq!(play(&[("edit.syx", edit)]), Some(params(9)));
+        p.done();
+    }
+
+    #[test]
     fn removing_deletes_an_import_and_hides_a_factory_bank() {
         let p = place("remove");
         let original = std::fs::read(p.programs_file.as_ref().unwrap()).unwrap();
@@ -971,7 +1014,7 @@ mod tests {
         );
         // An edit-buffer dump is handed over, and stored nowhere.
         let r = p.import(&[p.file("edit.syx", &[engine::program_message(&params(4))])]);
-        assert_eq!(r.edit_buffer, Some(params(4)));
+        assert_eq!(r.play, Some(params(4)));
         assert_eq!(r.summary(), "LOADED THE EDIT BUFFER");
         assert!(!p.folder().exists());
         let r = p.import(&[p.data.join("missing.syx")]);

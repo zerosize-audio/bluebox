@@ -16,6 +16,8 @@ pub mod resampler;
 pub mod scale;
 pub mod settings;
 pub mod table;
+#[cfg(all(test, target_os = "linux"))]
+mod vst3_host_tests;
 mod waves;
 
 use std::num::NonZeroU32;

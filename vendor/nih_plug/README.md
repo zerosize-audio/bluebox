@@ -16,6 +16,11 @@ It also accepts parameter changes that carry the parameter's index instead of it
 (`resolve_param_id()` in `src/wrapper/vst3/inner.rs`). VSTHost sends the editor's own edits
 back that way, so without it loading a program or turning a knob did nothing there.
 
+`ParamSetter::set_parameters()` sets many parameters in one go. In VST3 the values are applied
+right away instead of only once the host passes them back, and the host is asked to read them
+all again (`raw_set_parameters_normalized()` in `src/wrapper/vst3/context.rs`), so a program
+loads in hosts that do not return every edit.
+
 An editor that cannot open no longer takes the host down (`spawn_editor()` in `src/editor.rs`):
 the window library panics when there is no OpenGL context, and a panic in the C function the
 host called aborts the process. CLAP and VST3 now report to the host that the editor did not

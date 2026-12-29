@@ -456,6 +456,12 @@ fn at<R>(
     .inner
 }
 
+/// `v` within the range of parameter `n`.
+fn clamped(n: usize, v: i32) -> i32 {
+    let (lo, hi) = range(n);
+    v.clamp(i32::from(lo), i32::from(hi))
+}
+
 /// Drawing context for one frame.
 struct Cx<'a> {
     ui: &'a mut egui::Ui,
@@ -497,13 +503,23 @@ impl Cx<'_> {
 
     fn set(&self, n: usize, v: i32) {
         let p = &self.params.values[n];
-        let spec = range(n);
-        let v = v.clamp(i32::from(spec.0), i32::from(spec.1));
+        let v = clamped(n, v);
         if p.value() != v {
             self.setter.begin_set_parameter(p);
             self.setter.set_parameter(p, v);
             self.setter.end_set_parameter(p);
         }
+    }
+
+    /// Sets many parameters in one go. Not every host hands so many single changes back to the
+    /// plugin, and the ones it keeps would be lost.
+    fn set_all(&self, values: impl IntoIterator<Item = (usize, i32)>) {
+        self.setter
+            .set_parameters(values.into_iter().filter_map(|(n, v)| {
+                let p = &self.params.values[n];
+                let v = clamped(n, v);
+                (p.value() != v).then_some((p, v))
+            }));
     }
 
     /// Whether Alt (Option) is held: Alt-click returns a value to its default.
@@ -1670,13 +1686,11 @@ impl Gui {
     // ------------------------------------------------------------------ actions
 
     fn set_program(cx: &Cx, program: &[u8; 192]) {
-        for (n, v) in program.iter().enumerate() {
-            cx.set(n, i32::from(*v));
-        }
+        cx.set_all(program.iter().map(|v| i32::from(*v)).enumerate());
     }
 
     fn randomise(&mut self, cx: &Cx, indices: &[usize], amt: f32) -> usize {
-        let mut count = 0;
+        let mut changed = Vec::new();
         for &n in indices {
             let (lo, hi) = range(n);
             let v = cx.value(n);
@@ -1705,10 +1719,11 @@ impl Gui {
                 (v as f32 + amt * (target - v as f32)).round() as i32
             };
             if nv != v {
-                cx.set(n, nv);
-                count += 1;
+                changed.push((n, nv));
             }
         }
+        let count = changed.len();
+        cx.set_all(changed);
         count
     }
 
@@ -1848,7 +1863,8 @@ impl Gui {
     }
 
     /// Imports the `.syx` files at `paths`: their programs into the library, showing the
-    /// first, waves into oscillators 3 and 4, and an edit-buffer dump into the edit buffer.
+    /// first, and waves into oscillators 3 and 4. A sound imported on its own is loaded; a bank
+    /// leaves the edit buffer as it is.
     fn import_banks(&mut self, cx: &Cx, paths: &[PathBuf]) {
         let Some(place) = self.place() else {
             NO_DATA_FOLDER.clone_into(&mut self.banks_msg);
@@ -1870,11 +1886,15 @@ impl Gui {
                 self.shared.send(Control::Restart(Box::new(settings)));
             }
         }
-        if let Some(p) = report.edit_buffer {
+        if let Some(p) = report.play {
             self.remember(cx);
             Self::set_program(cx, &p);
             self.reference = p;
-            self.loaded = None;
+            // A program is now in the list, selected; an edit buffer is not.
+            let listed = self.programs.as_ref().and_then(|l| l.get(self.selected));
+            self.loaded = listed
+                .is_some_and(|f| report.show.is_some() && f.params == p)
+                .then_some(self.selected);
             self.seq_hist.clear();
         }
     }
@@ -3527,6 +3547,7 @@ impl Gui {
             } else {
                 vec![self.track]
             };
+            let mut changed = Vec::new();
             for t in tracks {
                 for s in 0..16 {
                     let n = 128 + t * 16 + s;
@@ -3545,10 +3566,11 @@ impl Gui {
                         };
                     }
                     if nv != v {
-                        cx.set(n, nv);
+                        changed.push((n, nv));
                     }
                 }
             }
+            cx.set_all(changed);
         }
         if undo && let Some(p) = self.seq_hist.pop() {
             Self::set_program(cx, &p);
@@ -5998,6 +6020,21 @@ mod tests {
         assert_eq!(h.gui.reference, p);
         assert_eq!(h.gui.loaded, None);
         assert_eq!(h.gui.hist.len(), 1);
+        // With a bank in the file it does not, and a program on its own does.
+        h.host.sets.lock().unwrap().clear();
+        let mixed = [
+            sound(0, 0, 1),
+            sound(0, 1, 2),
+            engine::program_message(&table::init_program()),
+        ];
+        h.import("mixed.syx", &mixed);
+        assert_eq!(h.sets(), []);
+        assert_eq!(h.gui.reference, p);
+        h.import("one.syx", &[sound(0, 0, 77)]);
+        assert!(h.sets().contains(&(16, 77)));
+        assert_eq!(h.gui.reference[16], 77);
+        assert_eq!(h.gui.loaded, Some(h.gui.selected));
+        assert_eq!(h.gui.hist.len(), 2);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
