@@ -302,7 +302,8 @@ HOME=$(mktemp -d) BLUEBOX_OS_DIR=/path/to/os/files \
 | [`bluebox`](crates/bluebox) | The plugin |
 
 `vendor/` holds patched copies of `nih_plug_egui` and `egui-baseview` used for the
-editor's resizing. Each one's README lists its change.
+editor's resizing, and of `baseview`, which keeps a file dialog from ending the host on
+macOS. Each one's README lists its change.
 
 ## Legal
 
