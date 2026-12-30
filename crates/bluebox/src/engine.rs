@@ -461,6 +461,57 @@ impl Drop for Engine {
     }
 }
 
+/// The plugin's engine without its thread and queues: one voice that plays when it is asked,
+/// all of it on the caller's thread. For tools that render many sounds.
+pub struct Offline(VoiceSlot);
+
+impl Offline {
+    /// Boots a voice on the OS files of `settings`. `None` without them.
+    #[must_use]
+    pub fn boot(settings: &Settings) -> Option<Self> {
+        let dir = firmware_dir(settings)?;
+        let hex = std::fs::read(dir.join(files::PIC_HEX)).ok()?;
+        let syx = std::fs::read(dir.join(files::DSP_SYX)).ok()?;
+        let fw = pic18::FirmwareImage::from_hex(&String::from_utf8_lossy(&hex)).ok()?;
+        let os = bluebox_os::DspOs::parse(&syx).ok()?;
+        let dsp = Waves::installed().for_engine(&os.image, settings.digital_osc);
+        // Two voices or more run without threads of their own.
+        let slot = Worker::boot_one(
+            &shared(),
+            &fw,
+            &dsp,
+            settings,
+            &crate::table::init_program(),
+            settings.oversampling,
+            2,
+        );
+        slot.map(Self)
+    }
+
+    /// Loads `program` and lets it settle.
+    pub fn load(&mut self, program: &[u8; 192]) {
+        self.0.board.midi_send(&load_messages(program));
+        let mut settling = vec![[0.0; 2]; 14_400];
+        self.render(&mut settling);
+    }
+
+    /// Sends a MIDI message now.
+    pub fn midi(&mut self, message: &[u8]) {
+        self.0.board.midi_send(message);
+    }
+
+    /// The next audio, at [`CODEC_RATE`].
+    pub fn render(&mut self, out: &mut [[f32; 2]]) {
+        while self.0.out_buf.len() < out.len() {
+            let missing = out.len() - self.0.out_buf.len();
+            self.0.step_to(self.0.sched + missing as u64, true);
+        }
+        for o in out {
+            *o = self.0.out_buf.pop_front().unwrap_or_default();
+        }
+    }
+}
+
 /// Builds `shared` once per plugin instance.
 #[must_use]
 pub fn shared() -> Arc<Shared> {

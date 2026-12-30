@@ -11,6 +11,10 @@ target/
 /private/
 /.os-files/
 
+# What the training of RANDOM makes on the way.
+/.igfx-factory/
+/igfx/presets.json
+
 # Local agent worktrees and settings.
 .claude/
 
