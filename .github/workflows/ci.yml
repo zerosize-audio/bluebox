@@ -260,13 +260,23 @@ jobs:
           cp -R target/auv2/Bluebox.component target/bundled/
 
       # As macOS and its hosts judge them: every signature valid on both architectures, the
-      # Audio Unit past Apple's validator, and parameter changes that hold in a host that is
-      # not rendering (packaging/auv2/edit_check.mm).
+      # version in every bundle Bluebox's own, the Audio Unit past Apple's validator, and
+      # parameter changes that hold in a host that is not rendering
+      # (packaging/auv2/edit_check.mm).
       - name: Check the macOS plugins
         if: runner.os == 'macOS'
         run: |
           for plugin in Bluebox.clap Bluebox.vst3 Bluebox.component; do
             codesign --verify --deep --strict --verbose=2 "target/bundled/$plugin"
+          done
+          version=$(sed -n 's/^version = "\([0-9.]*\).*"/\1/p' crates/bluebox/Cargo.toml | head -1)
+          for plugin in Bluebox.clap Bluebox.vst3 Bluebox.component \
+            Bluebox.component/Contents/PlugIns/Bluebox.clap; do
+            for key in CFBundleShortVersionString CFBundleVersion; do
+              found=$(plutil -extract "$key" raw "target/bundled/$plugin/Contents/Info.plist")
+              echo "$plugin $key $found"
+              [[ "$found" == "$version" ]] || exit 1
+            done
           done
           mkdir -p ~/Library/Audio/Plug-Ins/Components
           cp -R target/bundled/Bluebox.component ~/Library/Audio/Plug-Ins/Components/
