@@ -1765,7 +1765,7 @@ impl Gui {
     fn choose_os(&self) {
         open_dialog(&self.pick, || {
             Box::pin(
-                rfd::AsyncFileDialog::new()
+                zerosize_dialog::AsyncFileDialog::new()
                     .set_title("Choose the OS files")
                     .add_filter("OS files", &["hex", "syx"])
                     .pick_files(),
@@ -1827,7 +1827,7 @@ impl Gui {
         }
         open_dialog(&self.pick_banks, || {
             Box::pin(
-                rfd::AsyncFileDialog::new()
+                zerosize_dialog::AsyncFileDialog::new()
                     .set_title("Import programs and waves")
                     .add_filter("SysEx", &["syx"])
                     .pick_files(),
@@ -2065,7 +2065,7 @@ impl Gui {
         let file = export_file_name(name, unix_time());
         let dir = exports_dir();
         open_dialog(&self.save, move || {
-            let mut dialog = rfd::AsyncFileDialog::new()
+            let mut dialog = zerosize_dialog::AsyncFileDialog::new()
                 .set_title(title)
                 .add_filter("SysEx", &["syx"])
                 .set_file_name(file)

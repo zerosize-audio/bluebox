@@ -27,6 +27,9 @@ strip = "none"
 # egui-baseview that honours egui's zoom factor (see vendor/egui-baseview/README.md), and
 # nih_plug_egui with a public resize request and HiDPI-correct window resizing, for the
 # Bluebox editor's resize grip. See vendor/nih_plug_egui/README.md.
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "vendor/baseview" }
+
 [patch."https://github.com/BillyDM/egui-baseview.git"]
 egui-baseview = { path = "vendor/egui-baseview" }
 
