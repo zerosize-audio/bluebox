@@ -32,10 +32,16 @@ zerosize-dialog = { git = "https://github.com/zerosize-audio/ui.git", branch = "
 [dev-dependencies]
 # Writes the documentation screenshots (examples/screenshots.rs).
 png = "0.17"
+# Plays sounds for the randomizer's training (examples/igfx_harness.rs), and tests the model.
+zerosize-randomize = { git = "https://github.com/zerosize-audio/randomize", rev = "323c0d291f86aba43b37889fe9f0cfe841ac5c46", features = ["dev"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # An offscreen OpenGL context for the screenshots, so the 3D background is drawn as well.
 khronos-egl = { version = "6", features = ["static"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The harness copies a booted engine with `fork`.
+libc = "0.2"
 
 [lints]
 workspace = true

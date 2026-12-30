@@ -1,0 +1,44 @@
+# Bluebox's own first sounds for the search: type|name|what differs from the plain sound.
+# 72 is no destination, and what comes after it is a pitch (igfx_map.rs).
+synth|Two saws|osc2.fine=56 filter.cutoff=95 filter.env=130 filter.decay=60 filter.sustain=50 amp.release=35
+synth|Octave pulse|osc1.wave=3 osc1.width=30 osc2.wave=3 osc2.width=60 osc2.freq=12 filter.cutoff=90 filter.resonance=25 lfo1.amount=25 lfo1.dest=8 lfo1.rate=60
+synth|Digital pair|osc1.level=0 osc2.level=0 osc3.level=90 osc4.level=90 osc3.wave=5 osc4.wave=20 osc4.fine=55 filter.cutoff=120
+synth|Sync sweep|osc.sync=1 osc1.level=30 osc2.freq=12 filter.cutoff=130 distortion.amount=20 filter.env=120
+synth|Square and wave|osc1.wave=3 osc3.level=70 osc3.wave=40 osc2.level=0 filter.cutoff=100 filter.poles=1 filter.env=125 filter.sustain=60 delay1.level=20 delay.feedback=20
+bass|Saw bass|osc.transpose=13 osc1.freq=12 osc2.freq=12 filter.cutoff=45 filter.env=150 filter.decay=45 filter.sustain=20 filter.poles=1 amp.release=12
+bass|Sub triangle|osc.transpose=13 osc1.freq=0 osc1.wave=1 osc2.freq=12 osc2.wave=3 osc2.level=40 filter.cutoff=60 filter.poles=1 amp.release=10
+bass|Pulse pluck|osc.transpose=13 osc1.freq=12 osc1.wave=3 osc1.width=35 osc2.freq=0 osc2.wave=1 filter.cutoff=40 filter.env=160 filter.decay=35 filter.sustain=0 filter.resonance=30 amp.sustain=40 amp.decay=55 amp.release=15 filter.poles=1
+bass|Driven|osc.transpose=13 osc1.freq=12 osc2.freq=0 filter.cutoff=70 filter.poles=1 distortion.amount=60 amp.release=10
+bass|FM bass|osc.transpose=13 osc1.freq=0 osc1.wave=1 osc2.level=0 osc3.level=60 osc3.freq=12 osc4.freq=12 osc3.fm=30 filter.cutoff=75 filter.env=130 filter.decay=40 filter.sustain=20 amp.release=10
+pad|Slow saws|osc2.fine=57 filter.cutoff=80 filter.env=115 filter.attack=70 filter.poles=1 amp.attack=68 amp.sustain=90 amp.release=75 lfo1.rate=30 lfo1.amount=12 lfo1.dest=19
+pad|Wave pad|osc1.level=40 osc2.level=40 osc3.level=80 osc4.level=80 osc3.wave=12 osc4.wave=33 osc4.fine=56 filter.cutoff=100 amp.attack=72 amp.sustain=95 amp.release=78 filter.release=80
+pad|Pulse pad|osc1.wave=3 osc2.wave=3 osc2.fine=58 lfo1.dest=8 lfo1.amount=40 lfo1.rate=45 filter.cutoff=85 amp.attack=65 amp.release=72 filter.release=72 delay1.level=30 delay1.time=120 delay.feedback=30
+lead|Saw lead|osc2.fine=54 filter.cutoff=115 filter.resonance=35 filter.keys=50 distortion.amount=25 amp.release=25 delay1.level=25 delay.feedback=25
+lead|Square lead|osc1.wave=3 osc1.width=47 osc2.level=0 filter.cutoff=120 filter.keys=60 amp.release=20
+lead|Sync lead|osc.sync=1 osc1.level=0 osc2.freq=24 filter.cutoff=140 filter.env=130 filter.decay=70 amp.release=25
+lead|Ring lead|osc1.level=50 osc2.level=0 osc3.level=80 osc4.freq=12 osc3.ring=60 osc3.wave=8 filter.cutoff=130 amp.release=25
+keys|Soft keys|osc1.wave=1 osc2.wave=3 osc2.level=40 filter.cutoff=75 filter.env=135 filter.decay=60 filter.sustain=10 filter.velocity=40 amp.decay=80 amp.sustain=0 amp.release=40 filter.keys=50
+keys|Bell keys|osc1.level=30 osc1.wave=1 osc2.level=0 osc3.level=90 osc3.wave=0 osc4.freq=24 osc3.fm=35 filter.cutoff=130 amp.decay=82 amp.sustain=0 amp.release=55
+keys|Clavi|osc1.wave=3 osc1.width=12 osc2.level=0 filter.cutoff=90 filter.env=145 filter.decay=45 filter.sustain=20 highpass.amount=25 amp.decay=72 amp.sustain=10 amp.release=15
+sequence|Blip|osc1.wave=3 osc2.level=0 filter.cutoff=60 filter.env=160 filter.decay=30 filter.sustain=0 filter.release=25 amp.decay=40 amp.sustain=0 amp.release=20
+sequence|Wave pluck|osc1.level=0 osc2.level=0 osc3.level=100 osc3.wave=25 filter.cutoff=100 filter.env=130 filter.decay=30 amp.decay=42 amp.sustain=0 amp.release=22
+sequence|Acid|osc.transpose=25 osc2.level=0 osc1.freq=0 filter.cutoff=45 filter.resonance=65 filter.env=155 filter.decay=38 filter.sustain=0 filter.poles=1 amp.decay=48 amp.sustain=20 amp.release=15 distortion.amount=20
+ambient|Drift|osc2.fine=58 osc3.level=50 osc3.wave=30 filter.cutoff=85 filter.attack=80 filter.env=125 filter.release=85 amp.attack=75 amp.release=88 delay1.level=60 delay2.level=50 delay1.time=130 delay2.time=140 delay.feedback=55 lfo1.dest=19 lfo1.rate=20 lfo1.amount=20
+ambient|Glass air|osc1.level=0 osc2.level=30 osc3.level=70 osc4.level=70 osc4.freq=12 osc3.wave=3 osc4.wave=50 osc3.ring=20 highpass.amount=30 amp.attack=72 amp.release=90 delay1.level=70 delay1.time=135 delay.feedback=60
+sfx|Laser|osc1.wave=3 osc2.level=0 env3.dest=73 env3.amount=190 env3.decay=55 amp.decay=65 amp.sustain=0 delay1.level=40 delay.feedback=40
+sfx|Siren|osc2.level=0 lfo1.dest=73 lfo1.amount=60 lfo1.rate=70 filter.cutoff=120 delay1.level=40
+sfx|Wind|osc1.level=0 osc2.level=0 osc.noise=90 filter.cutoff=70 filter.resonance=70 lfo1.dest=19 lfo1.amount=60 lfo1.rate=40 amp.attack=60 amp.release=70
+experimental|Cross FM|osc1.level=0 osc2.level=0 osc3.level=90 osc4.level=90 osc3.fm=60 osc4.fm=50 osc4.freq=7 osc3.wave=15 lfo1.dest=9 lfo1.amount=50 lfo1.rate=50
+experimental|Grunge|osc2.freq=0 feedback.amount=70 feedback.grunge=1 feedback.freq=20 distortion.amount=60 lfo1.dest=78 lfo1.amount=40 lfo1.rate=90 lfo1.shape=4
+atonal|Metal|osc1.level=0 osc2.level=0 osc3.level=90 osc4.level=70 osc3.ring=100 osc4.freq=39 osc3.freq=33 osc4.fm=60 filter.cutoff=150 highpass.amount=40 amp.decay=80 amp.sustain=20
+atonal|Noise tone|osc.noise=60 osc3.level=70 osc3.freq=26 osc4.freq=47 osc3.fm=80 filter.cutoff=130 lfo1.shape=4 lfo1.dest=19 lfo1.amount=50 lfo1.rate=100
+weird|Stutter|osc3.level=80 osc3.wave=60 lfo1.shape=3 lfo1.dest=27 lfo1.amount=90 lfo1.rate=95 delay1.level=50 delay.feedback=70 delay1.time=60 env3.dest=73 env3.amount=60 env3.decay=70
+weird|Talking|osc1.wave=3 osc1.width=20 feedback.amount=60 feedback.freq=30 lfo1.dest=78 lfo1.amount=30 lfo1.rate=70 filter.resonance=70 lfo2.dest=19 lfo2.amount=60 lfo2.rate=65
+kick|Boom|osc.transpose=1 osc1.wave=1 osc1.freq=18 osc2.level=0 env3.dest=73 env3.amount=195 env3.decay=30 env3.release=30 amp.decay=50 amp.sustain=0 amp.release=50 filter.cutoff=130
+kick|Hard kick|osc.transpose=1 osc1.wave=1 osc1.freq=21 osc2.level=0 env3.dest=73 env3.amount=185 env3.decay=26 env3.release=26 amp.decay=46 amp.sustain=0 amp.release=46 filter.cutoff=140 distortion.amount=70 osc.noise=8
+snare|Snare|osc1.wave=1 osc1.freq=0 osc2.level=0 osc.noise=90 env3.dest=73 env3.amount=130 env3.decay=20 filter.cutoff=150 amp.decay=42 amp.sustain=0 amp.release=42 highpass.amount=15
+hat|Closed hat|osc1.level=0 osc2.level=0 osc.noise=100 filter.cutoff=164 highpass.amount=95 amp.decay=28 amp.sustain=0 amp.release=28
+hat|Metal hat|osc1.level=0 osc2.level=0 osc3.level=80 osc4.level=0 osc3.ring=100 osc3.freq=100 osc4.freq=107 osc.noise=50 filter.cutoff=164 highpass.amount=95 amp.decay=30 amp.sustain=0 amp.release=30
+percussion|Tom|osc.transpose=25 osc1.wave=1 osc1.freq=0 osc2.level=0 env3.dest=73 env3.amount=125 env3.decay=30 amp.decay=48 amp.sustain=0 amp.release=48
+percussion|Click|osc1.level=0 osc2.level=0 osc3.level=100 osc3.wave=10 osc4.freq=46 osc3.fm=50 osc3.freq=24 amp.decay=25 amp.sustain=0 amp.release=25 highpass.amount=30
+cymbal|Crash|osc1.level=0 osc2.level=0 osc3.level=50 osc4.level=50 osc3.freq=95 osc4.freq=108 osc3.fm=90 osc3.ring=80 osc.noise=80 filter.cutoff=164 highpass.amount=95 amp.decay=80 amp.sustain=0 amp.release=78
