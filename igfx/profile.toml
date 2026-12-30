@@ -1,0 +1,279 @@
+# What the parameter list doesn't say about Bluebox, for the training of RANDOM. Patterns are
+# regular expressions that have to match a whole parameter id (crates/bluebox/src/igfx_map.rs);
+# values are the program's own.
+
+[paths] # from the repository's root
+harness = "target/release/examples/igfx_harness"
+model = "crates/bluebox/assets/igfx.igfx"
+seeds = "igfx/presets.json" # `igfx_harness --write-presets`: our own first sounds
+
+# Key C4 plays C4 at frequency 0 and transposition 37, which is none.
+[tuning.octaves."osc.transpose"]
+center = 37
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.octaves."osc1.freq"]
+center = 24
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.octaves."osc2.freq"]
+center = 24
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.octaves."osc3.freq"]
+center = 24
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.octaves."osc4.freq"]
+center = 24
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+
+# Together they reach from two octaves under the key to three over it.
+[tuning.neutral."osc\\d\\.freq"]
+value = 18
+within = 18
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.neutral."osc\\.transpose"]
+value = 25
+within = 12
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.neutral."osc\\d\\.fine"]
+value = 50
+within = 12
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.neutral."osc\\d\\.keys"]
+value = 1
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+[tuning.neutral."osc\\.slop"]
+value = 0
+within = 3
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+# The destinations up to OFF (72) don't change the pitch.
+[tuning.neutral."(lfo\\d|env3|mod\\d)\\.dest"]
+value = 36
+within = 36
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+# The feedback rings at a pitch of its own when it is strong.
+[tuning.neutral."feedback\\.amount"]
+value = 0
+within = 45
+for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+# Glide depends on the note before, and a VCA level above 0 sounds without a key.
+[tuning.neutral."osc\\d\\.glide|amp\\.level"]
+value = 0
+for = ["synth", "bass", "pad", "lead", "keys", "sfx", "sequence", "ambient", "experimental", "snare", "kick", "percussion", "hat", "cymbal", "random", "atonal", "weird"]
+# SEQUENCE is for playing sequences with: no rhythm of its own.
+[tuning.neutral."lfo\\d\\.amount|delay\\d\\.level"]
+value = 0
+for = ["sequence"]
+
+[effects]
+params = "delay\\d?\\..*|feedback\\..*|distortion\\..*|fx\\.hack"
+types = ["feedback.grunge", "distortion.input", "distortion.amount", "delay1.level"]
+
+[sections]
+osc12 = "osc[12]\\..*|osc\\.(sync|slop|transpose)"
+osc34 = "osc[34]\\..*|osc\\.noise"
+filter = "filter\\..*|highpass\\..*"
+amp = "amp\\..*"
+env3 = "env3\\..*"
+lfos = "lfo\\d\\..*"
+mods = "mod\\d\\..*"
+feedback = "feedback\\..*|distortion\\..*|fx\\.hack"
+delay = "delay\\d?\\..*"
+
+[search]
+redraw = ["osc3.wave", "osc4.wave", "env3.dest", "lfo1.dest", "lfo2.dest", "lfo3.dest", "lfo4.dest", "mod1.dest", "mod2.dest", "mod3.dest", "mod4.dest"]
+
+# What makes two visits to the same slot differ. Amounts are in halves of the range.
+[[macros]]
+move = { "filter\\.cutoff" = 0.12 }
+[[macros]]
+move = { "filter\\.env" = 0.10, "filter\\.decay" = 0.10 }
+[[macros]]
+move = { "filter\\.resonance" = 0.14 }
+[[macros]]
+move = { "amp\\.(decay|release)" = 0.08 }
+[[macros]]
+move = { "osc[12]\\.width" = 0.18 }
+[[macros]]
+move = { "osc[12]\\.fine" = 0.05 }
+[[macros]]
+move = { "osc[34]\\.level" = 0.16 }
+[[macros]]
+move = { "osc[34]\\.(fm|ring)" = 0.10 }
+[[macros]]
+move = { "lfo\\d\\.rate" = 0.10 }
+[[macros]]
+move = { "lfo\\d\\.amount" = 0.10, "mod\\d\\.amount" = 0.05 }
+[[macros]]
+move = { "delay\\d\\.time" = 0.10, "delay\\.feedback" = 0.12 }
+[[macros]]
+move = { "feedback\\.amount" = 0.08, "distortion\\.amount" = 0.12 }
+
+# What can't be heard.
+[[inaudible]]
+when = { id = "(lfo\\d)\\.amount", equals = 0 }
+reset = "\\1\\.(sync|dest)"
+[[inaudible]]
+when = { id = "(lfo\\d)\\.dest", equals = 72 }
+reset = "\\1\\.(sync|amount)"
+[[inaudible]]
+when = { id = "(mod\\d)\\.source", equals = 0 }
+reset = "\\1\\.(amount|dest)"
+[[inaudible]]
+when = { id = "(mod\\d)\\.amount", equals = 99 }
+reset = "\\1\\.(source|dest)"
+[[inaudible]]
+when = { id = "(mod\\d)\\.dest", equals = 72 }
+reset = "\\1\\.(source|amount)"
+[[inaudible]]
+when = { id = "(osc[12])\\.wave", equals = 0 }
+reset = "\\1\\.width"
+[[inaudible]]
+when = { id = "(osc[12])\\.wave", equals = 1 }
+reset = "\\1\\.width"
+[[inaudible]]
+when = { id = "(osc[12])\\.wave", equals = 2 }
+reset = "\\1\\.width"
+[[inaudible]]
+when = { id = "(highpass|distortion)\\.amount", equals = 0 }
+reset = "\\1\\.input"
+[[inaudible]]
+when = { id = "feedback\\.amount", equals = 0 }
+reset = "feedback\\.grunge"
+
+[[loudness]]
+level = "(osc\\d)\\.level"
+of = "\\1\\..*"
+[[loudness]]
+level = "(lfo\\d)\\.amount"
+of = "\\1\\..*"
+[[loudness]]
+level = "(delay\\d)\\.level"
+of = "\\1\\..*"
+[[loudness]]
+level = "feedback\\.amount"
+of = "feedback\\..*"
+
+[weights] # 2 unless said otherwise, 9 for choices, 28 for tuning
+"osc[34]\\.wave" = 300 # one step is another wave
+"(env3|lfo\\d|mod\\d)\\.dest" = 300
+"filter\\.(cutoff|env)|amp\\.(attack|release)" = 8
+
+# First guesses for what the search doesn't find by itself. 73 is OSC ALL FREQ.
+[recipes.kick]
+"osc\\.transpose" = 1
+"osc[12]\\.wave" = 1
+"osc[12]\\.freq" = [15, 26]
+"osc1\\.level" = [80, 100]
+"osc[234]\\.level" = [0, 30]
+"osc[12]\\.keys" = 1
+"osc\\.noise" = [0, 15]
+"osc[34]\\.(fm|ring)" = 0
+"filter\\.cutoff" = [60, 164]
+"filter\\.env" = [99, 170]
+"filter\\.(attack|sustain)" = 0
+"filter\\.decay" = [10, 50]
+"filter\\.resonance" = [0, 40]
+"amp\\.env" = 100
+"amp\\.(attack|sustain)" = 0
+"amp\\.decay" = [35, 65]
+"amp\\.release" = [30, 65]
+"env3\\.dest" = 73
+"env3\\.amount" = [165, 198]
+"env3\\.(attack|sustain|delay)" = 0
+"env3\\.(decay|release)" = [10, 50]
+"lfo\\d\\.amount" = 0
+"mod\\d\\.source" = 0
+"delay\\d\\.level" = 0
+"feedback\\.amount" = [0, 20]
+"distortion\\.amount" = [0, 80]
+"highpass\\.amount" = 0
+
+[recipes.snare]
+"osc\\.noise" = [50, 100]
+"osc[12]\\.freq" = [0, 14]
+"osc[12]\\.wave" = 1
+"osc[34]\\.level" = [0, 30]
+"filter\\.cutoff" = [90, 164]
+"amp\\.env" = 100
+"amp\\.(attack|sustain)" = 0
+"amp\\.(decay|release)" = [30, 58]
+"env3\\.dest" = 73
+"env3\\.amount" = [99, 150]
+"env3\\.(attack|sustain|delay)" = 0
+"env3\\.decay" = [5, 40]
+"lfo\\d\\.amount" = 0
+"delay\\d\\.level" = 0
+
+[recipes.hat]
+"osc\\.noise" = [50, 100]
+"osc[12]\\.level" = 0
+"osc[34]\\.level" = [0, 60]
+"osc[34]\\.freq" = [60, 120]
+"osc[34]\\.ring" = [0, 100]
+"filter\\.cutoff" = 164
+"highpass\\.amount" = [60, 99]
+"amp\\.env" = 100
+"amp\\.(attack|sustain)" = 0
+"amp\\.(decay|release)" = [15, 50]
+"lfo\\d\\.amount" = 0
+"delay\\d\\.level" = 0
+
+[recipes.cymbal]
+"osc\\.noise" = [40, 100]
+"osc[12]\\.level" = 0
+"osc[34]\\.level" = [20, 80]
+"osc[34]\\.freq" = [50, 120]
+"osc[34]\\.(fm|ring)" = [20, 100]
+"filter\\.cutoff" = 164
+"highpass\\.amount" = [60, 99]
+"amp\\.env" = 100
+"amp\\.(attack|sustain)" = 0
+"amp\\.(decay|release)" = [60, 90]
+"delay\\d\\.level" = 0
+
+[recipes.percussion]
+"amp\\.env" = 100
+"amp\\.(attack|sustain)" = 0
+"amp\\.(decay|release)" = [20, 55]
+"highpass\\.amount" = [0, 60]
+"delay\\d\\.level" = 0
+
+[recipes.bass]
+"osc\\.transpose" = [10, 25]
+"osc[1234]\\.freq" = [0, 14]
+"osc\\.noise" = 0
+"filter\\.cutoff" = [30, 90]
+"filter\\.env" = [99, 170]
+"filter\\.(attack)" = 0
+"highpass\\.amount" = 0
+"amp\\.env" = 100
+"amp\\.attack" = [0, 10]
+"amp\\.release" = [0, 30]
+"delay\\d\\.level" = 0
+
+[recipes.pad]
+"amp\\.env" = 100
+"amp\\.attack" = [58, 80]
+"amp\\.sustain" = [70, 100]
+"amp\\.release" = [65, 90]
+
+[recipes.sequence]
+"osc\\.noise" = [0, 10]
+"amp\\.env" = 100
+"amp\\.attack" = 0
+"amp\\.decay" = [25, 55]
+"amp\\.sustain" = [0, 60]
+"amp\\.release" = [0, 35]
+
+[recipes.ambient]
+"amp\\.env" = 100
+"amp\\.attack" = [62, 85]
+"amp\\.sustain" = [70, 100]
+"amp\\.release" = [75, 100]
+"delay1\\.level" = [30, 90]
+
+[gates.sequence]
+re_attack = [-60, 2] # below 0 is a sound that only fades, which is what we want
+
+[sizes]
+slots = 64  # the engine plays only a few times real time, so proving 128 would take days
+spares = 32

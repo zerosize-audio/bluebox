@@ -34,10 +34,16 @@ dispatch2 = "0.3"
 [dev-dependencies]
 # Writes the documentation screenshots (examples/screenshots.rs).
 png = "0.17"
+# Plays sounds for the randomizer's training (examples/igfx_harness.rs), and tests the model.
+zerosize-randomize = { git = "https://github.com/zerosize-audio/randomize", rev = "99cc6b908b4021ff6ea2c316e636e112acdabdf5", features = ["dev"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # An offscreen OpenGL context for the screenshots, so the 3D background is drawn as well.
 khronos-egl = { version = "6", features = ["static"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The harness copies a booted engine with `fork`.
+libc = "0.2"
 
 [lints]
 workspace = true
