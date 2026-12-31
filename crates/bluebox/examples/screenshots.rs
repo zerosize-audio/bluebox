@@ -335,10 +335,14 @@ fn main() {
         .iter()
         .enumerate()
         .map(|(i, p)| (i, p.to_lowercase()))
-        .chain([(seq, "seq-destinations".to_owned())]);
+        .chain([(seq, "seq-destinations".to_owned())])
+        .chain([(0, "home-types".to_owned())]);
     for (i, name) in shots {
         if name == "seq-destinations" {
             snap.open_picker(56);
+        }
+        if name == "home-types" {
+            zerosize_randomize::ui::set_types_open(&snap.ctx, true);
         }
         // Draw frames in real time for a while, as the open window would, so the 3D
         // background's camera has settled on the page's view before the one that is kept.

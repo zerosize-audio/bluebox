@@ -7,6 +7,7 @@
 //! their own.
 
 use crate::table;
+use zerosize_randomize::{NeutralParam, OctaveParam};
 
 /// Where a parameter is in the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +265,83 @@ pub fn apply(program: &mut [u8; 192], values: &[f32], scope: u8) {
     }
 }
 
+/// What the parameter list leaves out and a whole new sound needs: the sequencer's tracks change
+/// nothing (their steps stay), the keys play, and they start the envelopes. The sound was checked
+/// like this.
+pub fn for_whole_sound(program: &mut [u8; 192]) {
+    const TRIGGERED_BY_KEYS: [u8; 5] = [0, 2, 3, 4, 5];
+    let plain = table::init_program();
+    for n in [56, 57, 58, 59, 74, 78] {
+        program[n] = plain[n];
+    }
+    if !TRIGGERED_BY_KEYS.contains(&program[54]) {
+        program[54] = plain[54];
+    }
+    if program[55] == 0 {
+        program[55] = plain[55];
+    }
+}
+
+// What the training's `install` prints.
+/// Parameters in the model.
+pub const IGFX_PARAM_COUNT: usize = 111;
+/// The parameter list the model is of.
+pub const IGFX_SCHEMA_HASH: u64 = 0x0199_5662_466A_DAA2;
+/// Sounds of each type.
+pub const IGFX_SLOTS: usize = 64;
+/// Sets of effects of each type.
+pub const IGFX_RACKS: usize = 8;
+/// The transpositions.
+#[rustfmt::skip]
+pub const OCTAVE_PARAMS: &[OctaveParam] = &[
+    OctaveParam { index: 26, center: 37.0, step: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc.transpose
+    OctaveParam { index: 0, center: 24.0, step: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc1.freq
+    OctaveParam { index: 7, center: 24.0, step: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc2.freq
+    OctaveParam { index: 14, center: 24.0, step: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc3.freq
+    OctaveParam { index: 20, center: 24.0, step: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc4.freq
+];
+/// What stays near a value.
+#[rustfmt::skip]
+pub const NEUTRAL_PARAMS: &[NeutralParam] = &[
+    NeutralParam { index: 0, value: 18.0, within: 18.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc1.freq
+    NeutralParam { index: 7, value: 18.0, within: 18.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc2.freq
+    NeutralParam { index: 14, value: 18.0, within: 18.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc3.freq
+    NeutralParam { index: 20, value: 18.0, within: 18.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc4.freq
+    NeutralParam { index: 26, value: 25.0, within: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc.transpose
+    NeutralParam { index: 1, value: 50.0, within: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc1.fine
+    NeutralParam { index: 8, value: 50.0, within: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc2.fine
+    NeutralParam { index: 15, value: 50.0, within: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc3.fine
+    NeutralParam { index: 21, value: 50.0, within: 12.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc4.fine
+    NeutralParam { index: 5, value: 1.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc1.keys
+    NeutralParam { index: 12, value: 1.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc2.keys
+    NeutralParam { index: 18, value: 1.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc3.keys
+    NeutralParam { index: 24, value: 1.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc4.keys
+    NeutralParam { index: 28, value: 0.0, within: 3.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // osc.slop
+    NeutralParam { index: 58, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // env3.dest
+    NeutralParam { index: 69, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // lfo1.dest
+    NeutralParam { index: 74, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // lfo2.dest
+    NeutralParam { index: 79, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // lfo3.dest
+    NeutralParam { index: 84, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // lfo4.dest
+    NeutralParam { index: 87, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // mod1.dest
+    NeutralParam { index: 90, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // mod2.dest
+    NeutralParam { index: 93, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // mod3.dest
+    NeutralParam { index: 96, value: 36.0, within: 36.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // mod4.dest
+    NeutralParam { index: 98, value: 0.0, within: 45.0, categories: &[0, 1, 2, 3, 4, 6, 7] }, // feedback.amount
+    NeutralParam { index: 30, value: 0.0, within: 3.0, categories: &[0, 3, 4] }, // osc3.fm
+    NeutralParam { index: 32, value: 0.0, within: 3.0, categories: &[0, 3, 4] }, // osc4.fm
+    NeutralParam { index: 6, value: 0.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }, // osc1.glide
+    NeutralParam { index: 13, value: 0.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }, // osc2.glide
+    NeutralParam { index: 19, value: 0.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }, // osc3.glide
+    NeutralParam { index: 25, value: 0.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }, // osc4.glide
+    NeutralParam { index: 48, value: 0.0, within: 0.0, categories: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }, // amp.level
+    NeutralParam { index: 67, value: 0.0, within: 0.0, categories: &[6] }, // lfo1.amount
+    NeutralParam { index: 72, value: 0.0, within: 0.0, categories: &[6] }, // lfo2.amount
+    NeutralParam { index: 77, value: 0.0, within: 0.0, categories: &[6] }, // lfo3.amount
+    NeutralParam { index: 82, value: 0.0, within: 0.0, categories: &[6] }, // lfo4.amount
+    NeutralParam { index: 101, value: 0.0, within: 0.0, categories: &[6] }, // delay1.level
+    NeutralParam { index: 103, value: 0.0, within: 0.0, categories: &[6] }, // delay2.level
+    NeutralParam { index: 105, value: 0.0, within: 0.0, categories: &[6] }, // delay3.level
+];
 /// `igfx/param_manifest.json`, which the training reads.
 ///
 /// # Panics

@@ -35,6 +35,7 @@ use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2,
 };
 use nih_plug_egui::{EguiState, create_egui_editor};
+use zerosize_randomize::ui::{IgfxUiState, draw_igfx_controls};
 use zerosize_ui::metrics::{self, CANVAS_H as H, CANVAS_W as W};
 use zerosize_ui::{
     AmountSlider, Backdrop, Button, Capsule, DotGraph, Envelope, Field, Header, Icon, Knob,
@@ -45,6 +46,7 @@ use zerosize_ui::{
 use crate::banks::{self, Bank};
 use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
 use crate::engine::{self, Control, Shared, Status};
+use crate::igfx_map::SCOPES;
 use crate::params::BlueboxParams;
 use crate::scale;
 use crate::settings::{DigitalOsc, GateMode, OversamplingMode, PolyphonyMode, SeqMode, Settings};
@@ -147,37 +149,6 @@ const PAGES: [(Page, &str); 10] = [
     (Page::Setup, "SETUP"),
 ];
 
-/// Random scopes on the home screen and the parameters each one covers.
-const SCOPES: [&str; 7] = ["ALL", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX"];
-
-fn scope_params(scope: usize) -> Vec<usize> {
-    let osc: Vec<usize> = (0..16)
-        .chain([64, 65, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79, 60])
-        .collect();
-    let filter: Vec<usize> = (16..24).chain(80..85).collect();
-    let amp: Vec<usize> = [25, 26, 27, 28, 29, 30, 88, 89]
-        .into_iter()
-        .chain(48..54)
-        .chain([112, 113])
-        .collect();
-    let modu: Vec<usize> = (40..48)
-        .chain(104..112)
-        .chain(85..88)
-        .chain(90..99)
-        .collect();
-    let fx: Vec<usize> = (32..40).chain(99..104).collect();
-    let seq: Vec<usize> = (56..60).chain(128..192).collect();
-    match scope {
-        1 => osc,
-        2 => filter,
-        3 => amp,
-        4 => modu,
-        5 => seq,
-        6 => fx,
-        _ => [osc, filter, amp, modu, fx].concat(),
-    }
-}
-
 /// A small xorshift generator: randomising needs no quality, only variety.
 struct Rng(u64);
 
@@ -255,8 +226,7 @@ struct Gui {
     lfo: usize,
     track: usize,
     // Home random.
-    amt: f32,
-    scope: usize,
+    igfx: IgfxUiState,
     hist: Vec<([u8; 192], FilterType)>,
     last: String,
     // Sequencer random.
@@ -353,8 +323,7 @@ impl Gui {
             osc: 0,
             lfo: 0,
             track: 0,
-            amt: 0.25,
-            scope: 0,
+            igfx: IgfxUiState::new(crate::igfx::load_model()),
             hist: Vec::new(),
             last: String::new(),
             seq_amt: 0.25,
@@ -1689,42 +1658,27 @@ impl Gui {
         cx.set_all(program.iter().map(|v| i32::from(*v)).enumerate());
     }
 
-    fn randomise(&mut self, cx: &Cx, indices: &[usize], amt: f32) -> usize {
-        let mut changed = Vec::new();
-        for &n in indices {
-            let (lo, hi) = range(n);
-            let v = cx.value(n);
-            let discrete = matches!(
-                fmt_of(n),
-                Fmt::Dest
-                    | Fmt::ModDest
-                    | Fmt::Source
-                    | Fmt::LfoShape
-                    | Fmt::AnalogShape
-                    | Fmt::Switch
-                    | Fmt::ShapeMod
-                    | Fmt::Poles
-                    | Fmt::EnvCurve
-                    | Fmt::ClockDiv
-                    | Fmt::Wave
-            );
-            let nv = if discrete {
-                if self.rng.unit() < amt {
-                    self.rng.range(i32::from(lo), i32::from(hi))
-                } else {
-                    v
-                }
-            } else {
-                let target = self.rng.range(i32::from(lo), i32::from(hi)) as f32;
-                (v as f32 + amt * (target - v as f32)).round() as i32
-            };
-            if nv != v {
-                changed.push((n, nv));
-            }
+    /// The next sound of the chosen type goes into the edit buffer, as far as AMOUNT and SCOPE
+    /// say. At 0% nothing happens.
+    fn randomise(&mut self, cx: &Cx) {
+        if self.igfx.amount <= 0.0 {
+            return;
         }
-        let count = changed.len();
+        self.remember(cx);
+        let before = cx.params.program();
+        let new = crate::igfx::randomized(&before, &mut self.igfx);
+        let changed: Vec<_> = (0..192)
+            .filter(|&n| new[n] != before[n])
+            .map(|n| (n, i32::from(new[n])))
+            .collect();
+        self.last = format!(
+            "{} · {} · {} PARAMETERS · {:.0}%",
+            self.igfx.category.label(),
+            SCOPES[self.igfx.scope],
+            changed.len(),
+            self.igfx.amount * 100.0
+        );
         cx.set_all(changed);
-        count
     }
 
     /// Persists and applies changed settings. Returns `true` if a `Control::Restart`
@@ -2252,45 +2206,36 @@ impl Gui {
             format!("{changed} PARAMETERS CHANGED")
         };
         cx.caption(pos2(x, 186.0), &sub, SKIN.ink_2());
-        let (rnd, undo) = Self::random_row(
-            cx,
-            pos2(x, 236.0),
-            &mut self.amt,
-            !self.hist.is_empty(),
-            "home",
-        );
-        cx.caption(pos2(x, 272.0), "SCOPE", SKIN.ink_2());
+        let controls = Rect::from_min_max(pos2(x, 212.0), pos2(W, 304.0));
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let clicked = at(cx.ui, controls, "home-random", layout, |ui| {
+            ui.spacing_mut().item_spacing.y = metrics::SPACE_3;
+            // UNDO fades into the page when there is nothing to undo, not into egui's grey.
+            ui.visuals_mut().widgets.noninteractive.weak_bg_fill = SKIN.ground;
+            // Bluebox has more scopes than fit beside TYPE: they have a row of their own.
+            draw_igfx_controls(ui, &mut self.igfx, &[], !self.hist.is_empty())
+        });
+        cx.caption(pos2(x, 314.0), "SCOPE", SKIN.ink_2());
         if let Some(s) = cx.selector(
-            pos2(x + 84.0, 280.0),
+            pos2(x + 77.0, 320.0),
             &SCOPES,
-            self.scope,
+            self.igfx.scope,
             Type::SEGMENT,
             "scope",
         ) {
-            self.scope = s;
+            self.igfx.scope = s;
         }
         cx.text(
-            pos2(x, 310.0),
+            pos2(x, 346.0),
             Align2::LEFT_TOP,
             &self.last,
             Type::STATUS,
             SKIN.accent,
         );
-        if rnd {
-            let before = cx.params.program();
-            let before_ft = cx.params.filter_type();
-            let n = self.randomise(cx, &scope_params(self.scope), self.amt);
-            self.hist.push((before, before_ft));
-            if self.hist.len() > 20 {
-                self.hist.remove(0);
-            }
-            self.last = format!(
-                "{} · {} PARAMETERS · {:.0}%",
-                SCOPES[self.scope],
-                n,
-                self.amt * 100.0
-            );
+        if clicked.generate {
+            self.randomise(cx);
         }
+        let undo = clicked.undo;
         if undo && let Some((p, ft)) = self.hist.pop() {
             Self::set_program(cx, &p);
             cx.set_filter_type(ft);
@@ -5110,55 +5055,6 @@ mod tests {
             Page::Setup,
         ];
         assert!(PAGES.iter().map(|(p, _)| *p).eq(pages));
-        assert_eq!(SCOPES, ["ALL", "OSC", "FILTER", "AMP", "MOD", "SEQ", "FX"]);
-    }
-
-    #[test]
-    fn random_scopes_cover_the_same_parameters() {
-        let osc: Vec<usize> = (0..16)
-            .chain([64, 65, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79, 60])
-            .collect();
-        assert_eq!(scope_params(1), osc);
-        assert_eq!(
-            scope_params(2),
-            [16, 17, 18, 19, 20, 21, 22, 23, 80, 81, 82, 83, 84]
-        );
-        assert_eq!(
-            scope_params(3),
-            [
-                25, 26, 27, 28, 29, 30, 88, 89, 48, 49, 50, 51, 52, 53, 112, 113
-            ]
-        );
-        assert_eq!(
-            scope_params(4),
-            (40..48)
-                .chain(104..112)
-                .chain(85..88)
-                .chain(90..99)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            scope_params(5),
-            (56..60).chain(128..192).collect::<Vec<_>>()
-        );
-        assert_eq!(scope_params(6), (32..40).chain(99..104).collect::<Vec<_>>());
-        // ALL is every scope but the sequence, in order; anything else is ALL too.
-        let all = [1, 2, 3, 4, 6].map(scope_params).concat();
-        assert_eq!(scope_params(0), all);
-        assert_eq!(scope_params(7), all);
-        assert_eq!(all.len(), 29 + 13 + 16 + 28 + 13);
-        for scope in 0..7 {
-            let mut p = scope_params(scope);
-            assert!(p.iter().all(|&n| n < 192));
-            let len = p.len();
-            p.sort_unstable();
-            p.dedup();
-            assert_eq!(p.len(), len, "scope {scope} repeats a parameter");
-        }
-        // The volume (31) and the tempo / clock / trigger block are never randomised.
-        for n in [31, 54, 55, 66, 67] {
-            assert!(!(0..7).any(|s| scope_params(s).contains(&n)), "{n}");
-        }
     }
 
     #[test]
@@ -6315,7 +6211,7 @@ mod tests {
     // mention in the restart note (thru-zero FM always runs on the linear phase core).
     // OSC and SETUP choose what oscillators 3 and 4 play (STOCK, HQ, MATH).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
-        ("HOME", 541_333_490_395_005_690),
+        ("HOME", 3_596_626_321_099_110_341),
         ("PROGRAMS", 1_368_831_646_162_304_107),
         ("OSC", 17_969_961_682_687_838_793),
         ("FILTER", 1_208_664_252_862_810_216),
@@ -6804,9 +6700,10 @@ mod tests {
         h.click_text("RANDOM");
         let sets = h.sets();
         assert_ne!(sets, [] as [(usize, i32); 0]);
-        let all = scope_params(0);
         for (n, v) in &sets {
-            assert!(all.contains(n), "{n} is outside the ALL scope");
+            assert!(![66, 67].contains(n) && *n < 114, "{n}");
+            // A whole new sound also sets VOLUME, to what makes it as loud as its type.
+            assert!(*n != 31 || (20..=100).contains(v), "VOLUME {v}");
             let (lo, hi) = range(*n);
             assert!((i32::from(lo)..=i32::from(hi)).contains(v), "{n} {v}");
         }
@@ -6817,6 +6714,23 @@ mod tests {
             "{}",
             h.gui.last
         );
+        // At 0% there is nothing to undo.
+        h.host.sets.lock().unwrap().clear();
+        h.gui.igfx.amount = 0.0;
+        h.click_text("RANDOM");
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
+        assert_eq!(h.gui.hist.len(), 1);
+    }
+
+    #[test]
+    fn picking_a_type_makes_a_sound_of_it() {
+        let mut h = Harness::new();
+        h.click_text("SYNTH");
+        assert_eq!(h.sets(), [] as [(usize, i32); 0]);
+        h.click_text("BASS");
+        assert_eq!(h.gui.igfx.category.label(), "BASS");
+        assert_eq!(h.gui.hist.len(), 1);
+        assert!(h.gui.last.starts_with("BASS · ALL · "), "{}", h.gui.last);
     }
 
     #[test]
