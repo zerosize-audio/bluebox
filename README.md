@@ -171,8 +171,15 @@ press APPLY.
   program (`ANALOG + DIGITAL · SEQ`). A programs file with name messages shows its names.
   RENAME gives any program your own name: it is kept in the machine's settings and follows
   the sound, whatever bank or file it is in.
-- **Randomising:** an amount slider (25% by default) for the whole program or one
-  section, with undo. The sequencer has its own randomiser for values, rhythm or both.
+- **RANDOM:** a small neural network, trained on sounds that Bluebox itself played, makes a new
+  sound of the TYPE you choose: SYNTH, BASS, PAD, KICK and twelve more. AMOUNT says how far the
+  program moves towards it, SCOPE keeps the change to one section, and UNDO brings the program
+  back. It runs in the plugin, without a connection. It leaves the tempo, the
+  controllers and the sequencer's steps alone. A whole new sound (ALL at 100%) also sets the
+  program's VOLUME, so that the sounds of a type are about equally loud, and turns the
+  sequencer's destinations off, so that an old sequence doesn't change it. SEQ has a
+  randomiser of its own for values, rhythm or both. The network is the shared
+  [`zerosize-randomize`](https://github.com/zerosize-audio/randomize) crate.
 - **Host clock:** the host transport can drive the emulator as MIDI clock. With HOST CLOCK off
   on SETUP, each program plays at its own tempo.
 - **Latency:** 32 ms, reported to the host. MIDI stays sample-accurate.
@@ -300,6 +307,10 @@ HOME=$(mktemp -d) BLUEBOX_OS_DIR=/path/to/os/files \
 | [`bluebox-os`](crates/bluebox-os) | Decoders for the instrument's SysEx OS and program dumps |
 | [`bluebox-board`](crates/bluebox-board) | The whole board on one deterministic timebase: glue logic, boot flash, CV path, panel and MIDI |
 | [`bluebox`](crates/bluebox) | The plugin |
+
+The RANDOM model, `crates/bluebox/assets/igfx.igfx`, runs on the shared
+[`zerosize-randomize`](https://github.com/zerosize-audio/randomize) crate (MIT or Apache-2.0).
+It was trained on programs that were searched for and written for Bluebox. No factory programs were used.
 
 `vendor/` holds patched copies of `nih_plug_egui` and `egui-baseview` used for the
 editor's resizing, and of `baseview`, which keeps a file dialog from ending the host on
