@@ -18,3 +18,7 @@ changes for the Bluebox editor:
 - A resize request stays pending until the host has answered (the host reads the new size
   through `Editor::size()`), and the egui window is resized in physical pixels, so the
   content fills the window on HiDPI displays.
+
+The port to egui 0.37: the editor's update callback takes a `&mut egui::Ui` (and
+`ResizableWindow::show` with it), and the size sent with `ViewportCommand::InnerSize` is in
+egui's zoomed points.

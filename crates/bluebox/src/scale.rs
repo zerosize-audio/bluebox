@@ -65,6 +65,9 @@ pub fn grip(ui: &mut Ui, state: &EguiState) {
 )]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use nih_plug::params::persist::PersistentField as _;
     use nih_plug_egui::egui::{Pos2, Rect, Vec2};
 
     #[test]
@@ -141,19 +144,155 @@ mod tests {
     fn the_zoom_follows_the_window_the_host_gave() {
         let ctx = egui::Context::default();
         let state = EguiState::from_size(800, 600);
-        let _ = ctx.run(input(0.0, vec![]), |c| apply_zoom(c, &state));
+        ctx.run_ui(input(0.0, vec![]), |ui| apply_zoom(ui.ctx(), &state))
+            .drop_without_applying_deltas();
         assert!(!ctx.options(|o| o.zoom_with_keyboard));
         assert!((ctx.zoom_factor() - 0.625).abs() < 1e-6);
         let state = EguiState::from_size(2048, 1536);
-        let _ = ctx.run(input(0.1, vec![]), |c| apply_zoom(c, &state));
+        ctx.run_ui(input(0.1, vec![]), |ui| apply_zoom(ui.ctx(), &state))
+            .drop_without_applying_deltas();
         assert!((ctx.zoom_factor() - 1.6).abs() < 1e-6);
         // An unchanged size changes nothing.
-        let _ = ctx.run(input(0.2, vec![]), |c| apply_zoom(c, &state));
+        ctx.run_ui(input(0.2, vec![]), |ui| apply_zoom(ui.ctx(), &state))
+            .drop_without_applying_deltas();
         assert!((ctx.zoom_factor() - 1.6).abs() < 1e-6);
         // A window of another shape (a host that refused a resize) fits the design.
         let state = EguiState::from_size(1600, 600);
-        let _ = ctx.run(input(0.3, vec![]), |c| apply_zoom(c, &state));
+        ctx.run_ui(input(0.3, vec![]), |ui| apply_zoom(ui.ctx(), &state))
+            .drop_without_applying_deltas();
         assert!((ctx.zoom_factor() - fit((1600, 600))).abs() < 1e-6);
+    }
+
+    /// The plugin window as egui-baseview and `nih_plug_egui` drive egui: the screen is set from
+    /// the window's size and the zoom before the frame, and a size the grip asked for is applied
+    /// inside it, before the editor zooms.
+    struct PluginWindow {
+        ctx: egui::Context,
+        state: Arc<EguiState>,
+        native: f32,
+        time: f64,
+    }
+
+    impl PluginWindow {
+        /// A frame with `events`, resizing to `resize` in its first pass. Returns the last
+        /// pass's screen in points and pixels per point, and the size the window is sent.
+        fn frame(
+            &mut self,
+            resize: Option<(u32, u32)>,
+            events: Vec<egui::Event>,
+        ) -> (Vec2, f32, Option<Vec2>) {
+            self.time += 0.1;
+            let size = self.state.size();
+            let points = Vec2::new(size.0 as f32, size.1 as f32) / self.ctx.zoom_factor();
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(self.native);
+            let mut resize = resize;
+            let mut laid_out = (Vec2::ZERO, 0.0);
+            let state = &self.state;
+            let mut out = self.ctx.run_ui(raw, |root| {
+                let ctx = root.ctx().clone();
+                if let Some(size) = resize.take() {
+                    let new = Arc::into_inner(EguiState::from_size(size.0, size.1));
+                    state.set(new.expect("the only owner"));
+                    let points = Vec2::new(size.0 as f32, size.1 as f32) / ctx.zoom_factor();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(points));
+                }
+                apply_zoom(&ctx, state);
+                laid_out = (ctx.viewport_rect().size(), ctx.pixels_per_point());
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(root, |ui| grip(ui, state));
+            });
+            out.textures_delta.clear();
+            // The window takes the frame's last size command, in logical points.
+            let sent = out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    egui::ViewportCommand::InnerSize(s) => Some(*s * self.ctx.zoom_factor()),
+                    _ => None,
+                });
+            (laid_out.0, laid_out.1, sent)
+        }
+    }
+
+    /// A frame that resizes the window is laid out for the new size, not the previous one.
+    #[test]
+    fn a_frame_that_resizes_is_laid_out_for_the_new_window() {
+        for native in [1.0_f32, 2.0] {
+            let mut window = PluginWindow {
+                ctx: egui::Context::default(),
+                state: EguiState::from_size(800, 600),
+                native,
+                time: 0.0,
+            };
+            // As it opens, then larger and smaller.
+            for size in [
+                (800, 600),
+                (1000, 750),
+                (1100, 825),
+                (2048, 1536),
+                (880, 660),
+                (640, 480),
+                (800, 600),
+            ] {
+                let (points, ppp, sent) = window.frame(Some(size), vec![]);
+                let design = Vec2::new(DESIGN_SIZE.0 as f32, DESIGN_SIZE.1 as f32);
+                assert!(
+                    (points - design).length() < 1.0,
+                    "{native}x {size:?}: {points:?}"
+                );
+                let size = Vec2::new(size.0 as f32, size.1 as f32);
+                assert!((points * ppp - size * native).length() < 1.0, "{native}x");
+                if let Some(sent) = sent {
+                    assert!((sent - size).length() < 1.0, "{sent:?} for {size:?}");
+                }
+            }
+        }
+    }
+
+    /// A drag of the grip goes on past the window's edge (macOS reports the pointer gone
+    /// there), and a release outside ends it.
+    #[test]
+    fn a_drag_past_the_edge_goes_on_and_a_release_outside_ends_it() {
+        let mut window = PluginWindow {
+            ctx: egui::Context::default(),
+            state: EguiState::from_size(800, 600),
+            native: 1.0,
+            time: 0.0,
+        };
+        window.frame(None, vec![]);
+        // In points: the window shows the 1280 x 960 design.
+        let from = Pos2::new(1270.0, 950.0);
+        window.frame(None, vec![egui::Event::PointerMoved(from)]);
+        window.frame(None, vec![press(from, true)]);
+        // Past the bottom-right corner, then the report that the pointer left, then further.
+        let past = Pos2::new(1590.0, 1190.0);
+        window.frame(None, vec![egui::Event::PointerMoved(past)]);
+        window.frame(None, vec![egui::Event::PointerGone]);
+        window.frame(None, vec![]);
+        assert!(window.ctx.dragged_id().is_some(), "the drag goes on");
+        let pointer = |ctx: &egui::Context| ctx.input(|i| i.pointer.latest_pos());
+        assert!(pointer(&window.ctx).is_some(), "the pointer is held");
+        let asked = requested(&window.state);
+        assert!(asked.contains("Some((1000, 750))"), "{asked}");
+        let further = Pos2::new(1750.0, 1310.0);
+        window.frame(None, vec![egui::Event::PointerMoved(further)]);
+        let asked = requested(&window.state);
+        assert!(asked.contains("Some((1100, 825))"), "{asked}");
+        window.frame(None, vec![press(further, false)]);
+        window.frame(None, vec![]);
+        assert!(window.ctx.dragged_id().is_none(), "the release ends it");
+        assert!(pointer(&window.ctx).is_none(), "and the pointer is gone");
     }
 
     /// The size the grip asked the host for, read from the state's debug form (the
@@ -170,11 +309,14 @@ mod tests {
         time: f64,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        ctx.run(input(time, events), |c| {
+        let mut out = ctx.run_ui(input(time, events), |root| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(c, |ui| grip(ui, state));
-        })
+                .show(root, |ui| grip(ui, state));
+        });
+        // Nothing here paints, so no texture is uploaded.
+        out.textures_delta.clear();
+        out
     }
 
     fn press(pos: Pos2, pressed: bool) -> egui::Event {
@@ -232,8 +374,9 @@ mod tests {
         let _ = run_grip(&ctx, &state, 0.0, vec![egui::Event::PointerMoved(from)]);
         let _ = run_grip(&ctx, &state, 0.1, vec![press(from, true)]);
         let mut t = 0.2;
-        // To 0.75 of the design in both directions.
-        for p in [Pos2::new(1100.0, 800.0), Pos2::new(960.0, 720.0)] {
+        // To 0.75 of the design in both directions. The corner stays as far from the pointer
+        // as it was grabbed, 10 points each way.
+        for p in [Pos2::new(1100.0, 800.0), Pos2::new(950.0, 710.0)] {
             let _ = run_grip(&ctx, &state, t, vec![egui::Event::PointerMoved(p)]);
             t += 0.1;
         }
@@ -242,6 +385,6 @@ mod tests {
             "{}",
             requested(&state)
         );
-        let _ = run_grip(&ctx, &state, t, vec![press(Pos2::new(960.0, 720.0), false)]);
+        let _ = run_grip(&ctx, &state, t, vec![press(Pos2::new(950.0, 710.0), false)]);
     }
 }

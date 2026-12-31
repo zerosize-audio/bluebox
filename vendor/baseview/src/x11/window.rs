@@ -322,11 +322,12 @@ impl<'a> Window<'a> {
     }
 
     pub fn has_focus(&mut self) -> bool {
-        unimplemented!()
+        zerosize_x11::has_focus(self.inner.window_id)
     }
 
     pub fn focus(&mut self) {
-        unimplemented!()
+        // The X server refuses a window that is not on screen; there is nothing to do then.
+        let _ = zerosize_x11::focus(self.inner.window_id);
     }
 
     pub fn resize(&mut self, size: Size) {
