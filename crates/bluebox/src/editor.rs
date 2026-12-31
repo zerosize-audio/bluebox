@@ -413,7 +413,7 @@ pub fn create(params: Arc<BlueboxParams>, shared: Arc<Shared>) -> Option<Box<dyn
             gui.scanlines = Scanlines::default();
             setup(ctx);
         },
-        |ctx, setter, gui| gui.frame(ctx, setter),
+        |ui, setter, gui| gui.frame(ui, setter),
     )
 }
 
@@ -424,7 +424,7 @@ fn setup(ctx: &egui::Context) {
 
 /// The key of the typed-value field of parameter `n` (one field is open at a time).
 fn entry_key(n: usize) -> egui::Id {
-    egui::Id::new(("value-entry", n))
+    egui::Id::unique(("value-entry", n))
 }
 
 /// The knob size of the kit for a knob laid out with radius `r`.
@@ -442,7 +442,7 @@ fn knob_size(r: f32) -> KnobSize {
 fn at<R>(
     ui: &mut egui::Ui,
     rect: Rect,
-    id: impl std::hash::Hash,
+    id: impl egui::AsIdSalt,
     layout: egui::Layout,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
@@ -478,7 +478,13 @@ impl Cx<'_> {
 
     /// Text in the kit's type `ty`, anchored at `pos`; returns its rect.
     fn text(&self, pos: Pos2, align: Align2, s: &str, ty: Type, color: Color32) -> Rect {
-        zerosize_ui::paint_tracked(self.painter(), pos, align, s, ty, color)
+        let painter = self.painter();
+        // The kit's tracked text is one line: a paragraph goes to egui, which breaks it.
+        if s.contains('\n') {
+            let font = painter.fonts(|f| text::resolve(f, ty.font()));
+            return painter.text(pos, align, s, font, color);
+        }
+        zerosize_ui::paint_tracked(painter, pos, align, s, ty, color)
     }
 
     /// The width of `s` as `text` would lay it out.
@@ -520,6 +526,37 @@ impl Cx<'_> {
                 let v = clamped(n, v);
                 (p.value() != v).then_some((p, v))
             }));
+    }
+
+    /// How far the wheel turned this frame, in points (up is positive), kept from any parent
+    /// that would scroll by it. Read from the events, as the kit's controls do: egui only
+    /// offers the wheel smoothed over several frames, which would count one notch many times.
+    fn wheel(&self) -> f32 {
+        let options = self.ui.ctx().options(|o| o.input_options);
+        self.ui.input_mut(|i| {
+            i.smooth_scroll_delta.y = 0.0;
+            let page = i.viewport_rect().height();
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    // Shift turns the wheel sideways, as it does in egui.
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        phase: egui::TouchPhase::Move,
+                        modifiers,
+                        ..
+                    } if !modifiers.matches_any(options.horizontal_scroll_modifier) => {
+                        Some(match unit {
+                            egui::MouseWheelUnit::Point => delta.y,
+                            egui::MouseWheelUnit::Line => delta.y * options.line_scroll_speed,
+                            egui::MouseWheelUnit::Page => delta.y * page,
+                        })
+                    }
+                    _ => None,
+                })
+                .sum()
+        })
     }
 
     /// Whether Alt (Option) is held: Alt-click returns a value to its default.
@@ -836,8 +873,9 @@ impl Gui {
                 || i.pointer.any_pressed()
                 || i.pointer.any_released()
                 || i.pointer.delta().length_sq() > 0.0;
-            let scroll_active =
-                i.raw_scroll_delta.length_sq() > 0.0 || i.smooth_scroll_delta.length_sq() > 0.0;
+            // A wheel event itself is matched below; this covers the frames egui spends
+            // smoothing it out.
+            let scroll_active = i.smooth_scroll_delta.length_sq() > 0.0;
             let key_or_event_active = !i.keys_down.is_empty()
                 || i.events.iter().any(|e| {
                     matches!(
@@ -867,7 +905,8 @@ impl Gui {
             .is_some_and(|t| now.saturating_duration_since(t) < INTERACTION_HIGH_FPS_WINDOW)
     }
 
-    fn frame(&mut self, ctx: &egui::Context, setter: &ParamSetter) {
+    fn frame(&mut self, root: &mut egui::Ui, setter: &ParamSetter) {
+        let ctx = &root.ctx().clone();
         let prev_page = self.page;
         self.update_bg3d();
         let state = self.params.editor_state.clone();
@@ -877,7 +916,7 @@ impl Gui {
         let reference = self.reference;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(SKIN.ground))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 // Everything is laid out on the design grid, from the window's top-left.
                 let design = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(design));
@@ -1112,7 +1151,7 @@ impl Gui {
         }
         cx.param_entry(N, resp.double_clicked(), val_rect);
         if resp.hovered() {
-            let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
+            let scroll = cx.wheel();
             if scroll.abs() > 0.5 {
                 cx.set(N, v + scroll.signum() as i32);
             }
@@ -1656,11 +1695,11 @@ impl Gui {
         let readout = Rect::from_min_max(pos2(resp.rect.max.x - pct, row.min.y), resp.rect.max);
         let readout_resp =
             cx.ui
-                .interact(readout, egui::Id::new((id, "amt-value")), Sense::click());
+                .interact(readout, egui::Id::unique((id, "amt-value")), Sense::click());
         let typing = before.is_some() || readout_resp.double_clicked();
         let open = typing.then(|| format!("{}%", percent(*amt)));
         let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
-        let key = egui::Id::new(("amount-entry", id));
+        let key = egui::Id::unique(("amount-entry", id));
         if let Some(v) = cx.entry(key, open, readout.expand2(vec2(8.0, 0.0)), read) {
             *amt = v as f32 / 100.0;
         }
@@ -3922,7 +3961,7 @@ impl Gui {
                 Rect::from_min_max(pos2(resp.rect.max.x - pct, slot.min.y), resp.rect.max);
             let readout_resp = cx.ui.interact(
                 readout,
-                egui::Id::new("s-voice-spread-value"),
+                egui::Id::unique("s-voice-spread-value"),
                 Sense::click(),
             );
             let before = entry::before_press(cx.ui, &resp, i32::from(spread));
@@ -3939,13 +3978,13 @@ impl Gui {
             let typing = before.is_some() || readout_resp.double_clicked();
             let open = typing.then(|| format!("{spread}%"));
             let read = |t: &str| table::parse(Fmt::Plain, 0, 100, t);
-            let key = egui::Id::new("voice-spread-entry");
+            let key = egui::Id::unique("voice-spread-entry");
             if let Some(v) = cx.entry(key, open, readout.expand2(vec2(8.0, 0.0)), read) {
                 spread = u8::try_from(v).unwrap_or(0);
                 self.params.set_voice_spread(spread);
             }
             if resp.hovered() {
-                let scroll = cx.ui.input(|i| i.raw_scroll_delta.y);
+                let scroll = cx.wheel();
                 if scroll.abs() > 0.5 {
                     let delta = if scroll > 0.0 { 5i16 } else { -5i16 };
                     spread = (i16::from(spread) + delta).clamp(0, 100) as u8;
@@ -4401,14 +4440,22 @@ fn pager(cx: &mut Cx, page: &mut usize, pages: usize) {
     );
     if cx
         .ui
-        .interact(prev.expand(8.0), egui::Id::new("pg-prev"), Sense::click())
+        .interact(
+            prev.expand(8.0),
+            egui::Id::unique("pg-prev"),
+            Sense::click(),
+        )
         .clicked()
     {
         *page = page.saturating_sub(1);
     }
     if cx
         .ui
-        .interact(next.expand(8.0), egui::Id::new("pg-next"), Sense::click())
+        .interact(
+            next.expand(8.0),
+            egui::Id::unique("pg-next"),
+            Sense::click(),
+        )
         .clicked()
     {
         *page = (*page + 1).min(pages - 1);
@@ -4474,27 +4521,10 @@ type PickFuture = DialogFuture<Option<Vec<rfd::FileHandle>>>;
 type SaveFuture = DialogFuture<Option<rfd::FileHandle>>;
 
 /// Opens a file dialog and puts its future in `slot`, to be polled once per frame.
-/// On macOS the dialog is made on the main queue after the current frame: a modal panel
-/// opened inside baseview's draw callback would re-enter the view.
-#[cfg(target_os = "macos")]
+/// (`zerosize_dialog` keeps a modal panel out of the frame on macOS.)
 fn open_dialog<T: 'static>(
     slot: &Arc<Mutex<Option<DialogFuture<T>>>>,
-    make: impl FnOnce() -> DialogFuture<T> + Send + 'static,
-) {
-    let slot = Arc::clone(slot);
-    dispatch2::DispatchQueue::main().exec_async(move || {
-        let future = make();
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(future);
-    });
-}
-
-/// Opens a file dialog and puts its future in `slot`. Elsewhere the dialog does not run a
-/// modal loop on this thread (Windows shows it from its own thread, Linux talks to the
-/// desktop portal over D-Bus), so it can be made at once.
-#[cfg(not(target_os = "macos"))]
-fn open_dialog<T: 'static>(
-    slot: &Arc<Mutex<Option<DialogFuture<T>>>>,
-    make: impl FnOnce() -> DialogFuture<T> + Send + 'static,
+    make: impl FnOnce() -> DialogFuture<T>,
 ) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(make());
 }
@@ -4698,10 +4728,10 @@ pub mod snapshot {
             // A few passes, so lazily loaded state (the program list) and the zoom settle.
             // Texture updates (the font atlas) from every pass are kept, in order.
             let mut textures = egui::TexturesDelta::default();
-            let mut out = ctx.run(input.clone(), |c| self.gui.frame(c, &setter));
+            let mut out = ctx.run_ui(input.clone(), |ui| self.gui.frame(ui, &setter));
             for _ in 0..3 {
                 textures.append(std::mem::take(&mut out.textures_delta));
-                out = ctx.run(input.clone(), |c| self.gui.frame(c, &setter));
+                out = ctx.run_ui(input.clone(), |ui| self.gui.frame(ui, &setter));
             }
             textures.append(std::mem::take(&mut out.textures_delta));
             out.textures_delta = textures;
@@ -4884,16 +4914,20 @@ mod tests {
         /// One frame with `events` (positions in design points); returns the texts drawn.
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Drawn> {
             self.time += 0.05;
+            // As the window does: egui learns the held modifiers from an event.
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(self.mods));
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
                 time: Some(self.time),
                 events,
-                modifiers: self.mods,
                 ..egui::RawInput::default()
             };
             let ctx = self.ctx.clone();
             let setter = ParamSetter::new(&self.host);
-            let out = ctx.run(input, |c| self.gui.frame(c, &setter));
+            let mut out = ctx.run_ui(input, |ui| self.gui.frame(ui, &setter));
+            // Only the shapes are read; nothing uploads the textures.
+            out.textures_delta.clear();
             let mut all = Vec::new();
             for s in &out.shapes {
                 pieces(&s.shape, &mut all);
@@ -6185,30 +6219,37 @@ mod tests {
         let mut idle = false;
         for n in 0..8 {
             let points = window / ctx.zoom_factor();
-            ctx.begin_pass(egui::RawInput {
+            let input = egui::RawInput {
                 time: Some(f64::from(n) * 0.015),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
                 ..Default::default()
-            });
-            h.gui.frame(&ctx, &ParamSetter::new(&h.host));
-            let out = ctx.end_pass();
+            };
+            let setter = ParamSetter::new(&h.host);
+            let mut out = ctx.run_ui(input, |ui| h.gui.frame(ui, &setter));
             let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             idle |= !delay.is_zero();
             if !must_paint(n == 0, delay, &out.textures_delta) {
+                out.textures_delta.clear();
                 continue;
             }
             scale = out.pixels_per_point;
-            for (id, delta) in &out.textures_delta.set {
-                if *id == egui::TextureId::default() && delta.is_whole() {
-                    uploaded = delta.image.size();
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    if *id == egui::TextureId::default() && delta.is_whole() {
+                        uploaded = delta.image.size();
+                    }
                 }
             }
+            out.textures_delta.clear();
         }
         // Passes were left unpainted, yet the window shows the layout at its own scale, with
         // the atlas its text points into.
         assert!(idle);
         assert!((scale - ctx.pixels_per_point()).abs() < 1e-6);
-        assert_eq!(uploaded, ctx.fonts(egui::text::Fonts::font_image_size));
+        assert_eq!(
+            uploaded,
+            ctx.fonts(|f| -> [usize; 2] { f.font_image_size() })
+        );
     }
 
     /// An editor whose window library finds no OpenGL.
@@ -6314,9 +6355,11 @@ mod tests {
     // renders always use the standard oscillator stepping), nor the TZFM CORE row and its
     // mention in the restart note (thru-zero FM always runs on the linear phase core).
     // OSC and SETUP choose what oscillators 3 and 4 play (STOCK, HQ, MATH).
+    // HOME and PROGRAMS each hold one empty string that the kit's text layout now draws as a
+    // text shape (it shows nothing).
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
-        ("HOME", 541_333_490_395_005_690),
-        ("PROGRAMS", 1_368_831_646_162_304_107),
+        ("HOME", 3_202_182_353_446_955_986),
+        ("PROGRAMS", 3_630_525_709_025_200_485),
         ("OSC", 17_969_961_682_687_838_793),
         ("FILTER", 1_208_664_252_862_810_216),
         ("AMP", 3_221_320_830_086_135_393),
@@ -6366,7 +6409,8 @@ mod tests {
         ] {
             for ppp in [1.0, 2.0] {
                 for (page, (_, name)) in PAGES.iter().enumerate() {
-                    let out = snap.render(page, window, ppp);
+                    let mut out = snap.render(page, window, ppp);
+                    out.textures_delta.clear();
                     let mut all = Vec::new();
                     for s in &out.shapes {
                         pieces(&s.shape, &mut all);
@@ -6400,6 +6444,31 @@ mod tests {
             let t = h.show(Page::Home);
             assert!(has(&t, line), "{line}: {:?}", strings(&t));
         }
+    }
+
+    #[test]
+    fn the_notes_on_setup_break_into_their_lines() {
+        let mut h = Harness::new();
+        h.gui.page = Page::Setup;
+        h.settle();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W, H))),
+            ..egui::RawInput::default()
+        };
+        let ctx = h.ctx.clone();
+        let setter = ParamSetter::new(&h.host);
+        let mut out = ctx.run_ui(input, |ui| h.gui.frame(ui, &setter));
+        out.textures_delta.clear();
+        let mut paragraphs = 0;
+        for s in &out.shapes {
+            if let Shape::Text(t) = &s.shape
+                && t.galley.text().contains('\n')
+            {
+                assert!(t.galley.rows.len() > 1, "{:?}", t.galley.text());
+                paragraphs += 1;
+            }
+        }
+        assert!(paragraphs >= 2, "{paragraphs}");
     }
 
     #[test]
@@ -6928,10 +6997,11 @@ mod tests {
         };
         let ctx = h.ctx.clone();
         let setter = ParamSetter::new(&h.host);
-        let out = ctx.run(input, |c| h.gui.frame(c, &setter));
+        let mut out = ctx.run_ui(input, |ui| h.gui.frame(ui, &setter));
         // The scanline texture should stay cached across frames (no re-upload on frame N+1).
         assert_eq!(scanline_texture(&h.ctx), Some(tex_id));
         assert!(out.textures_delta.set.iter().all(|(id, _)| *id != tex_id));
+        out.textures_delta.clear();
         let mut scanline_quads = 0usize;
         let mut line_segments = 0usize;
         for s in &out.shapes {
@@ -6966,7 +7036,8 @@ mod tests {
             };
             let ctx = h.ctx.clone();
             let setter = ParamSetter::new(&h.host);
-            let out = ctx.run(input, |c| h.gui.frame(c, &setter));
+            let mut out = ctx.run_ui(input, |ui| h.gui.frame(ui, &setter));
+            out.textures_delta.clear();
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
         };
 
