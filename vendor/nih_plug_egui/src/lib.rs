@@ -46,7 +46,7 @@ pub fn create_egui_editor<T, B, U>(
 where
     T: 'static + Send + Sync,
     B: Fn(&Context, &mut T) + 'static + Send + Sync,
-    U: Fn(&Context, &ParamSetter, &mut T) + 'static + Send + Sync,
+    U: Fn(&mut egui::Ui, &ParamSetter, &mut T) + 'static + Send + Sync,
 {
     Some(Box::new(editor::EguiEditor {
         egui_state,

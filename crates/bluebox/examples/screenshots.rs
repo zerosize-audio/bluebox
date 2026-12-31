@@ -75,7 +75,7 @@ impl Painter {
     fn paint(
         &mut self,
         prims: &[ClippedPrimitive],
-        delta: &egui::TexturesDelta,
+        delta: &mut egui::TexturesDelta,
         ppp: f32,
         keep: bool,
     ) -> Option<Vec<[f32; 4]>> {
@@ -95,11 +95,12 @@ impl Painter {
     fn paint(
         &mut self,
         prims: &[ClippedPrimitive],
-        delta: &egui::TexturesDelta,
+        delta: &mut egui::TexturesDelta,
         ppp: f32,
         keep: bool,
     ) -> Option<Vec<[f32; 4]>> {
         self.textures.update(delta);
+        delta.clear();
         keep.then(|| rasterise(prims, &self.textures, ppp, self.w, self.h))
     }
 }
@@ -217,7 +218,12 @@ mod gl {
         }
 
         /// Paints a frame as the plugin window's renderer does (egui-baseview).
-        pub fn paint(&mut self, prims: &[ClippedPrimitive], delta: &egui::TexturesDelta, ppp: f32) {
+        pub fn paint(
+            &mut self,
+            prims: &[ClippedPrimitive],
+            delta: &mut egui::TexturesDelta,
+            ppp: f32,
+        ) {
             let size = [self.w as u32, self.h as u32];
             self.painter.clear(size, [0.0, 0.0, 0.0, 1.0]);
             self.painter
@@ -225,13 +231,16 @@ mod gl {
         }
 
         /// Applies a frame's texture changes without painting it.
-        pub fn update_textures(&mut self, delta: &egui::TexturesDelta) {
-            for (id, image) in &delta.set {
-                self.painter.set_texture(*id, image);
+        pub fn update_textures(&mut self, delta: &mut egui::TexturesDelta) {
+            for (id, images) in &delta.set {
+                for image in images {
+                    self.painter.set_texture(*id, image);
+                }
             }
             for &id in &delta.free {
                 self.painter.free_texture(id);
             }
+            delta.clear();
         }
 
         /// The frame drawn last, top row first.
@@ -344,11 +353,11 @@ fn main() {
         // background's camera has settled on the page's view before the one that is kept.
         let t0 = Instant::now();
         let image = loop {
-            let output = snap.render(i, EDITOR_SIZE, NATIVE_PPP);
+            let mut output = snap.render(i, EDITOR_SIZE, NATIVE_PPP);
             let ppp = output.pixels_per_point;
             let prims = snap.ctx.tessellate(output.shapes, ppp);
             let last = t0.elapsed() >= SETTLE;
-            if let Some(image) = painter.paint(&prims, &output.textures_delta, ppp, last) {
+            if let Some(image) = painter.paint(&prims, &mut output.textures_delta, ppp, last) {
                 break image;
             }
             std::thread::sleep(Duration::from_millis(16));
@@ -369,11 +378,14 @@ struct Textures(HashMap<TextureId, (usize, usize, Vec<[f32; 4]>)>);
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Textures {
     fn update(&mut self, delta: &egui::TexturesDelta) {
-        for (id, d) in &delta.set {
+        for (id, d) in delta
+            .set
+            .iter()
+            .flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d)))
+        {
             let (w, h) = (d.image.width(), d.image.height());
             let px: Vec<[f32; 4]> = match &d.image {
                 ImageData::Color(c) => c.pixels.iter().map(|p| rgba(p.to_array())).collect(),
-                ImageData::Font(f) => f.srgba_pixels(None).map(|p| rgba(p.to_array())).collect(),
             };
             match d.pos {
                 None => {
