@@ -4178,9 +4178,11 @@ name = "zerosize-randomize"
 version = "0.1.0"
 source = "git+https://github.com/zerosize-audio/randomize?rev=323c0d291f86aba43b37889fe9f0cfe841ac5c46#323c0d291f86aba43b37889fe9f0cfe841ac5c46"
 dependencies = [
+ "egui",
  "rayon",
  "serde",
  "serde_json",
+ "zerosize-ui",
 ]
 
 [[package]]

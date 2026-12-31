@@ -54,6 +54,12 @@ for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
 value = 0
 within = 45
 for = ["synth", "bass", "pad", "lead", "keys", "sequence", "ambient"]
+# FM between oscillators 3 and 4 raises the pitch: by 10 cents at 2, by two semitones at 10.
+# Pads and basses keep theirs: they were chosen by ear.
+[tuning.neutral."osc[34]\\.fm"]
+value = 0
+within = 3
+for = ["synth", "lead", "keys"]
 # Glide depends on the note before, and a VCA level above 0 sounds without a key.
 [tuning.neutral."osc\\d\\.glide|amp\\.level"]
 value = 0
@@ -274,6 +280,41 @@ of = "feedback\\..*"
 [gates.sequence]
 re_attack = [-60, 2] # below 0 is a sound that only fades, which is what we want
 
+# The limits for kick, bass, cymbal and atonal come from recordings of real drum machines and basses, and from
+# the sounds designed for these types. The shared ones let mud through and turned real 909 and 808 kicks down.
+[gates.kick]
+"sub+bass" = [0.68, 9]
+brightness = [0, 360]
+length = [0.1, 0.81]
+sustain = [0, 0.4]
+drop = [0.15, 9] # a real 808 falls by 0.3 octaves, a real 909 by 1.1 to 2.1
+held_drop = [0.3, 9]
+drop_ms = [3, 160]
+drive = [-70, 3] # a clean 909 or 808 is almost a sine
+click = [-80, 3]
+body_ms = [65, 650]
+
+[gates.bass]
+brightness = [28, 700]
+attack = [0, 0.65] # the time to the very top, which a steady bass reaches anywhere
+register = [-2.2, 1.0]
+low_mid_key = [0.36, 1]
+audible = [0.02, 1] # a sub is nearly all below 90 Hz
+loud = [-16, 0]
+loud_mid_key = [-18, 0]
+ring = [-inf, -22]
+low_width = [0, 0.1]
+
+[gates.cymbal]
+air = [0.48, 1]
+brightness = [4300, 12000]
+"sub+bass" = [0, 0.03]
+
+[gates.atonal]
+brightness = [180, inf] # wind, gongs and low drones too, not only bright walls
+either = [{ peak = [0.0, 1.0] }]
+
 [sizes]
 slots = 64  # the engine plays only a few times real time, so proving 128 would take days
 spares = 32
+model_bytes = 2400000 # the smallest that fits, 0.7 MB, got only 98.5% of the choices right

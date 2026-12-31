@@ -19,7 +19,10 @@ pic18 = { path = "../pic18" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 # The Zerosize Audio UI kit: the controls, fonts and skin shared by the plugin editors.
+# By branch, as the randomizer names it, so that both use one copy; Cargo.lock keeps the version.
 zerosize-ui = { git = "https://github.com/zerosize-audio/ui.git", branch = "main" }
+# RANDOM: the network that makes sounds, and its controls. The model is assets/igfx.igfx.
+zerosize-randomize = { git = "https://github.com/zerosize-audio/randomize", rev = "323c0d291f86aba43b37889fe9f0cfe841ac5c46", features = ["ui"] }
 rtrb = "0.3"
 crossbeam-queue = "0.3"
 serde = { version = "1", features = ["derive"] }
