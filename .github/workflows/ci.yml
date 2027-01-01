@@ -285,6 +285,12 @@ jobs:
           auval -strict -v aumu Evlv Blbx
           target/auv2/edit_check
 
+      # A file dialog must not take the DAW down, whatever macOS does with it.
+      - name: Open a file dialog in the Audio Unit
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: .github/check_dialog.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: bluebox-${{ matrix.name }}
