@@ -44,7 +44,7 @@ use zerosize_ui::{
 };
 
 use crate::banks::{self, Bank};
-use crate::bg3d::{Bg3d, BgParams, BgView, Palette};
+use crate::bg3d::{Bg3d, BgParams, BgView, DEFAULT_OPACITY, Palette};
 use crate::engine::{self, Control, Shared, Status};
 use crate::igfx_map::SCOPES;
 use crate::params::BlueboxParams;
@@ -282,6 +282,8 @@ struct Gui {
     drag: Option<(usize, f32)>,
     rng: Rng,
     bg3d: Bg3d,
+    /// The opacity the background's slider is dragged to, until it is let go and saved.
+    bg_opacity: Option<f32>,
     /// The kit's display scanlines over the background (one cached tiled texture quad).
     scanlines: Scanlines,
     /// Memoized filter frequency response curve points keyed by filter parameters & plot rect.
@@ -359,6 +361,7 @@ impl Gui {
             drag: None,
             rng: Rng::new(),
             bg3d,
+            bg_opacity: None,
             scanlines: Scanlines::default(),
             filter_curve_cache: None,
             last_interaction: None,
@@ -794,9 +797,10 @@ impl Gui {
     /// Sets the 3D background's switch, view and the synth parameters it shows. The kit's
     /// faceplate steps and paints it (see the [`Backdrop`] impl).
     fn update_bg3d(&mut self) {
-        let (bg_animation, tzfm_on, host_sync) =
-            self.read_settings(|s| (s.bg_animation, s.tzfm, s.host_sync));
+        let (bg_animation, bg_opacity, tzfm_on, host_sync) =
+            self.read_settings(|s| (s.bg_animation, s.bg_opacity, s.tzfm, s.host_sync));
         self.bg3d.set_enabled(bg_animation);
+        self.bg3d.set_opacity(self.bg_opacity.unwrap_or(bg_opacity));
         if !self.bg3d.is_visible() {
             return;
         }
@@ -3674,6 +3678,7 @@ impl Gui {
             mut offline_oversampling,
             mut host_sync,
             mut bg_animation,
+            mut bg_opacity,
         ) = self.read_settings(|s| {
             (
                 s.gate,
@@ -3684,6 +3689,7 @@ impl Gui {
                 s.offline_oversampling,
                 s.host_sync,
                 s.bg_animation,
+                s.bg_opacity,
             )
         });
         let mut settings_dirty = false;
@@ -3953,6 +3959,34 @@ impl Gui {
             bg_animation = i == 1;
             settings_dirty = true;
         }
+        let slot = Rect::from_min_size(
+            pos2(430.0, row(next_row) - metrics::BUTTON_H / 2.0),
+            vec2(260.0, metrics::BUTTON_H),
+        );
+        let mut opacity = self.bg_opacity.unwrap_or(bg_opacity);
+        let resp = at(
+            cx.ui,
+            slot,
+            "s-bg3d-opacity",
+            egui::Layout::default(),
+            |ui| {
+                ui.add(
+                    AmountSlider::new(&mut opacity)
+                        .caption("OPACITY")
+                        .track(100.0)
+                        .default(DEFAULT_OPACITY),
+                )
+            },
+        );
+        if resp.changed() {
+            self.bg_opacity = Some(opacity);
+        }
+        if !resp.is_pointer_button_down_on()
+            && let Some(opacity) = self.bg_opacity.take()
+        {
+            bg_opacity = opacity;
+            settings_dirty = true;
+        }
         let waves = self.waves().len();
         cx.text(
             pos2(700.0, 330.0),
@@ -3981,6 +4015,7 @@ impl Gui {
             settings.offline_oversampling = offline_oversampling;
             settings.host_sync = host_sync;
             settings.bg_animation = bg_animation;
+            settings.bg_opacity = bg_opacity;
             self.apply_settings(settings);
         }
 
@@ -6253,6 +6288,7 @@ mod tests {
     // OSC and SETUP choose what oscillators 3 and 4 play (STOCK, HQ, MATH).
     // HOME and PROGRAMS each hold one empty string that the kit's text layout now draws as a
     // text shape (it shows nothing).
+    // SETUP has the 3D opacity slider beside the animation switch.
     const PAGE_FINGERPRINTS: [(&str, u64); 10] = [
         ("HOME", 13_978_692_096_980_453_487),
         ("PROGRAMS", 3_630_525_709_025_200_485),
@@ -6263,7 +6299,7 @@ mod tests {
         ("SEQ", 5_559_911_221_820_381_679),
         ("FX", 7_255_594_558_768_786_465),
         ("ANALYZER", 8_936_988_912_218_441_225),
-        ("SETUP", 1_509_687_044_194_748_771),
+        ("SETUP", 18_099_604_323_923_490_525),
     ];
 
     #[test]

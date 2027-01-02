@@ -159,7 +159,7 @@ impl<'de> Deserialize<'de> for DigitalOsc {
 }
 
 /// Settings that are not program parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Settings {
@@ -183,6 +183,8 @@ pub struct Settings {
     pub offline_oversampling: OversamplingMode,
     /// Subtle animated 3D blueprint background behind the editor (on by default).
     pub bg_animation: bool,
+    /// How opaque that background is (0 to 1).
+    pub bg_opacity: f32,
     /// The user's own program names, keyed by [`program_key`] of the program's contents,
     /// so a name follows the sound into any bank, slot or programs file.
     pub program_names: BTreeMap<String, String>,
@@ -200,6 +202,7 @@ impl Default for Settings {
             oversampling: OversamplingMode::X2,
             offline_oversampling: OversamplingMode::X16,
             bg_animation: true,
+            bg_opacity: crate::bg3d::DEFAULT_OPACITY,
             program_names: BTreeMap::new(),
         }
     }
@@ -478,6 +481,10 @@ pub(crate) mod tests {
                 ..base.clone()
             },
             Settings {
+                bg_opacity: 0.5,
+                ..base.clone()
+            },
+            Settings {
                 program_names: [("0123456789abcdef".to_owned(), "PAD".to_owned())].into(),
                 ..base.clone()
             },
@@ -500,15 +507,16 @@ pub(crate) mod tests {
             oversampling: OversamplingMode::X4,
             offline_oversampling: OversamplingMode::X8,
             bg_animation: false,
+            bg_opacity: crate::bg3d::DEFAULT_OPACITY,
             program_names: [("0123456789abcdef".to_owned(), "Big Pad".to_owned())].into(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"digital_osc":"Stock","hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"program_names":{"0123456789abcdef":"Big Pad"}}"#
+            r#"{"firmware_dir":"/os","gate":"ZeroCross","tzfm":false,"digital_osc":"Stock","hq_dsp_fx":false,"host_sync":true,"oversampling":"X4","offline_oversampling":"X8","bg_animation":false,"bg_opacity":0.216,"program_names":{"0123456789abcdef":"Big Pad"}}"#
         );
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"digital_osc":"Hq","hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"program_names":{}}"#
+            r#"{"firmware_dir":null,"gate":"Off","tzfm":true,"digital_osc":"Hq","hq_dsp_fx":false,"host_sync":true,"oversampling":"X2","offline_oversampling":"X16","bg_animation":true,"bg_opacity":0.216,"program_names":{}}"#
         );
         // Files from before program names still load, and so do
         // files from when the sequencer mode was a global setting (it is saved with the patch
